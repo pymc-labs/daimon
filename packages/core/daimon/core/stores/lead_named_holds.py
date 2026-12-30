@@ -91,14 +91,6 @@ def call_entered(delivery: dict[str, str | int]) -> bool:
     return bool(delivery.get("entered", delivery.get("started", True)))
 
 
-def spent_attempts(delivery: dict[str, str | int], outcome: Outcome) -> int:
-    """One retry spends one attempt; give-back spends none, including after a mark."""
-    attempts = int(delivery.get("attempts", 0))
-    if outcome == Outcome.RETRY and not call_entered(delivery):
-        return attempts + 1
-    return attempts
-
-
 @dataclass(frozen=True)
 class Claim:
     tenant_id: UUID
@@ -317,15 +309,24 @@ def settle_locked(
     previous = row.deliveries.get(item.recipient, {})
     if previous.get("token") != item.token:
         return
+    if state == Outcome.GIVE_BACK and call_entered(previous):
+        # Send entry is durable. A caller cannot undo its spent attempt.
+        state = Outcome.RETRY
     if state == Outcome.GIVE_BACK:
         deliveries = dict(row.deliveries)
         if item.previous:
             deliveries[item.recipient] = item.previous
         else:
-            deliveries.pop(item.recipient, None)
+            deliveries[item.recipient] = {
+                "state": "retry",
+                "at": datetime.fromtimestamp(0, UTC).isoformat(),
+                "attempts": 0,
+                "nonce": item.nonce,
+            }
         row.deliveries = deliveries
         return
-    attempts = spent_attempts(previous, state)
+    # Only enter_send spends an attempt. Settlement never advances the count.
+    attempts = int(previous["attempts"])
     if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
         state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
         reason = reason or "Private message did not arrive after five tries"

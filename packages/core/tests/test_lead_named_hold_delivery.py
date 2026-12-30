@@ -421,7 +421,10 @@ async def test_workspace_dm_switch_is_rechecked_after_channel_open(
     assert sends == []
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries == {}
+        assert row is not None
+        assert row.deliveries["8"]["state"] == "retry"
+        assert row.deliveries["8"]["attempts"] == 0
+        assert row.deliveries["8"]["nonce"]
 
 
 async def test_private_channel_transport_timeout_retries(
@@ -442,11 +445,11 @@ async def test_private_channel_transport_timeout_retries(
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
         assert row.deliveries["8"]["state"] == "retry"
-        assert row.deliveries["8"]["attempts"] == 1
+        assert row.deliveries["8"]["attempts"] == 0
     assert await issues(sessions, tenant.id) == []
 
 
-async def test_five_channel_open_failures_refuse_and_list_the_hold(
+async def test_channel_open_failures_keep_the_first_nonce_without_send_entries(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-open-five")
@@ -456,7 +459,8 @@ async def test_five_channel_open_failures_refuse_and_list_the_hold(
         raise TimeoutError("synthetic transport timeout")
 
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
-    for attempt in range(5):
+    nonces: list[str] = []
+    for _attempt in range(5):
         assert (
             await poll_named_holds_once(
                 sessions,
@@ -467,34 +471,41 @@ async def test_five_channel_open_failures_refuse_and_list_the_hold(
             )
             == 0
         )
-        if attempt < 4:
-            assert await issues(sessions, tenant.id) == []
+        assert await issues(sessions, tenant.id) == []
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None
+            assert row.deliveries["8"]["state"] == "retry"
+            assert row.deliveries["8"]["attempts"] == 0
+            nonces.append(row.deliveries["8"]["nonce"])
         now[0] += timedelta(seconds=2)
-    assert [
-        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
-    ] == [("legal", "8", "Private message did not arrive after five tries")]
+    assert len(set(nonces)) == 1
 
 
-async def test_fifth_send_connection_error_without_shutdown_is_refused(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+@pytest.mark.parametrize(("prior_spent", "stopping"), [(0, True), (4, True), (4, False)])
+async def test_entered_connection_error_spends_attempt_even_during_shutdown(
+    db_nullpool_engine: AsyncEngine, db_clean: None, prior_spent: int, stopping: bool
 ) -> None:
     sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-fifth-error")
     now = datetime.now(UTC)
-    async with sessions() as session, session.begin():
-        row = await session.scalar(select(LeadNamedHold).with_for_update())
-        assert row is not None
-        row.deliveries = {
-            "8": {
-                "state": "retry",
-                "at": (now - timedelta(minutes=5)).isoformat(),
-                "attempts": 4,
-                "nonce": "42",
+    if prior_spent:
+        async with sessions() as session, session.begin():
+            row = await session.scalar(select(LeadNamedHold).with_for_update())
+            assert row is not None
+            row.deliveries = {
+                "8": {
+                    "state": "retry",
+                    "at": (now - timedelta(minutes=5)).isoformat(),
+                    "attempts": prior_spent,
+                    "nonce": "42",
+                }
             }
-        }
+    stop = [False]
 
     async def open_dm(_guild: int, _user: int) -> Any:
         class Channel:
             async def send(self, **_: object) -> None:
+                stop[0] = stopping
                 raise ClientConnectionError("connection closed")
 
         return Channel()
@@ -505,12 +516,21 @@ async def test_fifth_send_connection_error_without_shutdown_is_refused(
             fernet,
             discord_named_hold_notifier(open_dm, lambda: False, {}),
             clock=lambda: now,
+            should_stop=lambda: stop[0],
         )
         == 0
     )
-    assert [
-        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
-    ] == [("legal", "8", "Private message did not arrive after five tries")]
+    if prior_spent == 4:
+        assert [
+            (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+        ] == [("legal", "8", "Private message did not arrive after five tries")]
+    else:
+        assert await issues(sessions, tenant.id) == []
+        async with sessions() as session:
+            row = await session.scalar(select(LeadNamedHold))
+            assert row is not None
+            assert row.deliveries["8"]["state"] == "retry"
+            assert row.deliveries["8"]["attempts"] == 1
 
 
 @pytest.mark.parametrize("spent_before_open", [0, 4])
@@ -651,11 +671,24 @@ async def test_lost_unstarted_claim_does_not_consume_an_attempt(
         assert row is not None and row.deliveries["8"]["attempts"] == 0
 
 
+@pytest.mark.parametrize("prior_spent", [0, 4])
 async def test_lost_started_claim_counts_one_unconfirmed_attempt(
-    db_nullpool_engine: AsyncEngine, db_clean: None
+    db_nullpool_engine: AsyncEngine, db_clean: None, prior_spent: int
 ) -> None:
     sessions, tenant, _fernet, store, source = await _held(db_nullpool_engine, "hold-started")
     now = datetime.now(UTC)
+    if prior_spent:
+        async with sessions() as session, session.begin():
+            row = await session.scalar(select(LeadNamedHold).with_for_update())
+            assert row is not None
+            row.deliveries = {
+                "8": {
+                    "state": "retry",
+                    "at": (now - timedelta(minutes=5)).isoformat(),
+                    "attempts": prior_spent,
+                    "nonce": "42",
+                }
+            }
     first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
     assert first is not None
     assert await mark_send_prepared(sessions, first, now)
@@ -666,12 +699,50 @@ async def test_lost_started_claim_counts_one_unconfirmed_attempt(
     recovered = await claim(
         sessions, tenant.id, store.digest_of(source), "8", now + timedelta(minutes=3)
     )
+    if prior_spent:
+        assert recovered is None
+        assert [
+            (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+        ] == [("legal", "8", "Private message delivery could not be confirmed")]
+        return
     assert recovered is not None
-    assert recovered.previous["attempts"] == 1
+    assert recovered.previous["attempts"] == prior_spent + 1
     assert recovered.nonce == first.nonce
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries["8"]["attempts"] == 1
+        assert row is not None and row.deliveries["8"]["attempts"] == prior_spent + 1
+
+
+async def test_first_giveback_spends_nothing_and_keeps_nonce_across_claims(
+    db_nullpool_engine: AsyncEngine, db_clean: None
+) -> None:
+    sessions, tenant, _fernet, store, source = await _held(
+        db_nullpool_engine, "hold-first-giveback"
+    )
+    now = datetime.now(UTC)
+    digest = store.digest_of(source)
+    first = await claim(sessions, tenant.id, digest, "8", now)
+    assert first is not None and first.previous == {}
+    await settle(sessions, first, Outcome.GIVE_BACK, None, now)
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        assert row.deliveries["8"]["attempts"] == 0
+        assert row.deliveries["8"]["nonce"] == first.nonce
+    for spent in range(1, 5):
+        item = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=spent))
+        assert item is not None and item.nonce == first.nonce
+        assert await mark_send_prepared(sessions, item, now + timedelta(minutes=spent))
+        assert await enter_send(sessions, item, now + timedelta(minutes=spent))
+        await settle(sessions, item, Outcome.RETRY, None, now + timedelta(minutes=spent))
+    last = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=5))
+    assert last is not None and last.nonce == first.nonce
+    assert await mark_send_prepared(sessions, last, now + timedelta(minutes=5))
+    assert await enter_send(sessions, last, now + timedelta(minutes=5))
+    await settle(sessions, last, Outcome.SENT, None, now + timedelta(minutes=5))
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None and row.deliveries["8"]["state"] == "sent"
 
 
 async def test_old_claim_cannot_settle_a_recovered_claim(
@@ -768,9 +839,9 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
     assert await mark_send_prepared(sessions, next_claim, now)
     assert await enter_send(sessions, next_claim, now)
     await settle(sessions, next_claim, Outcome.GIVE_BACK, None, now)
-    async with sessions() as session:
-        row = await session.scalar(select(LeadNamedHold))
-        assert row is not None and row.deliveries == {"8": previous}
+    assert [
+        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+    ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
 @pytest.mark.parametrize("release_after_first_retry", [True, False])

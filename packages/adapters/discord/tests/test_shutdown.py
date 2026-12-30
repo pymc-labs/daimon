@@ -721,7 +721,9 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
             sessions, tenant.id, store.digest_of(source), "8", datetime.now(UTC), timedelta(hours=1)
         )
         assert item is not None
-        assert item.previous == {}
+        assert item.previous["state"] == "retry"
+        assert item.previous["attempts"] == 0
+        assert item.previous["nonce"] == item.nonce
 
 
 async def test_idle_named_hold_poller_wakes_without_spending_notice_drain_budget(
@@ -789,6 +791,7 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
     from daimon.core.lead_named_hold_notices import poll_named_holds_once, run_named_hold_poller
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.stores.lead_intake import IntakeStore
+    from daimon.core.stores.lead_named_holds import issues
     from daimon.testing.factories import make_tenant
     from discord.http import HTTPClient, Route
 
@@ -915,18 +918,17 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
             await request_entered.wait()
         else:
             await gate_cleared.wait()
+        async with sessions() as session:
+            spent = await session.scalar(
+                text("SELECT deliveries->'8'->>'attempts' FROM lead_named_holds")
+            )
+            assert spent == ("5" if connection_raises else "1")
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
     assert waiting_session.closed
-    if connection_raises:
-        # Client closure raises through the real request path. The claim owner
-        # finishes its normal give-back settlement; no task is cancelled.
-        async with hang_limit("closed connection settles the held notice"):
-            await bot._named_hold_poller_task  # pyright: ignore[reportPrivateUsage]
-    else:
-        assert not bot._named_hold_poller_task.done()  # pyright: ignore[reportPrivateUsage]
-        # Process teardown ends a rate-limit wait with no error outcome.
+    # Shutdown does not wait again after close. Cancellation here represents
+    # process exit, not a control signal used by the bot.
+    if not bot._named_hold_poller_task.done():  # pyright: ignore[reportPrivateUsage]
         bot._named_hold_poller_task.cancel()  # pyright: ignore[reportPrivateUsage]
-        await asyncio.gather(bot._named_hold_poller_task, return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
     async with sessions() as session:
         state = await session.execute(
             text(
@@ -934,12 +936,14 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
                 "FROM lead_named_holds"
             )
         )
-        assert state.one() == (("retry", "4") if connection_raises else ("sending", "1"))
         if connection_raises:
+            assert state.one() in (("sending", "5"), ("refused", None))
+        else:
+            assert state.one() == ("sending", "1")
             nonce = await session.scalar(
                 text("SELECT deliveries->'8'->>'nonce' FROM lead_named_holds")
             )
-            assert nonce == "42"
+            assert nonce == waiting_session.nonces[0]
     recovered_client = HTTPClient(asyncio.get_running_loop())
     recovered_client._global_over = asyncio.Event()  # pyright: ignore[reportPrivateUsage]
     recovered_client._global_over.set()  # pyright: ignore[reportPrivateUsage]
@@ -957,18 +961,29 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
                 == 0
             )
             assert recovered_session.nonces == []
-        assert (
-            await poll_named_holds_once(
-                sessions,
-                fernet,
-                notifier(recovered_client, lambda: False),
-                clock=lambda: now + timedelta(minutes=3),
-            )
-            == 1
+        recovered = await poll_named_holds_once(
+            sessions,
+            fernet,
+            notifier(recovered_client, lambda: False),
+            clock=lambda: now + timedelta(minutes=3),
         )
+        assert recovered == (0 if connection_raises else 1)
     finally:
         await recovered_client.close()
-    assert waiting_session.nonces == recovered_session.nonces
+    if connection_raises:
+        assert waiting_session.nonces == ["42"]
+        assert recovered_session.nonces == []
+    else:
+        assert waiting_session.nonces == recovered_session.nonces
     async with sessions() as session:
         state = await session.scalar(text("SELECT deliveries->'8'->>'state' FROM lead_named_holds"))
-        assert state == "sent"
+        assert state == ("refused" if connection_raises else "sent")
+    if connection_raises:
+        listed = await issues(sessions, tenant.id)
+        assert len(listed) == 1
+        kind, _, person, reason = listed[0]
+        assert (kind, person) == ("legal", "8")
+        assert reason in {
+            "Private message did not arrive after five tries",
+            "Private message delivery could not be confirmed",
+        }
