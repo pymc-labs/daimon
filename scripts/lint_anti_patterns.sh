@@ -61,6 +61,8 @@
 #   T11 A driver refusal builder's name must not occur in another production
 #       Python file. Match the literal word in every form, including strings,
 #       fields, imports and comments; only its two driver packages may use it.
+#   T12 Star imports in production Python are banned. Named imports keep
+#       the source of each name visible.
 #
 # Each rule emits a list of file:line matches. Exits non-zero with the number
 # of failing rules if any pattern is found outside an allow-list.
@@ -91,9 +93,17 @@ PROD_SEARCH_PATHS=(
   "packages/adapters/slack/daimon"
 )
 
-# T11 scans every production package and app, not the narrower historical
+# T11 and T12 scan every production package and app, not the narrower historical
 # PROD_SEARCH_PATHS. Test support and migrations follow the repository's
 # production-tree exclusions. The conformance double is under testing/.
+mapfile -d '' -t ALL_PROD_PYTHON < <(
+  for root in packages apps; do
+    [ -d "$root" ] || continue
+    find "$root" -type f -name '*.py' \
+      ! -path '*/tests/*' ! -path '*/testing/*' \
+      ! -path '*/alembic/*' ! -path '*/migrations/*' -print0
+  done
+)
 mapfile -d '' -t OTHER_PROD_PYTHON < <(
   for root in packages apps; do
     [ -d "$root" ] || continue
@@ -312,8 +322,34 @@ run_rule "T10" \
 # spelling and its file's package determine whether it is allowed.
 run_rule "T11" \
   "Banned: driver refusal builder name outside its driver packages" \
-  'missing_capability_error' \
+  'missing_capability_error|refuse_missing_capabilities' \
   OTHER_PROD_PYTHON ALLOWLIST_T11
+
+# T12: parse imports so a line continuation cannot hide a star import.
+echo
+echo "[T12] Banned: star imports in production Python"
+echo "$DIVIDER"
+star_hits=$(python3 - "${ALL_PROD_PYTHON[@]}" <<'PY'
+import ast
+import sys
+from pathlib import Path
+
+for filename in sys.argv[1:]:
+    source = Path(filename).read_text()
+    for node in ast.walk(ast.parse(source, filename=filename)):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            print(f"{filename}:{node.lineno}:from {node.module} import *")
+PY
+)
+if [ -n "$star_hits" ]; then
+  echo "$star_hits" | sed 's/^/  /'
+  echo
+  echo "  $(echo "$star_hits" | wc -l | tr -d ' ') match(es) — FAIL"
+  FAIL=$((FAIL + 1))
+else
+  echo "  no matches"
+  PASS=$((PASS + 1))
+fi
 
 
 echo "$DIVIDER"
