@@ -25,6 +25,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import (
+    CONTENT_FREE_CLAIM,
     HOST_BUILTINS_CLAIM,
     TEMPLATE_TURN_LABELS,
     authorize_coding_token,
@@ -48,6 +49,44 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 # touched. The assertions are about what was minted, not about whether it is
 # still valid, so they decode with the expiry check off.
 _NO_EXP = {"verify_exp": False}
+
+
+async def test_server_accepts_signed_step_mark_before_workers_mint_it(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"s" * 32
+    now = dt.datetime.now(dt.UTC)
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        label="turn",
+        secret=secret,
+        now=now,
+        ttl_days=60 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+        workflow_execution=WorkflowExecution(uuid.uuid4(), uuid.uuid4()),
+    )
+    claims = pyjwt.decode(token, secret, algorithms=["HS256"])
+    assert CONTENT_FREE_CLAIM not in claims, "the worker still sends the old token shape"
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    marked_claims = pyjwt.decode(
+        pyjwt.encode({**claims, CONTENT_FREE_CLAIM: True}, secret, algorithm="HS256"),
+        secret,
+        algorithms=["HS256"],
+    )
+    assert registered_agent_claims_match(row, marked_claims, now=now, chat_execution=True)
+    for bad in (False, "true", 1, None):
+        assert not registered_agent_claims_match(
+            row, {**claims, CONTENT_FREE_CLAIM: bad}, now=now, chat_execution=True
+        )
+    assert not registered_agent_claims_match(
+        row.model_copy(update={"surface": None}), marked_claims, now=now, chat_execution=True
+    )
 
 
 def test_mint_jwt_shape() -> None:
