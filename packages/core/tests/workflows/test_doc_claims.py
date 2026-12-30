@@ -70,6 +70,10 @@ _DATA_LIMITED = _DATA + "test_the_sessions_own_rules_refuse_a_write_its_step_onl
 _APPROVED = _DATA + "test_an_approved_tool_runs_at_ask_first_and_never_at_no_access"
 _NOWHERE = _DATA + "test_a_step_that_works_nowhere_never_reads_for_someone_elses_draft"
 _AUDIT = _OTHER + "test_a_run_shows_what_each_call_sent_and_who_approved_it"
+_ACTION = "tests/integration/test_workflow_action_data.py::"
+_ACTION_READS = _ACTION + "test_an_action_reads_through_daimons_own_server"
+_ACTION_STOPS = _ACTION + "test_a_running_action_loses_the_data_server_at_once"
+_ACTION_WRITES = _ACTION + "test_an_action_never_changes_company_data"
 _DATA_REFUSED = (
     _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
     _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
@@ -472,7 +476,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "keeps the earlier publisher and their approvals": (_PC + _DATA_EDIT, _PC + _ONLY_DATA),
     "An editor can so change the data": _PC + _DATA_EDIT,
     "A run keeps its version until it ends": _KEEPS,
-    "cuts a running Agent step off from company data and Daimon's tools": _KEEPS,
+    "Pausing the workflow stops new runs.": _KEEPS,
+    "It cuts a running step off from company data": (_KEEPS, _ACTION_STOPS),
     "A run in progress otherwise goes on": _GOES_ON,
     "It stops at its next Agent or Action step once its publisher leaves": (
         _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left"
@@ -918,10 +923,24 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "An Agent step can use a company data server": _DATA_WRITES[0],
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
+    "An Action can read company data too": (
+        _ACTION_READS,
+        _ACTION + "test_an_empty_balance_does_not_stop_a_read_that_costs_nothing",
+    ),
+    "It calls one tool, and `steps.<id>.output.result` holds": (
+        _ACTION_READS,
+        _ACTION + "test_the_answer_reaches_the_workflow_as_the_server_gave_it",
+    ),
+    "Set `defaults.agent`: the Action follows": (
+        _DATA_PUBLISH + "test_an_action_reads_company_data_with_the_workflows_own_agent",
+        _ACTION_STOPS,
+    ),
+    "It works where its run started, or with no place.": _ACTION_READS,
+    "It only reads, so a change needs an Agent step.": _ACTION_WRITES,
     "A step on OpenAI needs its built-in tools approved": _SHELL,
     "The agent must be allowed to use connections": _DATA
     + "test_running_step_loses_the_data_server_at_once",
-    "The step changes company data only in a live run": _DATA_WRITES,
+    "An Agent step changes company data only in a live run": _DATA_WRITES,
     "A step with no place works as the publisher's own private chat": (
         _NOWHERE,
         "tests/integration/test_workflow_step_data_providers.py::"
@@ -936,7 +955,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A test run only reads.": _DATA_WRITES[2],
     "Publish again to let a step use tools added to the server": _DATA
     + "test_a_version_published_without_the_data_server_never_gets_it",
-    "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
+    "Publish refuses a company data tool in a poll": _DATA_REFUSED,
     "It also refuses one off Discord": _DATA_REFUSED,
     "They hold for whoever published the step": _DATA_AUTHOR,
     "In a test run they hold for the tester and": _DATA_AUTHOR,
