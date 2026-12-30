@@ -136,6 +136,8 @@ class ClaudeWire:
         return self.router.dispatch(call)
 
     def _archive(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if self.sessions[match[1]]["status"] == "running":  # synthetic: no probe has seen it
+            return httpx.Response(400, json={"type": "error", "error": {"type": "api_error"}})
         self.sessions[match[1]]["archived_at"] = NOW
         return httpx.Response(200, json=self.sessions[match[1]])
 

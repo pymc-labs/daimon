@@ -2,9 +2,10 @@
 
 Their conversations end with the turn (`helper_thread_key`), so nothing continues their
 sessions. Each is ended the way a replaced thread session is: archived on Claude, deleted with
-its keys file on OpenAI (`retire_session`). OpenAI may report a turn's usage late, and only from
-the session, so it goes once that usage is final. Gemini and the self-hosted harness have no
-session to end: both refuse to archive and to delete one.
+its keys file on OpenAI (`retire_session`). Claude refuses to archive a session that still runs,
+so that one is interrupted first and archived at a later try. OpenAI may report a turn's usage
+late, and only from the session, so it goes once that usage is final. Gemini and the self-hosted
+harness have no session to end: both refuse to archive and to delete one.
 
 It runs after the turn, in this process, and tries again while it fails. A session left open
 when the process ends, or whose usage never came, costs only storage.
@@ -12,12 +13,16 @@ when the process ends, or whose usage never came, costs only storage.
 
 from __future__ import annotations
 
-import contextlib
 import uuid
 from datetime import datetime
 
 import anthropic
-from daimon.core.session_ports_compat import archive_session_record, session_scope
+from daimon.core.ma import interrupt_orphaned_session
+from daimon.core.session_ports_compat import (
+    archive_session_record,
+    retrieve_session_record,
+    session_scope,
+)
 from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.mux_state import PostgresStateStore, usage_is_final
 from daimon.core.stores.thread_session_lineage import mark_retired
@@ -66,16 +71,21 @@ async def _end(
             )
         # A turn that ran out of time leaves its session without a live row.
         ended = prepared.ma_session_id if row is None else row.ma_session_id
-        with contextlib.suppress(anthropic.NotFoundError):
-            await archive_session_record(
-                deps.anthropic,
-                ended,
-                scope=session_scope(
-                    tenant_id=tenant_id,
-                    account_id=prepared.session_account_id,
-                    call_site="helper_sessions",
-                ),
-            )
+        scope = session_scope(
+            tenant_id=tenant_id,
+            account_id=prepared.session_account_id,
+            call_site="helper_sessions",
+        )
+        try:
+            await archive_session_record(deps.anthropic, ended, scope=scope)
+        except anthropic.NotFoundError:
+            pass
+        except anthropic.APIStatusError:
+            # Claude keeps a session whose Stop never arrived, and bills its work nobody waits for.
+            record = await retrieve_session_record(deps.anthropic, ended, scope=scope)
+            if record.status == "running":
+                await interrupt_orphaned_session(deps.anthropic, session_id=ended, scope=scope)
+            raise
         if row is None:
             return True
         async with deps.sessionmaker.begin() as session:

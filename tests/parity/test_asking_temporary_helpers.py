@@ -616,6 +616,30 @@ async def test_a_temporary_helpers_claude_session_ends_with_the_turn_and_a_saved
     assert team.moves.claude.sessions["sess_2"]["archived_at"] is None
 
 
+async def test_a_temporary_helpers_claude_session_that_still_runs_is_interrupted_then_archived(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its Stop never arrived: Claude keeps it running, and billed, after the turn is over."""
+    monkeypatch.setattr(HELPER_SESSIONS, "_delays", (0.0, 0.0))
+    claude, sent = team.moves.claude, list[str]()
+
+    def interrupted(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        [event] = json.loads(call.content)["events"]
+        sent.append(event["type"])
+        claude.sessions[match[1]]["status"] = "idle"
+        return httpx.Response(200, json={"data": [{**event, "id": "evt_sent"}]})
+
+    async with _asking(team) as turn:
+        assert (await turn.ask("new")).status == "done"
+        claude.sessions["sess_1"]["status"] = "running"
+        claude.router.routes.insert(
+            0, ("POST", re.compile(r"/v1/sessions/([^/]+)/events"), interrupted)
+        )
+    await HELPER_SESSIONS.wait()
+    assert sent == ["user.interrupt"], "it must be told to stop, once"
+    assert claude.sessions["sess_1"]["archived_at"], "the next try must archive it"
+
+
 async def _open(team: Team) -> set[str]:
     """The Claude sessions neither archived nor out of use."""
     async with team.moves.e2e.sessionmaker() as db:
