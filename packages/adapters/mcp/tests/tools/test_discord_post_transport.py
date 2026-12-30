@@ -213,14 +213,16 @@ async def test_create_429_respects_cooldown_and_falls_back(
         if calls == 1:
             await release.wait()
             raise limited
+        await asyncio.sleep(0.05)  # sleep-ok: deterministic deadline regression
         return hook
 
     channel.create_webhook = AsyncMock(side_effect=create)
-    monkeypatch.setattr(_post_transport, "_CREATE_WAIT_SECONDS", 0.01)
     identity = AgentIdentity("Research", None, False)
-    await _post_transport.send_agent_message(
-        client, channel, identity, content="first", identity_enabled=True
-    )
+    with monkeypatch.context() as first_send:
+        first_send.setattr(_post_transport, "_CREATE_WAIT_SECONDS", 0.01)
+        await _post_transport.send_agent_message(
+            client, channel, identity, content="first", identity_enabled=True
+        )
     channel.send.assert_awaited_once_with(content="-# Research\nfirst", files=[])
     release.set()
     await _post_transport._creation_tasks[channel.id]  # pyright: ignore[reportPrivateUsage]

@@ -253,14 +253,14 @@ async def test_a_conversation_openai_no_longer_has_counts_as_gone(
 async def test_a_provider_that_hangs_does_not_hold_back_the_answer_or_anthropic(
     world: World, openai: OpenAI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(purge, "PROVIDER_DELETE_WAIT_S", 0.1)
     openai.hang_on = {"s-1", "s-2"}
     vaults = _anthropic()
     vaults.hold(world.account_id, _AGENT)
     async with asyncio.timeout(5):
         result = await world.delete(vaults.client())
     assert result.db.accounts == 1 and result.vaults_left is False
-    with capture_logs() as logs:
+    with capture_logs() as logs, monkeypatch.context() as stalled_provider:
+        stalled_provider.setattr(purge, "PROVIDER_DELETE_WAIT_S", 0.1)
         async with asyncio.timeout(5):
             await sweep_privacy_session_deletes(vaults.client(), world.sessions)
     assert "purge.provider_not_answering" in [entry["event"] for entry in logs]
@@ -559,7 +559,6 @@ async def test_an_openai_that_does_not_answer_stops_openai_for_the_pass_not_anth
     openai: OpenAI,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sessions_module, "_DELETE_TIMEOUT", 0.1)  # the driver's own deadline
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sessions() as db:
         first, second = World(db, sessions), World(db, sessions, ("s-3", "s-4"))
@@ -568,7 +567,8 @@ async def test_an_openai_that_does_not_answer_stops_openai_for_the_pass_not_anth
         await second.open()
         openai.hang_on = {"s-1", "s-2", "s-3", "s-4"}
         clients = [await _converse_and_delete(each) for each in (first, second)]
-        with capture_logs() as logs:
+        with capture_logs() as logs, monkeypatch.context() as stalled_delete:
+            stalled_delete.setattr(sessions_module, "_DELETE_TIMEOUT", 0.1)
             async with asyncio.timeout(10):
                 await sweep_privacy_session_deletes(clients[0].client, sessions)
         reads = [call for call in openai.calls if call[0] == "GET" and "/sessions/" in call[1]]
@@ -594,11 +594,12 @@ async def test_a_cancelled_delete_makes_no_call_for_the_keys_file(
 async def test_a_keys_file_that_hangs_is_given_up_for_the_pass_and_kept_for_the_next(
     world: World, openai: OpenAI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(provider_purge, "ENV_FILE_WAIT_S", 0.1)
     await world.delete(_anthropic().client())
     openai.hang_files = True
-    async with asyncio.timeout(5):
-        await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    with monkeypatch.context() as stalled_file:
+        stalled_file.setattr(provider_purge, "ENV_FILE_WAIT_S", 0.1)
+        async with asyncio.timeout(5):
+            await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
     assert await world.left_at_openai() >= 1, "the session is gone, the keys file is not"
     openai.hang_files = False
     await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
