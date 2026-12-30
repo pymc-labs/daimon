@@ -1,0 +1,1 @@
+- **Private held-mail delivery.** People named for held mail receive a private link while the mail stays unread. Delivery retries before a final refusal, which policy operators can list without seeing mail details.

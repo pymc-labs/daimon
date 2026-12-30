@@ -4,40 +4,40 @@ Lead intake optionally records project enquiries from Gmail or an explicit Disco
 
 ## Operator setup
 
-Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials are encrypted with the deployment's MultiFernet key ring. Keep retired keys until encrypted data has expired or been rotated.
+Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials use the deployment's MultiFernet key ring. Keep retired keys until data expires or is rotated.
 
-Create two operator-owned JSON files with file mode 0600, then configure the tenant:
+Create two operator-owned JSON files (mode 0600), then configure the tenant:
 
 ```bash
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-The configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and the CRM pipeline and stage. It can also name a routine, notice owners, resolver users, field mappings and an attribution property. These values must match the configured accounts. `gmail_mailbox` is required because discoveries and scan coverage are tracked per mailbox.
+Configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and CRM pipeline and stage. It can name a routine, notice owners, resolver users, field mappings and an attribution property. Values must match configured accounts. `gmail_mailbox` is required to track discoveries and scan coverage per mailbox.
 
-If attribution is enabled, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim quote from the source message. Daimon checks the property's visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without an attribution property, supplied attribution is ignored.
+For attribution, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim source quote. Daimon checks visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without the property, supplied attribution is ignored.
 
-Set `reconciliation_start` to an explicit timestamp with a timezone. Use the current time to begin without historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
+Set `reconciliation_start` to a timestamp with timezone; use the current time to skip historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-The credentials file holds the Gmail and CRM credentials. Never paste them into chat or put them in the agent's vault. `daimon leads configure` stores the files locally without contacting the providers; the portal and CRM property checks happen before intake processes a lead.
+Keep Gmail and CRM credentials out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
 
-Gmail needs access to profiles, messages and lists, plus modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create unique identity properties before processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
 
-The policy command can keep selected senders' mail in the inbox, indicate that another tool creates deals, or route a type of enquiry to a different private channel:
+Policy can keep sender mail unread, mark deals from posts, or route enquiries to another private channel:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
 daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
 
-A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
+A routed enquiry is recorded with its route name and posted in that channel. Its email is archived; no CRM record is created. The owner and destination must access the private thread.
 
-For a sender who causes repeated held notices, add `--inbox-sender`; their mail stays unread without a notice.
+For repeated held notices, add `--inbox-sender`; the sender's mail stays unread without a notice.
 
 ## Modes and cutover
 
-Intake starts in `capture` mode. It stores verified submissions without posting to Discord, changing CRM records or archiving email. The unread-part hold does not run then. Review the configuration, confirm that no other intake system is processing the same mailbox, then set the mode to `active`.
+Intake starts in `capture`: it stores verified submissions without Discord posts, CRM changes, archiving or unread-part holds. Review configuration and ensure no other intake system processes the mailbox before setting `active`.
 
-`crm_paused` continues posting dossiers and archiving email but stops CRM actions. Use `capture` to stop all external effects. A mode change does not delete accepted work. Do not run two independent intake systems against the same mailbox and CRM.
+`crm_paused` posts dossiers and archives email but stops CRM actions. Use `capture` to stop external effects. A mode change retains accepted work. Never run two intake systems against the same mailbox and CRM.
 
 If connections or destinations change while a record has no effects in progress, an operator can explicitly rebind unfinished work:
 
@@ -99,7 +99,7 @@ A routine can be restored only from its own published workflow shape. Resume del
 
 The workflow reads new messages with `lead_intake_resume`, then obtains original text and attachment names and kinds with `lead_intake_read_source`. It never reads attachment contents. It classifies that text and submits the same immutable source ID with literal evidence through `lead_intake_submit`.
 
-The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies the source identity, mailbox, and the cited enquirer and company evidence before recording work. Ambiguous identities wait for review. If the sender or company cannot be established from the message, the record waits for a person and is not posted or archived.
+The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies source identity, mailbox and cited enquirer and company evidence before recording. Ambiguous identities wait for review. If sender or company is unclear, the record waits for a person without posting or archiving.
 
 Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted.
 
@@ -107,7 +107,7 @@ Mail classified as `other` is held unread when it contains a part the deciding s
 
 A contract sent as a photo with plain mail headers is judged from the mail's text alone. The hold protects ordinary mail from being archived unread; it is not a defence against mail crafted to avoid it. A part without a declared type counts if the deciding text omitted it. Other non-lead mail is marked read and archived when recorded, unless the policy keeps its sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
-A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively. Conflicting matches wait for a human selection.
+A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a human selection.
 
 When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
 
@@ -119,7 +119,7 @@ Research stores up to five dossier lines.
 
 ## When intake needs a person
 
-Intake sends notices by DM to configured owners. A notice contains no email text. Add or clear owners with the `daimon leads policy` command. If no owner is configured, notices go to the routine or workflow owner.
+Intake sends notices by DM to configured owners. A notice contains no email text. Add or clear owners with the `daimon leads policy` command. Without an owner, notices go to the routine or workflow owner.
 
 | Notice | Action |
 | --- | --- |
@@ -127,6 +127,12 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A lead needs review. | Open its private thread from the notice and ask Daimon to review it. If there is no thread, use `/leads` in the configured channel. |
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
+
+Named held-mail delivery spends one of five attempts at claim; the count never falls. Stopping or dying before send still spends one; a stop releases the claim immediately, while stale recovery handles a lost release. The first claim makes an identifier kept through retries. Five unconfirmed claims end refused and listed, and a final refusal is listed at once; mail stays unread and the person sees notice or failure. Ordinary intake notices use a separate queue; list named-delivery failures:
+
+```bash
+daimon leads held-issues TENANT_UUID
+```
 
 Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
 
@@ -159,7 +165,7 @@ Lead lists apply live authorization before counting the visible page limit. Hidd
 
 Lead text, names, research, draft and resolution evidence are encrypted for up to 90 days. Reconstructed raw email, without attachments, expires after seven days. Operators can shorten both periods. The scheduler erases expired content independently of mailbox activity. Reads hide expired evidence immediately, and resume also enforces erasure.
 
-After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone.
+After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone. Erasure does not wait for Discord; one content-free card already past its final check may still arrive.
 
 A direct submit of mail that expired before a decision is dropped, even if it was ordinary mail. The expired ledger marks that mail as already seen.
 
