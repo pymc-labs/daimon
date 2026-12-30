@@ -44,7 +44,10 @@ if TYPE_CHECKING:
     from daimon.core.turn.prepare import PreparedTurn
 
 BUDGET_SPENT: Final = "Your helpers used up their spending limit for this message. Answer now."
-UNPRICED: Final = "the price of its model is not known."
+UNPRICED: Final = (
+    "the price of its model is not known, so its spending can't be limited. "
+    "Name another model, or do the work yourself."
+)
 UNREPORTED_USD: Final = Decimal(1)
 
 

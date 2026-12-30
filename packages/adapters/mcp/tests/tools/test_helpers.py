@@ -1073,7 +1073,9 @@ async def test_an_upload_that_cannot_go_in_the_folder_refuses_the_ask(
     await _put(committing_sessionmaker, auth, origin, "data.csv/inner.txt", b"x")
     handle = await _landed(committing_sessionmaker, auth.tenant_id)
 
-    with pytest.raises(ToolError, match=r"data.csv can't go in the folder"):
+    with pytest.raises(
+        ToolError, match=r"^data.csv can't .*\. Upload it again under another name\.$"
+    ):
         await _ask(world.runtime(URL), auth, origin, "argon", files=[handle])
 
     assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"

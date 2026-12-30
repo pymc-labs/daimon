@@ -15,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 import structlog
-from daimon.core.temporary_helpers import HelperRefused, narrowed_target
+from daimon.core.temporary_helpers import SEARCH_REFUSED, HelperRefused, narrowed_target
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier, spend_hearer
@@ -209,7 +209,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         request.admission.toolset,
     )
     if limits is not None and limits.bare and "web_search" in limits.builtins and not searches:
-        raise HelperRefused("the model it would run on can't search the web here.")
+        raise HelperRefused(SEARCH_REFUSED)
     charged_to = ChargedTo(
         platform_user_id=request.external_user_id,
         channel_id=revision.channel.channel_id,

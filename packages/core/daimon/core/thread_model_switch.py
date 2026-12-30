@@ -264,7 +264,8 @@ async def pick_thread(
 
 
 HELPER_CHANNEL_PINNED: Final = (
-    "This channel answers on one model an admin picked, so a helper can't run on another."
+    "This channel answers on one model an admin picked, so a helper can't run on another. "
+    "The person can use another channel, or ask an admin to change it."
 )
 HELPER_NOT_ON_CLAUDE: Final = (
     "This agent can't run on Claude, so its helpers can't either. Name another model."

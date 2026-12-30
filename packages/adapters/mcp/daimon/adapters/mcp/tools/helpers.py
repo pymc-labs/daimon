@@ -79,6 +79,7 @@ NEW_PURPOSE = (
     "A temporary helper for one job, on any model the person may use here. Nothing is saved."
 )
 ASK_AGENTS = "ask_agents"
+RENAME = "Upload it again under another name."
 
 
 class HelperAgent(BaseModel):
@@ -396,7 +397,9 @@ async def _shown_files(
         upload = await get_upload(session, tenant_id=auth.tenant_id, handle_id=entry)
         name = clean_path(landed[entry].name)
         if upload is None or upload.content is None or name is None:
-            raise ToolError(f"The uploaded file {landed[entry].name} can't be put in the folder.")
+            raise ToolError(
+                f"The uploaded file {landed[entry].name} can't be put in the folder. {RENAME}"
+            )
         try:
             added = await helper_folder.add_once(
                 session,
@@ -409,7 +412,9 @@ async def _shown_files(
             full = FOLDER_FULL_BLOCKED if origin.helper_folder_blocked else FOLDER_FULL
             raise ToolError(full) from exc
         if added is None:
-            raise ToolError(f"{name} can't go in the folder: a folder of that name is in the way.")
+            raise ToolError(
+                f"{name} can't go in the folder: it has a folder of that name. {RENAME}"
+            )
         path, size = added
         shown[path] = UploadedFile(id=path, name=path, size=size)
     return list(shown.values())

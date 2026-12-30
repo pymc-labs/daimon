@@ -5,6 +5,7 @@ What each provider is sent for one is `tests/parity/test_temporary_helpers.py`.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import temporary_helpers
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import BackendActor
 from daimon.core.channel_settings import ChannelActor, set_provider_pin
@@ -23,6 +25,7 @@ from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.registry import BUILTIN_TOOLS
 from daimon.core.helper_spend import (
     BUDGET_SPENT,
+    UNPRICED,
     UNREPORTED_USD,
     HelperBudget,
     HelperPrice,
@@ -210,6 +213,14 @@ async def test_an_agent_that_leads_others_on_claude_lends_itself_to_no_temporary
     with pytest.raises(HelperRefused, match=COORDINATOR_REFUSED[:30]):
         await _helper(deps, asking, setup=HelperSetup(model=None, tools=()))
     assert (await _helper(deps, asking)).limits is None, "a copy still runs as it is"
+
+
+def test_every_reason_a_helper_cannot_run_ends_on_what_to_do_instead() -> None:
+    """Found from the code, so no new reason leaves the asking agent at a dead end."""
+    reasons = [why for name, why in vars(temporary_helpers).items() if name.endswith("_REFUSED")]
+    assert COORDINATOR_REFUSED in reasons, "the search still finds them"
+    for why in (*reasons, UNPRICED, HELPER_CHANNEL_PINNED, HELPER_NOT_ON_CLAUDE):
+        assert re.search(r"\. (Ask|Name|Make|Leave|The person can) [^.]+\.$", why), why
 
 
 async def test_an_agent_made_during_the_turn_gets_no_more_than_its_maker_has(

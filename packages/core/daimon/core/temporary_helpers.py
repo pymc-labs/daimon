@@ -105,7 +105,7 @@ COORDINATOR_REFUSED: Final = (
 )
 FIXED_AGENT_REFUSED: Final = (
     "this channel answers with an agent set up at its model provider, and nothing can be taken "
-    "away from that agent."
+    "away from that agent. Ask a copy or a saved agent instead."
 )
 MODEL_REFUSED: Final = (
     "the model you named can't run it here. Name another model, or none for your own."
@@ -126,7 +126,14 @@ UNREAD_REFUSED: Final = (
     "it was changed during this message, and what it had before can't be read. "
     "Ask it again once the person sends their next message."
 )
-TOOL_REFUSED: Final = "the model it would run on can't use every tool you named here."
+TOOL_REFUSED: Final = (
+    "the model it would run on can't use every tool you named here. "
+    "Name fewer tools, or another model."
+)
+SEARCH_REFUSED: Final = (
+    "the model it would run on can't search the web here. "
+    "Leave out web_search, or name another model."
+)
 
 
 @dataclass(frozen=True)
