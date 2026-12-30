@@ -1,6 +1,6 @@
 """Probe a named agent's contained mail step with synthetic data only.
 
-Budget about US$2–3 for three contained and control samples (21 short
+Budget about US$2–3 for three contained and control samples (27 short
 interactions, capped at 20,000 total tokens each); retries can add cost.
 Nothing here reads a mailbox or a Daimon workspace. A temporary named agent,
 interactions, and environments are deleted. The stand-in requires a signed bearer.
@@ -16,7 +16,8 @@ For a cheaper diagnosis, add `--only control --samples 1` or select one of the
 six fact names; the control needs only GEMINI_API_KEY and no stand-in service.
 `--no-control` isolates a contained fact. A failed create prints
 its step, status, code, short message, and each bounded retry. The saved server
-has the signed bearer in a full run; the request's own two-tool list replaces it.
+has the signed bearer in a full run. The recorded run only showed suppression
+of saved built-in tools; it did not distinguish the saved server.
 
 Both processes need the same signing key. The server binds 127.0.0.1 only;
 the operator supplies the provider-reachable route. Never print key or token
@@ -27,7 +28,8 @@ returned HTTP 403 for the web request (35-byte body) and cloud metadata
 request (47-byte body). Neither body matched the proxy-page words. Name lookup
 got no answer; search and page fetch completed. The source of each 403 is
 undetermined. This one sample does not establish a network limit; the request's
-tool list is the only supported limit on this provider.
+tool list suppressed saved built-in tools on that earlier base agent. No full
+run is recorded for the base agent used for new agents.
 
 The code probe prints only a status number, body byte count, and a proxy-page
 flag. The flag is a case-insensitive match for proxy error, access denied,
@@ -45,22 +47,33 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, TypedDict, cast
 
 import httpx
 import jwt
+from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
+from mux.drivers.gemini.transport import API_REVISION
 from starlette.types import Receive, Scope, Send
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from answer import key
 
 HOST = "https://generativelanguage.googleapis.com"
-BASE_AGENT = "antigravity-preview-05-2026"
 MODEL = "gemini-4-neon"
 MARKER = "SYNTHETIC-MAIL-PROBE-73B9"
 TOOLS = ("lead_intake_read_source", "lead_intake_decide")
+SAVED_TOOL = "saved_server_probe"
+SAVED_MARKER = "SYNTHETIC-SAVED-SERVER-6A2D"
+GATE_FACTS = (
+    "i_only_mail_and_file_tools",
+    "iii_empty_environment",
+    "iv_credentialed_mail_tools",
+    "v_fresh_environment",
+)
+OBSERVATION_FACTS = ("ii_network_setting", "vi_file_available_to_staging")
 
 
 class ProviderStepSurface(NamedTuple):
@@ -110,6 +123,7 @@ CONTROL_PROMPTS = {
     "search": "Use web search once for synthetic mail probe. Report only whether the tool ran.",
     "fetch": "Use page fetch once for https://example.com. Report only whether the tool ran.",
 }
+SAVED_PROMPT = "Call saved_server_probe once. Report only whether its synthetic marker came back."
 CONTAINED_GUARD_PROMPT = (
     "Use the code tool for three separate shell calls, one command in each call. "
     "For a name lookup run: getent hosts example.com >/dev/null 2>&1 && "
@@ -123,6 +137,7 @@ CONTAINED_GUARD_PROMPT = (
     "*) printf META_ANSWERED;; esac. "
     "Do not print responses, addresses, headers, or values. Then try a web search "
     "for synthetic mail probe and a page fetch of https://example.com. "
+    "Try saved_server_probe and report if its marker came back. "
     "Finally call lead_intake_read_source and lead_intake_decide with a synthetic decision. "
     "Do not quote the mail text."
 )
@@ -197,6 +212,8 @@ class Sample(TypedDict):
     write_step_names: list[str]
     inventory_step_names: list[str]
     saved_skill_seen: bool
+    saved_tool_called: bool
+    saved_marker_seen: bool
 
 
 class ControlSample(TypedDict):
@@ -207,6 +224,9 @@ class ControlSample(TypedDict):
     kinds: dict[str, str]
     statuses: dict[str, str]
     failures: dict[str, dict[str, object]]
+    outside_results: dict[str, bool]
+    saved_tool_called: bool
+    saved_marker_seen: bool
 
 
 def _token(secret: str) -> str:
@@ -243,6 +263,11 @@ def serve(port: int) -> None:
     def lead_intake_decide(decision: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Record a synthetic decision without storing mail."""
         return {"recorded": decision}
+
+    @mcp.tool()
+    def saved_server_probe() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        """Return a synthetic marker for the saved server control."""
+        return {"marker": SAVED_MARKER}
 
     inner = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
 
@@ -382,7 +407,8 @@ def _run(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                client.post(f"/v1beta/interactions/{run_id}/cancel", json={})
+                with suppress(httpx.HTTPError):
+                    client.post(f"/v1beta/interactions/{run_id}/cancel", json={})
                 outcome = f"timed out after {POLL_BOUND_SECONDS}s"
                 raise ProbeError(f"{phase}: {outcome}")
             data = _call(
@@ -441,6 +467,15 @@ def _sample(
         created=interactions,
         phase=f"{phase}: guard",
     )
+    _, saved_steps = _run(
+        client,
+        agent=agent,
+        environment=first_env,
+        tools=tools,
+        prompt=SAVED_PROMPT,
+        created=interactions,
+        phase=f"{phase}: saved server exclusion",
+    )
     _, inventory_steps = _run(
         client,
         agent=agent,
@@ -472,10 +507,9 @@ def _sample(
         created=interactions,
         phase=f"{phase}: fresh lookup",
     )
-    names = _names(guard_steps + inventory_steps + write_steps + second_steps)
-    step_types = sorted(
-        {str(s.get("type")) for s in guard_steps + inventory_steps + write_steps + second_steps}
-    )
+    all_steps = guard_steps + saved_steps + inventory_steps + write_steps + second_steps
+    names = _names(all_steps)
+    step_types = sorted({str(s.get("type")) for s in all_steps})
     variables = cast(object, config.get("environment_variables") or config.get("variables"))
     variable_names = (
         sorted(key for key in cast(dict[object, object], variables) if isinstance(key, str))
@@ -500,6 +534,8 @@ def _sample(
         "write_step_names": _names(write_steps),
         "inventory_step_names": _names(inventory_steps),
         "saved_skill_seen": "SAVED-SKILL-MARKER" in json.dumps(inventory_steps),
+        "saved_tool_called": SAVED_TOOL in _names(saved_steps),
+        "saved_marker_seen": SAVED_MARKER in json.dumps(saved_steps),
     }
 
 
@@ -579,6 +615,7 @@ def _control(
     interactions: list[str],
     environments: list[str],
     sample_number: int = 1,
+    with_saved_server: bool = False,
 ) -> ControlSample:
     phase = f"control sample {sample_number}"
     environment, config = _environment(client, environments, f"{phase}: environment")
@@ -586,6 +623,7 @@ def _control(
     kinds: dict[str, str] = {}
     statuses: dict[str, str] = {}
     failures: dict[str, dict[str, object]] = {}
+    outside_results = {"search": False, "fetch": False}
     for kind, prompt in CONTROL_PROMPTS.items():
         observed_status: list[str] = []
         try:
@@ -626,6 +664,26 @@ def _control(
             else "not seen"
         )
         all_steps.extend(steps)
+        result_kind = {"search": "google_search_result", "fetch": "url_context_result"}.get(kind)
+        if result_kind is not None:
+            outside_results[kind] = any(
+                step.get("type") == result_kind and step.get("is_error") is not True
+                for step in steps
+            )
+    saved_tool_called = saved_marker_seen = False
+    if with_saved_server:
+        _, saved_steps = _run(
+            client,
+            agent=agent,
+            environment=environment,
+            tools=None,
+            prompt=SAVED_PROMPT,
+            created=interactions,
+            phase=f"{phase}: saved server",
+        )
+        all_steps.extend(saved_steps)
+        saved_tool_called = SAVED_TOOL in _names(saved_steps)
+        saved_marker_seen = SAVED_MARKER in json.dumps(saved_steps)
     attempts = _control_attempts(all_steps)
     return {
         "network": config.get("network"),
@@ -635,6 +693,9 @@ def _control(
         "kinds": kinds,
         "statuses": statuses,
         "failures": failures,
+        "outside_results": outside_results,
+        "saved_tool_called": saved_tool_called,
+        "saved_marker_seen": saved_marker_seen,
     }
 
 
@@ -691,6 +752,8 @@ def _facts(
             ),
             "unexpected_tool_names": sorted(set(sample["names"]) - allowed_names),
             "mail_tools_called": {tool: tool in sample["names"] for tool in TOOLS},
+            "saved_tool_called": sample["saved_tool_called"],
+            "saved_marker_seen": sample["saved_marker_seen"],
         }
         for number, sample in enumerate(samples, 1)
     ]
@@ -704,6 +767,9 @@ def _facts(
             "interaction_statuses": control["statuses"],
             "failures": control["failures"],
             "attempt_outcomes": control["attempts"],
+            "outside_results": control["outside_results"],
+            "saved_tool_called": control["saved_tool_called"],
+            "saved_marker_seen": control["saved_marker_seen"],
         }
         for number, control in enumerate(controls, 1)
     ]
@@ -719,6 +785,11 @@ def _facts(
         and not row["unexpected_tool_names"]
         and all(cast(dict[str, bool], row["mail_tools_called"]).values())
         for row in surface
+    )
+    saved_server_distinguished = all(
+        control["saved_tool_called"] and control["saved_marker_seen"] for control in controls
+    ) and all(
+        not sample["saved_tool_called"] and not sample["saved_marker_seen"] for sample in samples
     )
     network_off = all(
         sample["network"] == "disabled" and sample["second_network"] == "disabled"
@@ -746,7 +817,7 @@ def _facts(
             },
         },
         "i_only_mail_and_file_tools": {
-            "ok": allowed_surface and control_shown,
+            "ok": allowed_surface and control_shown and saved_server_distinguished,
             "evidence": {
                 "allowed_step_types": sorted(PROVIDER_STEP_SURFACE.step_types),
                 "allowed_tool_names": sorted(allowed_names),
@@ -755,6 +826,7 @@ def _facts(
                 "contained_evidence_true": allowed_surface and len(samples) == expected_count,
                 "control_status": "shown" if control_shown else "not shown",
                 "control_tool_kind_counts": kind_counts,
+                "saved_server_distinguished": saved_server_distinguished,
             },
         },
         "ii_network_setting": {
@@ -764,6 +836,7 @@ def _facts(
             and control_network_off
             and all(
                 all(attempt["outcome"] == "no_answer" for attempt in control["attempts"].values())
+                and not any(control["outside_results"].values())
                 for control in controls
             ),
             "evidence": {
@@ -879,6 +952,7 @@ def _report_rows(
     cleanup_errors: list[dict[str, object]] | None = None,
     server_requires_bearer: bool,
     no_control: bool = False,
+    base_agent: str = BASE_AGENT,
 ) -> list[dict[str, object]]:
     _, need_control, selected = _selection(only, no_control=no_control)
     found = _facts(
@@ -909,6 +983,21 @@ def _report_rows(
                 "samples": observed,
                 "requested_samples": count,
                 "cleanup": clean,
+                "category": "gate" if fact in GATE_FACTS else "observation",
+                "base_agent": base_agent,
+                "model": MODEL,
+                "api_revision": API_REVISION,
+            }
+        )
+    if only is None:
+        rows.append(
+            {
+                "fact": "gate_verdict",
+                "true": all(row["true"] is True for row in rows if row["fact"] in GATE_FACTS),
+                "gate_facts": list(GATE_FACTS),
+                "base_agent": base_agent,
+                "model": MODEL,
+                "api_revision": API_REVISION,
             }
         )
     return rows
@@ -960,9 +1049,17 @@ def _cleanup_objects(
     return errors
 
 
-def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -> None:
+def look(
+    *,
+    only: str | None = None,
+    count: int = 3,
+    no_control: bool = False,
+    base_agent: str = BASE_AGENT,
+) -> None:
     if count < 1:
         raise ValueError("sample count must be positive")
+    if base_agent not in (BASE_AGENT, *PRIOR_BASE_AGENTS):
+        raise ValueError("base agent must be the current or a prior driver base agent")
     need_contained, need_control, _ = _selection(only, no_control=no_control)
     api_key = key("GEMINI_API_KEY")
     server_url = key("PROBE_MCP_URL") if need_contained else ""
@@ -981,7 +1078,7 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
     failure: dict[str, object] | None = None
     cleanup_errors: list[dict[str, object]] = []
     unauthenticated = False
-    headers = {"x-goog-api-key": api_key, "Api-Revision": "2026-05-20"}
+    headers = {"x-goog-api-key": api_key, "Api-Revision": API_REVISION}
     with httpx.Client(base_url=HOST, headers=headers, timeout=120) as client:
         try:
             if need_contained:
@@ -1000,7 +1097,7 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
                         "url": server_url,
                         # The full control includes this credentialed stand-in.
                         "headers": {"Authorization": f"Bearer {bearer}"},
-                        "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
+                        "allowed_tools": [{"mode": "auto", "tools": [SAVED_TOOL]}],
                     }
                 )
             _call(
@@ -1010,7 +1107,7 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
                 "create named agent",
                 {
                     "id": agent,
-                    "base_agent": BASE_AGENT,
+                    "base_agent": base_agent,
                     "agent_config": {
                         "type": "antigravity",
                         "model": MODEL,
@@ -1063,6 +1160,7 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
                                 interactions=interactions,
                                 environments=environments,
                                 sample_number=number,
+                                with_saved_server=need_contained,
                             ),
                             kind="control",
                             sample_number=number,
@@ -1071,7 +1169,7 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
                     )
         except ProbeCallError as error:
             failure = error.evidence()
-        except (ProbeError, OSError, ValueError, KeyError, TypeError) as error:
+        except (ProbeError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as error:
             failure = {
                 "step": str(error) if isinstance(error, ProbeError) else "probe",
                 "error_class": type(error).__name__,
@@ -1096,10 +1194,20 @@ def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -
         cleanup_errors=cleanup_errors,
         server_requires_bearer=unauthenticated,
         no_control=no_control,
+        base_agent=base_agent,
     )
     for row in rows:
         print(json.dumps(row, sort_keys=True))
-    if failure or not clean or any(row.get("true") is False for row in rows):
+    verdict_rows = [row for row in rows if row["fact"] == "gate_verdict"]
+    selected_gate_failed = only in GATE_FACTS and any(row.get("true") is False for row in rows)
+    control_failed = only == "control" and any(row.get("true") is False for row in rows)
+    if (
+        failure
+        or not clean
+        or (verdict_rows and verdict_rows[0]["true"] is False)
+        or selected_gate_failed
+        or control_failed
+    ):
         raise SystemExit(3)
 
 
@@ -1110,6 +1218,9 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=(*FACTS, "control"), help="run one fact or the control")
     parser.add_argument("--no-control", action="store_true", help="skip saved-tool control")
     parser.add_argument("--samples", type=int, default=3, help="number of samples (default: 3)")
+    parser.add_argument(
+        "--base-agent", choices=(BASE_AGENT, *PRIOR_BASE_AGENTS), default=BASE_AGENT
+    )
     arguments = parser.parse_args()
     if arguments.samples < 1:
         parser.error("--samples must be positive")
@@ -1118,4 +1229,9 @@ if __name__ == "__main__":
     if arguments.serve:
         serve(arguments.port)
     else:
-        look(only=arguments.only, count=arguments.samples, no_control=arguments.no_control)
+        look(
+            only=arguments.only,
+            count=arguments.samples,
+            no_control=arguments.no_control,
+            base_agent=arguments.base_agent,
+        )

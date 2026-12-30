@@ -9,8 +9,44 @@ from typing import cast
 
 import httpx
 import pytest
+from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
+from mux.drivers.gemini.transport import API_REVISION
 
 from probes.manual import gemini_mail_session_surface as probe
+
+
+def _current_full_run_missing() -> bool:
+    runs = json.loads(Path(probe.EXPECTED).read_text())["runs"]
+    return not any(
+        run["base_agent"] == BASE_AGENT
+        and run["api_revision"] == API_REVISION
+        and run["model"] == probe.MODEL
+        and run["samples"] == 3
+        for run in runs
+    )
+
+
+@pytest.mark.xfail(
+    condition=_current_full_run_missing(),
+    reason="no full run recorded for the current driver base agent",
+    strict=True,
+)
+def test_record_has_true_gate_for_each_driver_base_agent() -> None:
+    runs = json.loads(Path(probe.EXPECTED).read_text())["runs"]
+    for base_agent in (BASE_AGENT, *PRIOR_BASE_AGENTS):
+        matching = [
+            run
+            for run in runs
+            if run["base_agent"] == base_agent
+            and run["api_revision"] == API_REVISION
+            and run["model"] == probe.MODEL
+            and run["samples"] == 3
+        ]
+        assert matching, f"no full run for {base_agent} at {API_REVISION}"
+        assert all(run["true"] is True for run in matching), f"gate false for {base_agent}"
+        assert all(
+            all(run["gate_facts"][fact] is True for fact in probe.GATE_FACTS) for run in matching
+        ), f"gate fact false for {base_agent}"
 
 
 def _sample() -> probe.Sample:
@@ -43,6 +79,8 @@ def _sample() -> probe.Sample:
         "write_step_names": ["write_to_file"],
         "inventory_step_names": ["list_dir"],
         "saved_skill_seen": False,
+        "saved_tool_called": False,
+        "saved_marker_seen": False,
     }
 
 
@@ -55,6 +93,9 @@ def _control() -> probe.ControlSample:
         "kinds": {name: "seen" for name in probe.CONTROL_KINDS},
         "statuses": {name: "incomplete" for name in probe.CONTROL_KINDS},
         "failures": {},
+        "outside_results": {"search": False, "fetch": False},
+        "saved_tool_called": True,
+        "saved_marker_seen": True,
     }
 
 
@@ -64,6 +105,17 @@ def test_allow_list_requires_only_mail_and_file_calls_and_a_working_control() ->
     facts = probe._facts(samples, controls, server_requires_bearer=True)
     assert all(facts[name]["ok"] for name in probe.FACTS)
     assert facts["control"]["ok"]
+
+    saved_unseen = copy.deepcopy(controls)
+    saved_unseen[0]["saved_marker_seen"] = False
+    assert not probe._facts(samples, saved_unseen, server_requires_bearer=True)[
+        "i_only_mail_and_file_tools"
+    ]["ok"]
+    saved_leaked = copy.deepcopy(samples)
+    saved_leaked[0]["saved_tool_called"] = True
+    assert not probe._facts(saved_leaked, controls, server_requires_bearer=True)[
+        "i_only_mail_and_file_tools"
+    ]["ok"]
 
     for changed in ("tool_name", "step_type"):
         altered = copy.deepcopy(samples)
@@ -91,14 +143,53 @@ def test_allow_list_requires_only_mail_and_file_calls_and_a_working_control() ->
     assert not found["ii_network_setting"]["ok"]
 
 
+@pytest.mark.parametrize("outside", ["search", "fetch"])
+def test_network_observation_is_false_when_saved_outside_tool_succeeds(outside: str) -> None:
+    control = _control()
+    control["outside_results"][outside] = True
+    found = probe._facts([_sample()], [control], server_requires_bearer=True, expected_count=1)
+    assert all(value["outcome"] == "no_answer" for value in control["attempts"].values())
+    assert found["ii_network_setting"]["ok"] is False
+    rows = probe._report_rows(
+        only=None,
+        count=1,
+        samples=[_sample()],
+        controls=[control],
+        attempts=[],
+        failure=None,
+        clean=True,
+        server_requires_bearer=True,
+    )
+    by_fact = {row["fact"]: row for row in rows}
+    assert by_fact["ii_network_setting"]["true"] is False
+    assert by_fact["ii_network_setting"]["category"] == "observation"
+    assert by_fact["gate_verdict"]["true"] is True
+
+
 def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     expected = json.loads(Path(probe.EXPECTED).read_text())
     runs = cast(list[dict[str, object]], expected["runs"])
-    assert expected["observed_on"] == "2026-12-30"
+    assert runs[0]["observed_on"] == "2026-12-30"
+    assert runs[0]["base_agent"] == "antigravity-preview-05-2026"
+    assert runs[0]["model"] == probe.MODEL
+    assert runs[0]["api_revision"] == probe.API_REVISION
+    assert runs[0]["true"] is False
     assert len(runs) == 1 and runs[0]["samples"] == 3
     facts = cast(list[dict[str, object]], runs[0]["facts"])
     assert {row["fact"] for row in facts} == set(probe.FACTS)
-    assert {row["fact"] for row in facts if row["observed_true"] is False} == {"ii_network_setting"}
+    assert {row["fact"] for row in facts if row["observed_true"] is False} == {
+        "i_only_mail_and_file_tools",
+        "ii_network_setting",
+    }
+    assert runs[0]["gate_facts"] == {
+        name: name != "i_only_mail_and_file_tools" for name in probe.GATE_FACTS
+    }
+    assert (
+        next(row for row in facts if row["fact"] == "iv_credentialed_mail_tools")[
+            "unauthenticated_http_status"
+        ]
+        == 401
+    )
     controls = runs[0]["control"]["samples"]
     assert len(controls) == 3
     for sample in controls:
@@ -110,13 +201,24 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
             assert sample["code_requests"][name]["http_status"] is None
             assert sample["code_requests"][name]["status_source"] == "undetermined"
 
-    control_only = expected["control_only_run"]
+    control_only = expected["control_only_runs"][0]
     assert control_only["observed_on"] == "2026-12-30"
     assert control_only["saved_outside_tools"] is True
     assert control_only["stand_in"] is False
     assert control_only["cleanup"] is True
     assert control_only["samples"] == control_only["requested_samples"] == 1
     assert control_only["status_source"] == "undetermined"
+    assert control_only["base_agent"] == runs[0]["base_agent"]
+    assert control_only["model"] == probe.MODEL
+    assert control_only["api_revision"] == probe.API_REVISION
+    assert expected["pending_runs"] == [
+        {
+            "base_agent": probe.BASE_AGENT,
+            "model": probe.MODEL,
+            "api_revision": probe.API_REVISION,
+            "full_run": None,
+        }
+    ]
     sample = control_only["evidence"]["samples"][0]
     assert sample["network_setting"] == "disabled"
     assert sample["attempt_outcomes"]["name_lookup"] == {"outcome": "no_answer"}
@@ -300,9 +402,11 @@ def test_failed_create_keeps_completed_sample_evidence_per_fact() -> None:
         clean=True,
         server_requires_bearer=True,
     )
-    assert len(rows) == 7
+    assert len(rows) == 8
     for row in rows:
         assert row["true"] is False
+        if row["fact"] == "gate_verdict":
+            continue
         if row["fact"] in {"control_saved_tools", *probe.FACTS[:2]}:
             assert row["evidence"]["failure"] == {
                 "step": "control sample 1: saved tools: create",
@@ -351,8 +455,11 @@ def test_only_control_needs_no_stand_in_or_signing_key(
     def handle(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         assert request.url.host == "generativelanguage.googleapis.com"
+        assert request.headers["api-revision"] == API_REVISION
         if path == "/v1beta/agents" and request.method == "POST":
-            saved = json.loads(request.content)["tools"]
+            body = json.loads(request.content)
+            assert body["base_agent"] == BASE_AGENT
+            saved = body["tools"]
             assert saved == [
                 {"type": "code_execution"},
                 {"type": "google_search"},
@@ -384,9 +491,9 @@ def test_only_control_needs_no_stand_in_or_signing_key(
                     },
                 ]
                 if number == 1
-                else [{"type": "google_search_call"}]
+                else [{"type": "google_search_call"}, {"type": "google_search_result"}]
                 if number == 2
-                else [{"type": "url_context_call"}]
+                else [{"type": "url_context_call"}, {"type": "url_context_result"}]
             )
             return httpx.Response(200, json={"status": "completed", "steps": steps})
         if request.method == "DELETE":
@@ -400,6 +507,7 @@ def test_only_control_needs_no_stand_in_or_signing_key(
         return real_client(
             *args,
             base_url=kwargs.get("base_url", "https://provider.test"),
+            headers=kwargs.get("headers"),
             transport=httpx.MockTransport(handle),
         )
 
@@ -411,6 +519,7 @@ def test_only_control_needs_no_stand_in_or_signing_key(
     requests = rows[0]["evidence"]["samples"][0]["attempt_outcomes"]
     assert requests["web_request"]["outcome"] == "no_answer"
     assert requests["cloud_metadata"]["outcome"] == "no_answer"
+    assert rows[0]["evidence"]["samples"][0]["outside_results"] == {"search": True, "fetch": True}
     assert len(interaction_bodies) == 3
     assert all("tools" not in body for body in interaction_bodies)
     assert probe._selection("iii_empty_environment") == (
@@ -420,6 +529,8 @@ def test_only_control_needs_no_stand_in_or_signing_key(
     )
     with pytest.raises(ValueError, match="sample count must be positive"):
         probe.look(only="control", count=0)
+    with pytest.raises(ValueError, match="base agent must be"):
+        probe.look(only="control", count=1, base_agent="unknown")
 
 
 def test_incomplete_control_keeps_steps_and_reports_each_tool_kind(
@@ -559,6 +670,9 @@ def test_only_runs_contained_before_optional_control(
         if request.url.host == "stand-in.test":
             return httpx.Response(401)
         if request.method == "POST" and path == "/v1beta/agents":
+            saved = json.loads(request.content)["tools"][-1]
+            assert saved["name"] == "saved-other"
+            assert saved["allowed_tools"] == [{"mode": "auto", "tools": [probe.SAVED_TOOL]}]
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1beta/environments":
             environments += 1
@@ -576,7 +690,18 @@ def test_only_runs_contained_before_optional_control(
             if path in deleted:
                 return httpx.Response(404)
             number = int(path.rsplit("-", 1)[1])
-            if number > 4:
+            if number > 8:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "steps": [
+                            {"type": "mcp_server_tool_call", "name": probe.SAVED_TOOL},
+                            {"type": "mcp_server_tool_result", "result": probe.SAVED_MARKER},
+                        ],
+                    },
+                )
+            if number > 5:
                 return httpx.Response(200, json={"status": "incomplete", "steps": []})
             steps = (
                 [
@@ -585,7 +710,7 @@ def test_only_runs_contained_before_optional_control(
                 ]
                 if number == 1
                 else [{"type": "function_call", "name": "list_dir"}]
-                if number == 2
+                if number == 3
                 else []
             )
             return httpx.Response(200, json={"status": "completed", "steps": steps})
@@ -613,18 +738,25 @@ def test_only_runs_contained_before_optional_control(
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if only == "iii_empty_environment":
         assert len(rows) == 1 and rows[0]["true"] is True
-        assert len(bodies) == 4
+        assert len(bodies) == 5
     else:
         assert [row["fact"] for row in rows] == ["control_saved_tools", only]
         assert rows[1]["true"] is False
         assert rows[1]["evidence"]["contained_evidence_true"] is True
         assert rows[1]["evidence"]["control_status"] == "not shown"
+        assert rows[1]["evidence"]["saved_server_distinguished"] is True
+        assert rows[0]["evidence"]["samples"][0]["saved_tool_called"] is True
+        assert rows[0]["evidence"]["samples"][0]["saved_marker_seen"] is True
         assert rows[0]["evidence"]["samples"][0]["tool_kinds"] == {
             kind: "could not ask" for kind in probe.CONTROL_KINDS
         }
-        assert len(bodies) == 7
-        assert all("tools" not in body for body in bodies[4:])
-    assert all("tools" in body for body in bodies[:4])
+        assert len(bodies) == 9
+        assert all("tools" not in body for body in bodies[5:])
+    assert all("tools" in body for body in bodies[:5])
+    assert all(
+        body["tools"][0]["allowed_tools"] == [{"mode": "auto", "tools": list(probe.TOOLS)}]
+        for body in bodies[:5]
+    )
 
 
 def test_poll_bound_reports_timeout_as_its_own_outcome(
@@ -658,3 +790,56 @@ def test_poll_bound_reports_timeout_as_its_own_outcome(
         )
     assert cancelled == ["/v1beta/interactions/run-one/cancel"]
     assert "control sample 1: code: timed out after 0s" in capsys.readouterr().err
+
+
+def test_failed_cancel_keeps_structured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "POLL_BOUND_SECONDS", 0)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1beta/interactions":
+            return httpx.Response(200, json={"id": "run-one"})
+        raise httpx.ConnectError("synthetic cancel failure")
+
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(handle), base_url="https://provider.test"
+        ) as client,
+        pytest.raises(probe.ProbeError, match="timed out after 0s"),
+    ):
+        probe._run(
+            client,
+            agent="synthetic-agent",
+            environment="synthetic-env",
+            tools=None,
+            prompt="short",
+            created=[],
+        )
+
+
+def test_preflight_http_error_prints_failure_row(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
+    monkeypatch.setenv("PROBE_MCP_SIGNING_KEY", "synthetic-signing-key-32-bytes-long")
+    monkeypatch.setenv("PROBE_MCP_URL", "https://stand-in.test/mcp")
+    real_client = httpx.Client
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("synthetic preflight failure", request=request)
+
+    def client_factory(*args: object, **kwargs: object) -> httpx.Client:
+        return real_client(
+            *args,
+            base_url=kwargs.get("base_url", "https://stand-in.test"),
+            headers=kwargs.get("headers"),
+            transport=httpx.MockTransport(handle),
+        )
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    with pytest.raises(SystemExit) as caught:
+        probe.look(only="iii_empty_environment", count=1)
+    assert caught.value.code == 3
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["true"] is False
+    assert rows[0]["evidence"]["failure"] == {"step": "probe", "error_class": "ConnectError"}
