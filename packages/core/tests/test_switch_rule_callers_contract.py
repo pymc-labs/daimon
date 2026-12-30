@@ -77,11 +77,6 @@ _CORE_RULES = {
         "raises",
         "a switch changes the agent choice; stored values and the provider profile decide the result",
     ),
-    ("channel_backend.py", "record_turn_backend"): ProviderRule(
-        "runtime",
-        "raises",
-        "current revision lookup or allocation, with a second validation that can ask the provider",
-    ),
     ("channel_backend.py", "agent_native_choice"): ProviderRule(
         "static",
         "neither",
@@ -2852,10 +2847,6 @@ SWITCH_EXPORTS = {
         CORE + "channel_backend.py",
         "resolve_turn_backend",
     ),
-    (CORE + "channel_backend.py", "record_turn_backend"): (
-        CORE + "channel_backend.py",
-        "resolve_turn_backend",
-    ),
     (CORE + "turn/admission.py", "admission_channel_pin"): (
         CORE + "turn/admission.py",
         "_admit_gates",
@@ -3017,9 +3008,9 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     ]
     sequence = [
-        name for _, name in sorted(calls) if name in {"decide_turn_backend", "record_turn_backend"}
+        name for _, name in sorted(calls) if name in {"decide_turn_backend", "_record_turn_backend"}
     ]
-    assert sequence == ["decide_turn_backend", "record_turn_backend"]
+    assert sequence == ["decide_turn_backend", "_record_turn_backend"]
     lock = next(
         node.lineno
         for node in ast.walk(live)
@@ -3028,7 +3019,7 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
         and node.func.attr == "lock_policy_writes_shared"
     )
     assert lock < next(line for line, name in calls if name == "decide_turn_backend")
-    for name in ("resolve_turn_backend", "decide_turn_backend", "record_turn_backend"):
+    for name in ("resolve_turn_backend", "decide_turn_backend", "_record_turn_backend"):
         writes = [
             node
             for node in ast.walk(functions[name])
@@ -3036,7 +3027,7 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "put_config_revision"
         ]
-        assert len(writes) == (1 if name == "record_turn_backend" else 0)
+        assert len(writes) == (1 if name == "_record_turn_backend" else 0)
 
 
 @pytest.mark.parametrize(

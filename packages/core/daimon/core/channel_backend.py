@@ -2443,7 +2443,7 @@ async def decide_turn_backend(
     )
 
 
-async def record_turn_backend(
+async def _record_turn_backend(
     session: AsyncSession,
     channel: ChannelRef,
     decision: TurnBackendDecision,
@@ -2451,8 +2451,10 @@ async def record_turn_backend(
     retained_revision: int | None = None,
 ) -> tuple[ConfigRevision | None, bool, Literal["channel", "agent", "default"]]:
     """Find or write the immutable revision for a previously decided selection."""
-    if decision.channel != channel:
-        raise AgentBackendRefused("channel_mismatch")
+    if decision.channel != channel or (
+        decision.revision is not None and decision.revision.channel != channel
+    ):
+        raise AssertionError("backend decision channel mismatch")
     if decision.selection is None:
         return decision.revision, decision.ever_shared, decision.source
     selection = decision.selection
@@ -2545,7 +2547,7 @@ async def resolve_turn_backend(
         validate_origin=validate_origin,
         thread=thread,
     )
-    return await record_turn_backend(
+    return await _record_turn_backend(
         session, channel, decision, retained_revision=retained_revision
     )
 

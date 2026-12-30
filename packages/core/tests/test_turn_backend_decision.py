@@ -11,16 +11,16 @@ from daimon.core.channel_backend import (
     AgentBackendRefused,
     ThreadBackend,
     TurnBackendDecision,
+    _record_turn_backend,
     channel_ref,
     decide_turn_backend,
-    record_turn_backend,
     resolve_turn_backend,
     set_channel_backend,
 )
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.domain import AgentBackendRevision, BackendAgent
 from daimon.testing.factories import make_tenant
-from mux.contracts.config import BackendConfig, resolve_default
+from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ChannelRef, Provider
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
@@ -109,13 +109,48 @@ async def test_record_refuses_a_decision_for_another_channel_before_any_read() -
     channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="first")
     other = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="second")
     decision = TurnBackendDecision(channel, None, resolve_default(None), False, "agent")
-    with pytest.raises(AgentBackendRefused, match="channel mismatch"):
-        await record_turn_backend(NoDatabase(), other, decision)
+    with pytest.raises(AssertionError, match="channel mismatch"):
+        await _record_turn_backend(NoDatabase(), other, decision)
 
 
-def test_read_only_sql_assertion_rejects_key_share() -> None:
-    with pytest.raises(AssertionError, match="FOR KEY SHARE"):
-        assert_read_only_selects(["SELECT channel_id FROM channel_config_revision FOR KEY SHARE"])
+async def test_record_refuses_a_revision_from_another_channel_before_any_read() -> None:
+    class NoDatabase:
+        def __getattr__(self, _name: str) -> object:
+            raise AssertionError("channel refusal accessed a database")
+
+    tenant_id = uuid.uuid4()
+    channel = ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="first")
+    other = ChannelRef(tenant_id=str(uuid.uuid4()), platform="discord", channel_id="second")
+    revision = ConfigRevision.create(other, 1, resolve_default(None))
+    decision = TurnBackendDecision(channel, revision, None, False, "channel")
+    with pytest.raises(AssertionError, match="channel mismatch"):
+        await _record_turn_backend(NoDatabase(), channel, decision)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT pg_advisory_xact_lock(42)",
+        "SELECT pg_advisory_xact_lock_shared(42)",
+        "SELECT pg_try_advisory_xact_lock(42)",
+        "SELECT pg_try_advisory_xact_lock_shared(42)",
+        "SELECT id FROM turns FOR UPDATE",
+        "SELECT id FROM turns FOR NO KEY UPDATE",
+        "SELECT id FROM turns FOR SHARE",
+        "SELECT id FROM turns FOR KEY SHARE",
+        "SELECT id FROM turns for\n\tkey\tshare",
+        "LOCK TABLE turns IN SHARE MODE",
+        "SELECT 1; LOCK TABLE turns IN SHARE MODE",
+    ],
+)
+def test_read_only_sql_assertion_rejects_lock_forms(statement: str) -> None:
+    with pytest.raises(AssertionError):
+        assert_read_only_selects([statement])
+
+
+@pytest.mark.parametrize("statement", ["SELECT 1", "select id FROM turns WHERE id = 42"])
+def test_read_only_sql_assertion_accepts_plain_reads(statement: str) -> None:
+    assert_read_only_selects([statement])
 
 
 @pytest.mark.parametrize(
