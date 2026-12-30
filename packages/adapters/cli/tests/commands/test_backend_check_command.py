@@ -203,6 +203,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 result.exception,
             )
             payload = json.loads(result.output[result.output.index('{\n  "sections"') :])
+            assert payload["notes"][-1].startswith("This check does not find rules written inline")
             assert payload["sections"]["target"][0]["verdict"] == (
                 "listed" if target in ("anthropic", "selfhosted") else "breaks"
             ), payload["sections"]["target"]
@@ -248,6 +249,9 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         assert plain.exit_code == 0, (plain.output, plain.exception)
         assert "Target:" in plain.output
         assert "listed: target anthropic: Target row read; rehearse on staging." in plain.output
+        assert " ".join(plain.output.split()).endswith(
+            "Rehearse on staging and check the first job fires."
+        )
         async with sessions() as db:
             assert (
                 await db.scalar(
@@ -349,9 +353,11 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         )
         assert unknown.exit_code == 1, (unknown.output, unknown.exception)
         assert '{\n  "sections"' in unknown.output, (unknown.output, unknown.exception)
-        unknown_rows = json.loads(unknown.output[unknown.output.index('{\n  "sections"') :])[
-            "sections"
-        ]
+        unknown_payload = json.loads(unknown.output[unknown.output.index('{\n  "sections"') :])
+        unknown_rows = unknown_payload["sections"]
+        assert unknown_payload["notes"][-1].startswith(
+            "This check does not find rules written inline"
+        )
         assert unknown_rows["conversations"][0]["verdict"] == "unknown"
         async with sessions.begin() as db:
             await db.execute(

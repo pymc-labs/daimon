@@ -18,6 +18,7 @@ from daimon.core.config import Settings
 from daimon.core.continuity.timers import timer_dispatch_scope
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_routine import require_routine_sandbox
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
@@ -54,11 +55,14 @@ from daimon.core.stores.thread_models import list_agent_thread_model_choices
 from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
 from daimon.core.stores.watches import count_tenant_watches_for_check, list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.profiles import MANAGED_AGENTS, backend_profile
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -84,7 +88,7 @@ SECTIONS: tuple[Section, ...] = (
     Section(
         "jobs",
         "routines and routine_fire_provider",
-        "private_job_save_allowed / provider_dm_binding_enabled",
+        "private_job_save_allowed / provider_dm_binding_enabled / require_routine_sandbox",
     ),
     Section("private_job_creation", "stored agent identity", "agent_may_hold_private_job"),
     Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_provider"),
@@ -93,10 +97,12 @@ SECTIONS: tuple[Section, ...] = (
     Section("watches", "watch activity", "watch_report_supported"),
     Section("workflow_steps", "live workflow versions", None),
     Section("signed_servers", "signed_pairs_for_agent", "closed server"),
-    Section("shared_conversations", "stored thread mode and bindings", None),
+    Section(
+        "shared_conversations", "stored thread mode and bindings", "require_shared_agent_thread"
+    ),
     Section("conversations", "live conversations", None),
     Section("claimed_work", "claimed-work lister", None),
-    Section("running_replies", "unreleased workspace leases", "current_lease"),
+    Section("running_replies", "replies still running", "current_lease"),
 )
 
 
@@ -315,6 +321,11 @@ async def check_backend(
     jobs: list[CheckItem] = []
     parent_unknown: set[uuid.UUID] = set()
     workspace = await get_tenant(session, tenant_id)
+    tiers = (
+        await opted_in_by_many(session, all_routines, workspace.platform)
+        if workspace is not None
+        else {}
+    )
     for routine in routines:
         place = f"{routine.destination_kind}:{routine.destination_id}"
         subject = routine_subject(routine)
@@ -384,6 +395,28 @@ async def check_backend(
                     f"private_job_save_allowed: {facts}",
                 )
             )
+        elif routine.enabled and not routine.private:
+            profile = (
+                selection.profile
+                if selection is not None and selection.backend == after
+                else current_selection.profile
+                if current_selection is not None and current_selection.backend == after
+                else backend_profile(after)
+            )
+            try:
+                require_routine_sandbox(profile, opted_in=tiers.get(routine.id) is not None)
+            except AdmissionDenied as error:
+                jobs.append(
+                    row(
+                        "jobs",
+                        "routine",
+                        str(routine.id),
+                        "breaks",
+                        f"{error.reason}: this job needs its tools turned on; {facts}",
+                    )
+                )
+                continue
+            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
         else:
             jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
     if any(routine.destination_kind == "dm" for routine in routines):
@@ -451,11 +484,6 @@ async def check_backend(
         await list_feature_values(session, tenant_id=tenant_id, keys=[SANDBOX_KEY])
         if workspace is not None
         else []
-    )
-    tiers = (
-        await opted_in_by_many(session, all_routines, workspace.platform)
-        if workspace is not None
-        else {}
     )
     opt_ins: list[CheckItem] = []
     for value in values:
@@ -899,14 +927,25 @@ async def check_backend(
         if proposed is not None
         else (context.current.thread_mode if context.current is not None else None)
     )
+    shared_word: Word = "listed"
+    shared_reason = f"Stored thread mode {stored_mode}."
+    if proposed is not None and stored_mode == "shared":
+        profile = selection.profile if selection is not None else MANAGED_AGENTS.profile_id
+        try:
+            require_shared_agent_thread(profile, shared=True, agent_choice=True)
+        except AdmissionDenied as error:
+            shared_word = "breaks"
+            shared_reason = (
+                f"{error.reason}: this provider cannot start the agent's own "
+                "shared conversation. Change the thread mode before switching."
+            )
     shared: list[CheckItem] = [
         row(
             "shared_conversations",
             "thread_mode",
             identity.routing_name,
-            "listed",
-            f"Stored thread mode {stored_mode}; "
-            "shared conversation rule is not asked by this check.",
+            shared_word,
+            shared_reason,
         )
     ]
     for binding in bindings:
@@ -919,7 +958,7 @@ async def check_backend(
                 binding.thread_id,
                 "listed",
                 f"Stored provider {binding.provider}; origin {binding.origin}; "
-                "shared conversation rule is not asked by this check.",
+                "this conversation keeps its saved provider.",
             )
         )
     items.extend(complete_rows("shared_conversations", shared, complete=True))

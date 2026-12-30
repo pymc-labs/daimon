@@ -130,6 +130,7 @@ async def list_claimed_agent_work(
     """List claims and running work, without treating queued wakes as a drain block."""
     agent_uuid = agent_uuid or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     spellings = (agent_id, str(agent_uuid))
+    names = tuple(dict.fromkeys((agent_name, *agent_names)))
     await long_job_scope(session, tenant_id)
     queries = (
         (
@@ -193,7 +194,7 @@ async def list_claimed_agent_work(
         truncated |= len(ids) > 500
     candidates = select(Routine).where(
         Routine.tenant_id == tenant_id,
-        Routine.agent_id.in_(spellings),
+        or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
         or_(
             Routine.delivery_status.in_(("pending", "claimed")),
             and_(Routine.last_fired_at.is_not(None), _unfinished()),

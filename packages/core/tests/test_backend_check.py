@@ -30,7 +30,14 @@ from daimon.core.stores import (
     workflows,
 )
 from daimon.core.stores.agent_rekey import open_agent_work
-from daimon.core.stores.domain import AgentBackendRevision, ContinuationReason
+from daimon.core.stores.domain import (
+    AgentBackendRevision,
+    AgentSandboxPin,
+    ContinuationReason,
+    FeatureTarget,
+    pin_json,
+)
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import claim_due_fireable, release_unstarted_slot
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -46,7 +53,7 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import PERSISTENT_WORKSPACE, backend_selection
 from mux.state.lease import Slot
-from sqlalchemy import text, update
+from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -103,6 +110,82 @@ async def test_saved_routine_lists_its_place_and_provider(
     assert "after gemini" in routine.reason
     assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
+
+
+@pytest.mark.parametrize(("backend", "refused"), [("gemini", True), ("openai", False)])
+async def test_saved_shared_mode_asks_the_live_shared_thread_rule(
+    db_session: AsyncSession, backend: str, refused: bool
+) -> None:
+    tenant = await make_tenant(db_session)
+    context = _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend=backend)
+    assert context.planned is not None
+    context = replace(context, planned=context.planned.model_copy(update={"thread_mode": "shared"}))
+    items = await check_backend(db_session, context, tenant_id=tenant.id, target=backend)
+    mode = next(item for item in items if item.kind == "thread_mode")
+    assert (mode.verdict == "breaks") is refused
+    if refused:
+        assert check_blocks(accepted_items([mode], {"thread_mode"}))
+
+
+@pytest.mark.parametrize(
+    ("backend", "with_opt_in", "refused"),
+    [("openai", False, True), ("openai", True, False), ("gemini", False, False)],
+)
+async def test_saved_job_asks_the_live_sandbox_rule(
+    db_session: AsyncSession, backend: str, with_opt_in: bool, refused: bool
+) -> None:
+    tenant = await make_tenant(db_session)
+    routine = await make_routine(
+        db_session, tenant=tenant, agent_id="agent-1", agent_name="Agent One"
+    )
+    if with_opt_in:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("agent", agent_id="agent-1"),
+            key="routine_sandbox_tools",
+            value="on",
+            set_by=None,
+            surface="cli",
+            pin=pin_json(AgentSandboxPin("agent-1", "anthropic")),
+        )
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend=backend),
+        tenant_id=tenant.id,
+        target=backend,
+    )
+    job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
+    assert (job.verdict == "breaks") is refused
+    if refused:
+        assert check_blocks(accepted_items([job], {"routine"}))
+
+
+async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    routine = await make_routine(
+        db_session,
+        tenant=tenant,
+        agent_id="retired-agent",
+        agent_name="Agent One",
+        next_fire_at=now,
+    )
+    assert [row.id for row in await claim_due_fireable(db_session, now=now, limit=1)] == [
+        routine.id
+    ]
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="discord", agent_id="new-agent"),
+        tenant_id=tenant.id,
+        target="gemini",
+    )
+    assert any(
+        item.kind == "claimed_work" and item.ref == str(routine.id) and item.verdict == "breaks"
+        for item in items
+    )
 
 
 @pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])
@@ -248,7 +331,7 @@ async def test_job_provider_uses_workspace_platform_and_saved_channel(
         target="gemini",
     )
     job = next(item for item in items if item.kind == "routine" and item.ref == str(routine.id))
-    assert job.verdict == "listed"
+    assert job.verdict == "breaks"  # the pinned provider's shell needs an opt-in
     assert "provider now openai, after openai" in job.reason
 
 
@@ -678,7 +761,31 @@ async def test_running_reply_uses_the_snapshot_when_lease_is_renewed(
                 writer, lease, clock=mux_state.database_clock, ttl=timedelta(minutes=10)
             )
             await writer.commit()
-        rows, incomplete = await list_running_replies(reader, tenant_id=tenant.id)
+        future = lease.expires_at + timedelta(seconds=1)
+
+        def move_wall_clock(conn, cursor, statement, parameters, context, executemany):
+            if "clock_timestamp()" in statement:
+                return (
+                    statement.replace(
+                        "clock_timestamp()", f"CAST('{future.isoformat()}' AS timestamptz)"
+                    ),
+                    parameters,
+                )
+            return statement, parameters
+
+        event.listen(
+            db_nullpool_engine.sync_engine, "before_cursor_execute", move_wall_clock, retval=True
+        )
+        try:
+            assert (
+                await mux_state.current_lease(
+                    reader, slot, lock=False, clock=mux_state.database_clock
+                )
+                == "expired"
+            )
+            rows, incomplete = await list_running_replies(reader, tenant_id=tenant.id)
+        finally:
+            event.remove(db_nullpool_engine.sync_engine, "before_cursor_execute", move_wall_clock)
         assert not incomplete
         assert [(row.platform, row.thread_id, row.unreadable) for row in rows] == [
             ("discord", "snapshot-thread", False)

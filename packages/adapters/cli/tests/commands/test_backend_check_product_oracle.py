@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.adapters.cli.commands.agents import _backend_check_identity, agents_backend_change
@@ -27,6 +28,7 @@ from daimon.core.backend_check import (
 )
 from daimon.core.channel_backend import (
     AgentBackendService,
+    AgentSettings,
     BackendActor,
     BackendAgent,
     load_backend_agent,
@@ -34,8 +36,10 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.errors import StoreError
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_routine import require_routine_sandbox
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
@@ -46,7 +50,13 @@ from daimon.core.routine_sandbox import pinned_opt_in, provider_pin_matches_prov
 from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_server_access import list_refusal
-from daimon.core.stores import mux_state, watches
+from daimon.core.stores import (
+    agent_chat_conversations,
+    mux_state,
+    thread_models,
+    watches,
+    workflows,
+)
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.agent_rekey import open_agent_work
 from daimon.core.stores.domain import (
@@ -69,6 +79,8 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -76,10 +88,10 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.ma_models import ma_agent, ma_environment
-from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
-from mux.profiles import MANAGED_AGENTS
+from mux.profiles import MANAGED_AGENTS, backend_profile, backend_selection
 from mux.state.lease import Slot
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from rich.console import Console
@@ -95,9 +107,59 @@ class SavedState:
     saved_backend: str | None
     target: str
     pin_tier: Literal["agent", "routine"] | None = None
-    job_route: Literal["follow", "kept", "refused", "dm", "private"] | None = None
+    job_route: Literal["follow", "kept", "refused", "dm", "private", "pinned"] | None = None
     wake_reason: Literal["timer", "job_finished"] | None = None
     watch: bool = False
+    shared_mode: bool = False
+    inventory: bool = False
+
+
+def emitted_row_kinds(source: str) -> set[str]:
+    """Find literal row kinds, including the wake kind selected by a branch."""
+    tree = ast.parse(source)
+
+    def branch_values(value: ast.expr) -> set[str]:
+        if isinstance(value, ast.IfExp):
+            return branch_values(value.body) | branch_values(value.orelse)
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            return {value.value}
+        return set()
+
+    kinds = {
+        call.args[1].value
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "row"
+        and len(call.args) > 1
+        and isinstance(call.args[1], ast.Constant)
+        and isinstance(call.args[1].value, str)
+    }
+    dynamic_names = {
+        call.args[1].id
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "row"
+        and len(call.args) > 1
+        and isinstance(call.args[1], ast.Name)
+    }
+    for assignment in ast.walk(tree):
+        if not isinstance(assignment, ast.Assign):
+            continue
+        if any(
+            isinstance(target, ast.Name) and target.id in dynamic_names
+            for target in assignment.targets
+        ):
+            kinds.update(branch_values(assignment.value))
+    return kinds
+
+
+def test_row_kind_guard_sees_all_branches() -> None:
+    source = (
+        'kind = "first" if allowed else "second"\nrow("wakes", kind, "ref", "listed", "reason")'
+    )
+    assert emitted_row_kinds(source) == {"first", "second"}
 
 
 def _agent_router(actual: BetaManagedAgentsAgent, environment: BetaEnvironment) -> MARouter:
@@ -187,6 +249,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("saved same provider", "openai", "openai"),
         SavedState("saved different provider", "openai", "gemini"),
         SavedState("agent pin follows", None, "openai", "agent", "follow"),
+        SavedState("job needs a sandbox", None, "openai", None, "follow"),
+        SavedState("job uses provider tools", None, "gemini", None, "follow"),
+        SavedState("pinned channel job", None, "gemini", None, "pinned"),
         SavedState("agent pin kept", None, "openai", "agent", "kept"),
         SavedState("routine pin follows", None, "openai", "routine", "follow"),
         SavedState("routine pin kept", None, "openai", "routine", "kept"),
@@ -202,6 +267,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("long job wake refused", None, "openai", None, None, "job_finished"),
         SavedState("watch allowed", None, "anthropic", None, None, None, True),
         SavedState("watch at target", None, "openai", None, None, None, True),
+        SavedState("shared mode refused", "anthropic", "gemini", shared_mode=True),
+        SavedState("shared mode allowed", "anthropic", "openai", shared_mode=True),
+        SavedState("other saved work", "anthropic", "openai", inventory=True),
     )
     mismatches: list[str] = []
     seen_kinds: set[str] = set()
@@ -236,11 +304,19 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         await db_session.commit()
         service = AgentBackendService(sessions, enabled=True)
         current = (
-            await service.set_backend(agent, state.saved_backend, 0, actor)
+            await service.set_backend(
+                agent,
+                state.saved_backend,
+                0,
+                actor,
+                settings=AgentSettings(thread_mode="shared") if state.shared_mode else None,
+            )
             if state.saved_backend is not None
             else None
         )
         routine = None
+        running_chat_id: uuid.UUID | None = None
+        idle_chat_id: uuid.UUID | None = None
         if state.job_route is not None:
             if state.job_route in ("kept", "dm", "private"):
                 principal = await make_platform_principal(
@@ -295,6 +371,20 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                         legacy_account_id=str(principal.account_id),
                     ),
                     expected_generation=0,
+                )
+            if state.job_route == "pinned":
+                await mux_state.put_config_revision(
+                    db_session,
+                    ConfigRevision.create(
+                        ChannelRef(
+                            tenant_id=str(tenant.id),
+                            platform=tenant.platform,
+                            channel_id="room",
+                        ),
+                        1,
+                        backend_selection("openai"),
+                    ),
+                    origin="channel",
                 )
             if state.pin_tier is not None:
                 pin = (
@@ -365,6 +455,120 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 lifetime=timedelta(days=1),
                 now=datetime.now(UTC),
             )
+        if state.inventory:
+            assert current is not None
+            channel = ChannelRef(
+                tenant_id=str(tenant.id), platform=tenant.platform, channel_id="pinned-room"
+            )
+            await mux_state.put_config_revision(
+                db_session,
+                ConfigRevision.create(channel, 1, backend_selection("openai")),
+                origin="channel",
+            )
+            agent_channel = ChannelRef(
+                tenant_id=str(tenant.id), platform=tenant.platform, channel_id="agent-room"
+            )
+            await mux_state.put_config_revision(
+                db_session,
+                ConfigRevision.create(agent_channel, 1, backend_selection("anthropic")),
+                origin="agent",
+                agent_revision=current,
+            )
+            principal = await make_platform_principal(
+                db_session, tenant=tenant, platform=tenant.platform, external_id="reader"
+            )
+            await mux_state.put_binding(
+                db_session,
+                ProviderBinding(
+                    id=f"saved-binding-{tenant.id}",
+                    thread=ThreadRef(channel=agent_channel, thread_id="shared-room"),
+                    provider=DEFAULT_BACKEND,
+                    profile=MANAGED_AGENTS.profile_id,
+                    native_refs={"session": f"session-{tenant.id}"},
+                    generation=1,
+                    config_revision=1,
+                ),
+                expected_generation=0,
+            )
+            await create_thread_session(
+                db_session,
+                tenant_id=tenant.id,
+                platform=tenant.platform,
+                channel_id=agent_channel.channel_id,
+                thread_id="shared-room",
+                account_id=principal.account_id,
+                ma_session_id=f"model-session-{tenant.id}",
+                ma_agent_id=source_id,
+            )
+            await thread_models.set_thread_model(
+                db_session,
+                tenant_id=tenant.id,
+                platform=tenant.platform,
+                thread_id="shared-room",
+                model="claude-sonnet-4-5",
+            )
+            now = datetime.now(UTC)
+            for suffix in ("running", "idle"):
+                conversation_id = uuid.uuid4()
+                if suffix == "running":
+                    running_chat_id = conversation_id
+                else:
+                    idle_chat_id = conversation_id
+                await agent_chat_conversations.create(
+                    db_session,
+                    conversation_id=conversation_id,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    external_user_id="owner",
+                    agent_id=source_id,
+                    agent_name=name,
+                    platform="cli",
+                    channel_id="agent-chat",
+                    surface="cli",
+                    personal_memory=False,
+                    billing_exempt=None,
+                    agent_revision="old",
+                    title=None,
+                    now=now,
+                )
+                if suffix == "running":
+                    assert await agent_chat_conversations.begin_turn(
+                        db_session,
+                        tenant_id=tenant.id,
+                        conversation_id=conversation_id,
+                        turn_id="held-turn",
+                        message="hello",
+                        now=now,
+                    )
+            valid_spec = {
+                "schema": "daimon.workflow/v1",
+                "name": "Hourly",
+                "start": "a",
+                "nodes": {
+                    "a": {"kind": "agent", "agent": name, "instructions": "Read", "next": "f"},
+                    "f": {"kind": "finish", "output": "done"},
+                },
+            }
+            for spec in (valid_spec, {"invalid": True}):
+                flow = await workflows.create_workflow(
+                    db_session,
+                    tenant_id=tenant.id,
+                    owner_account_id=account.id,
+                    name=f"Hourly {len(spec)}",
+                    spec=spec,
+                )
+                await workflows.publish_version(
+                    db_session,
+                    tenant_id=tenant.id,
+                    workflow_id=flow.id,
+                    spec=spec,
+                    spec_hash=f"inventory-{flow.id}",
+                    source="web",
+                    published_by=account.id,
+                )
+                await workflows.set_status(
+                    db_session, tenant_id=tenant.id, workflow_id=flow.id, status="active"
+                )
         await db_session.commit()
         items, _proposed, saved = await _check_then_write(
             sessions,
@@ -401,6 +605,50 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             )
         selection = revision_selection(saved)
         assert selection is not None
+        before_selection = revision_selection(current)
+        if state.shared_mode:
+            mode = next(item for item in items if item.kind == "thread_mode")
+            try:
+                require_shared_agent_thread(selection.profile, shared=True, agent_choice=True)
+            except AdmissionDenied:
+                expected_mode = "breaks"
+            else:
+                expected_mode = "listed"
+            if mode.verdict != expected_mode:
+                mismatches.append(
+                    f"{state.label}: shared mode {mode.verdict}, live {expected_mode}"
+                )
+        if state.inventory:
+            assert running_chat_id is not None and idle_chat_id is not None
+            async with sessions() as session:
+                running_chat = await agent_chat_conversations.get(
+                    session, tenant_id=tenant.id, conversation_id=running_chat_id
+                )
+                idle_chat = await agent_chat_conversations.get(
+                    session, tenant_id=tenant.id, conversation_id=idle_chat_id
+                )
+            assert running_chat is not None and idle_chat is not None
+            claimed_rows = [item for item in items if item.kind == "claimed_work"]
+            if (running_chat.status == "running") != any(
+                item.ref == str(running_chat_id) and item.verdict == "breaks"
+                for item in claimed_rows
+            ):
+                mismatches.append(f"{state.label}: running chat claim {claimed_rows}")
+            changes = [item for item in items if item.kind == "agent_chat_changes"]
+            if (idle_chat.agent_revision != saved.digest and idle_chat.status != "running") != bool(
+                changes
+            ):
+                mismatches.append(f"{state.label}: other chat changes {changes}")
+            for kind in (
+                "room_pin",
+                "thread_binding",
+                "thread_model",
+                "shared_thread",
+                "step",
+                "workflow",
+            ):
+                if not any(item.kind == kind for item in items):
+                    mismatches.append(f"{state.label}: missing {kind} inventory")
         if state.wake_reason is not None:
             live_supported = wake_profile_supported(selection.profile, state.wake_reason)
             kind = "timer-wake" if state.wake_reason == "timer" else "long-job-wake"
@@ -449,10 +697,31 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     mismatches.append(
                         f"{state.label}: job provider row {job.reason}, live {after_provider}"
                     )
-                if (job.verdict == "breaks") != (not private_allowed):
+                if (job.verdict == "breaks") != (not private_allowed) and routine.private:
                     mismatches.append(
                         f"{state.label}: saved private job {job.verdict}, live {private_allowed}"
                     )
+                if routine.enabled and not routine.private:
+                    async with sessions() as session:
+                        chosen = await pinned_opt_in(session, routine, tenant.platform)
+                    profile = (
+                        selection.profile
+                        if selection.backend == after_provider
+                        else before_selection.profile
+                        if before_selection is not None
+                        and before_selection.backend == after_provider
+                        else backend_profile(after_provider)
+                    )
+                    try:
+                        require_routine_sandbox(profile, opted_in=chosen is not None)
+                    except AdmissionDenied:
+                        expected_job = "breaks"
+                    else:
+                        expected_job = "listed"
+                    if job.verdict != expected_job:
+                        mismatches.append(
+                            f"{state.label}: job tools {job.verdict}, live {expected_job}"
+                        )
             if state.pin_tier is not None:
                 async with sessions() as session:
                     stored = await get_feature_value(
@@ -513,6 +782,54 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     mismatches.append(
                         f"{state.label}: stored opt-in {value_row.verdict}, live {value_expected}"
                     )
+
+    # A refused target still has an inventory, and the real writer refuses it.
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    disabled = settings.model_copy(
+        update={"turn": settings.turn.model_copy(update={"channel_backends": False})}
+    )
+    actual = ma_agent(tenant_id=tenant.id, name="Refused Agent", id="agent-refused")
+    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
+    async with sessions() as session:
+        refused_rows = await check_backend(
+            session,
+            CheckContext(
+                platform=tenant.platform,
+                identity=CheckIdentity.of(
+                    tenant.id,
+                    routing_name=actual.name,
+                    agent_id=actual.id,
+                    names=(actual.name,),
+                ),
+                target_refusal="feature_disabled",
+                settings=disabled,
+            ),
+            tenant_id=tenant.id,
+            target="openai",
+        )
+    record(refused_rows)
+    async with build_fake_anthropic(_agent_router(actual, environment).dispatch) as client:
+        runtime = replace(
+            build_cli_runtime(sessions, anthropic=client, settings=disabled),
+            deployment_default=DeploymentDefault(
+                agent_name=actual.name, environment_name="Workspace"
+            ),
+        )
+        with pytest.raises(StoreError, match="Model backend selection is disabled"):
+            await agents_backend_change(
+                rt=runtime,
+                console=Console(file=StringIO()),
+                name=actual.name,
+                backend="openai",
+                yes=True,
+                as_json=False,
+                selector=TenantSelector(tenant_id=str(tenant.id)),
+            )
+    if [(item.kind, item.verdict) for item in refused_rows if item.section == "target"] != [
+        ("target", "breaks")
+    ]:
+        mismatches.append("refused target: writer refused but check did not")
 
     # A claim is work still held by the scheduler. Finished executions are not claims.
     tenant = await make_tenant(db_session)
@@ -860,33 +1177,11 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         item.verdict == "unknown" and "Could not read" in item.reason for item in unread.rows
     )
     assert not mismatches, "\n".join(mismatches)
-    # A new decision row needs a product state in this oracle before it can ship.
-    source = Path(check_backend.__code__.co_filename).read_text()
-    decision_sections = {
-        "target",
-        "storage",
-        "jobs",
-        "private_job_creation",
-        "opt_ins",
-        "pending_wakes",
-        "watches",
-        "signed_servers",
-        "claimed_work",
-        "running_replies",
-    }
-    literal_kinds = {
-        call.args[1].value
-        for call in ast.walk(ast.parse(source))
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Name)
-        and call.func.id == "row"
-        and len(call.args) > 1
-        and isinstance(call.args[0], ast.Constant)
-        and call.args[0].value in decision_sections
-        and isinstance(call.args[1], ast.Constant)
-        and isinstance(call.args[1].value, str)
-    }
-    assert literal_kinds | ACCEPTABLE_KINDS <= seen_kinds
+    # Every emitted row kind needs a saved product state in this oracle.
+    found_kinds = emitted_row_kinds(Path(check_backend.__code__.co_filename).read_text())
+    assert found_kinds | ACCEPTABLE_KINDS <= seen_kinds
+    for kind in ("thread_mode", "routine"):
+        assert {"listed", "breaks"} <= seen_words[kind], (kind, seen_words[kind])
     for kind in ACCEPTABLE_KINDS - {"running-reply"}:
         assert {"listed", "breaks"} <= seen_words[kind], (kind, seen_words[kind])
     assert "breaks" in seen_words["running-reply"]

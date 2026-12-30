@@ -1093,6 +1093,12 @@ def agents_backend_set_command(
     run_cli(work(), console=console)
 
 
+CHECK_LIMIT_NOTE = (
+    "This check does not find rules written inline in the product. "
+    "Rehearse on staging and check the first job fires."
+)
+
+
 def _backend_check_identity(
     tenant_id: uuid.UUID,
     requested_name: str,
@@ -1250,6 +1256,7 @@ def agents_backend_check_command(
             notes = (
                 "Run backend set --dry-run to see capture losses; rehearse listed work on staging.",
                 "Skill uploads are checked separately.",
+                CHECK_LIMIT_NOTE,
             )
             if as_json:
                 console.print(
@@ -1305,6 +1312,7 @@ def agents_backend_check_command(
                             "complete": False,
                             "current_revision": None,
                             "planned_revision": None,
+                            "notes": (CHECK_LIMIT_NOTE,),
                         },
                         indent=2,
                     ),
@@ -1318,6 +1326,7 @@ def agents_backend_check_command(
                     for item in rows:
                         if item.section == section.name:
                             console.print(f"unknown: read {item.ref}: {item.reason}", markup=False)
+                console.print(CHECK_LIMIT_NOTE, markup=False)
             raise typer.Exit(1) from error
 
     run_cli(work(), console=console)
