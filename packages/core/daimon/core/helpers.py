@@ -534,10 +534,10 @@ class _Desk:
                 count_helper_cost(self.observation, str(state.id), turn, status=state.status)
 
     async def _follow(self, states: list[HelperAskState]) -> None:
-        """Stop the helpers whose asks were stopped, and close an ask no task is serving."""
+        """Stop the helpers that were told to, and close an ask no task is serving."""
         by_id = {state.id: state for state in states}
         for key, ask_id in self.current.items():
-            if (state := by_id.get(ask_id)) is not None and state.status == "stopped":
+            if (state := by_id.get(ask_id)) is not None and state.stop_requested:
                 for event in self.stops.get(key, []):
                     event.set()
         serving = set(self.current.values())
@@ -612,13 +612,15 @@ class _Desk:
                 await self._keep_model(ask, ask.setup.model)
             async with self._provider_context(ask):
                 status, reply = await (self.runner or self._run)(ask, cancel, ask.lane)
-            if status == "stopped" and self.shares_budget(ask.conversation):
-                reply = self.budget.refusal() or reply
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
         except Exception as error:
             log.warning("helpers.ask_failed", err_type=type(error).__name__, exc_info=error)
             status, reply = "failed", refusal_words(error, ask.helper_name)
+            if cancel.is_set():  # It was told to stop, however its turn ended.
+                status, reply = "stopped", _stopped(ask)
+        if status == "stopped" and self.shares_budget(ask.conversation):
+            reply = self.budget.refusal() or reply
         written = self.unfinished.pop(ask.id, "")
         if written and status != "done":
             reply += f"\n\nWhat it had written so far, unfinished:\n{written}"
@@ -1090,7 +1092,7 @@ class _Desk:
                     self.unfinished[ask.id] = run.written() or self.unfinished.get(ask.id, "")
                 await cancel_and_drain(*following)
         if cancel.is_set():
-            return "stopped", f"{ask.helper_name} was stopped before it finished."
+            return "stopped", _stopped(ask)
         stop = outcome.state.stop_reason
         if stop is not None and str(stop.type) == "budget_reached":
             return "failed", BUDGET_SPENT
@@ -1104,6 +1106,10 @@ class _Desk:
         # First, so that cutting a long reply never drops it.
         notes = (await self._collect(ask, outputs)).strip()
         return "done", f"{notes}\n\n{reply}" if notes else reply
+
+
+def _stopped(ask: HelperAskRow) -> str:
+    return f"{ask.helper_name} was stopped before it finished."
 
 
 def helper_lines(states: Sequence[HelperAskState], self_id: str | None) -> dict[str, HelperLine]:

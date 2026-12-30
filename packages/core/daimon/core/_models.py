@@ -3541,6 +3541,8 @@ class HelperAsk(Base):
     setup: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     message: Mapped[str]
     status: Mapped[str] = mapped_column(server_default=text("'queued'"))
+    # The asking agent stopped it; it stays running until its turn has ended.
+    stop_requested: Mapped[bool] = mapped_column(server_default=text("false"))
     reply: Mapped[str | None]
     created_at: Mapped[datetime]
     finished_at: Mapped[datetime | None]

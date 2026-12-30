@@ -2,7 +2,9 @@
   "description": [
     "Stop a helper: its running ask and any waiting for it end, and its work stops.",
     "",
-    "Ask it again with its `ask_id` as `helper` to go on in the same conversation."
+    "The answer holds what it had written so far; while it is still `running`, call",
+    "`wait_for_helpers`. Ask it again with its `ask_id` as `helper` to go on in the same",
+    "conversation."
   ],
   "parameters": {
     "additionalProperties": false,

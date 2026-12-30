@@ -630,6 +630,43 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
     assert "WAIT" in claude.prompts[0] and "Go on" in claude.prompts[1]
 
 
+@pytest.mark.parametrize("grace", [15, 0], ids=["at-once", "waited-for"])
+async def test_a_stopped_helper_hands_over_what_it_had_written(
+    team: Team, monkeypatch: pytest.MonkeyPatch, grace: int
+) -> None:
+    """From `stop_helper`, or from `wait_for_helpers` when stopping takes longer. All of a long
+    one is in the folder."""
+    monkeypatch.setattr(tool, "STOP_GRACE_S", grace)
+    texts = {"SHORT": "Half done.", "LONG": "word " * helpers.MAX_REPLY_CHARS}
+    Script(team.moves.claude, {key: [_said(said), _spent(1)] for key, said in texts.items()})
+    head = "Helper was stopped before it finished.\n\nWhat it had written so far, unfinished:\n"
+
+    async with _asking(team) as turn:
+
+        async def stopped(word: str) -> Any:
+            before = len(turn.card.side_costs)
+            ask = await turn.ask("new", word, title=word, wait=False)
+
+            async def heard() -> bool:
+                costs = list(turn.card.side_costs.values())[before:]
+                return any(cost.refs for cost in costs)
+
+            assert await eventually(heard), "what it spent comes after what it wrote"
+            answer = await turn.stop(ask)
+            if not grace:
+                assert answer.status == "running"
+                [answer] = await turn.wait(ask)
+            assert answer.status == "stopped"
+            return answer
+
+        assert (await stopped("SHORT")).reply == f"{head}Half done."
+        long = await stopped("LONG")
+        assert long.reply.startswith(head) and "LONG/reply.md" in long.reply
+        async with team.moves.e2e.sessionmaker() as db:
+            kept = await helper_folder.read_file(db, origin_id=turn.origin.id, path="LONG/reply.md")
+        assert kept == f"{head}{texts['LONG'].strip()}".encode()
+
+
 @pytest.fixture
 def ended_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ending a helper's session is tried once, not again as time passes."""

@@ -39,7 +39,7 @@ from daimon.core.helper_folder import (
     file_url,
     folder_commands,
 )
-from daimon.core.helpers import MAX_REPLY_CHARS, TEMPORARY_NAME
+from daimon.core.helpers import MAX_REPLY_CHARS, STOP_GRACE_S, TEMPORARY_NAME
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
 from daimon.core.stores import helper_asks, helper_folder
@@ -312,9 +312,11 @@ async def _wait(
     ids: list[uuid.UUID],
     *,
     first: bool = False,
+    wait_s: float | None = None,
 ) -> list[HelperAnswer]:
-    """The asks' answers once all are over, or with `first` once one is, or after `WAIT_S`."""
-    until = monotonic() + WAIT_S
+    """The asks' answers once all are over, or with `first` once one is, or after `wait_s`
+    (`WAIT_S`)."""
+    until = monotonic() + (WAIT_S if wait_s is None else wait_s)
     base = _folder_base(runtime, origin)
     while True:
         async with runtime.session_factory() as session:
@@ -593,13 +595,11 @@ async def _stop_helper_impl(
             raise ToolError(
                 "No ask with that id in this message. Use an ask id ask_helper gave you."
             )
-        await helper_asks.stop_open_asks(
-            session, origin_id=origin.id, now=datetime.now(UTC), conversation=found[0].conversation
+        stopped = await helper_asks.request_stop(
+            session, origin_id=origin.id, conversation=found[0].conversation, now=datetime.now(UTC)
         )
-        [ask] = await helper_asks.list_asks(
-            session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
-        )
-    return _answer(ask, runtime.settings.mcp.app_root_url)
+    [answer] = await _wait(runtime, auth, origin, [stopped or found[0].id], wait_s=STOP_GRACE_S)
+    return answer
 
 
 def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -761,7 +761,9 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperAnswer:
         """Stop a helper: its running ask and any waiting for it end, and its work stops.
 
-        Ask it again with its `ask_id` as `helper` to go on in the same conversation.
+        The answer holds what it had written so far; while it is still `running`, call
+        `wait_for_helpers`. Ask it again with its `ask_id` as `helper` to go on in the same
+        conversation.
         """
         return await _stop_helper_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_id=ask_id

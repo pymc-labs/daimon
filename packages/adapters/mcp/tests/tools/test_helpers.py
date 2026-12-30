@@ -961,13 +961,51 @@ async def test_a_helper_is_stopped_with_the_rest_of_its_conversation(
         runtime, auth, origin_context_id=str(origin.id), ask_id=one.ask_id
     )
 
-    assert stopped.status == "stopped"
+    assert (stopped.ask_id, stopped.status) == (one.ask_id, "stopped"), "it returns at once"
+    assert stopped.reply == "argon was stopped before it started."
     first, second, third = await _asks(committing_sessionmaker, auth, origin, one, queued, other)
     assert (first.status, second.status, third.status) == ("stopped", "stopped", "queued")
     with pytest.raises(ToolError, match="No ask with that id"):
         await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
             runtime, auth, origin_context_id=str(origin.id), ask_id=str(uuid.uuid4())
         )
+
+
+async def test_stopping_a_helper_by_an_earlier_ask_answers_with_the_one_that_was_running(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool, "STOP_GRACE_S", 0)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+
+    async def running() -> HelperAnswer:
+        ask = await _ask(runtime, auth, origin, "argon")
+        async with committing_sessionmaker.begin() as session:
+            await helper_asks.claim_queued(
+                session, origin_id=origin.id, skip_conversations=(), limit=1
+            )
+        return ask
+
+    async def stop(ask: HelperAnswer) -> tuple[str, str]:
+        answer = await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id=ask.ask_id
+        )
+        return answer.ask_id, answer.status
+
+    earlier = await running()
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.finish_ask(
+            session,
+            ask_id=uuid.UUID(earlier.ask_id),
+            status="done",
+            reply="ok",
+            now=datetime.now(UTC),
+        )
+    assert await stop(earlier) == (earlier.ask_id, "done"), "nothing was open"
+    later = await running()
+    assert await stop(earlier) == (later.ask_id, "running"), "no desk has stopped it yet"
 
 
 async def test_the_list_gives_this_turns_asks_and_the_folder_commands(
