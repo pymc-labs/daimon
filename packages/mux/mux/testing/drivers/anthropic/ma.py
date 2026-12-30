@@ -657,6 +657,7 @@ class FakeMemoryStoreState:
         default_factory=dict[str, list[dict[str, Any]]]
     )
     delete_failures: set[str] = field(default_factory=set[str])
+    delete_in_use: set[str] = field(default_factory=set[str])
     delete_interruptions: set[str] = field(default_factory=set[str])
     delete_calls: list[str] = field(default_factory=list[str])
 
@@ -844,6 +845,18 @@ def make_fake_memory_store_handler(
         if m and method == "DELETE":
             sid = m.group("sid")
             st.delete_calls.append(sid)
+            if sid in st.delete_in_use:
+                # Synthetic contingency: staging accepted deletion while attached.
+                return httpx.Response(
+                    409,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "conflict_error",
+                            "message": "store is in use by a conversation",
+                        },
+                    },
+                )
             if sid in st.delete_failures:
                 st.delete_failures.remove(sid)
                 return httpx.Response(

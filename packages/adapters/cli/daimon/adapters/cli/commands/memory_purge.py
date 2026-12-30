@@ -24,17 +24,14 @@ from anthropic import APIError, NotFoundError
 from anthropic.types.beta import BetaManagedAgentsMemoryStore
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core.agent_chat_requester import IDLE_STATUS
 from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.registry import FEATURES
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
-from daimon.core.session_ports_compat import retrieve_session_record, session_scope
-from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.agent_memory_stores import clear_memory_store_if_matches
 from daimon.core.stores.memory_purge import (
-    busy_conversations,
+    known_in_use_counts,
     memory_table_counts,
     move_store_id_exists,
     move_store_ids,
@@ -42,7 +39,6 @@ from daimon.core.stores.memory_purge import (
     pointer_rows,
 )
 from daimon.core.workspace_move_copy import Workspace
-from pydantic import ValidationError
 from rich.console import Console
 
 MAX_INVENTORY_AGE = timedelta(hours=24)
@@ -101,7 +97,11 @@ def _save(path: Path, data: dict[str, Any], *, new: bool = False) -> None:
 
 
 def _load(path: Path) -> dict[str, Any]:
-    if path.stat().st_mode & 0o077:
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        raise PurgeRefused("The inventory file was not found.") from exc
+    if mode & 0o077:
         raise PurgeRefused("The inventory file is accessible by other users.")
     with path.open(encoding="utf-8") as source:
         data: dict[str, Any] = json.load(source)
@@ -144,6 +144,12 @@ class _Provider:
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
     value = (store.metadata or {}).get(MA_METADATA_KEY_TENANT)
     return value if isinstance(value, str) else None
+
+
+def _delete_refused_in_use(error: APIError) -> bool:
+    # The provider accepted attached-store deletion in staging. Keep this
+    # contingency narrow: other API failures have an ambiguous outcome.
+    return getattr(error, "status_code", None) in (400, 409) and "in use" in str(error).lower()
 
 
 async def inventory(
@@ -213,6 +219,7 @@ async def inventory(
         "selected_workspace": selected,
         "listed_ids": sorted(listed_ids),
         "entries": [*rows, *sorted(other, key=lambda item: item["store_id"])],
+        "known_in_use": await known_in_use_counts(rt.sessionmaker),
     }
     _save(path, data, new=True)
     return data
@@ -225,6 +232,7 @@ def _counts(data: dict[str, Any]) -> list[dict[str, Any]]:
         if entry["kind"] != "unbound":
             group["rows"] += 1
         group[entry["class"]] += 1
+        group["in_use"] += entry["state"] == "in_use"
     groups[("TOTAL", "TOTAL")] = sum(groups.values(), Counter[str]())
     return [
         {"workspace_id": space, "kind": kind, **{key: counts[key] for key in _COUNT_COLUMNS}}
@@ -243,6 +251,7 @@ _COUNT_COLUMNS = (
     "for_person_move_outside_selection",
     "for_person_duplicate",
     "for_person_error",
+    "in_use",
 )
 
 _ROW_BINDING = ("kind", "tenant_id", "agent_id", "account_id", "platform", "channel_id", "store_id")
@@ -254,13 +263,15 @@ def _binding(row: dict[str, Any]) -> tuple[Any, ...]:
 
 def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> None:
     rows = _counts(data)
+    known = data.get("known_in_use", {})
     if as_json:
-        console.print_json(data=rows)
+        console.print_json(data={"stores": rows, "in_use": {"label": "known kinds only", **known}})
         return
     columns = ("workspace_id", "kind", *_COUNT_COLUMNS)
     console.print("  ".join(columns))
     for row in rows:
         console.print("  ".join(str(row.get(column, 0)) for column in columns))
+    console.print("In use (known kinds only): " + json.dumps(known, sort_keys=True))
 
 
 def _check_file(rt: CliRuntime, data: dict[str, Any], selected: str | None) -> None:
@@ -283,70 +294,6 @@ async def _apply_refusals(rt: CliRuntime) -> None:
         raise PurgeRefused(
             f"Memory deletion is blocked by {erasures} erasure jobs and "
             f"{retirements} workspace retirements."
-        )
-    conversations = await busy_conversations(rt.sessionmaker)
-    blocked = Counter[str]()
-    seen: set[tuple[str, str]] = set()
-    for conversation in conversations:
-        kind = conversation.kind
-        sid = conversation.session_id
-        if (kind, sid) in seen:
-            continue
-        seen.add((kind, sid))
-        if conversation.local_snapshot_required:
-            if conversation.effective_config is None:
-                blocked["active_unreadable"] += 1
-                continue
-            else:
-                try:
-                    snapshot = SessionSnapshot.model_validate(conversation.effective_config)
-                except ValidationError:
-                    blocked["active_unreadable"] += 1
-                    continue
-                if snapshot.memory_store_id or snapshot.personal_memory_store_id:
-                    blocked["active_with_store"] += 1
-                    continue
-        try:
-            record = await retrieve_session_record(
-                rt.anthropic,
-                sid,
-                scope=session_scope(
-                    tenant_id=conversation.tenant_id,
-                    account_id=conversation.account_id,
-                    call_site="memory_purge:preflight",
-                ),
-            )
-            if kind == "agent_chat" and record.status in (IDLE_STATUS, "terminated"):
-                continue
-            resources = record.resources
-            has_store = any(
-                getattr(resource, "type", None) == "memory_store" for resource in resources
-            )
-        except NotFoundError:
-            if kind == "agent_chat":
-                # Its own provider session is gone, so it cannot resume.
-                continue
-            blocked[f"{kind}_unreadable"] += 1
-            continue
-        except (APIError, AttributeError, ValueError, TypeError):
-            blocked[f"{kind}_unreadable"] += 1
-            continue
-        if has_store or kind == "agent_chat":
-            blocked[f"{kind}_with_store"] += 1
-    if blocked:
-        raise PurgeRefused(
-            "Memory deletion is blocked by conversations: "
-            + ", ".join(
-                f"{reason}={blocked[reason]}"
-                for reason in (
-                    "active_with_store",
-                    "active_unreadable",
-                    "waiting_with_store",
-                    "waiting_unreadable",
-                    "agent_chat_with_store",
-                    "agent_chat_unreadable",
-                )
-            )
         )
 
 
@@ -426,10 +373,10 @@ async def apply(
                     continue
             try:
                 await provider.delete(store_id)
-            except APIError:
+            except APIError as exc:
                 # Ambiguous mutation: fetch again on the next run. Never clear
                 # its pointer based on an error, even when the request may have landed.
-                entry["state"] = "error"
+                entry["state"] = "in_use" if _delete_refused_in_use(exc) else "error"
                 failures += 1
                 _save(path, data)
                 continue
@@ -464,15 +411,21 @@ async def apply(
         if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
     )
     if failures or incomplete:
+        in_use = sum(
+            entry["state"] == "in_use"
+            for entry in data["entries"]
+            if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
+        )
         raise PurgeRefused(
-            f"{incomplete} inventory entries remain incomplete and were left for review."
+            f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
+            "and were left for review."
         )
     return data
 
 
 async def verify(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
-) -> dict[str, int]:
+) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
     data = _load(path)
     _check_file(rt, data, selected)
@@ -495,12 +448,13 @@ async def verify(
         }
     inventory_ids = {entry["store_id"] for entry in data["entries"]}
     rows = await pointer_rows(rt.sessionmaker, None)
-    allowed = {
-        _binding(entry)
+    deliberately_kept = {
+        _binding(entry): entry["class"]
         for entry in data["entries"]
         if entry["kind"] != "unbound" and entry["class"].startswith("for_person")
     }
-    unexpected_rows = sum(_binding(row) not in allowed for row in rows)
+    remaining_by_class = Counter(deliberately_kept.get(_binding(row), "unexpected") for row in rows)
+    unexpected_rows = remaining_by_class["unexpected"]
     incomplete = sum(entry["state"] != "done" for entry in targets)
     result = {
         "inventory_fetched": len(data["entries"]),
@@ -509,7 +463,9 @@ async def verify(
         "inventory_fetch_errors": fetch_errors,
         "listed_ids_remaining": len(listed_ids & (inventory_ids | moved)),
         "incomplete": incomplete,
+        "in_use_stores": sum(entry["state"] == "in_use" for entry in targets),
         "rows_left": len(rows),
+        "remaining_rows_by_class": dict(sorted(remaining_by_class.items())),
         "unexpected_rows": unexpected_rows,
         "selfhosted_stores": own_stores or 0,
         "selfhosted_memories": own_memories or 0,
@@ -521,6 +477,7 @@ async def verify(
         or fetch_errors
         or result["listed_ids_remaining"]
         or unexpected_rows
+        or result["rows_left"]
         or own_stores
         or own_memories
         or erasures
@@ -573,6 +530,7 @@ def register(memory_app: typer.Typer) -> None:
                     data = await apply(
                         rt, file, workspace_id=workspace_id, all_workspaces=all_workspaces
                     )
+                data["known_in_use"] = await known_in_use_counts(rt.sessionmaker)
                 print_counts(console, data, as_json=as_json)
 
         run_cli(run(), console=console)
@@ -584,7 +542,7 @@ def register(memory_app: typer.Typer) -> None:
         all_workspaces: Annotated[bool, typer.Option(help="Select every workspace")] = False,
         as_json: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Read every deleted id and list stores again to prove deletion."""
+        """Fetch every inventoried id and list stores again to check deletion."""
         console = Console(highlight=False)
 
         async def run() -> None:
