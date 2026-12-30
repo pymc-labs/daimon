@@ -117,7 +117,21 @@ def scan_one(path: str, tree: ast.Module) -> tuple[set[Key], set[tuple[str, str]
         }
         for name in READ_NAMES & mentions:
             found.add((path, owner, name))
-        if "may_carry" in mentions:
+        decision_gate = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "permits"
+            and (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "continuity_decision"
+                or isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "request"
+                and node.func.value.attr == "continuity"
+            )
+            for node in nodes
+        )
+        if "may_carry" in mentions or decision_gate:
             guarded.add((path, owner))
         if (
             path == "workspace_transfer.py"
@@ -168,7 +182,7 @@ def check_table(found: set[Key], guarded: set[tuple[str, str]], rows: dict[Key, 
     assert all(row.reason for row in rows.values())
     for (path, owner, name), row in rows.items():
         if row.guarded:
-            assert (path, owner) in guarded, f"{path}:{owner} reads {name} without may_carry"
+            assert (path, owner) in guarded, f"{path}:{owner} reads {name} without a carry decision"
 
 
 def test_every_carried_material_reader_is_classified_and_guarded() -> None:
@@ -182,19 +196,29 @@ def test_every_carried_material_reader_is_classified_and_guarded() -> None:
     check_table(found, guarded, ROWS)
     for path, reason in PINNED_EXCLUSIONS.items():
         assert reason and (ROOT / path).is_file()
+    policy = ast.parse((ROOT / "turn/continuity_decision.py").read_text())
+    permits = next(
+        function for owner, function in _owners(policy) if owner == "ContinuityDecision.permits"
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "may_carry"
+        for node in ast.walk(permits)
+    ), "the shared decision must still check recorded responders"
 
 
 @pytest.mark.parametrize("guarded", [False, True])
 def test_carried_material_scan_detects_a_synthetic_new_reader(guarded: bool) -> None:
     source = "async def unexpected():\n"
     if guarded:
-        source += "    may_carry(source, now)\n"
+        source += "    request.continuity.permits(old.binding, source, now)\n"
     source += "    return await read_turns(scope, old)\n"
     found, gates = scan_one("synthetic.py", ast.parse(source))
     with pytest.raises(AssertionError, match="unclassified readers"):
         check_table(found, gates, {})
     if not guarded:
-        with pytest.raises(AssertionError, match="without may_carry"):
+        with pytest.raises(AssertionError, match="without a carry decision"):
             check_table(
                 found,
                 gates,

@@ -74,7 +74,12 @@ async def resolve(
             deployment_agent=default.agent_name,
         )
         if isinstance(answer, Answers):
-            config = config.model_copy(update={"answer_reason": None})
+            config = config.model_copy(
+                update={
+                    "answer_reason": None,
+                    "answer_source": "space" if answer.row == 1 else "place",
+                }
+            )
             if answer.row == 1:
                 config = config.model_copy(
                     update={"agent_name": answer.agent_name, "agent_name_tier": "space"}
@@ -85,6 +90,7 @@ async def resolve(
                     "agent_name": None,
                     "agent_name_tier": None,
                     "answer_reason": answer.reason,
+                    "answer_source": "place",
                 }
             )
     if (
@@ -119,6 +125,7 @@ async def resolve(
                     "agent_name": binding.responder_name,
                     "agent_name_tier": "thread",
                     "answer_reason": None,
+                    "answer_source": "thread",
                     "responder_ma_agent_id": binding.responder_ma_agent_id,
                     "configuration_target_ma_agent_id": binding.configuration_target_ma_agent_id,
                     "configuration_target_name": binding.configuration_target_name,
@@ -134,6 +141,7 @@ async def resolve(
                 "agent_name": context.helper.name,
                 "agent_name_tier": "thread",
                 "answer_reason": None,
+                "answer_source": "helper",
                 "responder_ma_agent_id": context.helper.ma_agent_id,
                 "configuration_target_ma_agent_id": None,
                 "configuration_target_name": None,

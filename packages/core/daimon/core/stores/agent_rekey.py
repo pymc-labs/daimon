@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable
 from typing import Final
 
-from daimon.core._models import Base, WriteProof
+from daimon.core._models import Base, ProviderBinding, ProviderBindingSlot, WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ops_catalog import CATALOG, fingerprint_of
 from daimon.core.stores.access_policy import lock_access_policy
@@ -244,6 +244,9 @@ async def rekey_agent(
     await _rekey_skill_ledger(
         session, tenant_id=tenant_id, old=old_uuid, new=new_uuid, new_id=new_id
     )
+    moved += await _rekey_binding_origins(
+        session, tenant_id=tenant_id, old_id=old_id, new_id=new_id
+    )
     for table_name, column_name in sorted(REKEYED, key=_space_tables_first):
         table: Table = Base.metadata.tables[table_name]
         column = table.c[column_name]
@@ -259,6 +262,58 @@ async def rekey_agent(
             match = and_(match, table.c.tenant_id == tenant_id)
         result = await session.execute(update(table).where(match).values({column_name: value}))
         moved += int(getattr(result, "rowcount", 0) or 0)
+    return moved
+
+
+async def _rekey_binding_origins(
+    session: AsyncSession, *, tenant_id: uuid.UUID, old_id: str, new_id: str
+) -> int:
+    """Move the responder stamp on a live or released binding without a generation change.
+
+    The slot lock serializes this with binding replacement. A turn waiting on a
+    lease still holds its prior binding value and is refused when it compares
+    it with the updated row after the wait.
+    """
+    rows = await session.execute(
+        select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation)
+        .join(
+            ProviderBinding,
+            and_(
+                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
+                ProviderBinding.generation == ProviderBindingSlot.generation,
+            ),
+        )
+        .where(
+            ProviderBindingSlot.tenant_id == tenant_id,
+            or_(
+                ProviderBinding.binding["native_refs"]["answers"].astext == old_id,
+                ProviderBinding.binding["native_refs"]["previous.answers"].astext == old_id,
+            ),
+        )
+        .with_for_update(of=ProviderBindingSlot)
+    )
+    moved = 0
+    for binding_id, generation in rows.all():
+        body = await session.scalar(
+            select(ProviderBinding.binding).where(
+                ProviderBinding.binding_id == binding_id,
+                ProviderBinding.generation == generation,
+            )
+        )
+        assert body is not None
+        refs = dict(body["native_refs"])
+        for key in ("answers", "previous.answers"):
+            if refs.get(key) == old_id:
+                refs[key] = new_id
+        await session.execute(
+            update(ProviderBinding)
+            .where(
+                ProviderBinding.binding_id == binding_id,
+                ProviderBinding.generation == generation,
+            )
+            .values(binding={**body, "native_refs": refs})
+        )
+        moved += 1
     return moved
 
 

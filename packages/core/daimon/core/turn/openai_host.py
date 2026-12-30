@@ -73,7 +73,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin, starts_over
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -689,17 +689,18 @@ async def _prepare_with_runtime(
         env_sha256=env.sha256 if env is not None else "",
         space_binding=request.space_binding,
     )
-    answer_changed = binding is not None and starts_over(
-        source.agent if source is not None else None, current.agent.id
+    now_origin = Origin(agent=current.agent.id, space=request.space_binding)
+    must_start_fresh = bool(
+        binding is not None
+        and request.continuity.room_answer
+        and not request.continuity.permits(binding, source, now_origin)
     )
-    answer_notice = (
-        source is not None and source.agent is not None and source.agent != current.agent.id
-    )
+    answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if binding is None
-        else ReplaceSession(reasons=("agent_identity",))
-        if answer_changed
+        else ReplaceSession(reasons=("agent_identity",) if answer_notice else ())
+        if must_start_fresh
         else binding_decision(
             recorded_facts(binding, source=source),
             desired,
@@ -776,6 +777,7 @@ async def _prepare_with_runtime(
             ),
             reasons=decision.reasons,
             now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
             create=successor,

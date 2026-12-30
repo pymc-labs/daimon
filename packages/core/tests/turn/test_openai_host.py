@@ -16,6 +16,7 @@ import httpx
 import pytest
 from daimon.core import channel_backend, usage_recording
 from daimon.core.turn import openai_host
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai, runtime_for
 from daimon.core.turn.openai_late_usage import LateUsage
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
@@ -568,6 +569,7 @@ async def test_openai_adopts_room_space_without_losing_its_session(
 @pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
 async def test_openai_checks_recorded_answer_before_native_session_reuse(composed, recorded):
     request, _, store, _, _ = composed
+    request = replace(request, continuity_decision=ContinuityDecision("space", True))
     await prepare_openai(request)
     slot = Slot(
         thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id
@@ -2031,10 +2033,12 @@ async def prechange_controls(composed, request):
     return application, wire, store, runtime, spec, slot, digest, key
 
 
-async def test_prechange_binding_without_a_responder_starts_clean(prechange_controls):
+@pytest.mark.parametrize("answer_source", ["space", "place"])
+async def test_prechange_binding_follows_the_answer_source(prechange_controls, answer_source):
     from daimon.core.stores.mux_state import PostgresStateStore
 
     application, wire, store, runtime, _, slot, digest, _ = prechange_controls
+    application = replace(application, continuity_decision=ContinuityDecision(answer_source, True))
     binding = ProviderBinding(
         id=str(uuid5(NAMESPACE_URL, "openai:binding:" + slot.model_dump_json())),
         thread=slot.thread,
@@ -2058,13 +2062,18 @@ async def test_prechange_binding_without_a_responder_starts_clean(prechange_cont
         store = PostgresStateStore(application.deps.sessionmaker)
         application = replace(application, deps=replace(application.deps, state_store=store))
     prepared = await prepare_openai(application)
-    assert not prepared.reused
-    assert prepared.continuity.clean_start
+    assert prepared.reused is (answer_source == "place")
+    assert prepared.continuity.clean_start is (answer_source == "space")
     assert not prepared.continuity.user_prefix and not prepared.continuity.files
     retained = await store.get_binding(slot)
-    assert retained is not None and retained.generation == binding.generation + 1
-    assert retained.native_refs["answers"] == application.admission.agent.id
-    assert any(request.method == "POST" for request in wire.requests)
+    assert retained is not None
+    if answer_source == "space":
+        assert retained.generation == binding.generation + 1
+        assert retained.native_refs["answers"] == application.admission.agent.id
+        assert any(request.method == "POST" for request in wire.requests)
+    else:
+        assert retained == binding
+        assert not any(request.method == "POST" for request in wire.requests)
 
 
 async def test_prechange_processed_creation_receipt_recovers_same_key_and_session(

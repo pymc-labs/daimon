@@ -1405,6 +1405,7 @@ async def test_setup_admission_uses_bound_identity_and_leaves_missing_target_unc
         now=_NOW,
     )
     assert admission.agent.id == "ag_exact", "setup never resolves the parent specialist"
+    assert admission.config.answer_source == "thread"
     assert admission.config.configuration_target_ma_agent_id == "ag_deleted", (
         "missing target remains identifiable"
     )

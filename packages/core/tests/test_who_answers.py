@@ -213,6 +213,7 @@ async def test_applied_space_routes_an_outside_person_in_a_room_and_thread(
             default=DeploymentDefault(agent_name="deployment-agent"),
         )
         assert config.agent_name == "agent-a"
+        assert config.answer_source == "space"
 
 
 async def test_without_an_applied_space_the_room_still_answers(db_session: AsyncSession) -> None:
@@ -233,6 +234,7 @@ async def test_without_an_applied_space_the_room_still_answers(db_session: Async
         default=DeploymentDefault(agent_name="deployment-agent"),
     )
     assert config.agent_name == "room-agent"
+    assert config.answer_source == "place"
 
 
 async def test_steering_reads_the_current_answer_for_the_queued_writer(

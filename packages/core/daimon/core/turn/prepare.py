@@ -118,6 +118,7 @@ from daimon.core.turn.agent_notices import (
     missing_skills_notice,
 )
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
@@ -126,7 +127,7 @@ from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
-from daimon.core.who_answers import Origin, may_carry
+from daimon.core.who_answers import Origin
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
@@ -334,6 +335,28 @@ class ProviderPreparationRequest:
     # features resolve as the strictest across them; empty reads `platform` alone.
     answers_on: tuple[str, ...] = field(default=(), kw_only=True)
     space_binding: str | None = field(default=None, kw_only=True)
+    continuity_decision: ContinuityDecision | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.continuity_decision is not None:
+            return
+        grant = self.admission.grant
+        room_answer = bool(
+            grant is not None
+            and grant.surface == Surface.CHANNEL
+            and not grant.is_dm
+            and self.admission.config.answer_source in {"space", "place"}
+        )
+        object.__setattr__(
+            self,
+            "continuity_decision",
+            ContinuityDecision(self.admission.config.answer_source, room_answer),
+        )
+
+    @property
+    def continuity(self) -> ContinuityDecision:
+        assert self.continuity_decision is not None
+        return self.continuity_decision
 
 
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
@@ -1830,10 +1853,12 @@ async def bind_session_impl(
             source = await binding_origin(
                 predecessor, tenant_id=tenant_id, sessions=deps.sessionmaker
             )
-            answer_changed = (
-                source is not None and source.agent is not None and source.agent != current.agent.id
+            answer_changed = carrying.continuity.changed_agent(
+                source, Origin(agent=current.agent.id, space=space_binding)
             )
-            if not may_carry(source, Origin(agent=current.agent.id, space=space_binding)):
+            if not carrying.continuity.permits(
+                predecessor, source, Origin(agent=current.agent.id, space=space_binding)
+            ):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
                     if answer_changed:

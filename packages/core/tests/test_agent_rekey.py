@@ -45,7 +45,12 @@ from daimon.core.stores.agent_rekey import (
     rekey_agent,
 )
 from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.continuity_decision import ContinuityDecision
+from daimon.core.turn.persistence import BindingSuperseded, TurnPersistence
+from daimon.core.who_answers import Origin
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -55,7 +60,11 @@ from daimon.testing.factories import (
     make_thread_session,
 )
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ChannelRef, Scope, ThreadRef
+from mux.contracts.resources import ProviderBinding
 from mux.errors import ProviderError
+from mux.state.lease import Slot
+from mux.state.store import previous_refs, released_successor
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -119,6 +128,72 @@ def test_every_agent_id_column_is_moved_or_kept_on_purpose() -> None:
     assert columns - REKEYED - KEPT.keys() == set(), "new agent-id columns need a decision"
     assert (REKEYED | KEPT.keys()) - columns == set(), "listed columns must exist"
     assert all(KEPT.values()), "every kept column says why"
+
+
+async def test_conversion_moves_live_and_released_binding_responders(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    store = PostgresStateStore(db_session_factory)
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="room")
+    slots: list[Slot] = []
+    for thread_id in ("live", "released"):
+        thread = ThreadRef(channel=channel, thread_id=thread_id)
+        slot = Slot(thread=thread, account_id="account")
+        slots.append(slot)
+        binding = ProviderBinding(
+            id=f"binding-{thread_id}",
+            thread=thread,
+            provider="openai",
+            profile="openai.persistent_workspace",
+            native_refs={"session": f"session-{thread_id}", "answers": "agent-old"},
+            generation=1,
+            config_revision=1,
+            legacy_account_id="account",
+        )
+        await store.put_binding(binding, expected_generation=0)
+        if thread_id == "released":
+            await store.put_binding(
+                released_successor(binding), expected_generation=binding.generation
+            )
+
+    waiting_on = await store.get_binding(slots[0])
+    assert waiting_on is not None
+    async with db_session_factory.begin() as session:
+        moved = await rekey_agent(
+            session, tenant_id=tenant.id, old_id="agent-old", new_id="agent-new"
+        )
+    assert moved == 2
+    live = await store.get_binding(slots[0])
+    released = await store.get_binding(slots[1], include_released=True)
+    assert live is not None and live.native_refs["answers"] == "agent-new"
+    assert released is not None and released.native_refs["previous.answers"] == "agent-new"
+    decision = ContinuityDecision("space", True)
+    assert decision.permits(
+        live,
+        await binding_origin(live),
+        Origin("agent-new", None),
+    ), "a converted agent may continue its live binding"
+    prior = released.model_copy(update={"native_refs": previous_refs(released)})
+    assert decision.permits(
+        prior,
+        await binding_origin(prior),
+        Origin("agent-new", None),
+    ), "a converted agent may adopt its released binding"
+    waiter = TurnPersistence(
+        store,
+        waiting_on,
+        Scope(
+            tenant_id=str(tenant.id),
+            account_id="account",
+            principal_id="daimon",
+            authorization_id="test",
+        ),
+        operation_key="waiting-turn",
+    )
+    with pytest.raises(BindingSuperseded):
+        await waiter._check_binding(queued=True)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_person_access_epoch_follows_the_rekeyed_agent(db_session: AsyncSession) -> None:

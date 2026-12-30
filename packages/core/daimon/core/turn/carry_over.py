@@ -43,7 +43,7 @@ from daimon.core.turn.replace_binding import (
     read_turns,
 )
 from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
-from daimon.core.who_answers import Origin, may_carry
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -261,7 +261,9 @@ async def replaced_session(
     source = await binding_origin(
         binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
-    if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
+    if not request.continuity.permits(
+        binding, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+    ):
         return OldSession(binding=binding, ref=None, backend=None)
     return own if own is not None else await _old_session(request, store, binding)
 
@@ -341,7 +343,9 @@ async def carry_over(
     source = await binding_origin(
         predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
-    if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
+    if not request.continuity.permits(
+        predecessor, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+    ):
         return CarriedOver(
             continuity=ContinuityOutcome(
                 state="replaced",
@@ -349,9 +353,9 @@ async def carry_over(
                 clean_start=True,
             ),
             space_binding=request.space_binding,
-            answer_changed=source is not None
-            and source.agent is not None
-            and source.agent != request.admission.agent.id,
+            answer_changed=request.continuity.changed_agent(
+                source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+            ),
         )
     old = await _old_session(request, store, predecessor)
     key = f"carry-over:{predecessor.id}:g{predecessor.generation}"
@@ -420,12 +424,9 @@ async def carry_on_adoption(
     source = await binding_origin(
         predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
     )
-    answer_changed = (
-        source is not None
-        and source.agent is not None
-        and source.agent != request.admission.agent.id
-    )
-    if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
+    now = Origin(agent=request.admission.agent.id, space=request.space_binding)
+    answer_changed = request.continuity.changed_agent(source, now)
+    if not request.continuity.permits(predecessor, source, now):
         return CarriedOver(
             continuity=ContinuityOutcome(
                 state="replaced",

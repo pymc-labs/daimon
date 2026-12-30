@@ -19,6 +19,7 @@ from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
 from daimon.core.turn import selfhosted_host
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.notices import (
@@ -492,6 +493,7 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
 @pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
 async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(composed, recorded):
     request, _, store, _ = composed
+    request = replace(request, continuity_decision=ContinuityDecision("space", True))
     first = await prepare_selfhosted(request)
     slot = Slot(
         thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id

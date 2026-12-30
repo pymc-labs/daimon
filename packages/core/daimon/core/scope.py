@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict
 ConfigField = Literal["agent_name", "environment_name"]
 
 ConfigTier = Literal["thread", "channel", "tenant", "deployment", "space"]
+AnswerSource = Literal["space", "place", "thread", "helper", "explicit"]
 
 
 class DeploymentDefault(BaseModel):
@@ -121,6 +122,9 @@ class ResolvedConfig(BaseModel):
     agent_name: str | None = None
     agent_name_tier: ConfigTier | None = None
     answer_reason: str | None = None
+    # The final selection's source, after a thread or explicit override. A
+    # provider must not infer this from the selected agent's name or tier.
+    answer_source: AnswerSource = "place"
     environment_name: str | None = None
     environment_name_tier: ConfigTier | None = None
     responder_ma_agent_id: str | None = None

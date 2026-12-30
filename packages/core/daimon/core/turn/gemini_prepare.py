@@ -61,7 +61,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin, starts_over
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -378,6 +378,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             old=old,
             reasons=reasons,
             now_origin=Origin(agent=admission.agent.id, space=request.space_binding),
+            continuity_decision=request.continuity,
             sessions=request.deps.sessionmaker,
             tenant_id=request.tenant_id,
             create=lambda era, _mounts, _lease: created(era),
@@ -391,17 +392,18 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         return replacement.binding, replacement.continuity
 
-    answer_changed = prior is not None and starts_over(
-        source.agent if source is not None else None, admission.agent.id
+    now_origin = Origin(agent=admission.agent.id, space=request.space_binding)
+    must_start_fresh = bool(
+        prior is not None
+        and request.continuity.room_answer
+        and not request.continuity.permits(prior, source, now_origin)
     )
-    answer_notice = (
-        source is not None and source.agent is not None and source.agent != admission.agent.id
-    )
+    answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if prior is None
-        else ReplaceSession(reasons=("agent_identity",))
-        if answer_changed
+        else ReplaceSession(reasons=("agent_identity",) if answer_notice else ())
+        if must_start_fresh
         else binding_decision(
             replace(
                 recorded_facts(prior, source=source),

@@ -23,6 +23,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn import gemini_prepare
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.binding import prepared_persistence
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -172,6 +173,31 @@ async def prepare(
     )
 
 
+async def prepare_room(host: Host, *, answer_source: str) -> PreparedTurn:
+    """Prepare through the host with a room decision, bypassing only hand-built admission."""
+
+    def now() -> datetime:
+        return datetime.now(UTC)
+
+    request = ProviderPreparationRequest(
+        host.deps,
+        host.admission,
+        admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+        TENANT,
+        "slack",
+        "user",
+        "thread",
+        ACCOUNT,
+        True,
+        DEFAULT_MA_CAPABILITIES,
+        None,
+        now() + timedelta(seconds=30),
+        now,
+        continuity_decision=ContinuityDecision(answer_source, True),
+    )
+    return await gemini_prepare.prepare_gemini_turn(request)
+
+
 async def test_explicit_registered_preparation_reuses_authorized_persisted_binding(
     host: Host,
 ) -> None:
@@ -208,7 +234,7 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
         old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
         expected_generation=old.generation,
     )
-    next_turn = await prepare(host)
+    next_turn = await prepare_room(host, answer_source="space")
     assert not next_turn.reused
     from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
@@ -225,6 +251,25 @@ async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
     assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
     assert next_turn.continuity.clean_start
     assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
+
+
+async def test_unstamped_gemini_binding_keeps_the_places_continuation(host: Host) -> None:
+    first = await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    bound = await store.get_binding(slot)
+    assert bound is not None
+    unstamped = bound.model_copy(
+        update={
+            "native_refs": {k: v for k, v in bound.native_refs.items() if k != "answers"},
+            "generation": bound.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=bound.generation)
+    continued = await prepare_room(host, answer_source="place")
+    assert continued.reused and continued.session_ref == first.session_ref
+    assert not continued.continuity.clean_start
+    assert await store.get_binding(slot) == unstamped
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])

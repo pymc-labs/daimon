@@ -681,6 +681,7 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         own_agent_name="room-agent",
     )
     assert stored.agent.name == "room-agent", "row 0 runs the explicitly stored agent"
+    assert stored.config.answer_source == "explicit"
     from daimon.core.rule_views import is_thread_turn_refused
 
     for with_agent_rule in (False, True):

@@ -20,6 +20,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import replaced_session
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.replace_binding import (
     BINDING_FIELDS,
     BindingFacts,
@@ -52,6 +53,47 @@ THREAD = ThreadRef(
     channel=ChannelRef(tenant_id="t", platform="slack", channel_id="c"), thread_id="x"
 )
 SLOT = Slot(thread=THREAD, account_id="a")
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        "openai.persistent_workspace",
+        "openai.conversation_only",
+        "gemini.inline_reuse",
+        "selfhosted.loop",
+    ],
+)
+def test_one_continuity_decision_covers_recorded_and_unstamped_hosted_work(
+    profile: str,
+) -> None:
+    binding = ProviderBinding(
+        id="prior",
+        thread=THREAD,
+        provider="openai"
+        if profile.startswith("openai")
+        else "gemini"
+        if profile.startswith("gemini")
+        else "selfhosted",
+        profile=profile,
+        native_refs={"session": "prior"},
+        generation=1,
+        config_revision=1,
+    )
+    now = Origin("agent-a", None)
+    room_space = ContinuityDecision("space", True)
+    room_place = ContinuityDecision("place", True)
+    supplied = ContinuityDecision("explicit", False)
+    private = ContinuityDecision("place", False)
+    assert room_space.permits(binding, Origin("agent-a", None), now)
+    assert not room_space.permits(binding, Origin("agent-b", None), now)
+    assert not room_space.permits(binding, Origin(None, None), now)
+    assert room_place.permits(binding, Origin(None, None), now) is (
+        profile
+        in {"openai.persistent_workspace", "openai.conversation_only", "gemini.inline_reuse"}
+    )
+    assert supplied.permits(binding, Origin(None, None), now)
+    assert private.permits(binding, Origin(None, None), now)
 
 
 @pytest.mark.parametrize("responder", ["agent-1", "agent-2", None])
@@ -98,6 +140,7 @@ async def test_live_first_provider_binding_uses_its_session_row_before_any_file_
         deps=SimpleNamespace(sessionmaker=db_session_factory),
         admission=SimpleNamespace(agent=SimpleNamespace(id="agent-1")),
         space_binding=None,
+        continuity=ContinuityDecision("space", True),
     )
     selected = await replaced_session(request, MemoryStateStore(), binding, old)
     if responder == "agent-1":
@@ -341,6 +384,7 @@ async def test_every_binding_field_change_continues_without_raising(
         model_id="gpt-5",
         agent_name="Daimon",
         now_origin=Origin(agent="agent-1", space=recorded.space_binding),
+        continuity_decision=ContinuityDecision("space", True),
     )
     assert created == [f":g{stored.generation}"]
     assert backend.ended == ["old-session"], "one terminate per replacement"
@@ -356,6 +400,56 @@ async def test_every_binding_field_change_continues_without_raising(
     # Only text was exchanged, so the transcript carried all of it.
     assert continuity.transfer_kind == "full" and continuity.session_state().lost == ()
     assert "held no files" in continuity.user_prefix
+
+
+@pytest.mark.parametrize("profile", ["openai.persistent_workspace", "gemini.inline_reuse"])
+async def test_an_unstamped_space_replacement_lists_no_old_conversation_or_files(
+    profile: str,
+) -> None:
+    old = _binding(_facts(profile))
+    old = old.model_copy(
+        update={"native_refs": {k: v for k, v in old.native_refs.items() if k != "answers"}}
+    )
+    store = MemoryStateStore()
+    await store.put_binding(old, expected_generation=0)
+    backend = _Backend()
+
+    async def files(*args: object, **kwargs: object) -> object:
+        raise AssertionError("old files must not be listed")
+
+    backend.artifacts = SimpleNamespace(list=files)
+    uploads = SimpleNamespace(upload=files)
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return old.model_copy(
+            update={"native_refs": {"session": f"new{era}", "answers": "agent-1"}}
+        )
+
+    replaced = await replace_binding(
+        store=store,
+        slot=SLOT,
+        scope=SCOPE,
+        old=OldSession(
+            binding=old,
+            ref=ResourceRef(
+                id="old-session",
+                kind="session",
+                provider=old.provider,
+                account_scope_id="scope-1",
+            ),
+            backend=backend,  # pyright: ignore[reportArgumentType]
+        ),
+        reasons=(),
+        create=create,
+        now=datetime.now(UTC),
+        model_id="model",
+        agent_name="Daimon",
+        now_origin=Origin("agent-1", None),
+        continuity_decision=ContinuityDecision("space", True),
+        target_artifacts=uploads,  # pyright: ignore[reportArgumentType]
+    )
+    assert replaced.continuity.clean_start
+    assert backend.reads == 0
 
 
 async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
@@ -384,7 +478,7 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
         store=store, slot=SLOT, scope=SCOPE,
         old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
         reasons=("space_binding",), create=create, now=datetime.now(UTC),
-        model_id="gpt-5", agent_name="Daimon", now_origin=Origin(agent="agent-1", space="south"), target_artifacts=uploads,
+        model_id="gpt-5", agent_name="Daimon", now_origin=Origin(agent="agent-1", space="south"), continuity_decision=ContinuityDecision("space", True), target_artifacts=uploads,
     )  # fmt: skip
     assert backend.reads == 0
     assert file_reads == 0
@@ -460,6 +554,7 @@ async def test_an_old_session_that_may_hold_work_says_its_files_did_not_come_acr
         model_id="gemini-3.8-flash",
         agent_name="Daimon",
         now_origin=Origin(agent="agent-1", space=None),
+        continuity_decision=ContinuityDecision("space", True),
     )
     continuity = replaced.continuity
     assert continuity.state == "replaced" and continuity.transfer_kind == "transcript"
@@ -489,6 +584,7 @@ async def test_unreadable_old_session_gets_the_lost_workspace_framing() -> None:
         model_id="gpt-5",
         agent_name="Daimon",
         now_origin=Origin(agent="agent-1", space=None),
+        continuity_decision=ContinuityDecision("space", True),
     )
     assert replaced.continuity.state == "replaced_after_loss"
     assert "was lost" in replaced.continuity.user_prefix
@@ -532,6 +628,7 @@ async def test_replacement_when_binding_lost_during_create_then_ends_the_new_ses
             model_id="gpt-5",
             agent_name="Daimon",
             now_origin=Origin(agent="agent-1", space=None),
+            continuity_decision=ContinuityDecision("space", True),
             clock=clock,
             abandon=abandon,
         )

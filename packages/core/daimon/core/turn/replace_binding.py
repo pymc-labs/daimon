@@ -48,10 +48,11 @@ from daimon.core.session_compat import (
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
 from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
-from daimon.core.who_answers import Origin, may_carry
+from daimon.core.who_answers import Origin
 from mux.contracts.events import (
     AgentMessagePayload,
     Event,
@@ -591,6 +592,7 @@ async def replace_binding(
     model_id: str,
     agent_name: str,
     now_origin: Origin,
+    continuity_decision: ContinuityDecision,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     tenant_id: uuid.UUID | None = None,
     target_artifacts: Uploads | None = None,
@@ -608,7 +610,7 @@ async def replace_binding(
     origin decides whether any of its work may be read.
     """
     source = await binding_origin(old.binding, tenant_id=tenant_id, sessions=sessions)
-    clean_start = not may_carry(source, now_origin)
+    clean_start = not continuity_decision.permits(old.binding, source, now_origin)
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
         current = await store.get_binding(slot)

@@ -25,6 +25,7 @@ from daimon.core.turn import carry_over, gemini_prepare
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import CarriedOver, carry_on_adoption
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import HeldFiles, OldSession, replace_binding
 from daimon.core.turn.runtimes import hosted_backend
@@ -101,6 +102,7 @@ async def _request(
     backend: object | None = None,
     space_binding: str | None = None,
     answering_agent: str = "agent-a",
+    answer_source: str = "space",
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
     backend = backend if backend is not None else _Backend()
@@ -174,6 +176,7 @@ async def _request(
         session_account_id=account_id,
         reuse_existing=True,
         space_binding=space_binding,
+        continuity=ContinuityDecision(answer_source, True),
         now=lambda: RELEASED_AT + timedelta(minutes=1),
     )
     return cast(ProviderPreparationRequest, request)
@@ -202,6 +205,7 @@ async def _move(
     space_binding: str | None = None,
     predecessor_space: str | None = None,
     answering_agent: str = "agent-a",
+    answer_source: str = "space",
 ) -> CarriedOver | None:
     rows = [_row(ma_row_at, space_binding=predecessor_space)] if ma_row_at is not None else []
     request = await _request(
@@ -213,6 +217,7 @@ async def _move(
         runtimes=runtimes,
         space_binding=space_binding,
         answering_agent=answering_agent,
+        answer_source=answer_source,
     )
     return await carry_on_adoption(
         request,
@@ -263,6 +268,25 @@ async def test_old_provider_binding_without_a_responder_carries_no_work(
     assert carried is not None
     assert carried.continuity.clean_start
     assert not carried.continuity.user_prefix and not carried.mounts
+
+
+@pytest.mark.parametrize("source", ["openai.persistent_workspace", "gemini.inline_reuse"])
+async def test_unstamped_hosted_predecessor_keeps_the_places_adoption(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    store = MemoryStateStore()
+    await _released(store, source, legacy_answer=True)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target=MA,
+        ma_row_at=None,
+        answer_source="place",
+    )
+    assert carried is not None
+    assert not carried.continuity.clean_start
+    assert "What is the answer?" in carried.continuity.user_prefix
 
 
 async def test_released_claude_pointer_uses_the_session_rows_responder(
@@ -324,6 +348,7 @@ async def test_live_shared_claude_binding_carries_to_each_host_for_its_recorded_
         model_id="model-1",
         agent_name="Daimon",
         now_origin=Origin(agent="agent-a", space=None),
+        continuity_decision=ContinuityDecision("space", True),
         sessions=db_session_factory,
         tenant_id=request.tenant_id,
     )
@@ -762,6 +787,7 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
             deps=SimpleNamespace(sessionmaker=None),
             admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
             space_binding=None,
+            continuity=ContinuityDecision("space", True),
         ),
     )
     store = MemoryStateStore()

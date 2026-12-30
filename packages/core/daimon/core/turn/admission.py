@@ -1448,6 +1448,7 @@ async def _admit_gates(
                     "agent_name": dm_agent_name,
                     "responder_ma_agent_id": None,
                     "answer_reason": None,
+                    "answer_source": "explicit",
                 }
             )
         if own_agent_name is not None:
@@ -1459,6 +1460,7 @@ async def _admit_gates(
                     "agent_name": own_agent_name,
                     "responder_ma_agent_id": own_agent_id,
                     "answer_reason": None,
+                    "answer_source": "explicit",
                 }
             )
         # Feature-disabled turns retain the existing channel read and skip all
