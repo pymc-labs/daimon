@@ -15,6 +15,8 @@ from typing import Final, Protocol
 
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
+from daimon.core.config import Settings
+from daimon.core.features.deployment import memory_creation_locked_off
 from daimon.core.mux_compat import (
     create_memory,
     delete_memory,
@@ -240,21 +242,34 @@ async def selfhosted_store(
     scope: str,
     create: bool = False,
     account_id: uuid.UUID | None = None,
+    capped: bool = True,
+    settings: Settings | None = None,
 ) -> SelfHostedMemoryStore | None:
     """The agent's live Daimon store at `scope`; with `create`, made on first use.
 
+    A missing store stays missing while creation is locked off. An existing row is read.
     `account_id` names a personal store's person: its writes are fenced against erasure.
     """
     async with session_factory() as session, session.begin():
-        store_id = (
-            await selfhosted_memory.ensure_store(
-                session, tenant_id=tenant_id, agent_id=agent_id, scope=scope, account_id=account_id
-            )
-            if create
-            else await selfhosted_memory.get_store_id(
+        store_id = await selfhosted_memory.get_store_id(
+            session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
+        )
+        if create and store_id is not None:
+            if account_id is not None:
+                await mux_erasure.fence_writers(session, str(account_id))
+            # A retire may have removed the live row while the account fence was taken.
+            store_id = await selfhosted_memory.get_store_id(
                 session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
             )
-        )
+        if create and store_id is None:
+            kind = "shared" if scope == selfhosted_memory.SHARED_SCOPE else scope.split(":", 1)[0]
+            if kind not in ("shared", "personal", "channel"):
+                raise ValueError(f"unknown memory scope: {scope}")
+            if memory_creation_locked_off(kind, settings):
+                return None
+            store_id = await selfhosted_memory.ensure_store(
+                session, tenant_id=tenant_id, agent_id=agent_id, scope=scope, account_id=account_id
+            )
     if store_id is None:
         return None
-    return SelfHostedMemoryStore(session_factory, tenant_id, store_id, account_id)
+    return SelfHostedMemoryStore(session_factory, tenant_id, store_id, account_id, capped=capped)

@@ -1122,6 +1122,7 @@ async def _start_turn_impl(
         )
         session = await create_session(
             runtime.client,
+            settings=runtime.settings,
             agent=ma_agent,
             environment=environment,
             toolset=toolset,

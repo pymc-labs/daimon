@@ -770,6 +770,7 @@ async def run_turn_impl(
         )
         return await create_session(
             anthropic,
+            settings=feature_settings,
             agent=with_model_override(agent, model_override),
             environment=environment,
             toolset=toolset,
