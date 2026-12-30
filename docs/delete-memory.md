@@ -35,13 +35,17 @@ The inventory is an owner-only file of store IDs, own-memory file IDs, row
 keys, fetch results and deletion classes. Printed output is counts per known
 local workspace id; `unknown` is reserved for nonlocal ids. It carries no store
 id, file id, name, path or content.
-Its in-use count covers known kinds only and never blocks deletion. Review the
-counts and entries before `--apply`.
+Each workspace and kind retains its original inventory counts, then shows how
+many entries are not started, confirmed deleted, sent with an unknown outcome,
+kept for review, or in use. Own-memory rows show the same progress. The known
+conversation-kind count never blocks deletion. Review the counts before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
 files before their store rows in the selected workspaces. File errors produce a
-fixed refusal without a path. If any later checkpoint cannot be saved after a
-delete in this run, make a new inventory before another apply.
+fixed refusal without a path. A failed checkpoint write leaves the previous
+file intact: fix file storage and run apply again with that same file. If the
+file cannot be loaded, make a new inventory; rows whose stores are already gone
+will be listed for a person.
 
 A provider-refused in-use store and its pointer remain for a later run. Before
 each provider store, pointer row, own file or own store delete, the command
@@ -50,6 +54,12 @@ It also checks that the inventory is at most 24 hours old. These checks are
 the last step before each delete, after its pacing or lock wait. Provider
 deletes are sent without automatic retries.
 It cannot recheck a request already sent.
+
+The outcome matrix covers every apply class against a successful delete, an
+in-use refusal, not found, and an error with the store deleted or kept. Each
+case covers a successful or failed next save: 30 cases. The count of confirmed
+deletions never exceeds what the provider actually deleted. Unknown outcomes
+remain visible until a later run resolves them.
 
 If a check fails part-way, completed entries stay done and later deletions stop.
 Rerun the saved file after restoring the preconditions; an expired file needs a

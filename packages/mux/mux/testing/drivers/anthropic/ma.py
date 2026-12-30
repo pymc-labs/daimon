@@ -682,6 +682,8 @@ class FakeMemoryStoreState:
     delete_failures: set[str] = field(default_factory=set[str])
     fetch_failures: set[str] = field(default_factory=set[str])
     delete_in_use: set[str] = field(default_factory=set[str])
+    delete_ambiguous_deleted: set[str] = field(default_factory=set[str])
+    delete_ambiguous_kept: set[str] = field(default_factory=set[str])
     delete_interruptions: set[str] = field(default_factory=set[str])
     delete_calls: list[str] = field(default_factory=list[str])
 
@@ -869,6 +871,21 @@ def make_fake_memory_store_handler(
         if m and method == "DELETE":
             sid = m.group("sid")
             st.delete_calls.append(sid)
+            if sid in st.delete_ambiguous_deleted or sid in st.delete_ambiguous_kept:
+                deleted = sid in st.delete_ambiguous_deleted
+                st.delete_ambiguous_deleted.discard(sid)
+                st.delete_ambiguous_kept.discard(sid)
+                if deleted:
+                    st.stores.pop(sid, None)
+                    st.memories.pop(sid, None)
+                # Synthetic ambiguous reply: the caller cannot infer the mutation.
+                return httpx.Response(
+                    503,
+                    json={
+                        "type": "error",
+                        "error": {"type": "api_error", "message": "unavailable"},
+                    },
+                )
             if sid in st.delete_in_use:
                 # Synthetic contingency: staging accepted deletion while attached.
                 return httpx.Response(

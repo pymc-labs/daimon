@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,7 +53,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_INVENTORY_AGE = timedelta(hours=24)
 _MIN_REQUEST_INTERVAL = 0.2
-_DELETION_HAPPENED: ContextVar[bool] = ContextVar("memory_purge_deletion_happened", default=False)
+_DELETE_SENT: ContextVar[bool] = ContextVar("memory_purge_delete_sent", default=False)
+_OPERATOR_INSTRUCTIONS = {
+    "scope": "Choose --workspace-id or --all-workspaces, but not both.",
+    "resume": "Fix file storage and run apply again with the same inventory file.",
+    "new_inventory": (
+        "make a new inventory; rows whose stores are already gone will be listed for a person."
+    ),
+    "retry": "Resolve the reported problem and run apply again with the same inventory file.",
+    "review": "Review the entries left for a person in the owner-only inventory file.",
+    "new_path": "choose a new path.",
+    "fresh": "start a fresh inventory for unfinished deletions.",
+}
 
 
 class PurgeRefused(DaimonError):
@@ -79,7 +91,7 @@ def _key_fingerprint(rt: CliRuntime) -> str:
 
 def _selected(workspace_id: uuid.UUID | None, all_workspaces: bool) -> str | None:
     if (workspace_id is None) == (not all_workspaces):
-        raise PurgeRefused("Choose --workspace-id or --all-workspaces, but not both.")
+        raise PurgeRefused(_OPERATOR_INSTRUCTIONS["scope"])
     return str(workspace_id) if workspace_id is not None else None
 
 
@@ -89,18 +101,20 @@ def _file_operation[T](operation: Callable[[], T], *, saving: bool) -> T:
         return operation()
     except FileNotFoundError as exc:
         if not saving:
-            raise PurgeRefused("The inventory file was not found.") from exc
-        if _DELETION_HAPPENED.get():
             raise PurgeRefused(
-                "A deletion happened, but its checkpoint was not saved; "
-                "make a new inventory before another apply."
+                "The inventory file was not found; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+            ) from exc
+        if _DELETE_SENT.get():
+            raise PurgeRefused(
+                "A delete may have happened. The checkpoint was not saved. "
+                + _OPERATOR_INSTRUCTIONS["resume"]
             ) from exc
         raise PurgeRefused("The inventory file could not be saved.") from exc
     except (OSError, UnicodeError, PurgeRefused) as exc:
-        if saving and _DELETION_HAPPENED.get():
+        if saving and _DELETE_SENT.get():
             raise PurgeRefused(
-                "A deletion happened, but its checkpoint was not saved; "
-                "make a new inventory before another apply."
+                "A delete may have happened. The checkpoint was not saved. "
+                + _OPERATOR_INSTRUCTIONS["resume"]
             ) from exc
         if isinstance(exc, PurgeRefused):
             raise
@@ -110,7 +124,9 @@ def _file_operation[T](operation: Callable[[], T], *, saving: bool) -> T:
             else "The inventory file could not be read."
         ) from exc
     except json.JSONDecodeError as exc:
-        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.") from exc
+        raise PurgeRefused(
+            "The inventory file is not valid JSON; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+        ) from exc
 
 
 def _file_exists(path: Path) -> bool:
@@ -123,7 +139,9 @@ def _save(path: Path, data: dict[str, Any], *, new: bool = False) -> None:
 
 def _write_inventory(path: Path, data: dict[str, Any], *, new: bool) -> None:
     if new and path.exists():
-        raise PurgeRefused("The inventory file already exists; choose a new path.")
+        raise PurgeRefused(
+            "The inventory file already exists; " + _OPERATOR_INSTRUCTIONS["new_path"]
+        )
     if not new and (path.stat().st_mode & 0o077):
         raise PurgeRefused("The inventory file is accessible by other users.")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,104 +172,156 @@ def _read_inventory(path: Path) -> object:
         return json.load(source)
 
 
+def _uuid_string(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _string(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _optional_string(value: object) -> bool:
+    return value is None or _string(value)
+
+
+def _optional_uuid(value: object) -> bool:
+    return value is None or _uuid_string(value)
+
+
+def _string_list(value: object) -> bool:
+    return isinstance(value, list) and all(_string(item) for item in cast(list[object], value))
+
+
+def _dict_list(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, dict) for item in cast(list[object], value)
+    )
+
+
+def _uuid_list(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    items = cast(list[object], value)
+    return all(_uuid_string(item) for item in items) and len(set(items)) == len(items)
+
+
+def _date_string(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _count_map(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(key, str)
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count >= 0
+        for key, count in cast(dict[object, object], value).items()
+    )
+
+
+# Every persisted field the command reads belongs to this one validation table.
+_INVENTORY_FIELDS: dict[str, dict[str, Callable[[object], bool]]] = {
+    "data": {
+        "version": lambda value: type(value) is int and value == 1,
+        "created_at": _date_string,
+        "key_fingerprint": _string,
+        "provider_workspace": lambda value: value is None,
+        "selected_workspace": _optional_uuid,
+        "local_workspace_ids": _uuid_list,
+        "listed_ids": _string_list,
+        "appeared_after_inventory_ids": _string_list,
+        "entries": _dict_list,
+        "selfhosted_entries": _dict_list,
+        "known_in_use": _count_map,
+    },
+    "entry": {
+        "kind": lambda value: value in ("agent", "personal", "room", "unbound"),
+        "tenant_id": _optional_uuid,
+        "agent_id": _optional_uuid,
+        "account_id": _optional_uuid,
+        "platform": _optional_string,
+        "channel_id": _optional_string,
+        "store_id": _string,
+        "provider_workspace": _optional_uuid,
+        "fetch": lambda value: value in ("found", "not_found", "error", "listed"),
+        "class": lambda value: isinstance(value, str) and value in _INVENTORY_CLASSES,
+        "state": lambda value: isinstance(value, str) and value in _KNOWN_ENTRY_STATES,
+        "checked_provider_delete": lambda value: type(value) is bool,
+    },
+    "selfhosted_entry": {
+        "tenant_id": _uuid_string,
+        "store_id": _uuid_string,
+        "file_ids": _uuid_list,
+        "state": lambda value: value in ("pending", "delete_sent_unknown", "done", "changed"),
+        "checked_own_delete": lambda value: type(value) is bool,
+    },
+}
+
+
+def _validate_fields(level: str, item: dict[str, Any]) -> None:
+    for key, valid in _INVENTORY_FIELDS[level].items():
+        if key not in item or not valid(item[key]):
+            raise PurgeRefused(
+                "The inventory file is incomplete or invalid; "
+                + _OPERATOR_INSTRUCTIONS["new_inventory"]
+            )
+
+
 def _load(path: Path) -> dict[str, Any]:
     loaded = _file_operation(lambda: _read_inventory(path), saving=False)
     if not isinstance(loaded, dict):
-        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.")
+        raise PurgeRefused(
+            "The inventory file is not valid JSON; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+        )
     data = cast(dict[str, Any], loaded)
     if data.get("version") != 1:
         raise PurgeRefused("The inventory file has an unsupported version.")
-    own_entries = data.get("selfhosted_entries")
-    if not isinstance(own_entries, list):
-        raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
-    for raw_entry in cast(list[Any], own_entries):
-        if not isinstance(raw_entry, dict):
-            raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
+    _validate_fields("data", data)
+    for raw_entry in data["entries"]:
         entry = cast(dict[str, Any], raw_entry)
-        tenant_id, store_id, raw_file_ids = (
-            entry.get("tenant_id"),
-            entry.get("store_id"),
-            entry.get("file_ids"),
-        )
-        if (
-            not isinstance(tenant_id, str)
-            or not isinstance(store_id, str)
-            or not isinstance(raw_file_ids, list)
-            or any(not isinstance(file_id, str) for file_id in cast(list[Any], raw_file_ids))
-        ):
-            raise PurgeRefused("The inventory lacks self-hosted file IDs; make a new inventory.")
-        file_ids = cast(list[str], raw_file_ids)
-        if len(set(file_ids)) != len(file_ids):
-            raise PurgeRefused("The inventory has duplicate self-hosted file IDs.")
-        try:
-            uuid.UUID(tenant_id)
-            uuid.UUID(store_id)
-            for file_id in file_ids:
-                uuid.UUID(file_id)
-        except ValueError as exc:
-            raise PurgeRefused(
-                "The inventory has invalid self-hosted IDs; make a new inventory."
-            ) from exc
-        if not isinstance(entry.get("state"), str):
-            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
-    raw_entries = data.get("entries")
-    if (
-        not isinstance(raw_entries, list)
-        or not isinstance(data.get("created_at"), str)
-        or not isinstance(data.get("key_fingerprint"), str)
-        or "selected_workspace" not in data
-        or not (
-            data.get("selected_workspace") is None or isinstance(data["selected_workspace"], str)
-        )
-    ):
-        raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
-    try:
-        created_at = datetime.fromisoformat(data["created_at"])
-    except ValueError as exc:
-        raise PurgeRefused("The inventory file has an invalid date; make a new inventory.") from exc
-    if created_at.tzinfo is None:
-        raise PurgeRefused("The inventory file has an invalid date; make a new inventory.")
-    for raw_entry in cast(list[Any], raw_entries):
-        if not isinstance(raw_entry, dict):
-            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
-        entry = cast(dict[str, Any], raw_entry)
-        keys = ("kind", "tenant_id", "store_id", "class", "state", "provider_workspace")
-        if (
-            any(key not in entry for key in keys)
-            or entry["kind"] not in ("agent", "personal", "room", "unbound")
-            or not isinstance(entry["store_id"], str)
-            or not isinstance(entry["class"], str)
-            or not (entry["tenant_id"] is None or isinstance(entry["tenant_id"], str))
-            or not (entry["state"] is None or isinstance(entry["state"], str))
-            or not (
-                entry["provider_workspace"] is None or isinstance(entry["provider_workspace"], str)
-            )
-        ):
-            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
-        if entry["kind"] != "unbound" and any(key not in entry for key in _ROW_BINDING):
-            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+        _validate_fields("entry", entry)
         if entry["kind"] != "unbound":
-            if (
-                any(
-                    entry[key] is not None and not isinstance(entry[key], str)
-                    for key in ("account_id", "platform", "channel_id")
-                )
-                or (entry["kind"] == "personal" and entry["account_id"] is None)
-                or (
-                    entry["kind"] == "room"
-                    and (entry["platform"] is None or entry["channel_id"] is None)
-                )
-            ):
-                raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
-            try:
-                uuid.UUID(entry["tenant_id"])
-                uuid.UUID(entry["agent_id"])
-                if entry["account_id"] is not None:
-                    uuid.UUID(entry["account_id"])
-            except (TypeError, ValueError) as exc:
+            if not _uuid_string(entry["tenant_id"]) or not _uuid_string(entry["agent_id"]):
                 raise PurgeRefused(
-                    "The inventory file has invalid row IDs; make a new inventory."
-                ) from exc
+                    "The inventory file has invalid row IDs; "
+                    + _OPERATOR_INSTRUCTIONS["new_inventory"]
+                )
+            if (
+                entry["class"] == "deletable_row"
+                and entry["provider_workspace"] != entry["tenant_id"]
+            ):
+                raise PurgeRefused(
+                    "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+                )
+            if entry["kind"] == "personal" and not _uuid_string(entry["account_id"]):
+                raise PurgeRefused(
+                    "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+                )
+            if entry["kind"] == "room" and (
+                not _string(entry["platform"]) or not _string(entry["channel_id"])
+            ):
+                raise PurgeRefused(
+                    "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+                )
+        elif any(
+            entry[key] is not None for key in ("agent_id", "account_id", "platform", "channel_id")
+        ):
+            raise PurgeRefused(
+                "The inventory file is incomplete; " + _OPERATOR_INSTRUCTIONS["new_inventory"]
+            )
+    for raw_entry in data["selfhosted_entries"]:
+        entry = cast(dict[str, Any], raw_entry)
+        _validate_fields("selfhosted_entry", entry)
     return data
 
 
@@ -285,15 +355,24 @@ class _Provider:
         except APIError:
             return "error", None
 
-    async def delete(self, store_id: str, *, rt: CliRuntime, data: dict[str, Any]) -> None:
-        """Pace, check, then send one delete request without automatic retries.
+    async def delete(
+        self,
+        store_id: str,
+        *,
+        rt: CliRuntime,
+        data: dict[str, Any],
+        stage_unknown: Callable[[], None],
+    ) -> None:
+        """Pace, stage an unknown outcome, check, then send one request.
 
         A request already sent is not rechecked.
         """
         await self._pace()
         await _may_delete_now(rt, data)
+        stage_unknown()
+        await _may_delete_now(rt, data)
+        _DELETE_SENT.set(True)
         await self.delete_workspace.delete_memory_store(store_id)
-        _DELETION_HAPPENED.set(True)
 
 
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
@@ -315,7 +394,9 @@ def _delete_refused_in_use(error: APIError) -> bool:
     return getattr(error, "status_code", None) in (400, 409) and "in use" in str(error).lower()
 
 
-_KNOWN_ENTRY_STATES = frozenset({"verified_gone", "done", "row_changed", "changed", "in_use"})
+_KNOWN_ENTRY_STATES = frozenset(
+    {"pending", "delete_sent_unknown", "verified_gone", "done", "row_changed", "changed", "in_use"}
+)
 
 
 class _ApplyAction(NamedTuple):
@@ -329,15 +410,24 @@ _APPLY_ACTION = {
     "row_changed": _ApplyAction("review", False),
     "verified_gone": _ApplyAction("finish", False),
     "in_use": _ApplyAction("retry", True),
+    "delete_sent_unknown": _ApplyAction("retry", True),
     "pending": _ApplyAction("new", True),
-    None: _ApplyAction("new", True),
-    "error": _ApplyAction("new", True),  # Earlier files may hold an ambiguous error.
 }
 _TARGET_CLASSES = frozenset({"deletable_row", "deletable_move", "already_gone"})
+_INVENTORY_CLASSES = _TARGET_CLASSES | frozenset(
+    {
+        "for_person_metadata",
+        "for_person_not_found",
+        "for_person_unbound",
+        "for_person_move_outside_selection",
+        "for_person_duplicate",
+        "for_person_error",
+    }
+)
 
 
 def _apply_action(entry: dict[str, Any]) -> _ApplyAction:
-    state = entry.get("state", "pending")
+    state = entry["state"]
     try:
         return _APPLY_ACTION[state]
     except KeyError as exc:
@@ -357,12 +447,24 @@ def _record_entry_state(entry: dict[str, Any], observation: str | None) -> None:
     entry["state"] = observation
 
 
+def _stage_unknown_delete(path: Path, data: dict[str, Any], entry: dict[str, Any]) -> None:
+    previous_state = entry["state"]
+    _record_entry_state(entry, "delete_sent_unknown")
+    try:
+        _save(path, data)
+    except PurgeRefused:
+        entry["state"] = previous_state
+        raise
+
+
 async def inventory(
     rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
     if _file_exists(path):
-        raise PurgeRefused("The inventory file already exists; choose a new path.")
+        raise PurgeRefused(
+            "The inventory file already exists; " + _OPERATOR_INSTRUCTIONS["new_path"]
+        )
     fingerprint = _key_fingerprint(rt)
     provider = _Provider(rt)
     all_rows = await pointer_rows(rt.sessionmaker, None)
@@ -381,6 +483,7 @@ async def inventory(
     # provider workspace. A not-found alone is never enough.
     visible_rows = selected_ids & listed_ids
     for row in rows:
+        row["checked_provider_delete"] = False
         status, found = await provider.fetch(row["store_id"])
         row["fetch"] = status
         row["provider_workspace"] = _metadata_workspace(found) if found else None
@@ -415,6 +518,11 @@ async def inventory(
                     else "for_person_move_outside_selection"
                 ),
                 "state": "pending",
+                "agent_id": None,
+                "account_id": None,
+                "platform": None,
+                "channel_id": None,
+                "checked_provider_delete": False,
             }
         )
     data: dict[str, Any] = {
@@ -423,8 +531,11 @@ async def inventory(
         "key_fingerprint": fingerprint,
         "provider_workspace": None,
         "selected_workspace": selected,
-        "local_workspace_ids": sorted(await workspace_ids(rt.sessionmaker)),
+        "local_workspace_ids": sorted(
+            (await workspace_ids(rt.sessionmaker)) | {row["tenant_id"] for row in all_rows}
+        ),
         "listed_ids": sorted(listed_ids),
+        "appeared_after_inventory_ids": [],
         "entries": [*rows, *sorted(other, key=lambda item: item["store_id"])],
         "selfhosted_entries": await selfhosted_entries(rt.sessionmaker, selected),
         "known_in_use": await known_in_use_counts(rt.sessionmaker),
@@ -435,14 +546,14 @@ async def inventory(
 
 def _counts(data: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
-    local_ids = set(data.get("local_workspace_ids", []))
+    local_ids = set(data["local_workspace_ids"])
     for entry in data["entries"]:
         workspace = entry["tenant_id"] if entry["tenant_id"] in local_ids else "unknown"
         group = groups[(workspace, entry["kind"])]
         if entry["kind"] != "unbound":
             group["rows"] += 1
         group[entry["class"]] += 1
-        group["in_use"] += entry["state"] == "in_use"
+        group[_entry_progress(entry)] += 1
     groups[("TOTAL", "TOTAL")] = sum(groups.values(), Counter[str]())
     return [
         {"workspace_id": space, "kind": kind, **{key: counts[key] for key in _COUNT_COLUMNS}}
@@ -461,8 +572,28 @@ _COUNT_COLUMNS = (
     "for_person_move_outside_selection",
     "for_person_duplicate",
     "for_person_error",
+    "not_started",
+    "deleted_confirmed",
+    "delete_sent_unknown",
+    "review",
+    "already_gone_resolved",
     "in_use",
 )
+
+
+def _entry_progress(entry: dict[str, Any], *, own: bool = False) -> str:
+    state = entry["state"]
+    if state == "in_use":
+        return "in_use"
+    if state == "delete_sent_unknown":
+        return "delete_sent_unknown"
+    if state in ("changed", "row_changed") or (not own and entry["class"].startswith("for_person")):
+        return "review"
+    if state == "verified_gone" or state == "done":
+        proved = entry["checked_own_delete"] if own else entry["checked_provider_delete"]
+        return "deleted_confirmed" if proved else "already_gone_resolved"
+    return "not_started"
+
 
 _ROW_BINDING = ("kind", "tenant_id", "agent_id", "account_id", "platform", "channel_id", "store_id")
 
@@ -477,19 +608,35 @@ def _selfhosted_counts(data: dict[str, Any]) -> list[dict[str, Any]]:
         group = groups[entry["tenant_id"]]
         group["stores"] += 1
         group["files"] += len(entry["file_ids"])
+        group[_entry_progress(entry, own=True)] += 1
     selected = data["selected_workspace"]
     if selected is not None:
         groups[selected]  # Show zero counts for an empty selected workspace.
     return [
-        {"workspace_id": workspace, "stores": counts["stores"], "files": counts["files"]}
+        {
+            "workspace_id": workspace,
+            "stores": counts["stores"],
+            "files": counts["files"],
+            **{column: counts[column] for column in _PROGRESS_COLUMNS},
+        }
         for workspace, counts in sorted(groups.items())
     ]
+
+
+_PROGRESS_COLUMNS = (
+    "not_started",
+    "deleted_confirmed",
+    "delete_sent_unknown",
+    "review",
+    "already_gone_resolved",
+    "in_use",
+)
 
 
 def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> None:
     rows = _counts(data)
     selfhosted = _selfhosted_counts(data)
-    known = data.get("known_in_use", {})
+    known = data["known_in_use"]
     if as_json:
         console.print_json(
             data={
@@ -503,10 +650,17 @@ def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> No
     console.print("  ".join(columns), markup=False)
     for row in rows:
         console.print("  ".join(str(row.get(column, 0)) for column in columns), markup=False)
-    console.print("selfhosted_memory  workspace_id  stores  files", markup=False)
+    console.print(
+        "selfhosted_memory  workspace_id  stores  files  " + "  ".join(_PROGRESS_COLUMNS),
+        markup=False,
+    )
     for row in selfhosted:
         console.print(
-            f"selfhosted_memory  {row['workspace_id']}  {row['stores']}  {row['files']}",
+            "selfhosted_memory  "
+            + "  ".join(
+                str(row[column])
+                for column in ("workspace_id", "stores", "files", *_PROGRESS_COLUMNS)
+            ),
             markup=False,
         )
     console.print("In use (known kinds only): " + json.dumps(known, sort_keys=True), markup=False)
@@ -537,7 +691,9 @@ async def _may_delete_now(
     ):
         raise PurgeRefused("All three memory switches must be off and locked for this deployment.")
     if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
-        raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
+        raise PurgeRefused(
+            "The inventory is older than 24 hours; " + _OPERATOR_INSTRUCTIONS["fresh"]
+        )
 
 
 async def _clear_pointer_now(
@@ -558,38 +714,71 @@ async def _clear_pointer_now(
             channel_id=entry["channel_id"],
         )
     if cleared:
-        _DELETION_HAPPENED.set(True)
+        _DELETE_SENT.set(True)
     return cleared
 
 
-async def _delete_own_entry_now(rt: CliRuntime, data: dict[str, Any], entry: dict[str, Any]) -> str:
+async def _delete_own_entry_now(
+    rt: CliRuntime, path: Path, data: dict[str, Any], entry: dict[str, Any]
+) -> str:
+    await _may_delete_now(rt, data)
+    previous_state = entry["state"]
+    delete_staged = False
     delete_started = False
+
+    def stage_delete() -> None:
+        nonlocal delete_staged
+        entry["state"] = "delete_sent_unknown"
+        try:
+            _save(path, data)
+        except PurgeRefused:
+            entry["state"] = previous_state
+            raise
+        delete_staged = True
 
     async def before_delete(session: AsyncSession) -> None:
         nonlocal delete_started
         await _may_delete_now(rt, data, session=session)
         delete_started = True
+        _DELETE_SENT.set(True)
 
-    state = await delete_selfhosted_entry(
-        rt.sessionmaker,
-        tenant_id=entry["tenant_id"],
-        store_id=entry["store_id"],
-        file_ids=entry["file_ids"],
-        before_delete=before_delete,
-    )
+    try:
+        state = await delete_selfhosted_entry(
+            rt.sessionmaker,
+            tenant_id=entry["tenant_id"],
+            store_id=entry["store_id"],
+            file_ids=entry["file_ids"],
+            stage_delete=stage_delete,
+            before_delete=before_delete,
+        )
+    except PurgeRefused:
+        if delete_staged and not delete_started:
+            entry["state"] = previous_state
+            _save(path, data)
+        raise
     if delete_started and state == "done":
-        _DELETION_HAPPENED.set(True)
+        entry["checked_own_delete"] = True
     return state
 
 
 async def apply(
-    rt: CliRuntime, path: Path, *, workspace_id: uuid.UUID | None, all_workspaces: bool
+    rt: CliRuntime,
+    path: Path,
+    *,
+    workspace_id: uuid.UUID | None,
+    all_workspaces: bool,
+    on_summary: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    token = _DELETION_HAPPENED.set(False)
+    token = _DELETE_SENT.set(False)
     try:
         return await _apply_run(rt, path, workspace_id=workspace_id, all_workspaces=all_workspaces)
     finally:
-        _DELETION_HAPPENED.reset(token)
+        try:
+            if on_summary is not None:
+                with suppress(PurgeRefused):
+                    on_summary(_load(path))
+        finally:
+            _DELETE_SENT.reset(token)
 
 
 async def _apply_run(
@@ -601,7 +790,10 @@ async def _apply_run(
     targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
     actions = [(_apply_action(entry), entry) for entry in targets]
     own_entries = data["selfhosted_entries"]
-    if any(entry["state"] not in ("pending", "done", "changed") for entry in own_entries):
+    if any(
+        entry["state"] not in ("pending", "delete_sent_unknown", "done", "changed")
+        for entry in own_entries
+    ):
         raise PurgeRefused("The inventory has an unknown self-hosted entry state.")
     delete_refusal: PurgeRefused | None = None
     provider = _Provider(rt)
@@ -611,14 +803,14 @@ async def _apply_run(
             continue
         # This is a separate durable fact: an old verified_gone state, or one
         # inferred from a missing provider store, never earns the exemption.
-        checked_delete = entry.get("checked_provider_delete") is True
+        checked_delete = entry["checked_provider_delete"]
         if delete_refusal is not None and not checked_delete:
             failures += 1
             continue
         store_id = entry["store_id"]
         current_rows = await pointer_rows(rt.sessionmaker, None)
         current_names = [row for row in current_rows if row["store_id"] == store_id]
-        if action.name == "finish" and not current_names:
+        if entry["kind"] != "unbound" and not current_names:
             status, _ = await provider.fetch(store_id)
             if status == "error":
                 failures += 1
@@ -626,10 +818,10 @@ async def _apply_run(
             replacement = entry["kind"] != "unbound" and any(
                 all(row[key] == entry[key] for key in _ROW_BINDING[:-1]) for row in current_rows
             )
-            if status == "found":
-                _record_entry_state(entry, "changed")
-            elif replacement:
+            if replacement:
                 _record_entry_state(entry, "row_changed")
+            elif status == "found":
+                _record_entry_state(entry, "changed")
             else:
                 if not checked_delete:
                     try:
@@ -685,17 +877,35 @@ async def _apply_run(
                     failures += 1
                     _save(path, data)
                     continue
+            previous_state = entry["state"]
+            staged = False
             try:
-                await provider.delete(store_id, rt=rt, data=data)
+
+                def stage_unknown(item: dict[str, Any] = entry) -> None:
+                    nonlocal staged
+                    _stage_unknown_delete(path, data, item)
+                    staged = True
+
+                await provider.delete(
+                    store_id,
+                    rt=rt,
+                    data=data,
+                    stage_unknown=stage_unknown,
+                )
             except PurgeRefused as exc:
+                if staged:
+                    entry["state"] = previous_state
+                    _save(path, data)
                 delete_refusal = exc
                 failures += 1
                 continue
             except APIError as exc:
-                # An ambiguous response is not proof of a checked successful
-                # delete. A later not-found still needs the ordinary gate.
+                # A sent request has an unknown outcome until a fresh fetch.
+                # It never earns the checked-delete exemption.
                 if _delete_refused_in_use(exc):
                     _record_entry_state(entry, "in_use")
+                    _save(path, data)
+                else:
                     _save(path, data)
                 failures += 1
                 continue
@@ -732,13 +942,13 @@ async def _apply_run(
         failures += not cleared
         _save(path, data)
     for entry in own_entries:
-        if entry["state"] != "pending":
+        if entry["state"] not in ("pending", "delete_sent_unknown"):
             continue
         if delete_refusal is not None:
             failures += 1
             continue
         try:
-            entry["state"] = await _delete_own_entry_now(rt, data, entry)
+            entry["state"] = await _delete_own_entry_now(rt, path, data, entry)
         except PurgeRefused as exc:
             delete_refusal = exc
             failures += 1
@@ -750,9 +960,28 @@ async def _apply_run(
     )
     if failures or incomplete:
         in_use = sum(entry["state"] == "in_use" for entry in targets)
+        review_count = sum(_entry_progress(entry) == "review" for entry in data["entries"])
+        review_count += sum(_entry_progress(entry, own=True) == "review" for entry in own_entries)
+        retry_count = sum(
+            _entry_progress(entry) in ("not_started", "delete_sent_unknown", "in_use")
+            for entry in targets
+        ) + sum(
+            _entry_progress(entry, own=True) in ("not_started", "delete_sent_unknown")
+            for entry in own_entries
+        )
+        instructions: list[str] = []
+        if review_count:
+            instructions.append(_OPERATOR_INSTRUCTIONS["review"])
+        if retry_count:
+            next_step = (
+                "fresh"
+                if delete_refusal and "older than 24 hours" in str(delete_refusal)
+                else "retry"
+            )
+            instructions.append(_OPERATOR_INSTRUCTIONS[next_step])
         raise PurgeRefused(
             f"{incomplete} inventory entries remain incomplete ({in_use} in use) "
-            "and were left for review."
+            f"and {review_count} need a person. {' '.join(instructions)}"
             + (f" Deletion refused: {delete_refusal}" if delete_refusal is not None else "")
         )
     return data
@@ -768,10 +997,15 @@ async def verify(
     targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
     still_found = 0
     fetch_errors = 0
+    deleted_fetched = 0
+    already_gone_fetched = 0
     for entry in data["entries"]:
         status, _ = await provider.fetch(entry["store_id"])
         still_found += status == "found"
         fetch_errors += status == "error"
+        if status == "not_found":
+            deleted_fetched += entry["class"] in ("deletable_row", "deletable_move")
+            already_gone_fetched += entry["class"] == "already_gone"
     listed = await provider.list()
     listed_ids = {store.id for store in listed}
     all_moved = await move_store_ids(rt.sessionmaker)
@@ -812,7 +1046,8 @@ async def verify(
     incomplete = sum(entry["state"] != "done" for entry in targets) + selfhosted_incomplete
     result = {
         "inventory_fetched": len(data["entries"]),
-        "deleted_fetched": sum(entry["state"] == "done" for entry in targets),
+        "deleted_fetched": deleted_fetched,
+        "already_gone_fetched": already_gone_fetched,
         "inventory_still_found": still_found,
         "inventory_fetch_errors": fetch_errors,
         "listed_ids_remaining": len(listed_ids & (inventory_ids | moved)),
@@ -890,15 +1125,20 @@ def register(memory_app: typer.Typer) -> None:
 
         async def run() -> None:
             async with build_runtime(load_settings()) as rt:
-                selected = _selected(workspace_id, all_workspaces)
-                data = _load(file)
-                _check_file(rt, data, selected)
                 if do_apply:
-                    data = await apply(
-                        rt, file, workspace_id=workspace_id, all_workspaces=all_workspaces
+                    await apply(
+                        rt,
+                        file,
+                        workspace_id=workspace_id,
+                        all_workspaces=all_workspaces,
+                        on_summary=lambda saved: print_counts(console, saved, as_json=as_json),
                     )
-                data["known_in_use"] = await known_in_use_counts(rt.sessionmaker)
-                print_counts(console, data, as_json=as_json)
+                else:
+                    selected = _selected(workspace_id, all_workspaces)
+                    data = _load(file)
+                    _check_file(rt, data, selected)
+                    data["known_in_use"] = await known_in_use_counts(rt.sessionmaker)
+                    print_counts(console, data, as_json=as_json)
 
         run_cli(run(), console=console)
 
