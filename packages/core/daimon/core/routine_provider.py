@@ -54,7 +54,9 @@ async def routine_fire_provider(
     home: str | None = None,
 ) -> Provider:
     """Resolve the actual fire path's provider, including a fresh DM scope."""
-    return (await routine_fire_resolution(session, row, platform=platform, home=home)).provider
+    if routine_uses_dm_fire(row):
+        return (await _agent_resolution(session, row)).provider
+    return await place_provider(session, row, platform=platform, home=home)
 
 
 async def routine_fire_resolution(
