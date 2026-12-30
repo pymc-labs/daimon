@@ -46,6 +46,7 @@ from daimon.testing.factories import (
     make_github_app_installation,
     make_platform_principal,
     make_tenant,
+    make_tenant_github_repo,
     mark_principal_foreign,
     set_github_installation_snapshot,
 )
@@ -795,6 +796,64 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
             )
         assert account is not None and account.role == Role.USER, "an owner is never promoted"
         assert [repo.scope for repo in repos] == ["agent"], "an owner's repos are agent-scoped"
+
+
+async def test_editor_save_with_a_new_lower_repo_answers_changed(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(100, "admin"), (201, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        first, _ = await editor.page()
+        assert (await editor.save(first, repo="201")).status_code == 200
+        stale, _ = await editor.page()
+        original_snapshot = github_connect.agent_repo_snapshot
+        added = False
+
+        async def snapshot_then_add(*args: Any, **kwargs: Any) -> str:
+            nonlocal added
+            snapshot = await original_snapshot(*args, **kwargs)
+            if not added:
+                added = True
+                async with editor.sessionmaker.begin() as writer:
+                    await set_github_installation_snapshot(
+                        writer,
+                        installation_id=77,
+                        repo_full_names=["alpha/repo-100", "alpha/repo-201"],
+                        refreshed_at=datetime.now(UTC),
+                    )
+                    await make_tenant_github_repo(
+                        writer,
+                        tenant_id=editor.tenant_id,
+                        repo_id=100,
+                        full_name="alpha/repo-100",
+                        installation_id=77,
+                    )
+                    await github_app_installations.upsert_github_app(
+                        writer,
+                        installation_id=77,
+                        account_id=55,
+                        account_login="alpha",
+                        account_type="Organization",
+                        repository_selection="all",
+                        suspended_at=None,
+                    )
+                    await github_access.stage_grant(
+                        writer,
+                        tenant_id=editor.tenant_id,
+                        agent_id=editor.agent_id,
+                        repo_id=100,
+                        baseline_access="none",
+                        ceiling_access="write",
+                        granted_by_account_id=editor.account_id,
+                    )
+            return snapshot
+
+        monkeypatch.setattr(github_connect, "agent_repo_snapshot", snapshot_then_add)
+        response = await editor.save(stale, working="clear")
+        assert added
+        assert response.status_code == 409, (response.status_code, response.text[:300])
+        assert "The agent's repos changed. Reload and try again." in html.unescape(response.text)
 
 
 @pytest.mark.asyncio

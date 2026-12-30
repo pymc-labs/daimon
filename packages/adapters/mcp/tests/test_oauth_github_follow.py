@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Iterator
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import asyncpg
 import httpx
 import pytest
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.mcp import oauth_github
 from daimon.adapters.mcp.oauth_github_follow import follow_offers_html
 from daimon.core import github_connect_flow, github_connect_follow
-from daimon.core.features.snapshot import CACHE
+from daimon.core.config import GithubAppSettings
+from daimon.core.features.service import FeatureActor, change_feature
+from daimon.core.features.snapshot import CACHE, FeaturePlace
+from daimon.core.github_app_session import finish_app_delivery, prepare_app_access
 from daimon.core.github_connect_follow import confirmed_offer, follow_offers
 from daimon.core.github_connect_views import (
     ConnectInstallation,
@@ -22,16 +32,25 @@ from daimon.core.github_connect_views import (
     FollowOffer,
     agent_editor_view,
 )
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.github_requester_access import PermissionCache
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import get_feature_value
 from daimon.core.stores.github_access import AgentRepo
 from daimon.core.stores.github_follow_org import agent_follows
+from daimon.testing.db import sibling_nullpool_engine
+from daimon.testing.hang_limit import hang_limit
+from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+)
 
 # The harness is defined next to the route tests.
-from .test_oauth_github_permissions import WRITE_INSTALLATION, _Editor, _editor, _Org
+from .test_oauth_github_permissions import WRITE_INSTALLATION, _Editor, _editor, _Org, _settings
 
 # The suite stubs the module attribute for every test; these tests ask the real function.
 _REAL_ORG_PROOF = github_connect_follow.org_proof
@@ -216,6 +235,262 @@ async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
         assert row is not None and row.set_by == editor.account_id and row.surface == "web"
         assert job == "pending", "the org is read now, not in an hour"
         assert "gets new repos added to its org on its own" in saved.text
+
+
+@dataclass
+class _LockPause:
+    at: str
+    entered: asyncio.Event
+    release: asyncio.Event
+
+
+_LOCK_PAUSE: ContextVar[_LockPause | None] = ContextVar("github_follow_lock_pause", default=None)
+
+
+class _PausingGitHubSession(AsyncSession):
+    async def _short_lock_timeout(self) -> None:
+        if not self.info.get("short_lock_timeout"):
+            self.info["short_lock_timeout"] = True
+            await super().execute(text("SET LOCAL lock_timeout = '2s'"))
+
+    async def execute(  # type: ignore[override]
+        self, statement: Any, params: Any = None, **kwargs: Any
+    ) -> Any:
+        await self._short_lock_timeout()
+        result = await super().execute(statement, params, **kwargs)
+        pause = _LOCK_PAUSE.get()
+        key = params.get("key") if isinstance(params, dict) else None
+        if (
+            pause is not None
+            and pause.at == "agent"
+            and isinstance(key, str)
+            and key.startswith("github-agent-grants:")
+        ):
+            _LOCK_PAUSE.set(None)
+            pause.entered.set()
+            await pause.release.wait()
+        return result
+
+    async def scalar(  # type: ignore[override]
+        self, statement: Any, params: Any = None, **kwargs: Any
+    ) -> Any:
+        await self._short_lock_timeout()
+        result = await super().scalar(statement, params, **kwargs)
+        pause = _LOCK_PAUSE.get()
+        sql = str(statement)
+        if (
+            pause is not None
+            and pause.at == "workspace"
+            and "FROM tenants" in sql
+            and "FOR UPDATE" in sql
+        ):
+            _LOCK_PAUSE.set(None)
+            pause.entered.set()
+            await pause.release.wait()
+        return result
+
+
+@pytest.mark.parametrize("first", ["editor", "rotation"])
+async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    """The editor's first workspace lock allows a token delivery's audit key-share."""
+    engine = sibling_nullpool_engine(db_committing_engine)
+    sessions = async_sessionmaker(engine, class_=_PausingGitHubSession, expire_on_commit=False)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    config = GithubAppSettings(app_id="123", private_key=SecretStr(pem))
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+
+    def mint(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/access_tokens"), request.url
+        return httpx.Response(201, json={"token": "issued-token"})
+
+    try:
+        monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
+        async with _editor(sessions, monkeypatch, [_ORG]) as editor:
+            initial, _ = await editor.page()
+            assert (await editor.save(initial, access="write", repo="101")).status_code == 200
+            async with httpx.AsyncClient(transport=httpx.MockTransport(mint)) as github:
+                access = await prepare_app_access(
+                    sessions,
+                    github,
+                    tenant_id=editor.tenant_id,
+                    agent_id=editor.agent_id,
+                    account_id=None,
+                    provisional_session_id="follow-rotation-pending",
+                    config=config,
+                    fernet=fernet,
+                    cache=PermissionCache(),
+                )
+                assert access.tokens
+                hidden, page = await editor.page()
+                assert 'name="follow_org"' in page
+                pauses = {
+                    "editor": _LockPause("workspace", asyncio.Event(), asyncio.Event()),
+                    "rotation": _LockPause("agent", asyncio.Event(), asyncio.Event()),
+                }
+
+                async def save_follow() -> httpx.Response:
+                    token = _LOCK_PAUSE.set(pauses["editor"])
+                    try:
+                        return await editor.save(hidden, follow_org="77")
+                    finally:
+                        _LOCK_PAUSE.reset(token)
+
+                async def deliver() -> None:
+                    token = _LOCK_PAUSE.set(pauses["rotation"])
+                    try:
+                        await finish_app_delivery(
+                            sessions,
+                            github,
+                            access=access,
+                            provisional_session_id="follow-rotation-pending",
+                            session_id="follow-rotation-live",
+                            grant_guard=(editor.tenant_id, editor.agent_id),
+                        )
+                    finally:
+                        _LOCK_PAUSE.reset(token)
+
+                jobs = {"editor": save_follow, "rotation": deliver}
+                tasks: dict[str, asyncio.Task[Any]] = {}
+                second = "rotation" if first == "editor" else "editor"
+
+                async def reached(name: str) -> None:
+                    entering = asyncio.create_task(pauses[name].entered.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {entering, tasks[name]}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if tasks[name] in done:
+                            result = await tasks[name]
+                            raise AssertionError(
+                                f"{name} ended before its lock pause: {result} "
+                                f"{getattr(result, 'text', '')[:300]}"
+                            )
+                        await entering
+                    finally:
+                        entering.cancel()
+                        await asyncio.gather(entering, return_exceptions=True)
+
+                try:
+                    tasks[first] = asyncio.create_task(jobs[first]())
+                    async with hang_limit("first real GitHub path to take its initial lock"):
+                        await reached(first)
+                    tasks[second] = asyncio.create_task(jobs[second]())
+                    async with hang_limit("second real GitHub path to take its initial lock"):
+                        await reached(second)
+                    pauses["rotation"].release.set()
+                    async with hang_limit("token delivery to finish behind the editor lock"):
+                        await tasks["rotation"]
+                    pauses["editor"].release.set()
+                    async with hang_limit("follow-org save to finish after token delivery"):
+                        saved = await tasks["editor"]
+                finally:
+                    for pause in pauses.values():
+                        pause.release.set()
+                    for task in tasks.values():
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks.values(), return_exceptions=True)
+                assert saved.status_code == 200, saved.text
+            assert await _follows(editor)
+    finally:
+        await engine.dispose()
+
+
+async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = sibling_nullpool_engine(db_committing_engine)
+    sessions = async_sessionmaker(engine, class_=_PausingGitHubSession, expire_on_commit=False)
+    watcher = await asyncpg.connect(
+        dsn=db_committing_engine.url.set(drivername="postgresql").render_as_string(
+            hide_password=False
+        )
+    )
+    try:
+        monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
+        async with _editor(sessions, monkeypatch, [_ORG]) as editor:
+            hidden, _ = await editor.page()
+            pause = _LockPause("workspace", asyncio.Event(), asyncio.Event())
+
+            async def save() -> httpx.Response:
+                token = _LOCK_PAUSE.set(pause)
+                try:
+                    return await editor.save(hidden, **_FOLLOW)
+                finally:
+                    _LOCK_PAUSE.reset(token)
+
+            async def write_setting() -> None:
+                async def admin_for(_action: object) -> bool:
+                    return True
+
+                await change_feature(
+                    sessions,
+                    _settings(Fernet.generate_key().decode()),
+                    FeatureActor(
+                        tenant_id=editor.tenant_id,
+                        account_id=editor.account_id,
+                        surface="cli",
+                        native_user_id=None,
+                        admin_for=admin_for,  # type: ignore[arg-type]
+                    ),
+                    key="github_user_access",
+                    tier="workspace",
+                    value="on",
+                    place=FeaturePlace(tenant_id=editor.tenant_id, platform=editor.platform),
+                )
+
+            saving = asyncio.create_task(save())
+            writing: asyncio.Task[None] | None = None
+            try:
+                async with hang_limit("follow-org save to take its first workspace lock"):
+                    await pause.entered.wait()
+                writing = asyncio.create_task(write_setting())
+                async with hang_limit("settings write to queue behind the editor"):
+                    while not await watcher.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                        "application_name = $1 AND query LIKE '%tenants%' "
+                        "AND query LIKE '%FOR UPDATE%' "
+                        "AND cardinality(pg_blocking_pids(pid)) > 0)",
+                        db_schema,
+                    ):
+                        assert not writing.done(), "settings write ended before the editor"
+                pause.release.set()
+                async with hang_limit("editor and queued settings write to commit"):
+                    saved = await saving
+                    await writing
+            finally:
+                pause.release.set()
+                saving.cancel()
+                if writing is not None:
+                    writing.cancel()
+                await asyncio.gather(
+                    saving, *(() if writing is None else (writing,)), return_exceptions=True
+                )
+            assert saved.status_code == 200, saved.text
+            async with sessions() as session:
+                value = await get_feature_value(
+                    session,
+                    tenant_id=editor.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="github_user_access",
+                )
+            assert value is not None and value.value == "on"
+    finally:
+        await watcher.close()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

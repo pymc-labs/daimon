@@ -180,9 +180,9 @@ async def test_request_switch_modes_keep_their_own_wait_kind(
             required_ability="write",
             remaining_work="Continue the task",
         )
-    assert result.status == "waiting"
+    assert result.status == ("waiting" if mode == "on" else "no_admin")
     assert result.message == (
-        "I've asked an admin."
+        "No admin can see this channel. Ask an admin to run /github."
         if mode != "on"
         else "I've asked them to link GitHub. The request continues when they have."
     )
@@ -429,7 +429,8 @@ async def test_switch_change_replaces_the_wait_kind_on_the_next_request(
             required_ability="write",
             remaining_work="Continue the task",
         )
-        assert first.status == "waiting" and first.request_id is not None
+        assert first.status == ("waiting" if before == "on" else "no_admin")
+        assert first.request_id is not None
         async with committing_sessionmaker.begin() as session:
             await set_feature_value(
                 session,
@@ -448,7 +449,8 @@ async def test_switch_change_replaces_the_wait_kind_on_the_next_request(
             required_ability="write",
             remaining_work="Continue the task",
         )
-    assert second.status == "waiting" and second.request_id != first.request_id
+    assert second.status == ("waiting" if after == "on" else "no_admin")
+    assert second.request_id != first.request_id
     async with committing_sessionmaker() as session:
         old = await get_request(session, tenant_id=tenant.id, request_id=first.request_id)
         new = await get_request(session, tenant_id=tenant.id, request_id=second.request_id)
@@ -557,7 +559,7 @@ async def test_switch_turns_off_during_reach_then_uses_main_path(
             result = await running
         finally:
             event.remove(engine.sync_engine, "before_cursor_execute", saw_epoch_lock)
-    assert result.status == "waiting" and result.message == "I've asked an admin."
+    assert result.status == "personal_link" and "link GitHub" in result.message
     assert epoch_calls == 1, "Off hands over without a second 30-second reach"
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
@@ -714,7 +716,15 @@ async def test_current_limit_and_own_answer_win_after_reach_was_started(
 
 @pytest.mark.parametrize(
     "changed",
-    ["half_states", "stale_answer", "switch_off", "identity_changed", "unlinked", "broken_link"],
+    [
+        "half_states",
+        "stale_answer",
+        "switch_off",
+        "switch_off_before_write",
+        "identity_changed",
+        "unlinked",
+        "broken_link",
+    ],
 )
 async def test_decision_snapshot_never_mixes_states_or_old_identity(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -772,7 +782,9 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
             surface="cli",
         )
     paused = _PausedDecisionSessions(
-        committing_sessionmaker, pause_at="repo" if changed == "half_states" else "snapshot"
+        committing_sessionmaker,
+        pause_at="begin" if changed in ("half_states", "switch_off_before_write") else "snapshot",
+        pause_begin_at=3 if changed in ("half_states", "switch_off_before_write") else None,
     )
     runtime = SimpleNamespace(session_factory=paused, settings=_settings(), fernet=None)
     auth = auth_identity(
@@ -828,7 +840,7 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
                             "old": now - timedelta(hours=2),
                         },
                     )
-                elif changed == "switch_off":
+                elif changed in ("switch_off", "switch_off_before_write"):
                     await set_feature_value(
                         writer,
                         tenant_id=tenant.id,
@@ -875,13 +887,16 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
             paused.release.set()
         result = await running
     if changed == "half_states":
-        assert result.status == "unavailable", "neither complete state permits writing"
+        assert result.status == "unavailable"
+        assert result.message.startswith("This team allows you to read"), (
+            "the limit at commit decides; an earlier own-account refusal is stale"
+        )
     elif changed in ("stale_answer", "identity_changed"):
         assert result.status == "waiting" and "checking" in result.message
     elif changed in ("unlinked", "broken_link"):
         assert result.status == "waiting" and "asked them to link GitHub" in result.message
     else:
-        assert result.status == "waiting" and result.message == "I've asked an admin."
+        assert result.status == "personal_link" and "link GitHub" in result.message
         async with committing_sessionmaker() as session:
             rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
         assert all(row.waits_for is None for row in rows)

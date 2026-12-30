@@ -14,11 +14,13 @@ from daimon.core._models import (
 )
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.features.staged import github_person_mode
+from daimon.core.github_person_decisions import decide_request
 from daimon.core.stores import github_access
 from daimon.core.stores.github_access import (
     InstallationLimitError,
     ReadOnlyMultiInstallationError,
     SessionVaultBudgetError,
+    read_person_request_facts_in_session,
 )
 from daimon.core.stores.github_access_requests import (
     grant_wake_key,
@@ -33,6 +35,7 @@ from daimon.core.stores.github_panel_grants import (
     load_grants_panel,
     stage_panel_grant,
 )
+from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
@@ -129,35 +132,74 @@ async def go_on_with_granted_dms(session: AsyncSession) -> int:
     grants nothing. Only a grant newer than the request counts, so an agent that asks again with
     the repo already granted is not woken over and over.
     """
-    waiting = await session.scalars(
-        select(GitHubAccessRequest)
-        .where(
-            GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
-            GitHubAccessRequest.status == "open",
-            GitHubAccessRequest.approved_by_account_id.is_(None),
-            GitHubAccessRequest.expires_at > datetime.now(UTC),
-            GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
-        )
-        .with_for_update(skip_locked=True)
+    eligible = (
+        GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
+        GitHubAccessRequest.status == "open",
+        GitHubAccessRequest.approved_by_account_id.is_(None),
+        GitHubAccessRequest.expires_at > datetime.now(UTC),
+        GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
+    )
+    tenants = await session.scalars(
+        select(GitHubAccessRequest.tenant_id)
+        .where(*eligible)
+        .distinct()
+        .order_by(GitHubAccessRequest.tenant_id)
     )
     count = 0
-    for request in list(waiting):
-        if is_person_wait(request):
-            continue
-        granted = {
-            repo.repo_full_name.casefold(): grant
-            for grant, repo in await github_access.agent_repository_inventory(
-                session, tenant_id=request.tenant_id, agent_id=request.agent_id
-            )
-            if grant.ceiling_access == "write" and grant.granted_at >= request.created_at
-        }
-        added = [granted.get(name.casefold()) for name in request.repo_names]
-        by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
-        if None in added or by is None:
-            continue
-        request.approved_by_account_id = by
-        await _go_on_with_grant(session, request)
-        count += 1
+    for tenant_id in sorted(set(tenants)):
+        locked = await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            grants=True,
+            workspace="share",
+            request_query=select(GitHubAccessRequest).where(
+                *eligible, GitHubAccessRequest.tenant_id == tenant_id
+            ),
+            request_skip_locked=True,
+        )
+        for request in locked.requests:
+            if is_person_wait(request):
+                continue
+            granted = {
+                repo.repo_full_name.casefold(): grant
+                for grant, repo in await github_access.agent_repository_inventory(
+                    session, tenant_id=request.tenant_id, agent_id=request.agent_id
+                )
+                if grant.ceiling_access == "write" and grant.granted_at >= request.created_at
+            }
+            added = [granted.get(name.casefold()) for name in request.repo_names]
+            by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
+            if None in added or by is None:
+                continue
+            mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
+            if mode_on:
+                identity = await resolve_identity(session, account_id=request.requester_account_id)
+                facts = await read_person_request_facts_in_session(
+                    session,
+                    tenant_id=request.tenant_id,
+                    agent_id=request.agent_id,
+                    account_id=request.requester_account_id,
+                    repo_name=request.repo_names[0],
+                    expected_mode="on",
+                    expected_identity=identity,
+                )
+                outcome = decide_request(
+                    person=facts.person,
+                    agent_has_repo=facts.connected is not None and facts.grant is not None,
+                    workspace_limit=facts.connected.max_access if facts.connected else "write",
+                    grant_ceiling=facts.grant.ceiling_access if facts.grant else "write",
+                    own_level=facts.own_level,
+                )
+                if outcome != "ready":
+                    continue
+            request.approved_by_account_id = by
+            if mode_on:
+                await ready_and_continue(
+                    session, tenant_id=request.tenant_id, request_id=request.id
+                )
+            else:
+                await _go_on_with_grant(session, request)
+            count += 1
     return count
 
 

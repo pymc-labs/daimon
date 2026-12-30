@@ -13,6 +13,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import discord.http
@@ -34,10 +35,18 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access_requests import lookup_request
+from daimon.core.stores.github_access_requests import list_asker_requests, lookup_request
 from daimon.core.stores.github_links import save_verified_link
+from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
-from daimon.testing.factories import make_platform_principal, make_tenant, make_tenant_github_repo
+from daimon.testing.factories import (
+    make_broken_github_sign_in,
+    make_github_account_access,
+    make_github_repo_facts,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_github_repo,
+)
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -82,7 +91,20 @@ async def dm(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], chat: Any
 ) -> Dm:
     auth, origin = await _turn(db_session)
-    made = Dm(_github_runtime(db_session_factory, auth.tenant_id), auth, origin)
+    return _capture_dm(db_session_factory, chat, auth, origin)
+
+
+@pytest.fixture
+async def person_dm(committing_sessionmaker: async_sessionmaker[AsyncSession], chat: Any) -> Dm:
+    async with committing_sessionmaker() as session:
+        auth, origin = await _turn(session)
+    return _capture_dm(committing_sessionmaker, chat, auth, origin)
+
+
+def _capture_dm(
+    sessions: async_sessionmaker[AsyncSession], chat: Any, auth: AuthIdentity, origin: TurnOriginRow
+) -> Dm:
+    made = Dm(_github_runtime(sessions, auth.tenant_id), auth, origin)
     first: Callable[..., Any] = chat.handler
 
     async def handler(route: discord.http.Route, kwargs: dict[str, Any]) -> object:
@@ -135,6 +157,140 @@ async def link(dm: Dm) -> None:
         )  # fmt: skip
 
 
+async def person_mode(dm: Dm) -> None:
+    async with dm.runtime.session_factory.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("case", "sentence", "buttons"),
+    [
+        ("no_tie", "Link GitHub so Daimon can check", ("Link GitHub", "Cancel request")),
+        ("broken", "Your GitHub link stopped working", ("Link GitHub", "Cancel request")),
+        ("checking", "Daimon is checking your GitHub access", ("Cancel request",)),
+        ("refused", "This GitHub account doesn't have access", ("Use another GitHub account",)),
+    ],
+)
+@pytest.mark.parametrize("can_post", [True, False])
+async def test_person_rows_use_the_own_dm_card_and_keep_the_tool_answer(
+    person_dm: Dm, chat: Any, case: str, sentence: str, buttons: tuple[str, ...], can_post: bool
+) -> None:
+    dm = person_dm
+    await person_mode(dm)
+    if case == "broken":
+        async with dm.runtime.session_factory.begin() as session:
+            await make_broken_github_sign_in(
+                session, account_id=dm.auth.account_id, platform="discord", platform_user_id="42"
+            )
+    elif case in ("checking", "refused"):
+        async with dm.runtime.session_factory.begin() as session:
+            await pair(
+                session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+                platform=None, platform_user_id=None, github_user_id=42, login="maya",
+                made_by=dm.auth.account_id,
+            )  # fmt: skip
+        if case == "checking":
+            await connect(dm, granted=True)
+            async with dm.runtime.session_factory.begin() as session:
+                await make_github_repo_facts(
+                    session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=datetime.now(UTC)
+                )
+            dm.runtime = replace(dm.runtime, fernet=None)
+        if case == "refused":
+            await connect(dm, granted=True)
+            now = datetime.now(UTC)
+            async with dm.runtime.session_factory.begin() as session:
+                await make_github_repo_facts(
+                    session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+                )
+                await make_github_account_access(
+                    session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+                    repo_id=701, level="read", checked_at=now,
+                    fresh_until=now + timedelta(hours=1),
+                )  # fmt: skip
+    if not can_post:
+        chat.member = 10007
+    result = await dm.ask()
+    if can_post:
+        assert list(dm.cards) == ["9101"]
+        words = dm.words()
+        assert sentence in words and "Server: Acme" in words and SITE in words
+        raw = json.dumps(dm.cards["9101"])
+        assert all(button in raw for button in buttons)
+        assert ("Cancel request" in raw) == (case != "refused")
+    else:
+        assert dm.cards == {}
+    expected_message = (
+        "Their GitHub account doesn't have the access this request needs."
+        if case == "refused"
+        else "Still checking their GitHub access. The request continues when the check is done."
+        if case == "checking"
+        else "I've asked them to link GitHub. The request continues when they have."
+    )
+    assert result.message == expected_message, (
+        "a failed post must still give the agent the row's sentence"
+    )
+    if case == "refused":
+        assert "doesn't have the access" in result.message
+        async with dm.runtime.session_factory() as session:
+            assert (
+                await list_asker_requests(
+                    session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id
+                )
+                == []
+            )
+
+
+@pytest.mark.parametrize("can_post", [True, False])
+@pytest.mark.parametrize("kind", ["missing_agent_repo", "grant_too_low"])
+async def test_on_admin_wait_in_a_dm_asks_nobody(
+    person_dm: Dm, chat: Any, can_post: bool, kind: str
+) -> None:
+    dm = person_dm
+    await person_mode(dm)
+    async with dm.runtime.session_factory.begin() as session:
+        await pair(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            platform=None, platform_user_id=None, github_user_id=42, login="maya",
+            made_by=dm.auth.account_id,
+        )  # fmt: skip
+    if kind == "grant_too_low":
+        await connect(dm)
+        now = datetime.now(UTC)
+        async with dm.runtime.session_factory.begin() as session:
+            await github_access.stage_grant(
+                session, tenant_id=dm.auth.tenant_id, repo_id=701,
+                agent_id=derive_agent_uuid(
+                    tenant_id=dm.auth.tenant_id,
+                    ma_agent_id=dm.origin.responder_ma_agent_id,
+                ),
+                baseline_access="none", ceiling_access="read", granted_by_account_id=None,
+            )  # fmt: skip
+            await make_github_repo_facts(
+                session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+            )
+            await make_github_account_access(
+                session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+                repo_id=701, level="write", checked_at=now,
+                fresh_until=now + timedelta(hours=1),
+            )  # fmt: skip
+    if not can_post:
+        chat.member = 10007
+    result = await dm.ask()
+    assert result.status == "no_admin"
+    assert result.message.startswith("I haven't asked an admin.")
+    if can_post:
+        assert "Server: Acme" in dm.words() and SITE in dm.words()
+        assert "Your own GitHub account needs access" in dm.words()
+        assert dm.buttons() == {"Cancel request": "cancel"}
+        assert result.message == "I haven't asked an admin. The card here says what to ask one for."
+    else:
+        assert dm.cards == {} and "Ask an admin" in result.message
+
+
 async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm) -> None:
     admin(dm)
     result = await dm.ask()
@@ -184,8 +340,9 @@ async def test_a_member_whose_agent_has_the_repo_goes_on_at_once(dm: Dm, place: 
 
 
 async def test_a_member_without_own_access_does_not_learn_that_the_server_has_the_repo(
-    dm: Dm,
+    person_dm: Dm,
 ) -> None:
+    dm = person_dm
     await link(dm)
     async with dm.runtime.session_factory.begin() as session:
         await set_feature_value(
@@ -196,7 +353,42 @@ async def test_a_member_without_own_access_does_not_learn_that_the_server_has_th
     unknown = dm.words()
     assert "Your own GitHub account needs access to the repo too." in unknown, unknown
     await connect(dm, granted=True)
-    assert (await dm.ask()).status == "no_admin" and dm.words() == unknown
+    result = await dm.ask()
+    assert result.status == "waiting"
+    assert "This request was replaced" in dm.words() and dm.buttons() == {}
+    assert "checking your GitHub access" in dm.words("9102")
+    assert "connected" not in dm.words("9102")
+
+
+async def test_denial_replaces_the_requesters_existing_dm_card(person_dm: Dm) -> None:
+    dm = person_dm
+    await person_mode(dm)
+    first = await dm.ask()
+    assert first.request_id is not None and dm.buttons() == {
+        "Link GitHub": "link",
+        "Cancel request": "cancel",
+    }
+    await connect(dm, granted=True)
+    now = datetime.now(UTC)
+    async with dm.runtime.session_factory.begin() as session:
+        await pair(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            platform=None, platform_user_id=None, github_user_id=42, login="maya",
+            made_by=dm.auth.account_id,
+        )  # fmt: skip
+        await make_github_repo_facts(
+            session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+        )
+        await make_github_account_access(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            repo_id=701, level="read", checked_at=now,
+            fresh_until=now + timedelta(hours=1),
+        )  # fmt: skip
+    result = await dm.ask()
+    assert result.status == "unavailable" and result.request_id is None
+    assert list(dm.cards) == ["9101"], "the one card is changed in place"
+    assert "This GitHub account doesn't have access" in dm.words()
+    assert "Cancel request" not in json.dumps(dm.cards["9101"])
 
 
 async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any) -> None:
@@ -289,6 +481,7 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
         for method in ("chat.postEphemeral", "chat.postMessage"):
             mock.post(f"https://slack.com/api/{method}", callback=posted, repeat=True)
         result = await Dm(runtime, auth, origin).ask()
+    assert posts, result
     [post] = posts
     assert (post["channel"], post["user"]) == ("D1", "U1") and not post.get("thread_ts"), post
     if is_admin:
@@ -299,3 +492,123 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
     async with db_session_factory() as session:
         saved = await lookup_request(session, request_id=result.request_id)
     assert saved is not None and saved.admin_card_message_id is None
+
+
+@pytest.mark.parametrize(
+    ("case", "sentence", "expected_buttons"),
+    [
+        ("no_tie", "Link GitHub so Daimon can check", {"Link GitHub", "Cancel request"}),
+        ("broken", "Your GitHub link stopped working", {"Link GitHub", "Cancel request"}),
+        ("checking", "Daimon is checking your GitHub access", {"Cancel request"}),
+        ("refused", "This GitHub account doesn't have access", {"Use another GitHub account"}),
+    ],
+)
+@pytest.mark.parametrize("can_post", [True, False])
+async def test_slack_person_rows_reach_a_direct_message(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    case: str,
+    sentence: str,
+    expected_buttons: set[str],
+    can_post: bool,
+) -> None:
+    async with committing_sessionmaker() as session:
+        _auth, origin = await _turn(session)
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T1")
+        maya = await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant
+        )
+        runtime = _github_runtime(committing_sessionmaker, tenant.id)
+        assert runtime.fernet is not None
+        await upsert_slack_bot_token(
+            session, team_id="T1", encrypted_token=encrypt_token(runtime.fernet, "xoxb-test")
+        )
+        await session.execute(
+            text(
+                "UPDATE turn_origins SET tenant_id = :tenant, account_id = :account, "
+                "platform = 'slack', parent_channel_id = 'D1' WHERE id = :id"
+            ),
+            {"tenant": tenant.id, "account": maya.account_id, "id": origin.id},
+        )
+        await set_feature_value(
+            session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        if case == "broken":
+            await make_broken_github_sign_in(
+                session, account_id=maya.account_id, platform="slack", platform_user_id="U1"
+            )
+        elif case in ("checking", "refused"):
+            await pair(
+                session, tenant_id=tenant.id, account_id=maya.account_id,
+                platform=None, platform_user_id=None, github_user_id=42, login="maya",
+                made_by=maya.account_id,
+            )  # fmt: skip
+            await github_app_installations.upsert(
+                session, installation_id=701, account_login="acme", repo_full_names=[SITE]
+            )
+            await make_tenant_github_repo(
+                session, tenant_id=tenant.id, repo_id=701,
+                full_name=SITE, installation_id=701,
+            )  # fmt: skip
+            await github_access.stage_grant(
+                session, tenant_id=tenant.id, repo_id=701,
+                agent_id=derive_agent_uuid(
+                    tenant_id=tenant.id, ma_agent_id=origin.responder_ma_agent_id
+                ),
+                baseline_access="none", ceiling_access="write", granted_by_account_id=None,
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=701, checked_at=now)
+            if case == "refused":
+                await make_github_account_access(
+                    session, tenant_id=tenant.id, account_id=maya.account_id,
+                    repo_id=701, level="read", checked_at=now,
+                    fresh_until=now + timedelta(hours=1),
+                )  # fmt: skip
+    auth = replace(
+        _auth, tenant_id=tenant.id, account_id=maya.account_id, platform="slack",
+        external_id="T1", platform_user_id="U1",
+    )  # fmt: skip
+    posts: list[dict[str, Any]] = []
+
+    def posted(_url: object, **kwargs: Any) -> CallbackResult:
+        posts.append(kwargs["json"])
+        return CallbackResult(
+            payload={"ok": True, "message_ts": "5.1"}
+            if can_post
+            else {"ok": False, "error": "channel_not_found"}
+        )
+
+    with aioresponses() as slack:
+        mock: Any = slack
+        mock.post("https://slack.com/api/chat.postEphemeral", callback=posted, repeat=True)
+        result = await Dm(runtime, auth, origin).ask()
+    assert posts, result
+    [post] = posts
+    assert (post["channel"], post["user"]) == ("D1", "U1")
+    assert not post.get("thread_ts"), post
+    assert sentence in str(post)
+    labels = {
+        action["text"]["text"]
+        for block in post["blocks"]
+        for action in block.get("elements", ())
+        if action.get("type") == "button"
+    }
+    assert labels == expected_buttons
+    assert result.message == (
+        "Their GitHub account doesn't have the access this request needs."
+        if case == "refused"
+        else "Still checking their GitHub access. The request continues when the check is done."
+        if case == "checking"
+        else "I've asked them to link GitHub. The request continues when they have."
+    )
+    if case == "refused":
+        assert result.status == "unavailable" and result.request_id is None
+        async with committing_sessionmaker() as session:
+            assert (
+                await list_asker_requests(session, tenant_id=tenant.id, account_id=maya.account_id)
+                == []
+            )
+    else:
+        assert result.status == "waiting" and result.request_id is not None

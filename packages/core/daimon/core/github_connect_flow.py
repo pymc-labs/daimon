@@ -1427,7 +1427,7 @@ class GitHubConnectFlow:
                 ):
                     return _error("Ask an admin to turn this on.", 403)
                 workspace_lock = (
-                    "write"
+                    "no_key_update"
                     if follow_id is not None
                     else "share"
                     if repos or working_choice != "keep"

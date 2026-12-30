@@ -18,6 +18,7 @@ from daimon.core import github_request_decisions as decisions
 from daimon.core.config import Settings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
+from daimon.core.github_request_decisions import RETRY_TEXT
 from daimon.core.stores.github_access import InstallationLimitError
 from daimon.core.stores.github_access_requests import record_delivery, request_access
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -43,7 +44,7 @@ class _Sessions:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["expired", "declined"])
+@pytest.mark.parametrize("status", ["expired", "declined", "serialization"])
 async def test_refused_connect_decision_acknowledges_without_changing_cards(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -89,7 +90,7 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
                     WHERE id = :id"""),
             {
                 "id": request.id,
-                "status": "open" if status == "expired" else status,
+                "status": "open" if status in ("expired", "serialization") else status,
                 "expires": datetime.now(UTC) - timedelta(seconds=1)
                 if status == "expired"
                 else request.expires_at,
@@ -101,6 +102,10 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
         "find_agent_by_derived_uuid",
         AsyncMock(return_value=SimpleNamespace(id="ag_helper", metadata={}, name="Helper")),
     )
+    if status == "serialization":
+        monkeypatch.setattr(  # patch-ok: inject a database abort; replacement only raises
+            module, "approve_with_connect", AsyncMock(side_effect=ValueError(RETRY_TEXT))
+        )
     member = SimpleNamespace(
         id=99,
         display_name="Admin",
@@ -146,9 +151,8 @@ async def test_refused_connect_decision_acknowledges_without_changing_cards(
     )
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     interaction.response.defer.assert_awaited_once()
-    assert "This request is unavailable." in _said(
-        interaction.edit_original_response.await_args.kwargs
-    )
+    expected = RETRY_TEXT if status == "serialization" else "This request is unavailable."
+    assert expected in _said(interaction.edit_original_response.await_args.kwargs)
     interaction.response.edit_message.assert_not_awaited()
     interaction.followup.send.assert_not_awaited()
     interaction.client.fetch_channel.assert_not_awaited()

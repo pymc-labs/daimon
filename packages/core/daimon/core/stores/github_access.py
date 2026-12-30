@@ -311,27 +311,10 @@ async def lock_agent_grants(
     )
 
 
-async def lock_tenant_grants(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Serialize every grant, authorization and installation-binding writer in a tenant."""
-    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-
-
 def assert_tenant_grants_locked(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     """Catch a grant writer that bypassed the tenant lock during development."""
     held = session.info.get("github_tenant_grant_lock")
     assert held == (session.get_transaction(), tenant_id), "tenant grant lock must be first"
-
-
-async def lock_repo_grants(session: AsyncSession, *, tenant_id: uuid.UUID, repo_id: int) -> None:
-    """Serialize a new grant with a confirmed installation reassignment."""
-    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=frozenset((repo_id,)))
-
-
-async def lock_repo_grants_batch(
-    session: AsyncSession, *, tenant_id: uuid.UUID, repo_ids: set[int]
-) -> None:
-    """Take every repo lock before any agent lock in this transaction."""
-    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=frozenset(repo_ids))
 
 
 def _visible_to(agent_id: uuid.UUID | None) -> ColumnElement[bool]:

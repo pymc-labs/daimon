@@ -10,6 +10,7 @@ from daimon.core._models import (
     GitHubRemovalNotice,
     TenantGitHubRepo,
 )
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -74,14 +75,17 @@ async def confirm_removal(session: AsyncSession, *, installation_id: int, now: d
     by_tenant: dict[uuid.UUID, set[str]] = {}
     for repo in connected:
         by_tenant.setdefault(repo.tenant_id, set()).add(repo.repo_full_name.casefold())
-    for tenant_id, names in by_tenant.items():
-        waiting = await session.scalars(
-            select(GitHubAccessRequest).where(
+    for tenant_id in sorted(by_tenant):
+        names = by_tenant[tenant_id]
+        waiting = await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            request_query=select(GitHubAccessRequest).where(
                 GitHubAccessRequest.tenant_id == tenant_id,
                 GitHubAccessRequest.status.in_(("open", "waiting_github")),
-            )
+            ),
         )
-        for request in waiting:
+        for request in waiting.requests:
             if any(name.casefold() in names for name in request.repo_names):
                 request.status = "cancelled"
                 request.updated_at = now

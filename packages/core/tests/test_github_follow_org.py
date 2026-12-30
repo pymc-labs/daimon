@@ -32,6 +32,7 @@ from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_follow_org import FEATURE_KEY
 from daimon.core.stores.github_installation_reconciliation import enqueue_following_refreshes
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -332,7 +333,9 @@ async def test_a_repo_taken_off_the_agent_is_not_given_back_until_granted_again(
     world = org.one
     await org.refresh(TWO)
     async with db_session_factory.begin() as session:
-        await github_access.lock_tenant_grants(session, tenant_id=world.tenant_id)
+        await acquire_github_locks(
+            session, tenant_id=world.tenant_id, grants=True, workspace="share"
+        )
         await github_access.remove_grant(
             session, tenant_id=world.tenant_id, agent_id=world.agent(FOLLOWER), repo_id=2
         )

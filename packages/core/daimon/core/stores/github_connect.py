@@ -405,11 +405,11 @@ async def activate_confirmed_agent(
     repo_locks_held: bool = False,
 ) -> ConfirmedActivation | None:
     """Grant confirmed repositories immediately to the selected agent."""
+    if invitation.agent_id is None:
+        return None
     await acquire_github_locks(
         session, tenant_id=invitation.tenant_id, workspace="share", grants=True
     )
-    if invitation.agent_id is None:
-        return None
     if not repo_locks_held:
         await acquire_github_locks(
             session,
@@ -1163,7 +1163,7 @@ async def confirm(
     await acquire_github_locks(
         session,
         tenant_id=invitation.tenant_id,
-        workspace="share" if repos and invitation.agent_id is not None else "key_share",
+        workspace="share",
         grants=True,
     )
     github_access.assert_tenant_grants_locked(session, tenant_id=invitation.tenant_id)

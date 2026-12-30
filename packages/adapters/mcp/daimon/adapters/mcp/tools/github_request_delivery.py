@@ -99,13 +99,18 @@ def person_denial_card() -> RequestCard:
     )
 
 
-def _discord_person_denial_card(*, account_id: uuid.UUID) -> discord.ui.LayoutView:
+def _discord_person_denial_card(
+    *, account_id: uuid.UUID, dm_parts: tuple[str, str] | None = None
+) -> discord.ui.LayoutView:
     card = person_denial_card()
     button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
         label=card.primary,
         style=discord.ButtonStyle.primary,
         custom_id=f"github_person_link:{account_id}",
     )
+    if dm_parts is not None:
+        title, detail = (discord.utils.escape_markdown(part) for part in dm_parts)
+        return card_view(detail or None, title=title, controls=card_rows([button]))
     return card_view(title=card.text, controls=card_rows([button]))
 
 
@@ -119,6 +124,9 @@ async def deliver_personal_denial_card(
     platform_user_id: str,
     account_id: uuid.UUID,
     link_url: str | None,
+    repo_name: str | None = None,
+    poster: tuple[AuthIdentity, Place] | None = None,
+    replace_request_id: uuid.UUID | None = None,
 ) -> bool:
     """Deliver a private denial without creating an access request."""
     card = person_denial_card()
@@ -127,26 +135,76 @@ async def deliver_personal_denial_card(
             if runtime.settings.discord is None:
                 return False
             token = runtime.settings.discord.bot_token.get_secret_value()
-            async with rest_client(token) as client:
-                channel = await client.fetch_channel(int(thread_id))
-                if not isinstance(channel, discord.Thread):
+
+            async def post_or_edit(posted: str | None) -> bool:
+                async with rest_client(token) as client:
+                    if thread_id.startswith(DM_SCOPE_PREFIX):
+                        if poster is None or repo_name is None:
+                            return False
+                        auth, origin = poster
+                        channel_id = real_channel_id(thread_id, parent_channel_id)
+                        place = await card_place(
+                            client, runtime, auth, channel_id=channel_id, origin=origin
+                        )
+                        if not place.own_dm:
+                            return False
+                        view = _discord_person_denial_card(
+                            account_id=account_id,
+                            dm_parts=dm_card_parts(
+                                card.text, server=place.dm_server, repo_names=[repo_name]
+                            ),
+                        )
+                        if posted is not None:
+                            await (
+                                client.get_partial_messageable(int(channel_id))
+                                .get_partial_message(int(posted))
+                                .edit(
+                                    **card_edit(view),
+                                    allowed_mentions=discord.AllowedMentions.none(),
+                                )
+                            )
+                        else:
+                            await place.send(
+                                view=view, allowed_mentions=discord.AllowedMentions.none()
+                            )
+                    else:
+                        channel = await client.fetch_channel(int(thread_id))
+                        if not isinstance(channel, discord.Thread):
+                            return False
+                        await channel.send(
+                            view=_discord_person_denial_card(account_id=account_id),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    return True
+
+            if replace_request_id is not None and thread_id.startswith(DM_SCOPE_PREFIX):
+                if poster is None:
                     return False
-                await channel.send(
-                    view=_discord_person_denial_card(account_id=account_id),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return True
+                async with runtime.session_factory.begin() as session:
+                    await lock_delivery_slot(
+                        session,
+                        request_id=replace_request_id,
+                        recipient_account_id=account_id,
+                    )
+                    delivery = await get_delivery(
+                        session,
+                        tenant_id=poster[0].tenant_id,
+                        request_id=replace_request_id,
+                        recipient_account_id=account_id,
+                    )
+                    return await post_or_edit(None if delivery is None else delivery.message_id)
+            return await post_or_edit(None)
         if platform == "slack":
             client = await slack_web_client(runtime, team_id=workspace_id)
             await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=parent_channel_id,
-                thread_ts=thread_id,
+                thread_ts=real_thread_id(thread_id),
                 user=platform_user_id,
                 text=card.text,
                 blocks=_slack_blocks(card, request_id=uuid.UUID(int=0), link_url=link_url),
             )
             return True
-    except (discord.HTTPException, SlackApiError, ValueError):
+    except (discord.HTTPException, SlackApiError, ToolError, ValueError):
         return False
     return False
 

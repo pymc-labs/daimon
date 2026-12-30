@@ -52,6 +52,7 @@ from daimon.core.stores import (
     github_links,
 )
 from daimon.core.stores.github_connect_notices import ConnectNotice, claim_next, expire_old, settle
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.hang_limit import hang_limit
@@ -1311,7 +1312,9 @@ async def test_cross_agent_confirmations_serialize_before_agent_locks(
             invitation = await github_connect.get_invitation(session, github_connect.digest(token))
             assert invitation is not None
             if pause:
-                await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+                await acquire_github_locks(
+                    session, tenant_id=tenant_id, grants=True, workspace="share"
+                )
                 first_locked.set()
                 await release_first.wait()
             assert await github_connect.confirm(

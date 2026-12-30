@@ -51,6 +51,7 @@ from daimon.core.stores.github_access_requests import (
     set_status,
     shared_card_mention_allowed,
 )
+from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
@@ -59,7 +60,13 @@ from daimon.core.stores.github_request_actions import (
     lock_confirmed_request_repos,
 )
 from daimon.core.stores.task_continuations import get_continuation
-from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from daimon.testing.factories import (
+    make_account,
+    make_github_account_access,
+    make_github_repo_facts,
+    make_tenant,
+    make_tenant_github_repo,
+)
 from pydantic import SecretStr
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1233,3 +1240,52 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
             db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id
         )
     assert await queued() == "cancelled", "a request that ended does no work"
+
+
+@pytest.mark.parametrize(("own_level", "continues"), [("write", True), ("read", False)])
+async def test_dm_grant_scheduler_uses_the_person_decision_when_on(
+    db_session: AsyncSession, own_level: str, continues: bool
+) -> None:
+    tenant = await make_tenant(db_session)
+    asker = await make_account(db_session, tenant=tenant)
+    admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
+    db_session.add(admin)
+    await db_session.flush()
+    agent_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    await set_feature_value(
+        db_session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+        key="github_user_access", value="on", set_by=None, surface="cli",
+    )  # fmt: skip
+    await github_app_installations.upsert(
+        db_session, installation_id=7001, account_login="sample", repo_full_names=["sample/repo"]
+    )
+    await make_tenant_github_repo(
+        db_session, tenant_id=tenant.id, repo_id=7001,
+        full_name="sample/repo", installation_id=7001,
+    )  # fmt: skip
+    await pair(
+        db_session, tenant_id=tenant.id, account_id=asker.id, platform=None,
+        platform_user_id=None, github_user_id=42, login="person", made_by=asker.id,
+    )  # fmt: skip
+    await make_github_repo_facts(db_session, tenant_id=tenant.id, repo_id=7001, checked_at=now)
+    await make_github_account_access(
+        db_session, tenant_id=tenant.id, account_id=asker.id, repo_id=7001,
+        level=own_level, checked_at=now,
+    )  # fmt: skip
+    request = await request_access(
+        db_session, tenant_id=tenant.id, requester_account_id=asker.id,
+        requester_platform_user_id="person", platform="discord",
+        parent_channel_id="channel", thread_id="dm:own-access", agent_id=agent_id,
+        ma_agent_id="ag_helper", agent_name="Helper", repo_name="sample/repo",
+        requested_work="Fix the footer", is_admin=False, required_ability="write",
+    )  # fmt: skip
+    await github_access.stage_grant(
+        db_session, tenant_id=tenant.id, agent_id=agent_id, repo_id=7001,
+        baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
+    )  # fmt: skip
+    assert await go_on_with_granted_dms(db_session) == int(continues)
+    saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
+    assert saved is not None and (saved.status == "ready") == continues
+    continuation = await get_continuation(db_session, idempotency_key=request.id)
+    assert (continuation is not None) == continues

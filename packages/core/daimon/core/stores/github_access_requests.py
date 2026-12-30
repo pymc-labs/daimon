@@ -43,17 +43,8 @@ async def lock_request_mode(
     """Hold the switch revision through the continuation's commit."""
     from daimon.core.features.staged import github_person_mode
 
-    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     return await github_person_mode(session, tenant_id, agent_id)
-
-
-async def lock_request_switch(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Lock the workspace row before request rows, through commit.
-
-    A transaction that also writes a feature takes this row FOR UPDATE first;
-    read-only mode checks take FOR SHARE here and never upgrade that lock.
-    """
-    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
 
 
 def _thread_lock_key(
@@ -173,10 +164,10 @@ async def request_access(
         raise ValueError("Name one GitHub repo as owner/repo.")
     if not thread_id or not parent_channel_id or not requester_platform_user_id:
         raise ValueError("This request needs a conversation and an asker.")
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     account = await session.get(Account, requester_account_id)
     if account is None or account.tenant_id != tenant_id:
         raise ValueError("GitHub requests are unavailable here.")
-    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
@@ -570,7 +561,7 @@ async def ready_and_continue_outcome(
     current = now or datetime.now(UTC)
     current_mode = None
     if allowed_modes is not None:
-        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share")
+        await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
         agent_id = await session.scalar(
             select(GitHubAccessRequest.agent_id).where(
                 GitHubAccessRequest.id == request_id,

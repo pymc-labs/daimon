@@ -24,6 +24,7 @@ from daimon.adapters.mcp.tools.github_request_delivery import (
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.db_transient import sqlstate
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_person_answers import reach_for_request
@@ -34,6 +35,7 @@ from daimon.core.github_request_cards import (
     dm_admin_step_card,
     requester_card,
 )
+from daimon.core.github_request_decisions import RETRY_TEXT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.github_access import (
@@ -42,6 +44,7 @@ from daimon.core.stores.github_access import (
     agent_repository_inventory,
     list_authorized_repos,
     read_person_request_facts,
+    read_person_request_facts_in_session,
 )
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
@@ -56,11 +59,15 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_links import account_link_is_broken, account_link_status
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_personal_links import mint_link
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
 from slack_sdk.errors import SlackApiError
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 class GitHubRequestResult(BaseModel):
@@ -149,9 +156,9 @@ async def request_github_access_impl(
     agent_id = derive_agent_uuid(
         tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
     )
-    async with runtime.session_factory() as session:
-        mode = await github_person_mode(session, origin.tenant_id, agent_id)
     if origin.platform == "teams":
+        async with runtime.session_factory() as session:
+            mode = await github_person_mode(session, origin.tenant_id, agent_id)
         return GitHubRequestResult(
             status="unavailable",
             message=(
@@ -163,23 +170,79 @@ async def request_github_access_impl(
         )
     if len(remaining_work.strip()) < 8:
         raise ToolError("Describe the unfinished work so it can continue after access is ready.")
-    if mode == "on":
-        return await _request_as_person(
-            runtime,
-            auth,
-            origin=origin,
-            agent_id=agent_id,
-            repo_name=repo_name,
-            remaining_work=remaining_work,
-        )
-    return await _request_as_main(
-        runtime,
-        auth,
-        origin=origin,
-        agent_id=agent_id,
-        repo_name=repo_name,
-        remaining_work=remaining_work,
+    for _attempt in range(2):
+        async with runtime.session_factory() as session:
+            mode = await github_person_mode(session, origin.tenant_id, agent_id)
+        if mode == "on":
+            result = await _request_as_person(
+                runtime,
+                auth,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+            )
+        else:
+            result = await _request_as_main(
+                runtime,
+                auth,
+                origin=origin,
+                agent_id=agent_id,
+                repo_name=repo_name,
+                remaining_work=remaining_work,
+                expected_mode=mode,
+            )
+        if result is not None:
+            return result
+    return GitHubRequestResult(status="unavailable", message=RETRY_TEXT)
+
+
+async def _main_request_facts(
+    session: AsyncSession, *, origin: TurnOriginRow, agent_id: uuid.UUID, repo_name: str
+) -> tuple[
+    AuthorizedRepo | None, AgentGrant | None, str | None, bool, Literal["off", "shadow", "on"]
+]:
+    """Gather the facts main's request path uses, for its read and commit check."""
+    known_repos = await list_authorized_repos(
+        session, tenant_id=origin.tenant_id, agent_id=agent_id
     )
+    known = next(
+        (repo for repo in known_repos if repo.repo_full_name.casefold() == repo_name.casefold()),
+        None,
+    )
+    connected = next(
+        (
+            repo
+            for repo in known_repos
+            if repo.status == "active" and repo.repo_full_name.casefold() == repo_name.casefold()
+        ),
+        None,
+    )
+    installation = (
+        await get_app_installation(session, installation_id=known.installation_id)
+        if known is not None and known.status == "active"
+        else None
+    )
+    if connected is not None and not installation_covers_repo(
+        installation, connected.repo_full_name
+    ):
+        connected = None
+    grant = None
+    if connected is not None:
+        grant = next(
+            (
+                row
+                for row in await agent_repository_inventory(
+                    session, tenant_id=origin.tenant_id, agent_id=agent_id, raw_grants=True
+                )
+                if row.repo_id == connected.repo_id
+            ),
+            None,
+        )
+    linked_login = await account_link_status(session, account_id=origin.account_id)
+    broken_link = await account_link_is_broken(session, account_id=origin.account_id)
+    mode = await github_person_mode(session, origin.tenant_id, agent_id)
+    return connected, grant, linked_login, broken_link, mode
 
 
 async def _request_as_main(
@@ -190,56 +253,16 @@ async def _request_as_main(
     agent_id: uuid.UUID,
     repo_name: str,
     remaining_work: str,
-) -> GitHubRequestResult:
+    expected_mode: Literal["off", "shadow"],
+) -> GitHubRequestResult | None:
     assert origin.platform in ("discord", "slack") and auth.platform_user_id is not None
     async with runtime.session_factory() as session:
-        known_repos = await list_authorized_repos(
-            session, tenant_id=origin.tenant_id, agent_id=agent_id
+        connected, grant, linked_login, broken_link, mode = await _main_request_facts(
+            session, origin=origin, agent_id=agent_id, repo_name=repo_name
         )
-        known = next(
-            (
-                repo
-                for repo in known_repos
-                if repo.repo_full_name.casefold() == repo_name.casefold()
-            ),
-            None,
-        )
-        connected = next(
-            (
-                repo
-                for repo in known_repos
-                if repo.status == "active"
-                and repo.repo_full_name.casefold() == repo_name.casefold()
-            ),
-            None,
-        )
-        installation = (
-            await get_app_installation(session, installation_id=known.installation_id)
-            if known is not None and known.status == "active"
-            else None
-        )
-        if connected is not None and (
-            not installation_covers_repo(installation, connected.repo_full_name)
-        ):
-            connected = None
-        grant = None
-        if connected is not None:
-            grant = next(
-                (
-                    row
-                    for row in await agent_repository_inventory(
-                        session,
-                        tenant_id=origin.tenant_id,
-                        agent_id=agent_id,
-                        raw_grants=True,
-                    )
-                    if row.repo_id == connected.repo_id
-                ),
-                None,
-            )
-        linked_login = await account_link_status(session, account_id=origin.account_id)
-        broken_link = await account_link_is_broken(session, account_id=origin.account_id)
-        own_access = await github_person_mode(session, origin.tenant_id, agent_id) == "on"
+    if mode != expected_mode:
+        return None
+    own_access = False
     asker_is_admin = auth.admin_for()
     grant_covers = grant is not None and grant.ceiling_access == "write"
     personal_case = grant_covers and not linked_login
@@ -256,6 +279,15 @@ async def _request_as_main(
             if f"https://github.com/{connected.repo_full_name}" in state.urls and (
                 state.permissions.get(connected.repo_id, {}).get("contents") == "write"
             ):
+                async with runtime.session_factory.begin() as session:
+                    await acquire_github_locks(
+                        session, tenant_id=origin.tenant_id, grants=True, workspace="share"
+                    )
+                    fresh = await _main_request_facts(
+                        session, origin=origin, agent_id=agent_id, repo_name=repo_name
+                    )
+                    if fresh != (connected, grant, linked_login, broken_link, mode):
+                        return None
                 return GitHubRequestResult(
                     status="ready", message="GitHub access is ready. Continue the request."
                 )
@@ -268,6 +300,14 @@ async def _request_as_main(
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
     try:
         async with runtime.session_factory.begin() as session:
+            await acquire_github_locks(
+                session, tenant_id=origin.tenant_id, grants=True, workspace="share"
+            )
+            fresh = await _main_request_facts(
+                session, origin=origin, agent_id=agent_id, repo_name=repo_name
+            )
+            if fresh != (connected, grant, linked_login, broken_link, mode):
+                return None
             earlier = await list_asker_requests(
                 session, tenant_id=origin.tenant_id, account_id=origin.account_id
             )
@@ -287,6 +327,10 @@ async def _request_as_main(
                 required_ability="write",
                 is_admin=asker_is_admin,
             )
+    except DBAPIError as error:
+        if sqlstate(error) in ("40001", "40P01"):
+            return None
+        raise
     except ValueError as error:
         if str(error) == "Your admins already have requests from you waiting.":
             return GitHubRequestResult(
@@ -463,6 +507,24 @@ async def _deliver_admin_wait(
     assert origin.platform in ("discord", "slack")
     asker_is_admin = auth.admin_for()
     workspace_id = auth.external_id or ""
+    if origin.thread_id.startswith(DM_SCOPE_PREFIX):
+        shown = await deliver_private_request_card(
+            runtime,
+            tenant_id=origin.tenant_id,
+            platform=origin.platform,
+            workspace_id=workspace_id,
+            request_id=request.id,
+            recipient_account_id=origin.account_id,
+            platform_user_id=auth.platform_user_id,
+            card=dm_admin_step_card(request, own_access=True),
+            poster=(auth, turn_origin_place(origin)),
+        )
+        step = "The card here says what to ask one for." if shown else admin_step(request)
+        return GitHubRequestResult(
+            status="no_admin",
+            message=f"I haven't asked an admin. {step}",
+            request_id=request.id,
+        )
     connected_names = (connected.repo_full_name,) if connected is not None else ()
     ability: Literal["write"] = "write"
     if asker_is_admin:
@@ -571,7 +633,7 @@ async def _request_as_person(
     agent_id: uuid.UUID,
     repo_name: str,
     remaining_work: str,
-) -> GitHubRequestResult:
+) -> GitHubRequestResult | None:
     reach = await reach_for_request(
         runtime.session_factory,
         runtime.settings,
@@ -601,6 +663,7 @@ async def _request_as_person(
             agent_id=agent_id,
             repo_name=repo_name,
             remaining_work=remaining_work,
+            expected_mode=reach.mode,
         )
     facts = await read_person_request_facts(
         runtime.session_factory,
@@ -619,6 +682,7 @@ async def _request_as_person(
             agent_id=agent_id,
             repo_name=repo_name,
             remaining_work=remaining_work,
+            expected_mode=facts.mode,
         )
     person = facts.person
     connected, grant, own_level = facts.connected, facts.grant, facts.own_level
@@ -630,16 +694,64 @@ async def _request_as_person(
         own_level=own_level,
     )
     assert origin.platform in ("discord", "slack") and auth.platform_user_id is not None
-    if outcome in ("ready", "limit", "refused"):
+    request: AccessRequest | None = None
+    earlier: list[AccessRequest] = []
+    try:
         async with runtime.session_factory.begin() as session:
-            await retire_open_request(
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            await acquire_github_locks(
+                session, tenant_id=origin.tenant_id, grants=True, workspace="share"
+            )
+            current_facts = await read_person_request_facts_in_session(
                 session,
                 tenant_id=origin.tenant_id,
-                platform=origin.platform,
-                thread_id=origin.thread_id,
-                requester_account_id=origin.account_id,
                 agent_id=agent_id,
+                account_id=origin.account_id,
+                repo_name=repo_name,
+                expected_mode=reach.mode,
+                expected_identity=reach.identity,
             )
+            if current_facts != facts:
+                return None
+            earlier = await list_asker_requests(
+                session, tenant_id=origin.tenant_id, account_id=origin.account_id
+            )
+            if outcome in ("ready", "limit", "refused"):
+                await retire_open_request(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    platform=origin.platform,
+                    thread_id=origin.thread_id,
+                    requester_account_id=origin.account_id,
+                    agent_id=agent_id,
+                )
+            else:
+                request = await request_access(
+                    session,
+                    tenant_id=origin.tenant_id,
+                    requester_account_id=origin.account_id,
+                    requester_platform_user_id=auth.platform_user_id,
+                    platform=origin.platform,
+                    parent_channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    agent_id=agent_id,
+                    ma_agent_id=origin.responder_ma_agent_id,
+                    agent_name=origin.responder_name,
+                    repo_name=repo_name,
+                    requested_work=remaining_work,
+                    required_ability="write",
+                    is_admin=auth.admin_for(),
+                    waits_for="person" if outcome == "person_wait" else None,
+                )
+    except DBAPIError as error:
+        if sqlstate(error) in ("40001", "40P01"):
+            return None
+        raise
+    except ValueError as error:
+        if str(error) == "Your admins already have requests from you waiting.":
+            return GitHubRequestResult(status="waiting", message=str(error))
+        raise ToolError(str(error)) from error
+    if outcome in ("ready", "limit", "refused"):
         if outcome == "ready":
             return GitHubRequestResult(
                 status="ready", message="GitHub access is ready. Continue the request."
@@ -672,34 +784,38 @@ async def _request_as_person(
             platform_user_id=auth.platform_user_id,
             account_id=origin.account_id,
             link_url=link_url,
+            repo_name=repo_name,
+            poster=(auth, turn_origin_place(origin)),
+            replace_request_id=next(
+                (
+                    old.id
+                    for old in earlier
+                    if (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
+                ),
+                None,
+            ),
         )
         return GitHubRequestResult(
             status="unavailable",
             message="Their GitHub account doesn't have the access this request needs.",
         )
-    try:
-        async with runtime.session_factory.begin() as session:
-            request = await request_access(
-                session,
-                tenant_id=origin.tenant_id,
-                requester_account_id=origin.account_id,
-                requester_platform_user_id=auth.platform_user_id,
-                platform=origin.platform,
-                parent_channel_id=origin.parent_channel_id,
-                thread_id=origin.thread_id,
-                agent_id=agent_id,
-                ma_agent_id=origin.responder_ma_agent_id,
-                agent_name=origin.responder_name,
-                repo_name=repo_name,
-                requested_work=remaining_work,
-                required_ability="write",
-                is_admin=auth.admin_for(),
-                waits_for="person" if outcome == "person_wait" else None,
-            )
-    except ValueError as error:
-        if str(error) == "Your admins already have requests from you waiting.":
-            return GitHubRequestResult(status="waiting", message=str(error))
-        raise ToolError(str(error)) from error
+    assert request is not None
+    if origin.platform == "discord" and origin.thread_id.startswith(DM_SCOPE_PREFIX):
+        for old in earlier:
+            if old.id != request.id and (old.thread_id, old.agent_id) == (
+                request.thread_id,
+                agent_id,
+            ):
+                await deliver_private_request_card(
+                    runtime,
+                    tenant_id=origin.tenant_id,
+                    platform=origin.platform,
+                    workspace_id=auth.external_id or "",
+                    request_id=old.id,
+                    recipient_account_id=origin.account_id,
+                    platform_user_id=auth.platform_user_id,
+                    card=RequestCard("This request was replaced by the one below.", None),
+                )
     if outcome == "person_wait":
         url: str | None = None
         if person in ("no_tie", "broken_sign_in"):
@@ -725,6 +841,7 @@ async def _request_as_person(
             platform_user_id=auth.platform_user_id,
             card=_person_wait_card(person),
             link_url=url,
+            poster=(auth, turn_origin_place(origin)),
         )
         await resume_settled(
             runtime.session_factory,
