@@ -28,11 +28,12 @@ from daimon.core.door_execution import (
     LEASE_MARGIN,
     ExecutionFacts,
     ExecutionPin,
+    ExecutionRefused,
     Sessions,
     run_proof_transaction,
 )
 from daimon.core.door_issue import (
-    WRITE_EXECUTION_REFUSALS,
+    WriteAuthorityRefused,
     WriteDocument,
     WriteIdentity,
     identify_write,
@@ -272,7 +273,9 @@ async def claim_write(
             if acknowledged.claimed_at is not None:
                 await settle_write(sessions, acknowledged, write_proofs.WriteResolution.SUPPRESSED)
             return refuse_write("claim_not_sent", WRITE_NOT_SENT)
-        if isinstance(error, (*WRITE_EXECUTION_REFUSALS, ReadRefused, AdmissionDenied)):
+        if isinstance(
+            error, (ExecutionRefused, WriteAuthorityRefused, ReadRefused, AdmissionDenied)
+        ):
             return refuse_write(error.reason, await refusal_message(error.reason))
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)

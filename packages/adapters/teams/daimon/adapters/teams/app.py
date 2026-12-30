@@ -2064,7 +2064,14 @@ class TeamsApp:
             except Exception as exc:
                 # A refusal the dispatcher settles is no failure of ours.
                 if not reraise or not isinstance(
-                    exc, (*_BIND_REFUSALS, TurnNotStarted, AdmissionDenied)
+                    exc,
+                    (
+                        SessionPreparationFailed,
+                        SessionBusyError,
+                        SessionAgentMismatch,
+                        TurnNotStarted,
+                        AdmissionDenied,
+                    ),
                 ):
                     log.error(
                         "teams.turn.failed", conversation_id=inbound.conversation_id, exc_info=exc

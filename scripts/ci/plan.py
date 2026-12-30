@@ -296,6 +296,10 @@ MATRICES: dict[str, list[Leg]] = {
         ),
     ],
     "pytest-light": [
+        {
+            "suite": "rule-inventory",
+            "paths": "packages/core/tests/test_switch_rule_callers_contract.py",
+        },
         {"suite": "report-host", "paths": "apps/report-host"},
         {"suite": "harness", "paths": "apps/harness"},
         {"suite": "compute-session", "paths": "apps/compute-session"},
@@ -362,6 +366,13 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
 }
 VERSIONS = "packages/core/alembic/versions"
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
+_PRODUCTION_PYTHON = re.compile(r"^(?:packages|apps)/.*\.py$")
+_NON_PRODUCTION_PYTHON = re.compile(r"(^|/)(?:tests|testing|alembic|migrations|__pycache__)/")
+
+
+def scans_provider_rules(path: str) -> bool:
+    """The inventory reads production Python in both code roots."""
+    return bool(_PRODUCTION_PYTHON.match(path) and not _NON_PRODUCTION_PYTHON.search(path))
 
 
 def is_dockerfile_name(path: str) -> bool:
@@ -412,6 +423,8 @@ def plan_tests(paths: Iterable[str] | None, always: Iterable[str] = ALWAYS) -> d
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
+        if scans_provider_rules(path):
+            suites.add("rule-inventory")
         if is_dockerfile_name(path):
             suites.add("core")
     if paths is None:
