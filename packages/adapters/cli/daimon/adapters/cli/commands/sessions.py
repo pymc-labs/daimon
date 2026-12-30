@@ -157,6 +157,7 @@ async def sessions_create(
     )
     ma_session = await create_session(
         rt.anthropic,
+        settings=rt.settings,
         account_id=principal.account_id,
         agent=agent_row,
         environment=env_row,

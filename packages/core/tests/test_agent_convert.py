@@ -18,6 +18,7 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import agent_owner, record_agent_creator
 from daimon.core.authz import Subject
+from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import SkillVersionNotFoundError
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CONVERTED_FROM,
@@ -53,6 +54,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.settings_mock import bare_settings
 from mux.contracts.ids import ModelRef, Provider, SkillRef
 from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.drivers.selfhosted.wire import ModelEntry
@@ -946,6 +948,7 @@ async def _to(
     tenant_id: uuid.UUID,
     person: uuid.UUID,
     provider: Provider,
+    settings: Settings | None = None,
 ) -> agent_convert.ConvertedAgent:
     return await convert_agent_to_daimon(
         client,
@@ -955,6 +958,7 @@ async def _to(
         subject=Subject(is_admin=True),
         provider=provider,
         account_id=person,
+        settings=settings,
     )
 
 
@@ -1030,22 +1034,29 @@ async def test_convert_to_and_from_self_hosted_carries_every_memory_and_names_it
 
 
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("source", ["environment", "settings"])
 async def test_convert_to_self_hosted_locked_memory_keeps_source_and_makes_no_target(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     kind: str,
+    source: str,
 ) -> None:
     tenant_id, person = await _selfhosted_tenant(db_session)
     client, state, seeded = await _memory_on_anthropic(
         db_session, _skill_router(tenant_id), tenant_id, person
     )
-    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    settings = bare_settings() if source == "settings" else None
+    if settings is not None:
+        settings.features[f"memory_{kind}"] = "off:locked"
+    else:
+        monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
     _downloads(monkeypatch)
-    moved = await _to(client, db_session_factory, tenant_id, person, LOOP.provider)
+    moved = await _to(client, db_session_factory, tenant_id, person, LOOP.provider,
+                      settings=settings)  # fmt: skip
     assert moved.memory is not None and moved.memory.creation_blocked
     assert "old memory was left in place" in agent_convert.move_receipt(moved)[0]
     scope = {
@@ -1073,11 +1084,13 @@ async def test_convert_to_self_hosted_locked_memory_keeps_source_and_makes_no_ta
     assert found == seeded[scope]
 
 
+@pytest.mark.parametrize("source", ["environment", "settings"])
 async def test_convert_to_provider_locked_memory_keeps_self_hosted_source(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    source: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
@@ -1089,7 +1102,11 @@ async def test_convert_to_provider_locked_memory_keeps_self_hosted_source(
     await old.create("/a.md", "one")
     state = FakeMemoryStoreState()
     client = build_fake_anthropic(make_fake_memory_store_handler(state))
-    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    settings = bare_settings() if source == "settings" else None
+    if settings is not None:
+        settings.features["memory_shared"] = "off:locked"
+    else:
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
     carried = await memory_carry.carry_memory(
@@ -1099,9 +1116,12 @@ async def test_convert_to_provider_locked_memory_keeps_self_hosted_source(
         old_ma_agent_id="sh_agent_1",
         ma_agent_id="agent_ma2",
         agent_name="analyst",
+        settings=settings,
     )
     assert carried is not None and carried.creation_blocked
-    assert "old memory was left in place" in memory_carry.memory_receipt(carried)
+    assert memory_carry.memory_receipt(carried) == (
+        "Memory is off here, so the old memory was left in place."
+    )
     assert state.stores == {}, "no provider store created"
     assert await old.records(), "the source remains live"
     async with db_session_factory() as session:

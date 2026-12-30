@@ -10,6 +10,7 @@ import re
 import tarfile
 import uuid
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -452,16 +453,19 @@ def _mcp_service(world: FakeWorld) -> McpService:
         handle), resolve=resolve)  # fmt: skip
 
 
+@pytest.mark.parametrize("source", ["environment", "settings"])
 async def test_eval_memory_seed_locked_off_continues_without_a_store(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     tmp_path: Path,
+    source: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
-    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    if source == "environment":
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
 
@@ -470,6 +474,10 @@ async def test_eval_memory_seed_locked_off_continues_without_a_store(
 
     anthropic = build_fake_anthropic(refuse)
     deps = plain_turn_deps(anthropic, db_session_factory, defaults_root=tmp_path)
+    if source == "settings":
+        deployment = bare_settings()
+        deployment.features["memory_shared"] = "off:locked"
+        deps = replace(deps, settings=deployment)
     world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods()
     settings = PodSettings(runtime=pods, image="sandbox@sha256:0", ca=fixture_ca(),
                            world_url="http://world", environment_id="env_eval",

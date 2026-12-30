@@ -15,6 +15,7 @@ from typing import Final, Protocol
 
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
+from daimon.core.config import Settings
 from daimon.core.features.deployment import memory_creation_locked_off
 from daimon.core.mux_compat import (
     create_memory,
@@ -242,6 +243,7 @@ async def selfhosted_store(
     create: bool = False,
     account_id: uuid.UUID | None = None,
     capped: bool = True,
+    settings: Settings | None = None,
 ) -> SelfHostedMemoryStore | None:
     """The agent's live Daimon store at `scope`; with `create`, made on first use.
 
@@ -252,15 +254,19 @@ async def selfhosted_store(
         store_id = await selfhosted_memory.get_store_id(
             session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
         )
-        if create:
-            if store_id is None:
-                kind = (
-                    "shared" if scope == selfhosted_memory.SHARED_SCOPE else scope.split(":", 1)[0]
-                )
-                if kind not in ("shared", "personal", "channel"):
-                    raise ValueError(f"unknown memory scope: {scope}")
-                if memory_creation_locked_off(kind):
-                    return None
+        if create and store_id is not None:
+            if account_id is not None:
+                await mux_erasure.fence_writers(session, str(account_id))
+            # A retire may have removed the live row while the account fence was taken.
+            store_id = await selfhosted_memory.get_store_id(
+                session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
+            )
+        if create and store_id is None:
+            kind = "shared" if scope == selfhosted_memory.SHARED_SCOPE else scope.split(":", 1)[0]
+            if kind not in ("shared", "personal", "channel"):
+                raise ValueError(f"unknown memory scope: {scope}")
+            if memory_creation_locked_off(kind, settings):
+                return None
             store_id = await selfhosted_memory.ensure_store(
                 session, tenant_id=tenant_id, agent_id=agent_id, scope=scope, account_id=account_id
             )

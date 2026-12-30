@@ -30,6 +30,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import (
     BetaManagedAgentsMemoryStoreResourceParam,
 )
+from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import (
@@ -102,9 +103,14 @@ def memory_receipt(carried: CarriedMemory) -> str:
     if carried.channel:
         channels = "1 channel" if carried.channels == 1 else f"{carried.channels} channels"
         parts.append(f"memory of {channels} ({_files(carried.channel)})")
-    line = f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
-    if carried.creation_blocked:
-        line += " Memory is off here, so the old memory was left in place."
+    if parts:
+        line = f"Memory copied: {', '.join(parts)}."
+        if carried.creation_blocked:
+            line += " Memory is off here, so the rest of the old memory was left in place."
+    elif carried.creation_blocked:
+        line = "Memory is off here, so the old memory was left in place."
+    else:
+        line = "No memory to copy."
     return " ".join(
         [line]
         + [
@@ -217,6 +223,7 @@ async def carry_memory(
     old_ma_agent_id: str,
     ma_agent_id: str,
     agent_name: str,
+    settings: Settings | None = None,
 ) -> CarriedMemory | None:
     """Copy the memory of the agent converted from `old_ma_agent_id` to `ma_agent_id` to the
     stores the new record keeps; None when both keep it on the same side."""
@@ -224,9 +231,16 @@ async def carry_memory(
         return None
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
     if keeps_daimon_memory(ma_agent_id):
-        return await _to_daimon(anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+        return await _to_daimon(
+            anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, settings=settings
+        )
     return await _to_anthropic(
-        anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+        anthropic,
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        settings=settings,
     )
 
 
@@ -236,6 +250,7 @@ async def _to_daimon(
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
+    settings: Settings | None,
 ) -> CarriedMemory:
     keys = {"tenant_id": tenant_id, "agent_id": agent_id}
     async with sessionmaker() as session:
@@ -266,7 +281,13 @@ async def _to_daimon(
         source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
         try:
             target = await selfhosted_store(
-                sessionmaker, scope=scope, account_id=account_id, create=True, capped=False, **keys
+                sessionmaker,
+                scope=scope,
+                account_id=account_id,
+                create=True,
+                capped=False,
+                settings=settings,
+                **keys,
             )
             if target is None:
                 carried.creation_blocked = True
@@ -342,6 +363,7 @@ async def _to_anthropic(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     agent_name: str,
+    settings: Settings | None,
 ) -> CarriedMemory:
     async with sessionmaker() as session:
         stores = await selfhosted_memory.list_live_stores_for_agent(
@@ -364,6 +386,7 @@ async def _to_anthropic(
             agent_name=agent_name,
             scope=scope,
             account_id=account_id,
+            settings=settings,
         )
         if mount is None:
             carried.creation_blocked = True
@@ -387,10 +410,16 @@ async def _anthropic_mount(
     agent_name: str,
     scope: str,
     account_id: uuid.UUID | None,
+    settings: Settings | None,
 ) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     if scope == SHARED_SCOPE:
         return await ensure_memory_store_and_mount(
-            anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+            anthropic,
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            settings=settings,
         )
     if account_id is not None:
         return await ensure_personal_memory_store_and_mount(
@@ -400,6 +429,7 @@ async def _anthropic_mount(
             agent_id=agent_id,
             account_id=account_id,
             agent_name=agent_name,
+            settings=settings,
         )
     _, platform, channel_id = scope.split(":", 2)
     return await ensure_channel_memory_store_and_mount(
@@ -410,4 +440,5 @@ async def _anthropic_mount(
         platform=platform,
         channel_id=channel_id,
         agent_name=agent_name,
+        settings=settings,
     )

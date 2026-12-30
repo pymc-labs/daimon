@@ -34,6 +34,7 @@ from daimon.core.stores.agent_memory_stores import (
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_tenant
+from daimon.testing.settings_mock import bare_settings
 from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
@@ -198,6 +199,7 @@ async def test_host_memory_when_daimon_record_then_daimons_own_store_and_no_anth
 
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
 @pytest.mark.parametrize("daimon_memory", [False, True], ids=["provider", "self-hosted"])
+@pytest.mark.parametrize("source", ["environment", "settings"])
 async def test_host_memory_locked_off_returns_plain_refusal_without_creating_a_store(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -205,10 +207,15 @@ async def test_host_memory_locked_off_returns_plain_refusal_without_creating_a_s
     request: pytest.FixtureRequest,
     kind: StoreKind,
     daimon_memory: bool,
+    source: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
-    monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
+    settings = bare_settings() if source == "settings" else None
+    if settings is not None:
+        settings.features[f"memory_{kind}"] = "off:locked"
+    else:
+        monkeypatch.setenv(f"DAIMON_FEATURES__MEMORY_{kind.upper()}", "off:locked")
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
     place = _place(tenant.id, hold=_hold() if kind == "channel" else None,
@@ -222,6 +229,7 @@ async def test_host_memory_locked_off_returns_plain_refusal_without_creating_a_s
         db_session_factory,
         place,
         kind,
+        settings=settings,
     )
     with pytest.raises(HostMemoryError, match="Memory is off here"):
         await memory.create("/note.md", "note")

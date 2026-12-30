@@ -168,7 +168,7 @@ def deployment_value(settings: Settings | None, spec: FeatureSpec) -> TierValue 
     return TierValue("deployment", mode.value)
 
 
-def memory_creation_locked_off(kind: MemoryKind) -> bool:
+def memory_creation_locked_off(kind: MemoryKind, settings: Settings | None = None) -> bool:
     """Whether the deployment forbids making a new store of this kind."""
-    setting = deployment_value(None, FEATURES[f"memory_{kind}"])
+    setting = deployment_value(settings, FEATURES[f"memory_{kind}"])
     return setting is not None and setting.value == "off" and setting.locked

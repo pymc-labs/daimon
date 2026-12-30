@@ -39,6 +39,7 @@ from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import
     BetaManagedAgentsMemoryStoreResourceParam,
 )
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.features.deployment import MemoryKind, memory_creation_locked_off
 from daimon.core.mux_backend import resource_scope
@@ -174,6 +175,7 @@ async def _ensure_store(
     read_binding: Callable[[AsyncSession], Awaitable[str | None]],
     insert_binding: Callable[[AsyncSession, str], Awaitable[str]],
     kind: MemoryKind,
+    settings: Settings | None = None,
     name: str,
     description: str,
     metadata: dict[str, str],
@@ -189,7 +191,7 @@ async def _ensure_store(
     if store_id is not None:
         return store_id
 
-    if memory_creation_locked_off(kind):
+    if memory_creation_locked_off(kind, settings):
         return None
 
     created = await create_memory_store(
@@ -276,6 +278,7 @@ async def ensure_memory_store_and_mount(
     personal_mounted: bool = False,
     shared_memory_read_only: bool = False,
     expected_memory_store_id: str | None = None,
+    settings: Settings | None = None,
 ) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return the shared memory-store session resource, provisioning on first use.
 
@@ -308,6 +311,7 @@ async def ensure_memory_store_and_mount(
         read_binding=read,
         insert_binding=insert,
         kind="shared",
+        settings=settings,
         name=f"daimon {agent_name} {tenant_id}",
         description=_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -334,6 +338,7 @@ async def ensure_personal_memory_store_and_mount(
     account_id: uuid.UUID,
     agent_name: str,
     read_only: bool = False,
+    settings: Settings | None = None,
 ) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return the caller's personal memory-store session resource, provisioning on first use.
 
@@ -364,6 +369,7 @@ async def ensure_personal_memory_store_and_mount(
         read_binding=read,
         insert_binding=insert,
         kind="personal",
+        settings=settings,
         name=f"personal {account_id}",
         description=_PERSONAL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -394,6 +400,7 @@ async def ensure_channel_memory_store_and_mount(
     channel_id: str,
     agent_name: str,
     read_only: bool = False,
+    settings: Settings | None = None,
 ) -> BetaManagedAgentsMemoryStoreResourceParam | None:
     """Return a held channel's memory-store session resource, provisioning on first use.
 
@@ -428,6 +435,7 @@ async def ensure_channel_memory_store_and_mount(
         read_binding=read,
         insert_binding=insert,
         kind="channel",
+        settings=settings,
         name=f"channel {platform} {channel_id[:64]}",
         description=_CHANNEL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={

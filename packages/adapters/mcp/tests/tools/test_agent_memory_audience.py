@@ -581,7 +581,7 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
     store.assert_not_awaited()
 
 
-async def test_selfhosted_memory_tool_env_only_lock_returns_clean_error_without_a_row(
+async def test_selfhosted_memory_tool_settings_lock_returns_clean_error_without_a_row(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -607,8 +607,7 @@ async def test_selfhosted_memory_tool_env_only_lock_returns_clean_error_without_
         ),
     )
     settings = bare_settings()
-    settings.features["memory_shared"] = "on"
-    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    settings.features["memory_shared"] = "off:locked"
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
     runtime = cast(

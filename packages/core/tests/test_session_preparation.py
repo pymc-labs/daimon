@@ -124,6 +124,7 @@ from daimon.testing.ma_sessions import (
     session_turn_sse,
 )
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -5622,6 +5623,7 @@ _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel"
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
 @pytest.mark.parametrize("snapshot_state", ["saved", "null"])
 @pytest.mark.parametrize("locked", [True, False], ids=["locked-off", "not-locked"])
+@pytest.mark.parametrize("source", ["environment", "settings"])
 async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -5630,6 +5632,7 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     kind: str,
     snapshot_state: str,
     locked: bool,
+    source: str,
 ) -> None:
     """The next two messages use real rows and the provider's recorded conversation."""
     tenant = await make_tenant(db_session)
@@ -5670,8 +5673,14 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
             {"tenant_id": tenant.id},
         )
 
-    for key in _NO_MEMORY:
-        monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", "off:locked" if locked else "off")
+    values = {key: "off:locked" if locked else "off" for key in _NO_MEMORY}
+    if source == "settings":
+        deployment = bare_settings()
+        deployment.features.update(values)
+        deps = replace(deps, settings=deployment)
+    else:
+        for key, value in values.items():
+            monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", value)
     env_features.cache_clear()
     request.addfinalizer(env_features.cache_clear)
 
