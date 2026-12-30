@@ -742,6 +742,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["a turn on an existing Claude session outside chat"]),
         "Existing session is sent without changing its file.",
     ),
+    ("core/daimon/core/agent_chat_turns.py", "AgentChats._run", "offer"): Row(
+        1,
+        frozenset(["same turn, already running"]),
+        "Reoffers a saved follow-up to the reattached reply already running.",
+    ),
     ("core/daimon/core/agent_chat_turns.py", "drive_turn", "bind_session"): Row(
         1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
     ),
