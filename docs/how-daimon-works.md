@@ -143,6 +143,7 @@ A **feature** is anything a person or operator may want on or off, such as watch
 long jobs or direct messages. Each is set at one or more **levels**: deployment,
 workspace, agent, channel and thread. A level set to Default inherits from the level
 above, and an admin may lock a value so lower levels cannot change it.
+A switch locked by the deployment applies to an existing chat conversation at its next message.
 
 Set features with `/settings` in chat, the `change_setting` tool or the CLI:
 

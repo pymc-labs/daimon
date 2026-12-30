@@ -1,0 +1,1 @@
+- **Server locks reach existing chats.** A switch locked by the deployment applies when an existing chat gets its next message. If the lock changes the chat's setup, Daimon starts a fresh conversation in the same place.

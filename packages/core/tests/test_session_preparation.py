@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -5604,8 +5604,9 @@ _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel"
 
 
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("snapshot_state", ["saved", "null", "malformed"])
 @pytest.mark.parametrize(
-    "pointers_removed", [True, False], ids=["deleted-pointers", "unrelated-replacement"]
+    "pointers_removed", [True, False], ids=["deleted-pointers", "retained-pointers"]
 )
 async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     db_session: AsyncSession,
@@ -5613,6 +5614,7 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     kind: str,
+    snapshot_state: str,
     pointers_removed: bool,
 ) -> None:
     from daimon.testing.turn_fakes import RecordingLifecycle
@@ -5624,7 +5626,9 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     deps = _deps(db_session_factory, transport)
     first_features = {key: "off" for key in _NO_MEMORY}
     first_features[f"memory_{kind}"] = "on"
-    admission = _with_features(_admission(account=account), **first_features)
+    admission = _with_features(
+        replace(_admission(account=account), budget_channel_id="channel-a"), **first_features
+    )
     if kind == "channel":
         admission = replace(admission, hold=_HELD)
     first = await _prepare(deps, admission, tenant=tenant, account=account)
@@ -5632,6 +5636,17 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     assert len(_mounted_stores(transport, first)) == 1
     assert first.snapshot is not None
     assert f"memory_{kind}" not in dict(first.snapshot.identity_features)
+    if snapshot_state != "saved":
+        assert first.mapping_id is not None
+        async with db_session_factory.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE thread_sessions SET effective_config = "
+                    "CASE WHEN :state = 'null' THEN NULL "
+                    "ELSE CAST('{\"schema_version\": 1}' AS jsonb) END WHERE id = :id"
+                ),
+                {"state": snapshot_state, "id": first.mapping_id},
+            )
 
     for key in _NO_MEMORY:
         monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", "off:locked")
@@ -5645,7 +5660,9 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     locked_admission = replace(
         admission,
         features=FeatureSnapshot(admission.features.place, 1, locked),
-        budget_channel_id="changed" if not pointers_removed else admission.budget_channel_id,
+        budget_channel_id=(
+            "channel-b" if not pointers_removed and snapshot_state == "saved" else "channel-a"
+        ),
     )
     if pointers_removed:
         async with db_session_factory.begin() as session:
@@ -5659,10 +5676,21 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
             )
 
     before_creates = len(transport.paths("POST", "/v1/memory_stores"))
+    if snapshot_state == "malformed":
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError, match="effective_config"):
+            await _prepare(deps, locked_admission, tenant=tenant, account=account)
+        assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
+        assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == (
+            [] if pointers_removed else [_mounted_stores(transport, first)[0].memory_store_id]
+        )
+        return
+
     second = await _prepare(deps, locked_admission, tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)
-    assert second.ma_session_id != first.ma_session_id
-    if not pointers_removed:
+    assert second.ma_session_id != first.ma_session_id, "the stored conversation is replaced"
+    if not pointers_removed and snapshot_state == "saved":
         assert "budget_channel" in second.continuity.applied
     assert _mounted_stores(transport, second) == []
 
@@ -5683,6 +5711,115 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == (
         [] if pointers_removed else [_mounted_stores(transport, first)[0].memory_store_id]
     )
+
+
+@pytest.mark.parametrize(
+    ("tier", "locked"),
+    [("channel", False), ("workspace", True)],
+    ids=["unlocked", "lower-tier-lock"],
+)
+async def test_a_switch_without_a_deployment_lock_keeps_its_recorded_value(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tier: Literal["channel", "workspace"],
+    locked: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    platform_skill = BetaManagedAgentsAnthropicSkill(
+        type="anthropic", skill_id="docx", version="latest"
+    )
+    admission = replace(
+        _admission(account=account),
+        channel_skills=(platform_skill,),
+        platform_skill_ids=frozenset({"docx"}),
+    )
+    first_admission = _with_features(admission, **_NO_MEMORY, platform_skills="on")
+    first = await _prepare(deps, first_admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert [
+        skill.skill_id for skill in transport.state.sessions[first.ma_session_id].agent.skills
+    ] == ["docx"]
+
+    current = _with_features(admission, **_NO_MEMORY, platform_skills="off")
+    resolved = dict(current.features.features)
+    resolved["platform_skills"] = ResolvedFeature("platform_skills", "off", tier, locked)
+    current = replace(current, features=FeatureSnapshot(current.features.place, 1, resolved))
+    second = await _prepare(deps, current, tenant=tenant, account=account)
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id == first.ma_session_id and second.reused
+    assert second.continuity == ContinuityOutcome()
+    assert transport.creates == 1
+
+
+@pytest.mark.parametrize("locked_value", ["off", "on"])
+async def test_a_locked_nonmemory_switch_replaces_a_chat_with_its_place_kept(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    locked_value: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    platform_skill = BetaManagedAgentsAnthropicSkill(
+        type="anthropic", skill_id="docx", version="latest"
+    )
+    admission = replace(
+        _admission(account=account),
+        channel_skills=(platform_skill,),
+        platform_skill_ids=frozenset({"docx"}),
+    )
+    first_value = "on" if locked_value == "off" else "off"
+    first_admission = _with_features(admission, **_NO_MEMORY, platform_skills=first_value)
+    first = await _prepare(
+        deps, first_admission, tenant=tenant, account=account, space_binding="north"
+    )
+    assert isinstance(first, PreparedTurn)
+    assert first.snapshot is not None and first.snapshot.space_binding == "north"
+
+    monkeypatch.setenv("DAIMON_FEATURES__PLATFORM_SKILLS", f"{locked_value}:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    deployment = deployment_value(None, FEATURES["platform_skills"])
+    assert deployment is not None and deployment.value == locked_value and deployment.locked
+    current = dict(first_admission.features.features)
+    current["platform_skills"] = ResolvedFeature(
+        "platform_skills", deployment.value, deployment.tier, deployment.locked
+    )
+    locked_admission = replace(
+        first_admission,
+        features=FeatureSnapshot(first_admission.features.place, 1, current),
+    )
+    transfers: list[str] = []
+
+    async def transfer(*, old_session_id: str, **_kwargs: Any) -> PreparedReplacement:
+        transfers.append(old_session_id)
+        return _prepared_replacement(user_prefix="Earlier chat.")
+
+    second = await _prepare(
+        deps,
+        locked_admission,
+        tenant=tenant,
+        account=account,
+        space_binding="north",
+        transfer=transfer,
+    )
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id
+    assert second.snapshot is not None and second.snapshot.space_binding == "north"
+    assert second.continuity.crossed_space is False
+    assert second.continuity.transfer_kind == "transcript"
+    assert transfers == [first.ma_session_id]
+    assert [
+        skill.skill_id for skill in transport.state.sessions[second.ma_session_id].agent.skills
+    ] == ([] if locked_value == "off" else ["docx"])
 
 
 async def test_a_relay_agents_channel_turns_never_reuse_a_session_or_carry_work(
