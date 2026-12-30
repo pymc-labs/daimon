@@ -182,7 +182,7 @@ async def inventory(
         if store.id in named_ids:
             continue
         workspace = _metadata_workspace(store)
-        outside = selected is not None and workspace not in (selected, None)
+        in_move_record = store.id in moved
         other.append(
             {
                 "kind": "unbound",
@@ -191,11 +191,11 @@ async def inventory(
                 "provider_workspace": workspace,
                 "fetch": "listed",
                 "class": (
-                    "for_person_other_workspace"
-                    if outside
+                    "for_person_unbound"
+                    if not in_move_record
                     else "deletable_move"
-                    if store.id in moved and workspace
-                    else "for_person_unbound"
+                    if selected is None or workspace == selected
+                    else "for_person_move_outside_selection"
                 ),
                 "state": "pending",
             }
@@ -235,7 +235,7 @@ _COUNT_COLUMNS = (
     "for_person_metadata",
     "for_person_not_found",
     "for_person_unbound",
-    "for_person_other_workspace",
+    "for_person_move_outside_selection",
     "for_person_duplicate",
     "for_person_error",
 )

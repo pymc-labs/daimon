@@ -119,6 +119,9 @@ async def _plant(
         description="PLANTED-CONTENT",
         metadata={"daimon_tenant": str(tenant.id)},
     )
+    await client.beta.memory_stores.memories.create(
+        agent.id, path="/PLANTED-PATH.md", content="PLANTED-MEMORY-CONTENT"
+    )
     room = await client.beta.memory_stores.create(
         name="room", metadata={"daimon_tenant": str(tenant.id)}
     )
@@ -131,6 +134,9 @@ async def _plant(
     )
     provider_only = await client.beta.memory_stores.create(
         name="PLANTED-OTHER", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    unknown_only = await client.beta.memory_stores.create(
+        name="PLANTED-UNKNOWN", metadata={"daimon_tenant": str(uuid.uuid4())}
     )
     wrong = await client.beta.memory_stores.create(
         name="wrong", metadata={"daimon_tenant": str(other.id)}
@@ -145,7 +151,7 @@ async def _plant(
                 tenant_id=tenant.id,
                 agent_id=agent_id,
                 platform="discord",
-                channel_id="PLANTED-ROOM",
+                channel_id="channel_test",
                 memory_store_id=room.id,
             ),
             AgentPersonalMemoryStore(
@@ -174,6 +180,7 @@ async def _plant(
             "personal": personal.id,
             "moved": moved.id,
             "provider_only": provider_only.id,
+            "unknown_only": unknown_only.id,
             "wrong": wrong.id,
             "other_store": other_store.id,
         },
@@ -194,10 +201,17 @@ async def test_inventory_and_apply_one_workspace(
         "for_person_unbound",
         "for_person_metadata",
     }
-    assert len(data["entries"]) == 7
-    assert len(state.stores) == 7
+    assert len(data["entries"]) == 8
+    assert len(state.stores) == 8
     serialized = path.read_text()
-    for marker in ("PLANTED-NAME", "PLANTED-CONTENT", "PLANTED-OTHER"):
+    for marker in (
+        "PLANTED-NAME",
+        "PLANTED-CONTENT",
+        "PLANTED-OTHER",
+        "PLANTED-UNKNOWN",
+        "PLANTED-PATH",
+        "PLANTED-MEMORY-CONTENT",
+    ):
         assert marker not in serialized
     assert set(json.loads(serialized)) == {
         "version",
@@ -208,15 +222,29 @@ async def test_inventory_and_apply_one_workspace(
         "listed_ids",
         "entries",
     }
+    assert data["provider_workspace"] is None
+    assert set(next(entry for entry in data["entries"] if entry["store_id"] == ids["room"])) == {
+        "kind",
+        "tenant_id",
+        "agent_id",
+        "account_id",
+        "platform",
+        "channel_id",
+        "store_id",
+        "state",
+        "fetch",
+        "provider_workspace",
+        "class",
+    }
     console = Console(record=True, width=300)
     print_counts(console, data, as_json=False)
     assert "deletable_row" in console.export_text()
     assert "PLANTED" not in console.export_text()
     json_console = Console(record=True, width=300)
     print_counts(json_console, data, as_json=True)
-    table = {
-        (row["workspace_id"], row["kind"]): row for row in json.loads(json_console.export_text())
-    }
+    json_output = json_console.export_text()
+    assert "PLANTED" not in json_output
+    table = {(row["workspace_id"], row["kind"]): row for row in json.loads(json_output)}
     assert table[(str(tenant), "agent")]["rows"] == 3
     assert table[(str(tenant), "agent")]["already_gone"] == 1
     assert table[(str(tenant), "agent")]["for_person_metadata"] == 1
@@ -225,14 +253,101 @@ async def test_inventory_and_apply_one_workspace(
     assert table[(str(tenant), "unbound")]["deletable_move"] == 1
     assert table[(str(tenant), "unbound")]["for_person_unbound"] == 1
     assert table[("TOTAL", "TOTAL")]["rows"] == 5
+    async with rt.sessionmaker() as session:
+        assert len((await session.scalars(select(AgentMemoryStore))).all()) == 4
+        assert len((await session.scalars(select(AgentChannelMemoryStore))).all()) == 1
+        assert len((await session.scalars(select(AgentPersonalMemoryStore))).all()) == 1
+    assert len(state.stores) == 8
     await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-    assert set(state.stores) == {ids["provider_only"], ids["wrong"], ids["other_store"]}
+    assert set(state.stores) == {
+        ids["provider_only"],
+        ids["unknown_only"],
+        ids["wrong"],
+        ids["other_store"],
+    }
     async with rt.sessionmaker() as session:
         rows = (await session.scalars(select(AgentMemoryStore))).all()
         assert len(rows) == 2 and {row.tenant_id for row in rows} == {tenant, other}
     proof = await verify(rt, path, workspace_id=tenant, all_workspaces=False)
     assert proof["deleted_fetched"] == 4
     assert proof["rows_left"] == 1
+
+
+async def test_apply_all_keeps_provider_only_stores_even_with_known_workspace_metadata(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "all.json"
+    data = await inventory(rt, path, workspace_id=None, all_workspaces=True)
+    by_id = {entry["store_id"]: entry for entry in data["entries"]}
+    assert by_id[ids["provider_only"]]["provider_workspace"] == str(tenant)
+    assert by_id[ids["provider_only"]]["class"] == "for_person_unbound"
+    assert by_id[ids["unknown_only"]]["class"] == "for_person_unbound"
+    assert by_id[ids["moved"]]["class"] == "deletable_move"
+    await apply(rt, path, workspace_id=None, all_workspaces=True)
+    assert set(state.stores) == {ids["provider_only"], ids["unknown_only"], ids["wrong"]}
+    proof = await verify(rt, path, workspace_id=None, all_workspaces=True)
+    assert proof["deleted_fetched"] == 5
+    assert proof["rows_left"] == 1
+    assert proof["listed_target_ids"] == 0
+    assert proof["unexpected_rows"] == 0
+    assert by_id[ids["provider_only"]]["state"] == "pending"
+    assert ids["provider_only"] in state.stores
+
+
+async def test_verify_rejects_move_record_store_left_in_separate_listing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    rt, state, _, _, ids = await _plant(db_session, db_session_factory)
+    async with rt.sessionmaker.begin() as session:
+        session.add(
+            WorkspaceMoveMap(
+                kind="memory_store", old_id="memstore_later_old", new_id="memstore_later"
+            )
+        )
+    path = tmp_path / "listed-left.json"
+    await inventory(rt, path, workspace_id=None, all_workspaces=True)
+    await apply(rt, path, workspace_id=None, all_workspaces=True)
+    assert (await verify(rt, path, workspace_id=None, all_workspaces=True))[
+        "listed_target_ids"
+    ] == 0
+    state.stores["memstore_later"] = dict(state.stores[ids["provider_only"]], id="memstore_later")
+    with pytest.raises(PurgeRefused, match='"listed_target_ids": 1'):
+        await verify(rt, path, workspace_id=None, all_workspaces=True)
+
+
+async def test_move_record_is_ownership_proof_without_workspace_metadata(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, _, _, ids = await _plant(db_session, db_session_factory)
+    state.stores[ids["moved"]]["metadata"] = {}
+    path = tmp_path / "move-without-metadata.json"
+    data = await inventory(rt, path, workspace_id=None, all_workspaces=True)
+    moved = next(entry for entry in data["entries"] if entry["store_id"] == ids["moved"])
+    assert moved["class"] == "deletable_move"
+    await apply(rt, path, workspace_id=None, all_workspaces=True)
+    assert ids["moved"] not in state.stores
+
+
+async def test_selected_workspace_defers_move_record_store_tagged_for_another_workspace(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, other, _ = await _plant(db_session, db_session_factory)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="moved elsewhere", metadata={"daimon_tenant": str(other)}
+    )
+    async with rt.sessionmaker.begin() as session:
+        session.add(
+            WorkspaceMoveMap(kind="memory_store", old_id="memstore_elsewhere", new_id=store.id)
+        )
+    path = tmp_path / "move-outside-selection.json"
+    data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    entry = next(entry for entry in data["entries"] if entry["store_id"] == store.id)
+    assert entry["class"] == "for_person_move_outside_selection"
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert store.id in state.stores
 
 
 async def test_wrong_key_never_clears_not_found_rows(
@@ -298,15 +413,23 @@ async def test_provider_failure_resumes_from_file(
     with pytest.raises(PurgeRefused, match="left for review"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     checkpoint = json.loads(path.read_text())
-    assert (
-        next(e for e in checkpoint["entries"] if e["store_id"] == ids["room"])["state"] == "error"
-    )
+    checkpoint_states = {entry["store_id"]: entry["state"] for entry in checkpoint["entries"]}
+    assert checkpoint_states[ids["room"]] == "error"
+    assert {
+        store_id for store_id, entry_state in checkpoint_states.items() if entry_state == "done"
+    } == {ids["agent"], ids["personal"], ids["moved"], "memstore_missing"}
     assert set(state.stores) == {
         ids["room"],
         ids["provider_only"],
+        ids["unknown_only"],
         ids["wrong"],
         ids["other_store"],
     }
+    async with rt.sessionmaker() as session:
+        assert {
+            row.memory_store_id
+            for row in (await session.scalars(select(AgentChannelMemoryStore))).all()
+        } == {ids["room"]}
     await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert ids["room"] not in state.stores
     assert (await verify(rt, path, workspace_id=tenant, all_workspaces=False))["rows_left"] == 1
@@ -397,6 +520,10 @@ async def test_apply_refuses_wrong_key_age_and_unlocked_switch(
     with pytest.raises(PurgeRefused, match="Choose"):
         await inventory(rt, path, workspace_id=tenant, all_workspaces=True)
     await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="Choose"):
+        await apply(rt, path, workspace_id=None, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="Choose"):
+        await verify(rt, path, workspace_id=None, all_workspaces=False)
     with pytest.raises(PurgeRefused, match="key or endpoint"):
         await apply(
             _runtime(db_session_factory, state, key="another-key"),
@@ -414,7 +541,7 @@ async def test_apply_refuses_wrong_key_age_and_unlocked_switch(
     rt.settings.features["memory_shared"] = "on"
     with pytest.raises(PurgeRefused, match="off and locked"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-    assert len(state.stores) == 7
+    assert len(state.stores) == 8
 
 
 async def test_apply_refuses_pending_work_and_unreadable_active_turn(
@@ -461,7 +588,7 @@ async def test_apply_refuses_pending_work_and_unreadable_active_turn(
         )
     with pytest.raises(PurgeRefused, match="active_unreadable=1"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-    assert len(state.stores) == 7
+    assert len(state.stores) == 8
 
 
 async def test_other_workspace_pointer_prevents_unbound_deletion(
@@ -552,7 +679,7 @@ async def test_apply_refuses_waiting_workflow_with_store_or_unreadable_conversat
         )
     with pytest.raises(PurgeRefused, match="waiting_with_store=1, waiting_unreadable=1"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-    assert len(state.stores) == 7
+    assert len(state.stores) == 8
 
 
 async def test_inventory_lists_unbound_stores_outside_selection(
@@ -567,7 +694,7 @@ async def test_inventory_lists_unbound_stores_outside_selection(
     path = tmp_path / "outside.json"
     data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
     found = next(entry for entry in data["entries"] if entry["store_id"] == store.id)
-    assert found["class"] == "for_person_other_workspace"
+    assert found["class"] == "for_person_unbound"
     await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert store.id in state.stores
 
