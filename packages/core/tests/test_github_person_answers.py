@@ -1128,7 +1128,7 @@ async def test_background_skips_cold_hour_floor_and_refreshes_conditional_answer
     async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
         with monkeypatch.context() as patch:
             patch.setattr(asyncio, "sleep", no_sleep)
-            await ensure(
+            measured = await ensure(
                 committing_sessionmaker,
                 _settings(),
                 None,
@@ -1140,6 +1140,8 @@ async def test_background_skips_cold_hour_floor_and_refreshes_conditional_answer
                 background=True,
                 http=http,
             )
+    assert measured is not None
+    assert (measured.answers_fetched, measured.answers_refreshed) == (2, 0)
     paths = [path for _, path, _ in api.seen]
     assert len([path for path in paths if "/access_tokens" in path]) == 2
     assert len([path for path in paths if "/collaborators/" in path]) == 2
@@ -1156,6 +1158,49 @@ async def test_background_skips_cold_hour_floor_and_refreshes_conditional_answer
     assert answers[(person, 6101)].level == "write"
     assert (person, 6102) not in answers
     assert answers[(person, 6103)].level == "read"
+
+
+async def test_one_fill_counts_a_conditional_refresh_and_a_cold_answer_separately(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, agent, person = await _world(committing_sessionmaker)
+    api = GitHubUsers(
+        logins={9001: "account-one"},
+        installations={INSTALLATION: {6101: "private", 6102: "private"}},
+        permissions={(6101, 9001): "read", (6102, 9001): "write"},
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        held = await http.get(
+            "https://api.github.com/repositories/6101/collaborators/account-one/permission",
+            headers={"Authorization": f"Bearer token-{INSTALLATION}"},
+        )
+    assert held.status_code == 200 and held.headers.get("etag")
+    async with committing_sessionmaker.begin() as session:
+        await github_user_access.put_answer(
+            session,
+            tenant_id=tenant,
+            due=DueAnswer(person, 6101, 9001, "account-one", None, INSTALLATION),
+            login="account-one",
+            level="read",
+            etag=held.headers["etag"],
+            now=NOW,
+            fresh_until=NOW + timedelta(minutes=20),
+        )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        measured = await ensure(
+            committing_sessionmaker,
+            _settings(),
+            None,
+            tenant,
+            agent,
+            person,
+            mode="on",
+            wait=None,
+            http=http,
+            now=NOW,
+        )
+    assert measured is not None and measured.complete
+    assert (measured.answers_fetched, measured.answers_refreshed) == (1, 1)
 
 
 async def test_reach_uses_held_answers_and_marks_each_switch_on(
@@ -1290,7 +1335,7 @@ async def test_unchanged_answer_uses_etag_and_a_renamed_account_is_rechecked(
             now=NOW,
         )
         before = api.remaining
-        await ensure(
+        refreshed = await ensure(
             committing_sessionmaker,
             _settings(),
             None,
@@ -1302,6 +1347,8 @@ async def test_unchanged_answer_uses_etag_and_a_renamed_account_is_rechecked(
             http=http,
             now=NOW + timedelta(minutes=50),
         )
+        assert refreshed is not None
+        assert (refreshed.answers_fetched, refreshed.answers_refreshed) == (0, 2)
         assert any(etag and "/collaborators/" in path for _, path, etag in api.seen)
         assert api.remaining == before - 2, "the token and listing cost quota; 304 answers do not"
         api.logins = {9001: "account-new", 9002: "account-one"}
