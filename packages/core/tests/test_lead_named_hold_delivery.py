@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import discord
@@ -32,7 +33,6 @@ from daimon.core.stores.lead_named_holds import (
     due,
     enter_send,
     issues,
-    mark_send_prepared,
     ready_for_send,
     settle,
 )
@@ -238,7 +238,6 @@ async def test_crash_after_accepted_send_reuses_nonce_within_window_and_retries_
     notifier = discord_named_hold_notifier(open_dm, lambda: False, {})
     first = await claim(sessions, tenant.id, _store.digest_of(_source), "8", start)
     assert first is not None
-    assert await mark_send_prepared(sessions, first, start)
     assert await enter_send(sessions, first, start)
     prepared = await notifier(first.tenant_id, first.guild_id, "8")
     assert callable(prepared)
@@ -488,6 +487,70 @@ async def test_five_channel_open_failures_refuse_and_list_the_notice(
     ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
+@pytest.mark.parametrize(
+    ("opening", "prior_spent", "expected_reason"),
+    [
+        ("timeout", 4, "Private message did not arrive after five tries"),
+        ("refused", 0, "Discord could not deliver a private message"),
+        ("stop_before", 4, None),
+    ],
+)
+async def test_stop_never_replaces_an_opening_outcome(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+    opening: str,
+    prior_spent: int,
+    expected_reason: str | None,
+) -> None:
+    sessions, tenant, fernet, _store, _source = await _held(db_nullpool_engine, "hold-stop-open")
+    now = datetime.now(UTC)
+    previous = {
+        "state": "retry",
+        "at": (now - timedelta(minutes=5)).isoformat(),
+        "attempts": prior_spent,
+        "nonce": "42",
+    }
+    async with sessions() as session, session.begin():
+        row = await session.scalar(select(LeadNamedHold).with_for_update())
+        assert row is not None
+        row.deliveries = {"8": previous}
+    stop = [False]
+    checks = [0]
+
+    def should_stop() -> bool:
+        checks[0] += 1
+        return stop[0] or (opening == "stop_before" and checks[0] >= 2)
+
+    async def open_dm(_guild: int, _user: int) -> Any:
+        assert opening != "stop_before", "a stopped worker must not open the channel"
+        stop[0] = True
+        if opening == "timeout":
+            raise TimeoutError("synthetic channel timeout")
+        raise discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "closed")
+
+    assert (
+        await poll_named_holds_once(
+            sessions,
+            fernet,
+            discord_named_hold_notifier(open_dm, lambda: False, {}),
+            clock=lambda: now,
+            should_stop=should_stop,
+        )
+        == 0
+    )
+    async with sessions() as session:
+        row = await session.scalar(select(LeadNamedHold))
+        assert row is not None
+        if expected_reason is None:
+            assert row.deliveries == {"8": previous}
+        else:
+            assert row.deliveries["8"]["state"] == "refused"
+    listed = [
+        (kind, person, reason) for kind, _, person, reason in await issues(sessions, tenant.id)
+    ]
+    assert listed == ([] if expected_reason is None else [("legal", "8", expected_reason)])
+
+
 async def test_mixed_failures_count_once_and_pre_entry_giveback_counts_none(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
@@ -503,7 +566,6 @@ async def test_mixed_failures_count_once_and_pre_entry_giveback_counts_none(
             nonce = item.nonce
         assert item.nonce == nonce
         if entered:
-            assert await mark_send_prepared(sessions, item, at)
             assert await enter_send(sessions, item, at)
         await settle(
             sessions, item, Outcome.GIVE_BACK if entered is None else Outcome.RETRY, None, at
@@ -730,7 +792,6 @@ async def test_lost_started_claim_counts_one_unconfirmed_attempt(
             }
     first = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
     assert first is not None
-    assert await mark_send_prepared(sessions, first, now)
     assert await enter_send(sessions, first, now - timedelta(seconds=30))
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
@@ -771,12 +832,10 @@ async def test_first_giveback_spends_nothing_and_keeps_nonce_across_claims(
     for spent in range(1, 5):
         item = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=spent))
         assert item is not None and item.nonce == first.nonce
-        assert await mark_send_prepared(sessions, item, now + timedelta(minutes=spent))
         assert await enter_send(sessions, item, now + timedelta(minutes=spent))
         await settle(sessions, item, Outcome.RETRY, None, now + timedelta(minutes=spent))
     last = await claim(sessions, tenant.id, digest, "8", now + timedelta(minutes=5))
     assert last is not None and last.nonce == first.nonce
-    assert await mark_send_prepared(sessions, last, now + timedelta(minutes=5))
     assert await enter_send(sessions, last, now + timedelta(minutes=5))
     await settle(sessions, last, Outcome.SENT, None, now + timedelta(minutes=5))
     async with sessions() as session:
@@ -817,7 +876,6 @@ async def test_exhausted_stale_claim_refuses_once_under_two_workers(
             now + timedelta(minutes=3 * attempt),
         )
         assert item is not None
-        assert await mark_send_prepared(sessions, item, now + timedelta(minutes=3 * attempt))
         assert await enter_send(sessions, item, now + timedelta(minutes=3 * attempt))
         claims.append(item)
     assert len({item.nonce for item in claims}) == 1
@@ -875,7 +933,6 @@ async def test_stopping_worker_gives_back_claim_without_wait_or_attempt(
         sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
     )
     assert next_claim is not None and next_claim.previous == previous
-    assert await mark_send_prepared(sessions, next_claim, now)
     assert await enter_send(sessions, next_claim, now)
     await settle(sessions, next_claim, Outcome.GIVE_BACK, None, now)
     assert [
@@ -966,7 +1023,7 @@ async def test_stopping_giveback_lock_wait_never_spends_the_fifth_send(
         assert row is not None and row.deliveries["8"]["state"] == "sent"
 
 
-async def test_failed_giveback_after_mark_recovers_without_spending_an_attempt(
+async def test_failed_giveback_before_entry_recovers_without_spending_an_attempt(
     db_nullpool_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(db_nullpool_engine, "hold-mark-giveback")
@@ -985,7 +1042,6 @@ async def test_failed_giveback_after_mark_recovers_without_spending_an_attempt(
         row.deliveries = {"8": previous}
     item = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
     assert item is not None
-    assert await mark_send_prepared(sessions, item, now)
     locker = sessions()
     try:
         await locker.begin()
@@ -998,7 +1054,6 @@ async def test_failed_giveback_after_mark_recovers_without_spending_an_attempt(
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
-        assert row.deliveries["8"]["marked"] is True
         assert row.deliveries["8"]["entered"] is False
         assert row.deliveries["8"]["attempts"] == 4
     later = now + timedelta(minutes=3)
@@ -1097,7 +1152,6 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
         "due",
         "claim",
         "ready_for_send",
-        "mark_send_prepared",
         "enter_send",
         "settle",
         "issues",

@@ -54,6 +54,7 @@ const FIELDS: Record<string, [string, (c: Ctx, v: unknown, n: Node) => string]> 
   as_agent: ["Post as", (c, v) => agentName(c, v)],
   at: ["Works in", (c, v) => placeName(c, v, false)],
   to: ["Post to", (c, v) => placeName(c, v, true)],
+  react: ["Reaction", (_, v) => text(v)],
   memory: ["Personal memory", () => "On"],
   session: ["Session", choice(SESSION)],
   writes: ["Writes", choice(WRITES)],
@@ -101,7 +102,7 @@ function flat(spec: Spec, n: Node | undefined, catalog?: Catalog): Record<string
     else if ((k === "inputs" || k === "args" || k === "set") && typeof v === "object") for (const [f, e] of Object.entries(v as Record<string, string>)) out[`${k === "inputs" ? "Input" : k === "args" ? "Argument" : "Set"} ${f}`] = e
     else if (k === "writes" && typeof v === "object") for (const [t, r] of Object.entries(v)) out[`Writes ${t === "*" ? "other tools" : c.catalog?.tools.find((x) => x.id === t)?.label ?? t}`] = labelOf(RULES, r)
     else if (k === "form" && typeof v === "object") for (const f of Object.keys(v)) out[`Form ${f}`] = "field"
-    else if (k === "deliver" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "to" ? "Deliver to" : f === "message" ? "Message" : `Deliver ${f}`] = f === "to" ? placeName(c, d, true) : text(d)
+    else if (k === "deliver" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "to" ? "Deliver to" : f === "message" ? "Message" : f === "react" ? "Reaction" : `Deliver ${f}`] = f === "to" ? placeName(c, d, true) : text(d)
     else if (k === "deliver") out.Where = labelOf(WHERE, text(v))
     else if (k === "event" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "source" ? "Source" : "Match"] = text(d)
     else if (k === "poll" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "tool" ? "Tool" : f === "every" ? "Every" : f === "until" ? "Until" : `Poll ${f}`] = text(d)

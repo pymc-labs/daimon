@@ -40,7 +40,8 @@ that starts later still applies.
 ## The reaction
 
 When a new message mentions someone who is away, Daimon adds one reaction to it. A reply
-that pings its author counts as a mention. Edits do not.
+that pings its author counts as a mention. Edits do not. A [message trigger](workflows-advanced.md#messages)
+lets a workflow react to the same messages in its own way.
 
 | Reaction | Means |
 | --- | --- |

@@ -107,3 +107,54 @@ def make_channel_message(
     message.attachments = []
     message.mentions = [types.SimpleNamespace(id=999)]
     return message
+
+
+def posted(
+    *, content: str = "", view: discord.ui.LayoutView | discord.ui.View | None = None, id: int = 888
+):
+    """The message as discord.py reads it back from Discord."""
+    card = isinstance(view, discord.ui.LayoutView)
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.id = 555
+    return discord.Message(
+        state=MagicMock(),
+        channel=channel,
+        data={
+            "id": str(id),
+            "channel_id": "555",
+            "type": 0,
+            "content": content,
+            "flags": 1 << 15 if card else 0,
+            "components": [] if view is None else view.to_components(),
+            "author": {"id": "1", "username": "daimon", "discriminator": "0", "avatar": None},
+            "attachments": [],
+            "embeds": [],
+            "mentions": [],
+            "mention_roles": [],
+            "mention_everyone": False,
+            "pinned": False,
+            "tts": False,
+            "timestamp": "2026-12-29T15:00:00+00:00",
+            "edited_timestamp": None,
+        },
+    )
+
+
+def press(
+    message: discord.Message | MagicMock | None,
+    *,
+    guild_id: int | None = None,
+    acknowledged: bool = False,
+) -> MagicMock:
+    it = MagicMock(spec=discord.Interaction, guild_id=guild_id, message=message)
+    it.response.is_done = MagicMock(return_value=acknowledged)
+
+    def taken(*_args, **_kwargs):
+        it.response.is_done.return_value = True
+
+    for call in ("defer", "send_message", "edit_message"):
+        setattr(it.response, call, AsyncMock(side_effect=taken))
+    it.original_response = AsyncMock(return_value=message)
+    it.edit_original_response = AsyncMock()
+    it.followup.send = AsyncMock()
+    return it

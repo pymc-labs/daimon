@@ -87,8 +87,8 @@ def claim_clock(delivery: dict[str, str | int]) -> datetime:
 
 
 def call_entered(delivery: dict[str, str | int]) -> bool:
-    """Older in-flight rows used `started`; unknown old rows may have sent."""
-    return bool(delivery.get("entered", delivery.get("started", True)))
+    """An unknown in-flight row may have sent; a known unentered row has not."""
+    return bool(delivery.get("entered", True))
 
 
 @dataclass(frozen=True)
@@ -187,7 +187,6 @@ async def claim(
                 "token": token,
                 "nonce": nonce,
                 "attempts": attempts,
-                "marked": False,
                 "entered": False,
             },
         }
@@ -201,33 +200,6 @@ async def claim(
             str(nonce),
             dict(state),
         )
-
-
-async def mark_send_prepared(
-    sessions: async_sessionmaker[AsyncSession], item: Claim, now: datetime
-) -> bool:
-    """Mark preparation without spending an attempt; never restore an erased row."""
-    async with sessions() as session, session.begin():
-        row = await session.scalar(
-            select(LeadNamedHold)
-            .where(
-                LeadNamedHold.tenant_id == item.tenant_id,
-                LeadNamedHold.source_digest == item.digest,
-                live_hold(now),
-                LeadNamedHold.tenant_id.in_(live_tenant_ids()),
-            )
-            .with_for_update(skip_locked=True)
-        )
-        if row is None:
-            return False
-        delivery = row.deliveries.get(item.recipient, {})
-        attempts = int(delivery.get("attempts", 0))
-        if delivery.get("token") != item.token or not may_send(
-            row, item.recipient, now, attempts + 1
-        ):
-            return False
-        row.deliveries = {**row.deliveries, item.recipient: {**delivery, "marked": True}}
-        return True
 
 
 async def enter_send(
@@ -251,7 +223,6 @@ async def enter_send(
         attempts = int(delivery.get("attempts", 0))
         if (
             delivery.get("token") != item.token
-            or delivery.get("marked") is not True
             or call_entered(delivery)
             or not may_send(row, item.recipient, now, attempts + 1)
         ):

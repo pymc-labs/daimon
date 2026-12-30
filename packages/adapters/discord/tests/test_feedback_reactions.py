@@ -215,6 +215,7 @@ def _fake_bot(
         application_id=_BOT_USER_ID,
         runtime=SimpleNamespace(sessionmaker=sessionmaker, settings=settings),
         get_channel=get_channel or MagicMock(return_value=None),
+        get_guild=MagicMock(return_value=SimpleNamespace(name="Acme")),
         fetch_channel=fetch_channel or AsyncMock(),
         get_user=get_user or MagicMock(return_value=None),
         fetch_user=fetch_user or AsyncMock(),
@@ -581,6 +582,50 @@ async def test_dm_vote_is_recorded_for_the_reactors_conversation(
     assert [(c.row.tenant_id, c.row.vote) for c in calls] == [(tenant.id, "up")]
 
 
+async def test_a_dm_down_vote_replies_to_the_answer_without_a_link_or_a_server(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The person is looking at the answer, so the prompt answers it instead of linking."""
+    tenant = await make_tenant(db_session, workspace_id=str(_GUILD_ID))
+    principal = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id=str(_REACTOR_ID)
+    )
+    await make_dm_conversation(
+        db_session,
+        tenant=tenant,
+        account_id=principal.account_id,
+        route_key="2010",
+        external_user_id=str(_REACTOR_ID),
+    )
+    await db_session.commit()
+    _spy_on_record_vote(monkeypatch)
+    recipient = MagicMock()
+    recipient.send = AsyncMock()
+    answer = MagicMock()
+    answer.reply = AsyncMock()
+    bot = _fake_bot(sessionmaker=db_session_factory, get_user=MagicMock(return_value=recipient))
+    bot.get_partial_messageable = MagicMock(
+        return_value=SimpleNamespace(get_partial_message=MagicMock(return_value=answer))
+    )
+    payload = _payload(
+        message_id=1031,
+        channel_id=2010,
+        guild_id=None,
+        emoji_name="\N{THUMBS DOWN SIGN}",
+        message_author_id=_BOT_USER_ID,
+    )
+
+    await FeedbackReactionCog(bot).on_raw_reaction_add(payload)
+
+    recipient.send.assert_not_awaited()
+    bot.get_partial_messageable.return_value.get_partial_message.assert_called_once_with(1031)
+    content = "\n".join(component_text(answer.reply.await_args.kwargs["view"].to_components()))
+    assert "What went wrong with this answer?" in content
+    assert "discord.com" not in content and "Acme" not in content, "no link, no server"
+
+
 async def test_non_vote_emoji_writes_nothing(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -809,6 +854,7 @@ async def test_first_thumbs_down_sends_exactly_one_private_message(
     assert str(_GUILD_ID) in content, "the link must carry the guild id"
     assert "3001" in content, "the link must carry the channel id"
     assert "2001" in content, "the link must carry the message id"
+    assert "in Acme" in content, "a private message says which server it is about"
     buttons = [item for item in view.walk_children() if hasattr(item, "custom_id")]
     assert len(buttons) == 1, "the card must carry exactly one button, inside it"
     button = buttons[0]

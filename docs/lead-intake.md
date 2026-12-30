@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-A failed try spends one attempt, before or after the send starts. A send that has started stays counted whatever happens; stopping before the send starts spends none. After shutdown, an in-flight send retries with the same identifier, or its fifth attempt is refused and shown to operators. Held mail stays unread; a person sees the notice or its failure. List failures:
+For named held-mail delivery, a failed try spends one attempt before or after send entry. A started send stays counted; stopping before entry spends none. At shutdown an in-flight send retries with the same identifier, or its fifth attempt is refused and listed. Mail stays unread; the person sees notice or failure. Ordinary intake notices use a separate queue. List named-delivery failures:
 
 ```bash
 daimon leads held-issues TENANT_UUID

@@ -981,6 +981,8 @@ async def stage_grant(
     ):
         return AgentGrant.model_validate(row)
     else:
+        if not row.app_visible or _ACCESS_RANK[ceiling_access] > _ACCESS_RANK[row.ceiling_access]:
+            row.granted_at = datetime.now().astimezone()  # more than it had is granted now
         row.version += 1
     row.baseline_access = baseline_access
     row.ceiling_access = ceiling_access

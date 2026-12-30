@@ -131,7 +131,7 @@ async def test_the_owner_is_asked_once_and_their_press_is_the_yes(world: World) 
     assert card.facts == (
         "For: Weekly report",
         "Its answers go to you in a private message.",
-        "Server: linear.example.com",
+        "Address: linear.example.com",
     )
     assert [b.label for b in card.buttons] == ["Use it", "Not now", "Stop these"]
 

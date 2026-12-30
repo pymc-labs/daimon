@@ -22,10 +22,10 @@ from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._live_asker import live_asker, reader_of
-from daimon.adapters.mcp.tools._own_card import post_own_card
+from daimon.adapters.mcp.tools._own_card import card_channel, post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
-from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id, real_thread_id
 from daimon.core.connections.calls import ByAgent
 from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
@@ -247,9 +247,8 @@ async def _post(
     if origin.platform == "teams":
         return ChatPlace("teams", conversation_of(origin.thread_id), message)
     if origin.platform == "discord":
-        channel = place_thread_id(origin.thread_id) or origin.parent_channel_id
-        return ChatPlace("discord", channel, message)
-    thread = None if origin.thread_id.startswith(DM_SCOPE_PREFIX) else origin.thread_id
+        return ChatPlace("discord", card_channel(origin), message)
+    thread = real_thread_id(origin.thread_id)
     return ChatPlace(origin.platform, origin.parent_channel_id, message, thread)
 
 
@@ -384,7 +383,11 @@ async def _decide_publish_request_impl(
             # In chat, text the agent read could ask to decide: the person's own press does.
             web = await tenant_links(runtime, auth)
             await chat_cards.post_request(
-                env, request_id, web, lambda card: _post(runtime, auth, origin, card)
+                env,
+                request_id,
+                web,
+                lambda card: _post(runtime, auth, origin, card),
+                direct=origin.thread_id.startswith(DM_SCOPE_PREFIX),
             )
             return {"id": str(request_id), "status": "waiting", "message": REQUEST_CARD}
         await inbox.decide(env, request_id, inbox.Decide(route=route, comment=comment or None))

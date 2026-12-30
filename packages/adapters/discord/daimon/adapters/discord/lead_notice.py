@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 
 import structlog
 from daimon.adapters.discord.card import card_rows, card_view
@@ -12,6 +13,7 @@ from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
 from daimon.core.lead_named_hold_notices import Attempt, Prepare
+from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.lead_intake_notices import Outcome
 from daimon.core.stores.lead_named_holds import (
     OUTCOME_BY_CONDITION,
@@ -48,9 +50,10 @@ def discord_lead_notifier(
     can_read: CanRead,
     is_closed: Callable[[], bool],
     policies: Mapping[uuid.UUID, DirectMessagePolicy],
+    server_of: Callable[[str], str | None] = lambda _guild_id: None,
 ) -> SendNotice:
     """DM a notice to one recipient: `refused` when they cannot get or may not read it, or
-    the deployment's DM policy keeps them out."""
+    the deployment's DM policy keeps them out. `server_of` names the notice's server."""
 
     async def send(notice: LeadNotice, recipient: str) -> Outcome:
         if is_closed():
@@ -70,8 +73,10 @@ def discord_lead_notifier(
                     [discord.ui.Button[discord.ui.LayoutView](label=label, url=url)]
                 )
             dm = await open_dm(guild, user)
+            where = fact_lines(("Server", server_of(notice.guild_id)))
+            told = replace(notice, facts=(where, *notice.facts)) if where else notice
             await dm.send(
-                view=card_view(notice.text, controls=controls),
+                view=card_view(told.text, controls=controls),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return "sent"
@@ -92,8 +97,9 @@ def discord_named_hold_notifier(
     open_dm: OpenDm,
     is_closed: Callable[[], bool],
     policies: Mapping[uuid.UUID, DirectMessagePolicy],
+    server_of: Callable[[str], str | None] = lambda _guild_id: None,
 ) -> Prepare:
-    """Send the fixed link-only card to a captured recipient in a private message."""
+    """Send a content-free card to a captured recipient, naming its server when known."""
 
     async def prepare(
         tenant_id: uuid.UUID,
@@ -124,10 +130,16 @@ def discord_named_hold_notifier(
                     "Private message blocked by delivery policy",
                 )
             try:
+                where = fact_lines(("Server", server_of(guild_id)))
+                text = (
+                    "A mail in the shared inbox needs you.\n"
+                    "Open it in Gmail and act on it; Daimon leaves it unread."
+                )
+                if where:
+                    text = f"{text}\n\n{where}"
                 await dm.send(
                     view=card_view(
-                        "A mail in the shared inbox needs you.\n"
-                        "Open it in Gmail and act on it; Daimon leaves it unread.",
+                        text,
                         controls=card_rows(
                             [
                                 discord.ui.Button[discord.ui.LayoutView](

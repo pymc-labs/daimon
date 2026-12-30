@@ -24,6 +24,7 @@ from daimon.core.posted_controls.cards import (
     card_for_request,
     card_text,
     classify_card_state,
+    dm_card,
     expired_message,
 )
 from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_notification_text
@@ -47,5 +48,6 @@ __all__ = [
     "card_notification_text",
     "card_text",
     "classify_card_state",
+    "dm_card",
     "expired_message",
 ]

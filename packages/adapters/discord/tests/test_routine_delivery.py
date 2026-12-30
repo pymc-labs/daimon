@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -978,6 +978,7 @@ async def test_explicit_owner_dm_never_looks_up_channel_or_changes_conversation(
             mode="disabled" if mode == "disabled" else "members"
         ),
         membership_resolver=CachedMembershipResolver(membership),
+        client=cast(Any, SimpleNamespace(get_guild=lambda _id: SimpleNamespace(name="Acme"))),
     )
     outcome = await poster(updated.model_copy(update={"delivery_payload": "private @everyone"}))
     fetch.assert_not_awaited()
@@ -987,7 +988,10 @@ async def test_explicit_owner_dm_never_looks_up_channel_or_changes_conversation(
     if dms.sent:
         assert dms.sent[0][:2] == (_GUILD, 1)
         assert "private @everyone" in dms.sent[0][2]
-        assert "Run " in dms.sent[0][2]
+        assert dms.sent[0][2].startswith("-# Monday routine at 09:00 UTC in Acme\n\n"), (
+            "the small line"
+        )
+        assert "Run " not in dms.sent[0][2], "no run id"
 
 
 @pytest.mark.parametrize(

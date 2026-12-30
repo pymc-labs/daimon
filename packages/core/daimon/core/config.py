@@ -4230,10 +4230,14 @@ class WorkflowsSettings(BaseModel):
         description="Most one workflow run may spend in USD, even with an admin's approval.",
     )
     webhook_per_minute: int = Field(
-        default=60, gt=0, description="Webhook calls one workflow trigger accepts a minute."
+        default=60,
+        gt=0,
+        description="Webhook calls or chat messages one workflow trigger accepts a minute.",
     )
     webhook_tenant_per_minute: int = Field(
-        default=600, gt=0, description="Webhook calls one workspace's workflows accept a minute."
+        default=600,
+        gt=0,
+        description="Webhook calls and chat messages one workspace's workflows accept a minute.",
     )
     webhook_max_body_bytes: int = Field(
         default=1 << 20, gt=0, description="Largest webhook body a workflow trigger accepts."

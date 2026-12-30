@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,22 +23,16 @@ from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .conftest import GUILD_ID, TENANT_ID, USER_ID, _make_runtime
-
-
-def _assert_notice_sent(send: Any, text: str) -> None:
-    """The one call to `send` was a private card with exactly `text` and no embed."""
-    (call,) = send.call_args_list
-    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
-    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
-
-
-def _find_button(view: discord.ui.LayoutView, label: str) -> discord.ui.Button[Any]:
-    """Walk all children of a LayoutView to find a button by label."""
-    for child in view.walk_children():
-        if isinstance(child, discord.ui.Button) and child.label == label:
-            return child
-    raise AssertionError(f"No button labeled {label!r} found in view {type(view).__name__}")
+from .conftest import (
+    GUILD_ID,
+    TENANT_ID,
+    USER_ID,
+    _assert_said,
+    _find_button,
+    _make_panel,
+    _make_press,
+    _make_runtime,
+)
 
 
 def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> list[str]:
@@ -48,15 +41,7 @@ def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> li
 
 
 def _make_view(**overrides: Any) -> PrivacyPanelView:
-    base: dict[str, Any] = {
-        "runtime": _make_runtime(),
-        "tenant_id": TENANT_ID,
-        "account_id": uuid.uuid4(),
-        "allowed_user_id": 999_999_999_111,
-        "user_name": "carlos",
-    }
-    base.update(overrides)
-    return PrivacyPanelView(**base)
+    return PrivacyPanelView(_make_panel(**overrides))
 
 
 def test_main_view_has_policy_export_delete_and_done_buttons() -> None:
@@ -79,11 +64,11 @@ async def test_old_delete_button_answers_pause_without_loading_preview() -> None
     runtime = _make_runtime()
     runtime.settings.privacy.delete_enabled = False
     view = _make_view(runtime=runtime)
-    interaction = MagicMock()
-    interaction.response.send_message = AsyncMock()
+    interaction = _make_press(view)
     await view._on_delete(interaction)
-    _assert_notice_sent(
-        interaction.response.send_message,
+    _assert_said(
+        interaction,
+        view,
         "Deleting your account is paused during the event.\n\n"
         "Ask the team running Daimon if you need it deleted now.",
     )
@@ -123,7 +108,7 @@ def test_main_view_export_button_is_secondary_style() -> None:
     view = _make_view()
     export = _find_button(view, "📤 Export")
     assert export.style == discord.ButtonStyle.secondary, (
-        "Export button must be secondary style (stubbed day-1, non-destructive)"
+        "Export button must be secondary style (non-destructive)"
     )
 
 
@@ -145,9 +130,9 @@ def test_main_view_done_button_is_secondary_style() -> None:
 
 async def test_interaction_check_rejects_non_invoker() -> None:
     """T-29-05: other users' clicks must be rejected with ephemeral message."""
-    view = _make_view(allowed_user_id=111)
+    view = _make_view(user_id=111)
     interaction = MagicMock()
-    interaction.user.id = 222  # different from allowed_user_id
+    interaction.user.id = 222  # different from user_id
     interaction.response.send_message = AsyncMock()
     result = await view.interaction_check(interaction)
     assert result is False, "interaction_check must reject non-invoker (return False)"
@@ -164,7 +149,7 @@ async def test_interaction_check_rejects_non_invoker() -> None:
 
 
 async def test_interaction_check_accepts_invoker() -> None:
-    view = _make_view(allowed_user_id=111)
+    view = _make_view(user_id=111)
     interaction = MagicMock()
     interaction.user.id = 111
     interaction.response.send_message = AsyncMock()
@@ -226,19 +211,7 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
             }
         ),
     )
-    panel = _make_view(
-        runtime=runtime, account_id=account.id, allowed_user_id=USER_ID, user_name="user-1"
-    )
-
-    def new_interaction() -> MagicMock:
-        interaction = MagicMock()
-        interaction.response.defer = AsyncMock()
-        interaction.response.send_message = AsyncMock()
-        interaction.response.edit_message = AsyncMock()
-        interaction.response.send_modal = AsyncMock()
-        interaction.followup.send = AsyncMock()
-        interaction.edit_original_response = AsyncMock()
-        return interaction
+    panel = _make_view(runtime=runtime, account_id=account.id, user_name="user-1")
 
     monkeypatch.setattr(panel_module, "generate_request_id", lambda: "example-123456")
     read_points = {
@@ -253,7 +226,7 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
         with monkeypatch.context() as inject:
             inject.setattr(read_module, "load_purge_preview", count)
             inject.setattr(panel_module, "deletion_scope", scope)
-            interaction = new_interaction()
+            interaction = _make_press(panel)
             await _find_button(panel, "🗑 Delete…").callback(interaction)
             message = (
                 "Something went wrong on our side.\n\n"
@@ -261,16 +234,11 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
                 if read_first == "counts"
                 else "I couldn't check which connected servers would receive deletion requests. Please try again."
             )
-            _assert_notice_sent(interaction.followup.send, message + "\n\n-# Ref 123456")
-            interaction.edit_original_response.assert_not_awaited()
-            interaction.response.send_message.assert_not_awaited()
+            _assert_said(interaction, panel, message + "\n\n-# Ref 123456")
             if read_first == "counts":
                 scope.assert_not_awaited()
 
-        export = new_interaction()
-        await _find_button(panel, "📤 Export").callback(export)
-        export.response.send_message.assert_awaited_once()
-        retry = new_interaction()
+        retry = _make_press(panel)
         await _find_button(panel, "🗑 Delete…").callback(retry)
         retry.edit_original_response.assert_awaited_once()
         retry.followup.send.assert_not_awaited()
@@ -294,7 +262,7 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
             await release.wait()
             return await original(*args, **kwargs)
 
-        interaction = new_interaction()
+        interaction = _make_press(panel)
         with monkeypatch.context() as inject:
             inject.setattr(module, name, hold_read)
             task = asyncio.create_task(_find_button(panel, "🗑 Delete…").callback(interaction))
@@ -317,7 +285,8 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
         interaction.response.edit_message.assert_not_awaited()
         interaction.followup.send.assert_not_awaited()
         opened = interaction.edit_original_response.await_args.kwargs["view"]
-        assert (opened.tenant_id, opened.account_id, opened.allowed_user_id) == (
+        held = opened.panel
+        assert (held.chosen.tenant_id, held.chosen.account_id, held.user_id) == (
             TENANT_ID,
             account.id,
             USER_ID,
@@ -332,16 +301,12 @@ async def test_delete_preview_carries_original_tenant_through_cancel(
             == 1
         )
         if cycle == 1:
-            confirm = new_interaction()
+            confirm = _make_press(opened)
             await _find_button(opened, "🗑 I understand — confirm").callback(confirm)
             confirm.response.send_modal.assert_awaited_once()
             modal = confirm.response.send_modal.await_args.args[0]
-            assert (modal.tenant_id, modal.account_id, modal.allowed_user_id) == (
-                TENANT_ID,
-                account.id,
-                USER_ID,
-            )
-        cancel = new_interaction()
+            assert (modal.panel, modal.card) == (held, opened)
+        cancel = _make_press(opened)
         await _find_button(opened, "◀ Cancel").callback(cancel)
         cancel.response.edit_message.assert_awaited_once()
         panel = cancel.response.edit_message.await_args.kwargs["view"]

@@ -48,7 +48,7 @@ from typing import Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import tell_expired, tell_presser
 from daimon.adapters.discord.wizard_render import build_wizard_view
 from daimon.core.stores.domain import WizardSessionRow
 from daimon.core.stores.wizard_session import get_wizard_session, update_wizard_state
@@ -102,7 +102,7 @@ async def _load_row(bot: DaimonBot, short_id: str) -> WizardSessionRow | None:
 async def _authorize_tap(row: WizardSessionRow | None, interaction: discord.Interaction) -> bool:
     """Shared requester/lifecycle gate for `WizardNavButton` and `WizardSelect`.
 
-    Sends the matching ephemeral rejection and returns False for: a missing
+    Tells the presser the matching rejection and returns False for: a missing
     row, a tap that did not come from the row's own message, a non-requester
     tap, an already-submitted row, or an abandoned or past-expiry row. This
     replaces what would otherwise be a silent no-op on a stale form. Returns
@@ -110,7 +110,7 @@ async def _authorize_tap(row: WizardSessionRow | None, interaction: discord.Inte
     the form was posted as.
     """
     if row is None:
-        await _reply_or_followup(interaction, _NOT_AVAILABLE)
+        await tell_presser(interaction, _NOT_AVAILABLE)
         return False
     message = interaction.message
     if message is not None and str(message.id) != row.message_id:
@@ -125,28 +125,18 @@ async def _authorize_tap(row: WizardSessionRow | None, interaction: discord.Inte
             expected_message_id=row.message_id,
             actual_message_id=str(message.id),
         )
-        await _reply_or_followup(interaction, _NOT_AVAILABLE)
+        await tell_presser(interaction, _NOT_AVAILABLE)
         return False
     if str(interaction.user.id) != row.requester_platform_user_id:
-        await _reply_or_followup(interaction, _WRONG_REQUESTER)
+        await tell_presser(interaction, _WRONG_REQUESTER)
         return False
     if row.status == WizardStatus.SUBMITTED:
-        await _reply_or_followup(interaction, _ALREADY_SUBMITTED)
+        await tell_presser(interaction, _ALREADY_SUBMITTED)
         return False
     if row.status == WizardStatus.ABANDONED or row.expires_at < datetime.now(UTC):
-        await _reply_or_followup(interaction, _EXPIRED)
+        await tell_expired(interaction, _EXPIRED)
         return False
     return True
-
-
-async def _reply_or_followup(interaction: discord.Interaction, message: str) -> None:
-    """Send `message` ephemerally, via the response if it is still open or
-    via the followup once it has already been used (deferred or replied)."""
-    card = notice_card(message)
-    if interaction.response.is_done():
-        await interaction.followup.send(view=card, ephemeral=True)
-    else:
-        await interaction.response.send_message(view=card, ephemeral=True)
 
 
 async def _reconstruct_row(
@@ -159,7 +149,7 @@ async def _reconstruct_row(
         async with asyncio.timeout(_LOOKUP_TIMEOUT):
             return await _load_row(bot, short_id), False
     except TimeoutError:
-        await _reply_or_followup(interaction, _LOOKUP_TIMED_OUT)
+        await tell_presser(interaction, _LOOKUP_TIMED_OUT)
         return None, True
 
 
@@ -209,7 +199,7 @@ async def _apply_and_render(
         # The row changed under this tap (expired, erased, submitted, or
         # written by a tap that landed first) -- leave the message alone
         # rather than re-rendering a screen that no longer matches the row.
-        await interaction.followup.send(view=notice_card(_STALE), ephemeral=True)
+        await tell_presser(interaction, _STALE)
         return
     # A re-render carries the agent-authored prompt and question verbatim in
     # its head text; nothing in a form legitimately needs to mention anyone.
@@ -288,7 +278,7 @@ class WizardNavButton(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard.nav_interaction_check_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CHECK_FAILED)
+            await tell_presser(interaction, _CHECK_FAILED)
             return False
 
     async def callback(  # type: ignore[override]  # see from_custom_id
@@ -324,7 +314,7 @@ class WizardNavButton(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard.nav_callback_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
 
 class WizardSelect(
@@ -424,7 +414,7 @@ class WizardSelect(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard.select_interaction_check_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CHECK_FAILED)
+            await tell_presser(interaction, _CHECK_FAILED)
             return False
 
     async def callback(  # type: ignore[override]  # see WizardNavButton.callback
@@ -449,7 +439,7 @@ class WizardSelect(
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard.select_callback_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)
 
 
 class WizardCustomTextModal(discord.ui.Modal):
@@ -491,7 +481,7 @@ class WizardCustomTextModal(discord.ui.Modal):
             await interaction.response.defer()
             row = await _load_row(self._bot, self._row.id)
             if row is None:
-                await interaction.followup.send(view=notice_card(_NOT_AVAILABLE), ephemeral=True)
+                await tell_presser(interaction, _NOT_AVAILABLE)
                 return
             text = str(self.answer_input.value or "")
             action = f"s{self._step_index}_custom"
@@ -502,9 +492,9 @@ class WizardCustomTextModal(discord.ui.Modal):
             except ValueError:
                 # The pure transition already refuses empty/whitespace text
                 # -- surface that as an ephemeral notice, not a state change.
-                await interaction.followup.send(view=notice_card(_EMPTY_TEXT), ephemeral=True)
+                await tell_presser(interaction, _EMPTY_TEXT)
         except Exception as err:
             # dynamic-item dispatch is an adapter boundary (see module docstring); discord.py's own
             # dispatcher swallows anything raised here
             _log.exception("wizard.modal_submit_failed", err_type=type(err).__name__)
-            await _reply_or_followup(interaction, _CALLBACK_FAILED)
+            await tell_presser(interaction, _CALLBACK_FAILED)

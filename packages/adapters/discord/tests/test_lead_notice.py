@@ -70,6 +70,27 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
     )
 
 
+async def test_a_lead_notice_names_the_server_it_is_about() -> None:
+    dm = MagicMock(send=AsyncMock())
+
+    async def open_dm(guild: int, user: int) -> MagicMock:
+        return dm
+
+    async def can_read(guild: int, channel: int, user: int) -> bool:
+        return True
+
+    send = discord_lead_notifier(
+        open_dm, can_read, lambda: False, {}, server_of=lambda guild_id: "Acme"
+    )
+    assert await send(_notice(), "400") == "sent"
+    shown = "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components()))
+    assert "Server: Acme" in shown and shown.index("Server: Acme") < shown.index("A notice from")
+    quiet = discord_lead_notifier(open_dm, can_read, lambda: False, {})
+    assert await quiet(_notice(), "400") == "sent"
+    shown = "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components()))
+    assert "Server:" not in shown, "an unreadable server name is left out"
+
+
 @pytest.mark.parametrize("stage", ["read", "open"])
 @pytest.mark.parametrize(
     ("payload", "outcome"),
@@ -106,7 +127,9 @@ async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce
         opened.append((guild, user))
         return dm
 
-    send = discord_named_hold_notifier(open_dm, lambda: False, {})
+    send = discord_named_hold_notifier(
+        open_dm, lambda: False, {}, server_of=lambda _guild_id: "Acme"
+    )
     link = "https://mail.google.com/mail/u/owner@example.test/#all/private-1"
     assert await _send_hold(send, uuid.uuid4(), "1", "400", link, "1234") == (
         "sent",
@@ -118,6 +141,11 @@ async def test_named_hold_card_has_only_fixed_words_and_a_link_with_stable_nonce
     assert kwargs["nonce"] == "1234"
     assert "owner@example.test" not in component_text(components)
     assert "private-1" not in component_text(components)
+    assert component_text(components) == [
+        "A mail in the shared inbox needs you.\n"
+        "Open it in Gmail and act on it; Daimon leaves it unread.\n\n"
+        "Server: Acme"
+    ]
     assert "Open it in Gmail" in str(components)
     assert link in str(components)
     assert "embed" not in kwargs

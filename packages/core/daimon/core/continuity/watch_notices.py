@@ -11,10 +11,11 @@ can miss the first message in the DM; the stable Discord nonce dedups that resen
 only within Discord's few-minute nonce window, which the 2-minute claim lease sits in.
 """
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Protocol
 
+from daimon.core.notice_facts import brief, thing_in
 from daimon.core.stores.domain import WatchRow
 from daimon.core.stores.watches import (
     REFUSED,
@@ -49,7 +50,9 @@ async def poll_watch_notices(
     *,
     deliver: DeliverNotice,
     platform: str = "discord",
+    server_of: Callable[[str], str | None] = lambda _workspace_id: None,
 ) -> None:
+    """Send each due notice. `server_of` names a workspace's Discord server, when known."""
     async with sessions.begin() as db:
         await prune_notice_receipts(db, now=datetime.now(UTC))
     for _ in range(4):
@@ -63,7 +66,7 @@ async def poll_watch_notices(
             continue  # An earlier attempt sent it; the claim is already settled.
         watch, workspace_id = notice
         try:
-            message = notice_text(watch, attempt.kind)
+            message = notice_text(watch, attempt.kind, server_of(workspace_id))
             delivered = await deliver(watch, workspace_id, message, attempt=attempt)
         except Exception:
             # The send may have reached the platform; the next attempt reads the DM first.
@@ -84,14 +87,24 @@ async def poll_watch_notices(
             )
 
 
-def notice_text(watch: WatchRow, kind: str) -> str:
-    """The owner's wording for each `notice_kind`; the kind is fixed when the notice is claimed."""
-    label = f"Watch {watch.id} ({' '.join(watch.instructions.split())[:80]})"
-    reason = str(watch.source_state.get("reason", ""))
+def watch_label(watch: WatchRow) -> str:
+    """The watch as its owner knows it: what they asked it to watch, in a few words."""
+    return brief(watch.instructions)
+
+
+def notice_text(watch: WatchRow, kind: str, server: str | None = None) -> str:
+    """The owner's wording for each `notice_kind`; the kind is fixed when the notice is claimed.
+
+    It names the watch by what it watches and, on Discord, its server, so one notice is
+    never mistaken for another (a resumed send matches only its own DM).
+    """
+    words = watch_label(watch)
+    label = thing_in(f'Your watch "{words}"' if words else "Your watch", server)
+    reason = str(watch.source_state.get("reason", "")).removeprefix("Watch paused: ")
     if kind == "expired":
         return f"{label} expired."
     if kind == "paused":
-        return f"{label}: {reason}"
+        return f"{label} paused: {reason}" if reason else f"{label} paused."
     if kind == "tool_unlisted":
         return (
             f"{label} paused: watches here can no longer check that tool.\n"

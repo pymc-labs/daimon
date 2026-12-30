@@ -284,6 +284,11 @@ async def create_run(
     return RunRow.model_validate(orm)
 
 
+async def tenant_of(session: AsyncSession, run_id: uuid.UUID) -> uuid.UUID | None:
+    """A run's workspace, for a press in a private message that names none."""
+    return await session.scalar(select(WorkflowRun.tenant_id).where(WorkflowRun.id == run_id))
+
+
 async def get_run(
     session: AsyncSession,
     run_id: uuid.UUID,

@@ -51,7 +51,6 @@ async def poll_named_holds_once(
                 continue
             state = data.Outcome.RETRY
             reason: str | None = None
-            entered = False
             try:
                 if should_stop():
                     state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
@@ -71,25 +70,15 @@ async def poll_named_holds_once(
                         state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
                     elif should_stop():
                         state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
-                    elif not await data.mark_send_prepared(sessions, item, clock()):
-                        state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
-                    elif should_stop():
-                        state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
                     elif not await data.enter_send(sessions, item, clock()):
                         state = data.OUTCOME_BY_CONDITION[data.Condition.NO_LONGER_ELIGIBLE]
                     else:
-                        entered = True
                         # The row and workspace were read without a lock just
                         # before this one call. A concurrent erasure may finish
                         # after the read; settlement will not restore its row.
                         state, reason = await prepared(url, item.nonce)
             except Exception as exc:
                 log.warning("lead_named_hold.delivery_error", err_type=type(exc).__name__)
-            # Only a claim stopped before send entry is given back. Entry has
-            # already spent its attempt, even if shutdown cuts the send.
-            if should_stop() and not entered and state != data.Outcome.SENT:
-                state = data.OUTCOME_BY_CONDITION[data.Condition.WORKER_STOPPING]
-                reason = None
             await data.settle(sessions, item, state, reason, clock())
             sent += state == data.Outcome.SENT
         except Exception as exc:

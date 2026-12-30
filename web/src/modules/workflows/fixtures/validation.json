@@ -7912,6 +7912,208 @@
    ],
    "warnings": [],
    "grants": []
+  },
+  {
+   "name": "a message trigger with a reaction",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Away",
+    "defaults": {
+     "agent": "writer",
+     "budget_usd": 2
+    },
+    "start": "done",
+    "triggers": [
+     {
+      "id": "tagged",
+      "kind": "message",
+      "match": "message.mentions.exists(p, p.away != null)",
+      "inputs": {
+       "away": "${{ message.mentions.exists(p, p.away == 'away') }}"
+      }
+     }
+    ],
+    "nodes": {
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "origin",
+       "react": "${{ inputs.away ? '\ud83c\udfd6\ufe0f' : '\ud83d\udc22' }}"
+      }
+     }
+    },
+    "inputs": {
+     "type": "object",
+     "properties": {
+      "away": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "away"
+     ]
+    }
+   },
+   "errors": [],
+   "warnings": [],
+   "grants": []
+  },
+  {
+   "name": "a reaction that reads an input the workflow does not take",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Away",
+    "defaults": {
+     "agent": "writer",
+     "budget_usd": 2
+    },
+    "start": "done",
+    "triggers": [
+     {
+      "id": "tagged",
+      "kind": "message",
+      "match": "message.mentions.exists(p, p.away != null)",
+      "inputs": {
+       "away": "${{ message.mentions.exists(p, p.away == 'away') }}"
+      }
+     }
+    ],
+    "nodes": {
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "origin",
+       "react": "${{ inputs.nope }}"
+      }
+     }
+    },
+    "inputs": {
+     "type": "object",
+     "properties": {
+      "away": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "away"
+     ]
+    }
+   },
+   "errors": [
+    "unknown_ref:done"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a message trigger needs channels or a match",
+   "server_only": true,
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Away",
+    "defaults": {
+     "agent": "writer",
+     "budget_usd": 2
+    },
+    "start": "done",
+    "triggers": [
+     {
+      "id": "any",
+      "kind": "message"
+     }
+    ],
+    "nodes": {
+     "done": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "message_shape:"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a reaction goes to origin and carries nothing else",
+   "server_only": true,
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Away",
+    "defaults": {
+     "agent": "writer",
+     "budget_usd": 2
+    },
+    "start": "done",
+    "triggers": [
+     {
+      "id": "tagged",
+      "kind": "message",
+      "match": "message.mentions.exists(p, p.away != null)",
+      "inputs": {
+       "away": "${{ message.mentions.exists(p, p.away == 'away') }}"
+      }
+     }
+    ],
+    "nodes": {
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "home",
+       "react": "\ud83d\udc22",
+       "message": "Hi"
+      }
+     }
+    },
+    "inputs": {
+     "type": "object",
+     "properties": {
+      "away": {
+       "type": "boolean"
+      }
+     },
+     "required": [
+      "away"
+     ]
+    },
+    "home": {
+     "channel": "C0HOME"
+    }
+   },
+   "errors": [
+    "react_shape:done"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a reaction needs a message or mention trigger",
+   "server_only": true,
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Away",
+    "defaults": {
+     "agent": "writer",
+     "budget_usd": 2
+    },
+    "start": "done",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "nodes": {
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "origin",
+       "react": "\ud83d\udc22"
+      }
+     }
+    }
+   },
+   "errors": [
+    "react_no_message:done"
+   ],
+   "warnings": []
   }
  ]
 }

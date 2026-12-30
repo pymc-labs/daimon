@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -21,15 +23,20 @@ from daimon.core._models import (
     GitHubConnectClickIntent,
     GitHubConnectFlow,
     GitHubConnectInvitation,
+    GitHubIssuedToken,
     GitHubUserLink,
     PlatformPrincipal,
+    SecurityAuditEvent,
     Tenant,
     TenantAccessPolicyRecord,
     TenantGitHubRepo,
     ThreadSession,
 )
 from daimon.core.github_app_session import (
+    AppSessionAccess,
+    AppToken,
     close_headless_app_session,
+    finish_app_delivery,
 )
 from daimon.core.github_connect_delivery import poll_once
 from daimon.core.github_credentials import build_multifernet, encrypt_token
@@ -45,13 +52,250 @@ from daimon.core.stores import (
     github_links,
 )
 from daimon.core.stores.github_connect_notices import ConnectNotice, claim_next, expire_old, settle
+from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.task_continuations import get_continuation
-from sqlalchemy import text
+from daimon.testing.hang_limit import hang_limit
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _linked_permissions = partial(
     linked_permissions, installation_id=88, client_id="client", client_secret="secret"
 )
+
+
+def test_confirm_requester_account_lock_mode() -> None:
+    function = ast.parse(inspect.getsource(github_connect.confirm)).body[0]
+    account_reads = [
+        call
+        for call in ast.walk(function)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "get"
+        and call.args
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id == "Account"
+    ]
+    assert len(account_reads) == 1
+    lock_options = [
+        keyword.value for keyword in account_reads[0].keywords if keyword.arg == "with_for_update"
+    ]
+    assert len(lock_options) == 1
+    assert ast.literal_eval(lock_options[0]) == {"key_share": True}
+
+
+@pytest.mark.asyncio
+async def test_confirm_account_lock_allows_token_audit(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    tenant_id, admin_id = uuid.uuid4(), uuid.uuid4()
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id="workspace"))
+    await db_session.flush()
+    db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+    await db_session.flush()
+    token = await github_connect.mint_invitation(
+        db_session, tenant_id=tenant_id, requester_account_id=admin_id
+    )
+    await github_connect.create_flow(
+        db_session,
+        invitation_hash=github_connect.digest(token),
+        state="state",
+        cookie="cookie",
+        encrypted_verifier=b"encrypted",
+    )
+    await db_session.commit()
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as writer, sessions() as reader, writer.begin():
+        assert await github_connect.confirm(
+            writer, state="state", cookie="cookie", github_user_id=17, repos=[]
+        )
+        async with reader.begin():
+            await reader.scalar(
+                select(Account.id)
+                .where(Account.id == admin_id)
+                .with_for_update(read=True, key_share=True, nowait=True)
+            )
+            await append_event(
+                reader,
+                tenant_id=tenant_id,
+                account_id=admin_id,
+                agent_id=None,
+                platform="discord",
+                platform_user_id="admin",
+                tool_name="read",
+                operation=None,
+                outcome="allowed",
+                reason="completed",
+            )
+
+
+@pytest.mark.parametrize("first", ["confirmation", "delivery"])
+async def test_confirmation_and_token_delivery_finish_in_both_lock_orders(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine, first: str
+) -> None:
+    tenant_id, admin_id, agent_id = (uuid.uuid4() for _ in range(3))
+    repo = github_connect.RepoConfirmation(
+        repo_id=101,
+        owner_id=771,
+        installation_id=771,
+        full_name="owner/repo",
+        max_access="write",
+    )
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
+    await db_session.flush()
+    db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+    db_session.add(
+        TenantGitHubRepo(
+            tenant_id=tenant_id,
+            repo_id=101,
+            owner_id=771,
+            installation_id=771,
+            repo_full_name="owner/repo",
+            max_access="write",
+            authorized_by_github_user_id=17,
+            status="active",
+            version=1,
+        )
+    )
+    await db_session.flush()
+    await github_app_installations.upsert_github_app(
+        db_session,
+        installation_id=771,
+        account_id=771,
+        account_login="owner",
+        account_type="Organization",
+        repository_selection="selected",
+        suspended_at=None,
+    )
+    db_session.add(
+        AgentGitHubGrant(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            repo_id=101,
+            baseline_access="write",
+            ceiling_access="write",
+            mount_path=None,
+            is_working_repo=True,
+            granted_by_account_id=admin_id,
+        )
+    )
+    invitation_token = await github_connect.mint_invitation(
+        db_session,
+        tenant_id=tenant_id,
+        requester_account_id=admin_id,
+        agent_id=agent_id,
+        agent_name="Helper",
+    )
+    await github_connect.create_flow(
+        db_session,
+        invitation_hash=github_connect.digest(invitation_token),
+        state="race-state",
+        cookie="race-cookie",
+        encrypted_verifier=b"encrypted",
+    )
+    await db_session.flush()
+    issued = await github_issued_tokens.create_pending(
+        db_session,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        session_id="pending:race",
+        installation_id=771,
+        repo_ids=[101],
+        permissions={"contents": "write"},
+        grant_versions={"grant:101": 1, "authorization:101": 1},
+        expires_at=datetime.now(UTC) + timedelta(minutes=55),
+        requester_account_id=admin_id,
+        github_user_id=17,
+        link_generation=1,
+    )
+    await github_issued_tokens.store_token(
+        db_session,
+        token_id=issued.token_id,
+        token="token",
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+    )
+    await db_session.commit()
+
+    account_held, release_account = asyncio.Event(), asyncio.Event()
+    grant_held, release_grant = asyncio.Event(), asyncio.Event()
+
+    class AccountPauseSession(AsyncSession):
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            row = await super().get(*args, **kwargs)
+            if args and args[0] is Account and kwargs.get("with_for_update"):
+                account_held.set()
+                await release_account.wait()
+            return row
+
+    class GrantPauseSession(AsyncSession):
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            result = await super().execute(*args, **kwargs)
+            parameters = args[1] if len(args) > 1 else kwargs.get("params")
+            if isinstance(parameters, dict) and parameters.get("key") == (
+                f"github-agent-grants:{tenant_id}:{agent_id}"
+            ):
+                grant_held.set()
+                await release_grant.wait()
+            return result
+
+    confirmation_sessions = async_sessionmaker(
+        db_committing_engine, class_=AccountPauseSession, expire_on_commit=False
+    )
+    delivery_sessions = async_sessionmaker(
+        db_committing_engine, class_=GrantPauseSession, expire_on_commit=False
+    )
+    access = AppSessionAccess(
+        (),
+        (AppToken(issued.token_id, "token", 771, (101,), "write", "GH_TOKEN_I771_0"),),
+        "token",
+    )
+
+    async def confirm() -> None:
+        async with confirmation_sessions.begin() as session:
+            assert await github_connect.confirm(
+                session,
+                state="race-state",
+                cookie="race-cookie",
+                github_user_id=17,
+                repos=[repo],
+            )
+
+    async def deliver() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(204))
+        ) as client:
+            await finish_app_delivery(
+                delivery_sessions,
+                client,
+                access=access,
+                provisional_session_id="pending:race",
+                session_id="live:race",
+                grant_guard=(tenant_id, agent_id),
+            )
+
+    async with hang_limit("confirmation and token delivery cross their locks"):
+        first_task = asyncio.create_task(confirm() if first == "confirmation" else deliver())
+        second_task: asyncio.Task[None] | None = None
+        try:
+            await (account_held if first == "confirmation" else grant_held).wait()
+            second_task = asyncio.create_task(deliver() if first == "confirmation" else confirm())
+            await (grant_held if first == "confirmation" else account_held).wait()
+        finally:
+            release_account.set()
+            release_grant.set()
+        assert second_task is not None
+        outcomes = await asyncio.gather(first_task, second_task, return_exceptions=True)
+        assert outcomes == [None, None]
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        token_row = await session.get(GitHubIssuedToken, issued.token_id)
+        audit = await session.scalar(
+            select(SecurityAuditEvent).where(
+                SecurityAuditEvent.github_token_id == issued.token_id,
+                SecurityAuditEvent.operation == "github_token_deliver",
+            )
+        )
+    assert token_row is not None and token_row.status == "delivered"
+    assert audit is not None and audit.account_id == admin_id
 
 
 @pytest.mark.asyncio

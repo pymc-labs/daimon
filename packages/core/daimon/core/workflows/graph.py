@@ -195,6 +195,7 @@ def _deliver(prefix: str, deliver: Deliver, scope: Scope) -> list[Template]:
         "also": list(deliver.also or []),
         "mention": list(deliver.mention or []),
         "files": deliver.files,
+        "react": deliver.react,
     }
     return [t for name, value in fields.items() for t in _strings(prefix + name, value, scope)]
 
@@ -255,7 +256,7 @@ def spec_templates(spec: Spec) -> list[Template]:
         elif trigger.kind == "event":
             found += _bare(f"triggers.{i}.match", trigger.match, "event")
             found += _strings(f"triggers.{i}.inputs", trigger.inputs, "event")
-        elif trigger.kind == "mention":
+        elif trigger.kind == "mention" or trigger.kind == "message":
             found += _bare(f"triggers.{i}.match", trigger.match, "mention")
             found += _strings(f"triggers.{i}.inputs", trigger.inputs, "mention")
         elif trigger.kind == "poll":
