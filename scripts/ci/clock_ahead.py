@@ -21,6 +21,9 @@ EXTRA_LEGS: tuple[dict[str, str | int], ...] = (
     {"suite": "notebook-host", "paths": "apps/notebook-host", "shard": 0, "shards": 1},
 )
 
+# The light inventory leg selects a file already selected by the core clock leg.
+CLOCK_COVERED_BY_CORE = frozenset({"rule-inventory"})
+
 
 @dataclass(frozen=True)
 class MixedClockCase:
@@ -77,6 +80,7 @@ def legs() -> list[dict[str, str | int]]:
         }
         for matrix in matrices.values()
         for leg in matrix
+        if leg["suite"] not in CLOCK_COVERED_BY_CORE
     ] + [dict(leg) for leg in EXTRA_LEGS]
 
 
