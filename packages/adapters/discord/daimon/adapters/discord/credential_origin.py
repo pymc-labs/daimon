@@ -5,7 +5,7 @@ from __future__ import annotations
 import anthropic
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import request_pin_refusal
 from daimon.core.channel_backend import backend_refusal_causes
@@ -16,6 +16,9 @@ from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
 
 import discord
+
+#: The cards pressed in a direct message: the others are posted in a server only.
+_DM_KINDS = CONNECT_KINDS | {"env", "env_file"}
 
 
 def is_credential_interaction_valid(
@@ -32,7 +35,7 @@ def is_credential_interaction_valid(
         # A private chat has no server: only a card posted there is pressed there.
         return (
             row.platform == "discord"
-            and row.kind in CONNECT_KINDS
+            and row.kind in _DM_KINDS
             and is_dm_thread("discord", row.origin_thread_id or "")
             and str(interaction.channel_id) == row.channel_id
             and _is_posted_card(interaction, row)
@@ -90,20 +93,16 @@ async def resolve_credential_target(
             tenant_id=str(row.tenant_id),
             causes=backend_refusal_causes(error),
         )
-        await interaction.followup.send(
-            view=notice_card(
-                "I couldn't verify this agent. Nothing was saved; please try submitting again."
-            ),
-            ephemeral=True,
+        await tell_presser(
+            interaction,
+            "I couldn't verify this agent. Nothing was saved; please try submitting again.",
         )
         return None
     if agent is None:
-        await interaction.followup.send(
-            view=notice_card(
-                "This request's agent no longer exists. Nothing was saved. "
-                "Ask Daimon for a new request for the intended agent."
-            ),
-            ephemeral=True,
+        await tell_presser(
+            interaction,
+            "This request's agent no longer exists. Nothing was saved. "
+            "Ask Daimon for a new request for the intended agent.",
         )
         return None
     if await refuse_if_pinned_elsewhere(interaction, runtime=runtime, row=row, agent=agent):
@@ -128,5 +127,5 @@ async def refuse_if_pinned_elsewhere(
         )
     if refusal is None:
         return False
-    await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
+    await tell_presser(interaction, refusal)
     return True

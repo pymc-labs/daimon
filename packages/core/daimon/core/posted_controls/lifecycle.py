@@ -188,30 +188,45 @@ REMIND_AFTER_S: Final[float] = 600.0
 REMIND_MIN_LEFT_S: Final[float] = 60.0
 STILL_WAITING_MESSAGE: Final[str] = "This is still waiting for your click."
 
+type Unsend = Callable[[], Awaitable[object]]
+#: Posts the reminder and returns what deletes it, or None where it has to stay.
+type Remind = Callable[[], Awaitable[Unsend | None]]
+
 
 async def _remind_once(
-    future: asyncio.Future[ConfirmationAnswer],
-    expires_at: datetime,
-    remind: Callable[[], Awaitable[None]] | None,
-) -> None:
+    future: asyncio.Future[ConfirmationAnswer], expires_at: datetime, remind: Remind | None
+) -> Unsend | None:
     """Wait up to REMIND_AFTER_S; a card still open with a minute or more left pings once.
 
     The ping is bounded by the card's remaining time, so a slow platform post can
-    never hold the card past its expiry.
+    never hold the card past its expiry. Returns what deletes the ping, for `_unsend`.
     """
     timeout_s = (expires_at - datetime.now(UTC)).total_seconds()
     if remind is None or timeout_s - REMIND_AFTER_S < REMIND_MIN_LEFT_S:
-        return
+        return None
     try:
         await asyncio.wait_for(asyncio.shield(future), timeout=REMIND_AFTER_S)
     except TimeoutError:
         left = (expires_at - datetime.now(UTC)).total_seconds()
         if future.done() or left < REMIND_MIN_LEFT_S:
-            return
+            return None
         try:
-            await asyncio.wait_for(remind(), timeout=left)
+            return await asyncio.wait_for(remind(), timeout=left)
         except Exception as error:  # A missed reminder never ends the wait.
             _log.warning("confirmation.remind_failed", error_type=type(error).__name__)
+    return None
+
+
+def _unsend(reminder: Unsend | None) -> None:
+    """Delete the reminder of a card that has ended, in the background. One that stays does
+    no harm."""
+    if reminder is not None:
+        queue_card_edit(
+            reminder(),
+            card_key=reminder,
+            failure_errors=(Exception,),
+            failed_event="confirmation.reminder_left",
+        )
 
 
 class PostedConfirmations[Card: PromptCard]:
@@ -231,7 +246,7 @@ class PostedConfirmations[Card: PromptCard]:
         *,
         post: Callable[[str], Awaitable[Card]],
         retire: Callable[[Card, ConfirmationCardState], Awaitable[None]],
-        remind: Callable[[], Awaitable[None]] | None = None,
+        remind: Remind | None = None,
         after_post: Callable[[Card], Awaitable[None]] | None = None,
     ) -> ConfirmationAnswer:
         """Post the card and wait for its answer.
@@ -254,13 +269,14 @@ class PostedConfirmations[Card: PromptCard]:
             del self._posting[token]
             posting.set()
         timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
+        reminder: Unsend | None = None
         try:
             if after_post is not None:
                 try:
                     await after_post(posted)
                 except Exception as error:  # The card is up; a failed record never ends it.
                     _log.warning("confirmation.after_post_failed", error_type=type(error).__name__)
-            await _remind_once(future, prompt.expires_at, remind)
+            reminder = await _remind_once(future, prompt.expires_at, remind)
             timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
             answer = await self.pending.wait(token, future, timeout_s=timeout_s)
         except BaseException:
@@ -270,6 +286,8 @@ class PostedConfirmations[Card: PromptCard]:
             # posted card still needs Stopped if the turn is cancelled then.
             await retire(posted, "stopped")
             raise
+        finally:
+            _unsend(reminder)
         posted = self.cards.pop(token, None)
         if answer == "expired" and posted is not None:
             self.expired_tokens.append(token)
@@ -355,12 +373,13 @@ async def wait_local_confirmation(
     *,
     stop: Callable[[], None],
     retire: Callable[[ConfirmationCardState], Awaitable[None]],
-    remind: Callable[[], Awaitable[None]] | None = None,
+    remind: Remind | None = None,
 ) -> ConfirmationAnswer:
     """Discord cancels its future and stops its view before a retire edit."""
     timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
+    reminder: Unsend | None = None
     try:
-        await _remind_once(future, prompt.expires_at, remind)
+        reminder = await _remind_once(future, prompt.expires_at, remind)
         timeout_s = max(0.0, (prompt.expires_at - datetime.now(UTC)).total_seconds())
         answer = await asyncio.wait_for(asyncio.shield(future), timeout=timeout_s)
     except TimeoutError:
@@ -370,6 +389,8 @@ async def wait_local_confirmation(
         stop()
         await retire("stopped")
         raise
+    finally:
+        _unsend(reminder)
     if answer == "expired":
         future.cancel()
         stop()

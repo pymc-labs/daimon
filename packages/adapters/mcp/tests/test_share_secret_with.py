@@ -59,6 +59,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         uid: MagicMock(bot=False, create_dm=AsyncMock(return_value=_dm(uid))) for uid in "12"
     }
     guild = MagicMock(fetch_member=AsyncMock(side_effect=lambda uid: members[str(uid)]))
+    guild.name = "Acme"
     client = MagicMock(fetch_guild=AsyncMock(return_value=guild))
     monkeypatch.setattr(tool, "rest_client", MagicMock(return_value=_cm(client)))
     create = AsyncMock(return_value=SHARE)
@@ -123,6 +124,7 @@ async def test_it_goes_to_the_asker_and_the_result_holds_no_value(wired: dict[st
     assert "s3cret" not in result.model_dump_json()
     assert wired["create"].await_args.kwargs["recipient"] == "1"
     assert "s3cret" not in _card(wired, "1") and "sss:" in _card(wired, "1")
+    assert "in **Acme**" in _card(wired, "1"), "the card says which server it is from"
 
 
 async def test_only_an_admin_sends_it_to_someone_else(wired: dict[str, Any]) -> None:
@@ -136,6 +138,7 @@ async def test_a_key_for_someone_else_waits_for_the_askers_send(wired: dict[str,
     result = await _call("2")
     assert wired["create"].await_args.kwargs["awaiting_sender"] is True
     assert "ssc:" in _card(wired, "1"), "the Send card goes to the asker"
+    assert "in **Acme**" in _card(wired, "1"), "the asker is told which server too"
     wired["members"]["2"].create_dm.assert_not_awaited()
     assert "Send button" in result.note
     assert "TOGGL_API_TOKEN" in _card(wired, "1"), "the card names the key that goes out"

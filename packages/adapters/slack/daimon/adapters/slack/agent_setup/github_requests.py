@@ -14,6 +14,8 @@ from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.access_policy import real_thread_id
+from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import (
     ConnectCard,
     connect_button_blocks,
@@ -53,7 +55,7 @@ async def _replace_card(
     client: AsyncWebClient,
     *,
     channel_id: str,
-    thread_id: str,
+    thread_id: str | None,
     user_id: str,
     text: str,
     error: bool,
@@ -210,7 +212,7 @@ async def update_requester_card(
             )
             sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=request.parent_channel_id,
-                thread_ts=request.thread_id,
+                thread_ts=real_thread_id(request.thread_id),
                 user=request.requester_platform_user_id,
                 text=text,
                 blocks=blocks,
@@ -378,7 +380,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             await _replace_card(
                 client,
                 channel_id=channel_id,
-                thread_id=request.thread_id,
+                thread_id=real_thread_id(request.thread_id),
                 user_id=user_id,
                 text=text,
                 error=error,
@@ -419,6 +421,17 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         await respond(
             "Request cancelled." if changed else "This request is unavailable.", error=not changed
         )
+        return
+    async with runtime.sessionmaker() as session:
+        over = await private_chat_over(
+            session,
+            tenant_id=tenant_id,
+            account_id=request.requester_account_id,
+            platform="slack",
+            scope_id=request.thread_id,
+        )
+    if over is not None:
+        await respond(over, error=True)
         return
     if decision == "hide":
         async with runtime.sessionmaker.begin() as session:
@@ -517,7 +530,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         await send_link(
             client,
             channel_id=channel_id,
-            thread_id=request.thread_id,
+            thread_id=real_thread_id(request.thread_id),
             user_id=user_id,
             url=url,
             app_root_url=str(runtime.settings.mcp.app_root_url)

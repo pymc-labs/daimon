@@ -19,25 +19,39 @@ its line goes:
   a team Daimon is installed in.
 - An ask posted into a thread the run did not open takes only replies to it. Slack and
   Teams messages carry no reply reference, so there it is answered by its buttons only.
+- The reminder of an ask, and of an approval card, is deleted once it is settled on Discord
+  and Slack. Daimon's Teams sender can only post and edit, so a reminder stays there.
+- A workflow's direct message names its server on Discord only, where one bot's messages from
+  every server share one conversation. A Slack or Teams app talks for one workspace.
 """
 
 from __future__ import annotations
 
 import inspect
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+from daimon.adapters.discord import tool_confirmation as discord_approvals
 from daimon.adapters.discord import workflow_cards as discord_cards
 from daimon.adapters.discord import workflow_delivery as discord_posts
 from daimon.adapters.discord.commands.workflows import WorkflowsCog
+from daimon.adapters.slack import tool_confirmation as slack_approvals
 from daimon.adapters.slack import workflow_asks as slack_asks
 from daimon.adapters.slack import workflow_cards as slack_cards
 from daimon.adapters.slack import workflow_delivery as slack_posts
+from daimon.adapters.teams import tool_confirmation as teams_approvals
 from daimon.adapters.teams import workflow_asks as teams_asks
 from daimon.adapters.teams import workflow_cards as teams_cards
 from daimon.adapters.teams import workflow_delivery as teams_posts
+from daimon.adapters.teams.lifecycle import TeamsSender
+from daimon.core.outbound.mentions import Platform
 from daimon.core.platform_words import WORDS
+from daimon.core.stores.workflow_deliveries import claim_deliveries, queue_delivery
 from daimon.core.workflows import chat_cards
 from daimon.core.workflows import delivery as workflow_delivery
+from daimon.testing.workflows import make_world
+from sqlalchemy.ext.asyncio import AsyncSession
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -93,3 +107,32 @@ def test_the_recorded_post_gaps_still_hold() -> None:
     assert '"link": None' in teams, "a Teams post has no link"
     replies = inspect.getsource(slack_asks) + inspect.getsource(teams_asks)
     assert "reply_to=" not in replies, "Slack and Teams replies carry no reply reference"
+    assert "reminders_of(" in discord and "reminders_of(" in slack, "a settled ask's reminders go"
+    assert "reminders_of(" not in teams, "Teams keeps the reminder"
+    assert "-> Unsend" in inspect.getsource(discord_approvals)
+    assert "-> Unsend" in inspect.getsource(slack_approvals)
+    assert "Unsend" not in inspect.getsource(teams_approvals), "Teams keeps this one too"
+    assert not hasattr(TeamsSender, "delete"), "the Teams sender deletes nothing"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_direct_message_names_its_server_on_discord_only(
+    db_session: AsyncSession, platform: Platform
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    await queue_delivery(
+        db_session,
+        tenant_id=world.tenant_id,
+        workflow_id=world.workflow_id,
+        run_id=(await world.run()).id,
+        kind="ask",
+        target={"kind": "dm", "account_id": str(world.owner)},
+        payload={"text": "## Send it?\n\nDraft", "files": [], "workflow": "Coffee order"},
+    )
+    await db_session.commit()
+    [row] = await claim_deliveries(
+        db_session, platform="discord", owner="t", now=datetime.now(UTC), lease=timedelta(minutes=1)
+    )
+    words = (await workflow_delivery.post_text(world.sm, row, platform, server="Acme")).text
+    assert ("-# Coffee order in Acme" in words) is (platform == "discord"), words
+    assert "Coffee order" in words, "every platform names the workflow"

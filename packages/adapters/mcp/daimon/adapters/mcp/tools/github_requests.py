@@ -9,6 +9,7 @@ import discord
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.discord._client import (
     _resolve_channel,  # pyright: ignore[reportPrivateUsage]
@@ -21,13 +22,21 @@ from daimon.adapters.mcp.tools.github_request_delivery import (
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
+from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_session import effective_repo_state
-from daimon.core.github_request_cards import RequestCard, requester_card
+from daimon.core.github_request_cards import (
+    RequestCard,
+    admin_step,
+    dm_admin_step_card,
+    requester_card,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.github_access import agent_repository_inventory, list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     AdminRecipient,
     get_request,
+    list_asker_requests,
     list_server_admin_recipients,
     request_access,
 )
@@ -182,15 +191,11 @@ async def request_github_access_impl(
             )
         linked_login = await account_link_status(session, account_id=origin.account_id)
         broken_link = await account_link_is_broken(session, account_id=origin.account_id)
+        own_access = await github_person_mode(session, origin.tenant_id, agent_id) == "on"
+    asker_is_admin = auth.admin_for()
     grant_covers = grant is not None and grant.ceiling_access == "write"
     personal_case = grant_covers and not linked_login
-    if (
-        auth.admin_for()
-        and connected is not None
-        and grant_covers
-        and linked_login
-        and runtime.fernet is not None
-    ):
+    if connected is not None and grant_covers and linked_login and runtime.fernet is not None:
         try:
             state = await effective_repo_state(
                 runtime.session_factory,
@@ -207,13 +212,17 @@ async def request_github_access_impl(
                     status="ready", message="GitHub access is ready. Continue the request."
                 )
         except (ValueError, httpx.HTTPError):
-            return GitHubRequestResult(
-                status="unavailable", message="GitHub didn't answer. Try again in a minute."
-            )
+            if asker_is_admin:
+                return GitHubRequestResult(
+                    status="unavailable", message="GitHub didn't answer. Try again in a minute."
+                )
         # The answer for an unusable connected repo must not reveal whether it exists.
-    asker_is_admin = auth.admin_for()
+    in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
     try:
         async with runtime.session_factory.begin() as session:
+            earlier = await list_asker_requests(
+                session, tenant_id=origin.tenant_id, account_id=origin.account_id
+            )
             request = await request_access(
                 session,
                 tenant_id=origin.tenant_id,
@@ -232,9 +241,47 @@ async def request_github_access_impl(
             )
     except ValueError as error:
         if str(error) == "Your admins already have requests from you waiting.":
-            return GitHubRequestResult(status="waiting", message=str(error))
+            return GitHubRequestResult(
+                status="waiting",
+                message="That is all your GitHub requests for today. No admin was asked."
+                if in_dm
+                else str(error),
+            )
         raise ToolError(str(error)) from error
     workspace_id = auth.external_id or ""
+    platform_user_id = auth.platform_user_id
+
+    async def show(
+        card: RequestCard, *, on: uuid.UUID = request.id, url: str | None = None
+    ) -> bool:
+        """Show the asker's own card of a request."""
+        return await deliver_private_request_card(
+            runtime,
+            tenant_id=origin.tenant_id,
+            platform=origin.platform,
+            workspace_id=workspace_id,
+            request_id=on,
+            recipient_account_id=origin.account_id,
+            platform_user_id=platform_user_id,
+            card=card,
+            link_url=url,
+            poster=(auth, turn_origin_place(origin)),
+        )
+
+    if in_dm and origin.platform == "discord":
+        for old in earlier:
+            if old.id != request.id and (old.thread_id, old.agent_id) == (
+                request.thread_id,
+                agent_id,
+            ):
+                await show(RequestCard("You asked for another repo instead.", None), on=old.id)
+        if request.status == "waiting_github":
+            # The card already holds the link to GitHub, which can't be shown again.
+            return GitHubRequestResult(
+                status="waiting",
+                message="The card here still waits for you to confirm on GitHub.",
+                request_id=request.id,
+            )
     if personal_case:
         root = runtime.settings.mcp.app_root_url
         if root is None:
@@ -245,7 +292,7 @@ async def request_github_access_impl(
                 tenant_id=origin.tenant_id,
                 account_id=origin.account_id,
                 platform=origin.platform,
-                platform_user_id=auth.platform_user_id,
+                platform_user_id=platform_user_id,
                 root_url=str(root),
             )
         card = (
@@ -267,19 +314,14 @@ async def request_github_access_impl(
                 ("Cancel request",),
             )
         )
-        await deliver_private_request_card(
-            runtime,
-            tenant_id=origin.tenant_id,
-            platform=origin.platform,
-            workspace_id=workspace_id,
-            request_id=request.id,
-            recipient_account_id=origin.account_id,
-            platform_user_id=auth.platform_user_id,
-            card=card,
-            link_url=url,
-        )
+        home = "/github home" if origin.platform == "discord" else "/github"
         return GitHubRequestResult(
-            status="waiting", message="I've asked an admin.", request_id=request.id
+            status="personal_link",
+            message="Link your GitHub account from the card here. I'll go on after that."
+            if await show(card, url=url)
+            else f"I couldn't show you the card to link GitHub. Run {home} to link your account. "
+            "I'll go on after that.",
+            request_id=request.id,
         )
     connected_names = (connected.repo_full_name,) if connected is not None else ()
     ability: Literal["write"] = "write"
@@ -290,18 +332,25 @@ async def request_github_access_impl(
             asker_is_admin=True,
             needs_more_ability=grant is not None,
             ability=ability,
+            in_dm=in_dm,
         )
-        await deliver_private_request_card(
-            runtime,
-            tenant_id=origin.tenant_id,
-            platform=origin.platform,
-            workspace_id=workspace_id,
+        command = "/github connect" if origin.platform == "discord" else "/github"
+        return GitHubRequestResult(
+            status="waiting",
+            message=""
+            if await show(card)
+            else f"I couldn't show you the GitHub card. Run {command} to add the repo.",
             request_id=request.id,
-            recipient_account_id=origin.account_id,
-            platform_user_id=auth.platform_user_id,
-            card=card,
         )
-        return GitHubRequestResult(status="waiting", message="", request_id=request.id)
+    if in_dm:
+        # Nobody else reads this chat, and Daimon does not message an admin on its own.
+        shown = await show(dm_admin_step_card(request, own_access=own_access))
+        step = "The card here says what to ask one for." if shown else admin_step(request)
+        return GitHubRequestResult(
+            status="no_admin",
+            message=f"I haven't asked an admin. {step}",
+            request_id=request.id,
+        )
     recipients = await _admin_recipients(
         runtime,
         tenant_id=origin.tenant_id,
@@ -344,19 +393,13 @@ async def request_github_access_impl(
             else None
         ),
     )
-    await deliver_private_request_card(
-        runtime,
-        tenant_id=origin.tenant_id,
-        platform=origin.platform,
-        workspace_id=workspace_id,
-        request_id=request.id,
-        recipient_account_id=origin.account_id,
-        platform_user_id=auth.platform_user_id,
-        card=status_card,
-    )
-    return GitHubRequestResult(
-        status="waiting", message="I've asked an admin.", request_id=request.id
-    )
+    await show(status_card)
+    if updated.admin_notified_at is not None:
+        return GitHubRequestResult(
+            status="waiting", message="I've asked an admin.", request_id=request.id
+        )
+    # No admin was told of this request: the card's own words say why.
+    return GitHubRequestResult(status="no_admin", message=status_card.text, request_id=request.id)
 
 
 def register_github_request_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
