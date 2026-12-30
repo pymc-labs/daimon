@@ -28,6 +28,7 @@ from daimon.adapters.mcp.tools.discord._app_install_button import (
 )
 from daimon.adapters.mcp.tools.discord._credential_button import (
     _post_credential_button_impl,  # pyright: ignore[reportPrivateUsage]
+    edit_card_state,
 )
 from daimon.adapters.mcp.tools.github_connect import (
     _github_connect_impl,  # pyright: ignore[reportPrivateUsage]
@@ -44,9 +45,9 @@ from daimon.core.config import (
 )
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.host_calls import card_custom_id
-from daimon.core.posted_controls import CardButton, PostedCard
+from daimon.core.posted_controls import CardButton, CardState, PostedCard
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import CredentialRequestRow, Role, TurnOriginRow
 from daimon.core.stores.github_connect import digest, get_invitation
 from daimon.core.stores.turn_origins import create_origin, mark_reach_read
 from daimon.core.turn_hold import TurnHold
@@ -85,9 +86,14 @@ class _Discord:
     #: The kind of channel the chat's id names; 1 is a direct message.
     type: int = 1
     posted: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    edited: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    #: Whether Discord names the server the card is from.
+    names: bool = True
 
     async def handler(self, route: discord.http.Route, kwargs: dict[str, Any]) -> object:
         if route.path == "/guilds/{guild_id}":
+            if not self.names:
+                raise discord.NotFound(MagicMock(status=404, reason="Not Found"), "gone")
             return {
                 "id": _GUILD,
                 "name": "Acme",
@@ -112,8 +118,8 @@ class _Discord:
             if self.type != 1:
                 return {"id": _DM, "type": 0, "guild_id": _GUILD, "name": "general", "position": 0}
             return {"id": _DM, "type": 1, "recipients": [_person(self.recipient)]}
-        if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
-            self.posted.append(kwargs["json"])
+        if route.path.startswith("/channels/{channel_id}/messages"):
+            (self.posted if route.method == "POST" else self.edited).append(kwargs["json"])
             return {
                 "id": "9101",
                 "channel_id": _DM,
@@ -282,6 +288,43 @@ async def test_a_card_in_the_requesters_own_dm_mentions_nobody(
     assert "-# Server: Acme" in words, "a card names the server it is from"
     if post in (_approval, _key_form):
         assert f"-# Expires <t:{int(_EXPIRES.timestamp())}:t>." in words, "and when it ends"
+    assert "-# ```" not in words, "small print would show a code block's backticks"
+
+
+@pytest.mark.parametrize("names", [True, False], ids=["named", "discord-does-not-say"])
+@pytest.mark.parametrize("state", ["refused", "replaced"])
+async def test_a_card_that_ends_in_a_dm_still_names_its_server(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    chat: _Discord,
+    state: CardState,
+    names: bool,
+) -> None:
+    auth, origin = await _turn(db_session)
+    chat.names = names
+    row = CredentialRequestRow(
+        token="crq_x",
+        kind="connection_sign_in",
+        tenant_id=auth.tenant_id,
+        agent_id=uuid.uuid4(),
+        account_id=auth.account_id,
+        target="Docs",
+        mcp_server_url="https://docs.example.com",
+        requester_platform_user_id=_MAYA,
+        channel_id=_DM,
+        platform="discord",
+        origin_thread_id=origin.thread_id,
+        posted_message_id="9101",
+        idempotency_key=uuid.uuid4(),
+        created_at=_EXPIRES,
+        expires_at=_EXPIRES,
+        used_at=_EXPIRES,
+    )
+    refusal = "sign_in_declined" if state == "refused" else None
+    await edit_card_state(_runtime(db_session_factory), row=row, state=state, refusal=refusal)
+
+    ((message),) = chat.edited
+    assert ("-# Server: Acme" in _words(message)) is names, "and it ends when nobody can name it"
 
 
 @_POSTERS

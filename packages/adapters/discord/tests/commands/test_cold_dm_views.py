@@ -94,10 +94,9 @@ async def test_a_search_stays_within_the_chosen_server():
     form = _form()
     await _search(form, "writer")
     await _show_server(form, BETA)
-    assert _texts(form)[1:] == [
-        "1 agent matches “writer”.",
-        "**Writer**\n-# Default agent in Beta",
-    ]
+    assert _texts(form)[1:] == ["1 agent matches “writer”.", "**Writer**\n-# Default agent"]
+    await _search(form, "xyz")
+    assert _texts(form)[1:] == ["No agent in **Beta** matches “xyz”."]
 
 
 async def test_a_search_sent_after_the_form_closed_changes_nothing():

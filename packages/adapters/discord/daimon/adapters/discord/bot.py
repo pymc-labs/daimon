@@ -208,7 +208,7 @@ from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership import Membership
 from daimon.core.model_reactions import model_marks
-from daimon.core.notice_facts import fact_lines, thing_in
+from daimon.core.notice_facts import fact_lines, thing_in, with_server
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import untag_opted_out
@@ -604,7 +604,7 @@ def admission_refusal_message(
     `request_id` adds the `Ref` line a person quotes to an admin."""
     return admission_refusal_text(
         reason,
-        DISCORD_REFUSAL_NOUNS,
+        RefusalNouns.for_platform("discord", place="dm") if in_dm else DISCORD_REFUSAL_NOUNS,
         bot_name=_resolve_bot_display_name(settings),
         in_dm=in_dm,
         cause=cause,
@@ -5053,11 +5053,9 @@ class DaimonBot(commands.Bot):
             user_id = int(row.requester_external_user_id)
             user = self.get_user(user_id) or await self.fetch_user(user_id)
             tenant = await get_tenant_liveness(self.runtime.sessionmaker, row.tenant_id)
-            where = fact_lines(
-                ("Server", server_name(self, tenant.external_id) if tenant is not None else None)
-            )
+            server = server_name(self, tenant.external_id) if tenant is not None else None
             await user.send(
-                view=notice_card(f"{text}\n\n{where}" if where else text),
+                view=notice_card(with_server(text, server)),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 

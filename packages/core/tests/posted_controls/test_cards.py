@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from daimon.core.connections.connect_card import Shown
 from daimon.core.continuity.messages import FORBIDDEN_TOKENS, ConfigurationChange
 from daimon.core.credential_requests import build_custom_id, build_skill_repo_target
 from daimon.core.posted_controls.cards import (
@@ -25,6 +26,7 @@ from daimon.core.posted_controls.cards import (
     card_for_request,
     card_text,
     classify_card_state,
+    dm_card,
     expired_message,
 )
 from daimon.core.stores.domain import CredentialRequestRow
@@ -98,14 +100,14 @@ def build(kind: CardKind, state: CardState, **overrides: Any) -> PostedCard:
         "state": state,
         "agent_name": AGENT,
         "responder_name": RESPONDER,
-        "target": TARGETS[kind],
+        "target": TARGETS.get(kind),
         "requester_platform_user_id": REQUESTER,
         "expires_at": EXPIRES,
         "token": TOKEN,
         "branch": "main",
         "skill_repo_isolated": True,
     }
-    if state in ("applied", "partial"):
+    if state in ("applied", "partial") and kind in OUTCOMES:
         kwargs["outcome"] = OUTCOMES[kind]
     if state == "refused":
         kwargs["refusal"] = "admin_required"
@@ -566,3 +568,33 @@ def test_card_for_request_unpacks_the_repo_target() -> None:
         skill_repo_isolated=False,
     )
     assert card == expected, "the row's packed target yields the same card as explicit facts"
+
+
+def test_a_direct_message_says_which_server_everyone_is_in() -> None:
+    """Nobody else is "here" in one, and its reader may be in several servers."""
+    shown = Shown(sign_in="none", address="https://docs.example.com", choice="everyone")
+    asks, done = (
+        build("connect", state, target="Docs", outcome=None, shown=shown.model_dump(mode="json"))
+        for state in ("requested", "applied")
+    )
+    card = dm_card(asks, "Acme")
+    assert [b.label for b in card.buttons] == ["For everyone in Acme", "Only for me", "Cancel"]
+    assert card.facts[0] == "Server: Acme" and card.footer == "Expires {expires}."
+    assert dm_card(done, "Acme").facts == ("Server: Acme", "Everyone in Acme can use it.")
+    longest = dm_card(asks, "Analytics " * 10).buttons[0].label
+    assert len(longest) <= 80, "Discord takes no longer label"
+    assert dm_card(asks, None).buttons == asks.buttons, "a server nobody can name is not named"
+
+
+def test_a_direct_message_changes_nothing_in_the_call_it_asks_about() -> None:
+    call = PostedCard(
+        kind="call",
+        state="requested",
+        headline="Post this?",
+        facts=("text: Hello everyone here",),
+        buttons=(CardButton(label="Approve", style="primary", custom_id="x"),),
+        footer="Only {requester} can approve. Expires {expires}.",
+        requester_platform_user_id=REQUESTER,
+        expires_at_unix=1,
+    )
+    assert dm_card(call, "Acme").facts == ("Server: Acme", *call.facts)

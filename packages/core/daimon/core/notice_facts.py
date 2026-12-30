@@ -10,12 +10,18 @@ from datetime import UTC, datetime
 
 from daimon.core.stores.domain import ChatPlatform
 
-__all__ = ["brief", "fact_lines", "moment", "small_line", "thing_in"]
+__all__ = ["brief", "fact_lines", "moment", "small_line", "thing_in", "with_server"]
 
 
 def fact_lines(*facts: tuple[str, str | None]) -> str:
     """`Server: Acme`, one fact a line; a fact nobody knows is left out."""
     return "\n".join(f"{name}: {value}" for name, value in facts if value)
+
+
+def with_server(text: str, server: str | None) -> str:
+    """`text`, then the server it is about; just `text` when that is not known."""
+    where = fact_lines(("Server", server))
+    return f"{text}\n\n{where}" if where else text
 
 
 def brief(text: str, limit: int = 60) -> str:

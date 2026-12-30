@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple
 
+from daimon.core.notice_facts import brief
 from daimon.core.stores.connections import SignIn
 from daimon.core.stores.domain import CredentialRequestRow
 from pydantic import BaseModel, ConfigDict
@@ -27,6 +28,7 @@ Space), for the presser alone, or nothing."""
 _NAME_CHARS: Final = 64
 _YOURS: Final = "Your agents and coding tools can use it until you stop it."
 _SHARED_KEY: Final = "If you share it, the others use this key too."
+_HERE: Final = re.compile(r"\b([Ee]veryone) here\b")
 
 
 class CardAction(NamedTuple):
@@ -68,6 +70,13 @@ def plain(text: str, limit: int = _NAME_CHARS) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w .:/+-]", "", text)).strip()[:limit]
 
 
+def in_server(words: str, server: str | None) -> str:
+    """`words` of a card for a direct message, where "everyone here" is everyone in `server`."""
+    if server is None:
+        return words
+    return _HERE.sub(lambda found: f"{found[1]} in {brief(server)}", words)
+
+
 def shown_of(row: CredentialRequestRow) -> Shown | None:
     return None if row.shown is None else Shown.model_validate(row.shown)
 
@@ -105,14 +114,15 @@ def requested(
     return f"🔌 Connect {name}?", (*address, _YOURS, *key, *readers), buttons
 
 
-def key_note(row: CredentialRequestRow, choice: str | None) -> str:
-    """Who uses the key that is typed into the form behind the button `choice`."""
+def key_note(row: CredentialRequestRow, choice: str | None, *, server: str | None = None) -> str:
+    """Who uses the key that is typed into the form behind the button `choice`. `server` is
+    named in a form that opens in a direct message."""
     card, name = shown_of(row), plain(row.target)
     if card is None or not card.connects:
         return f"Everyone who uses {name} through Daimon uses this key."
     if choice != "everyone":
         return f"Only you use this key, until {name} is shared."
-    return f"{_who(card)} will use this key too."
+    return in_server(f"{_who(card)} will use this key too.", server)
 
 
 def _who(card: Shown) -> str:
@@ -139,6 +149,7 @@ __all__ = [
     "Shown",
     "actions",
     "applied",
+    "in_server",
     "key_note",
     "plain",
     "requested",

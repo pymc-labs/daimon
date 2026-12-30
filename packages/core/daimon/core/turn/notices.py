@@ -495,6 +495,10 @@ _DM_REFUSALS: dict[AdmissionDenialReason, _Copy] = {
     "writers_none": _Copy(
         "Daimon can't reply in this channel.", "Ask somewhere else, or ask an admin."
     ),
+    # A chat that /dm-me moved here still spends its channel's budget.
+    "channel_budget_exceeded": _Copy(
+        "The channel budget for this conversation is used up.", "An admin can raise it."
+    ),
 }
 
 

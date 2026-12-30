@@ -863,10 +863,12 @@ async def test_a_failed_press_on_the_question_leaves_it_open(
         await form.on_error(click, refused, servers)
         assert "Something went wrong. Try that again." in screen.said()[-1]
         assert len(labels(screen.view())) == 2, "as it was first asked"
-    else:
+    chosen = "private-1 in Server 700000102"
+    if failure == "late press":
         await servers.callback(click)
-        assert labels(screen.view()) == ["private-1 in Server 700000102"]
-    await pick(screen.view(), "private-1 in Server 700000102", msg.channel)
+        chosen = "private-1"
+        assert labels(screen.view()) == [chosen], "the server they chose is not repeated"
+    await pick(screen.view(), chosen, msg.channel)
     await asyncio.wait_for(task, 5)
     assert reply.await_args.kwargs["text"] == msg.content
     assert is_card(screen.view(), "private-1")
@@ -959,14 +961,14 @@ async def test_admission_denials_preserve_notices_and_give_no_reason_for_access(
             assert any(entry.get("reason") == reason for entry in logs)
         else:
             msg.channel.send.assert_awaited_once()
-            notice = sent_text(msg.channel.send.await_args)
-            if active_route:
-                assert notice == module.admission_refusal_message(
-                    reason, cog.bot.runtime.settings, in_dm=True
-                )
-            else:
-                assert notice == module._DISCOVERY_FAILURE_NOTICE
-                assert "private-0" not in notice and "Server" not in notice
+            why = module.admission_refusal_message(reason, cog.bot.runtime.settings, in_dm=True)
+            assert sent_text(msg.channel.send.await_args) == (
+                f"{why}\n\nServer: Server {tenants[0].external_id}"
+            ), "a first message is told as much as a later one"
+            card = msg.channel.send.await_args.kwargs["view"]
+            assert any(isinstance(i, ChangeButton) for i in card.walk_children()), (
+                "someone else may still answer"
+            )
         if not active_route:
             reply.assert_not_awaited()
             assert await conversation(db_session_factory) is None
@@ -1032,9 +1034,12 @@ async def test_discovery_resource_and_unreadable_policy_get_only_generic_guidanc
         await cog.cog_unload()
 
 
-async def test_selector_recheck_operational_failure_is_generic_and_consumes_selection(
-    db_session_factory, monkeypatch
+@pytest.mark.parametrize("refused", [True, False], ids=["refused", "our-own-error"])
+async def test_a_pick_that_cannot_start_says_so_once_and_consumes_the_selection(
+    db_session_factory, monkeypatch, refused
 ):
+    from daimon.core.errors import UserFacingError
+
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
     try:
         msg = message()
@@ -1044,14 +1049,22 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         monkeypatch.setattr(
             module,
             "admit_cold_dm",
-            AsyncMock(side_effect=AdmissionDenied(reason="backend_unsupported")),
+            AsyncMock(
+                side_effect=AdmissionDenied(reason="balance_depleted")
+                if refused
+                else UserFacingError("secret candidate or backend details")
+            ),
         )
         await answer_question(view, tenants[0])
         await asyncio.wait_for(task, 5)
         msg.channel.send.assert_not_awaited()
-        assert msg.channel.screen.said()[-1] == (
-            f"{module._NOT_STARTED}\n\n{module._DROPPED_NOTICE}"
-        )
+        why = module._NOT_STARTED
+        if refused:
+            why = module.admission_refusal_message(
+                "balance_depleted", cog.bot.runtime.settings, in_dm=True
+            )
+            why += f"\n\nServer: Server {tenants[0].external_id}"
+        assert msg.channel.screen.said()[-1] == f"{why}\n\n{module._DROPPED_NOTICE}"
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None
         reply.assert_not_awaited()
@@ -1099,18 +1112,56 @@ async def test_dm_settings_opens_the_form_and_change_acts_on_the_current_convers
     await cog.cog_unload()
 
 
-async def test_dm_settings_outside_dms_or_without_conversation_shows_no_controls(
-    db_session_factory, monkeypatch
-):
+async def test_dm_settings_outside_dms_shows_no_controls(db_session_factory, monkeypatch):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
     in_guild = command(MagicMock(spec=discord.TextChannel))
     await cog.dm_settings.callback(cog, in_guild)
     assert "in your DMs" in in_guild.response.send_message.await_args.args[0]
     assert "view" not in in_guild.response.send_message.await_args.kwargs
-    first = command()
-    await cog.dm_settings.callback(cog, first)
-    assert "Send a message to start one" in first.channel.screen.said(COMMAND)[-1]
-    assert not any(isinstance(i, discord.ui.Button) for i in shown(first).walk_children())
+    await cog.cog_unload()
+
+
+async def test_dm_settings_before_any_message_asks_who_should_answer(
+    db_session_factory, monkeypatch
+):
+    cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    asked = command()
+    await cog.dm_settings.callback(cog, asked)
+    form, screen = shown(asked), asked.channel.screen
+    assert screen.said(COMMAND) == [module._WHO], "nothing to switch from yet"
+    await press_button(form, "dmp:cancel", asked.channel)
+    assert "Send a message to start one" in screen.said(COMMAND)[-1]
+    await pick(
+        shown(await press_change(cog, asked.channel, COMMAND)),
+        "private-1 in Server 700000102",
+        asked.channel,
+    )
+    assert is_card(screen.view(COMMAND), "private-1")
+    assert (await conversation(db_session_factory)).tenant_id == tenants[1].id
+    await cog.cog_unload()
+
+
+async def test_a_server_that_refuses_a_first_message_leaves_the_others_one_press_away(
+    db_session_factory, monkeypatch
+):
+    """One server out of credit must not keep the person from the agents of another."""
+    cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    admit = module.admit_cold_dm
+
+    async def out_of_credit(*args, **kwargs):
+        if kwargs["tenant_id"] == tenants[0].id:
+            raise AdmissionDenied(reason="balance_depleted")
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(module, "admit_cold_dm", out_of_credit)
+    msg = message()
+    await cog.on_message(msg)
+    msg.channel.send.assert_awaited_once()
+    assert sent_text(msg.channel.send.await_args).endswith("Server: Server 700000101")
+    panel = shown(await press_change(cog, msg.channel))
+    await pick(panel, "private-1 in Server 700000102", msg.channel)
+    assert is_card(msg.channel.screen.view(), "private-1"), "the refusal became the card"
+    assert (await conversation(db_session_factory)).tenant_id == tenants[1].id
     await cog.cog_unload()
 
 

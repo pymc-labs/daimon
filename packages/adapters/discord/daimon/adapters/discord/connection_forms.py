@@ -16,6 +16,7 @@ from daimon.adapters.discord.credential_modals import (
     _text_input_of,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
+from daimon.adapters.discord.names import server_name_of
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -41,13 +42,19 @@ class ConnectionKeyModal(discord.ui.Modal):
     """The shared key of one server, typed by the person who asked for the form."""
 
     def __init__(
-        self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow, choice: str | None
+        self,
+        *,
+        runtime: DiscordRuntime,
+        request_row: CredentialRequestRow,
+        choice: str | None,
+        server: str | None = None,
     ) -> None:
         super().__init__(title=f"Shared key for {request_row.target}"[:45])
         self._runtime = runtime
         self._row = request_row
         self._choice = choice
-        self.add_item(discord.ui.TextDisplay(f"-# {key_note(request_row, choice)}"))
+        note = key_note(request_row, choice, server=server)
+        self.add_item(discord.ui.TextDisplay(f"-# {note}"))
         key_label: discord.ui.Label[ConnectionKeyModal] = discord.ui.Label(
             text="Key",
             component=discord.ui.TextInput(required=True, max_length=4000),
@@ -69,7 +76,9 @@ async def press_connection_card(
 ) -> None:
     """The press on a connection's card: `choice` is the button's, which the key form keeps."""
     if connect.wants_key(row, choice):
-        form = ConnectionKeyModal(runtime=runtime, request_row=row, choice=choice)
+        in_dm = interaction.guild_id is None
+        server = server_name_of(interaction.client, row.tenant_id) if in_dm else None
+        form = ConnectionKeyModal(runtime=runtime, request_row=row, choice=choice, server=server)
         await interaction.response.send_modal(form)
         return
     await _answer(interaction, runtime, row, choice=choice)

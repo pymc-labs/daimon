@@ -118,6 +118,7 @@ from daimon.core.logging_setup import is_shutting_down
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.membership_subject import membership_refusal, resolve_subject
+from daimon.core.notice_facts import with_server
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.setup_conversations import BoundAgentUnavailable
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
@@ -265,12 +266,17 @@ def _not_checked(server: str) -> str:
     return f"I couldn't check that you're still in {bold(server)}."
 
 
-def _error_text(exc: Exception, fallback: str, *, settings: Settings) -> str:
-    """Person-facing copy for a failure; an admission refusal is never shown as its code."""
+def _error_text(
+    exc: Exception, fallback: str, *, settings: Settings, server: str | None = None
+) -> str:
+    """Person-facing copy for a failure; an admission refusal is never shown as its code.
+
+    `server` is the one a refusal in the DM is about."""
     if isinstance(exc, AdmissionDenied):
-        return admission_refusal_message(
+        refusal = admission_refusal_message(
             exc.reason, settings, in_dm=True, cause=exc.cause, provider=exc.provider
         )
+        return with_server(refusal, server)
     if (service := ai_service_copy(exc)) is not None:
         return "\n\n".join(service)
     if isinstance(exc, DirectMessageBusy):
@@ -586,19 +592,28 @@ class DirectMessageCog(commands.Cog):
                 ):
                     denied.add(tenant.id)
                 return _Eligibility()
-            # Membership and invoker eligibility were established above. Do not
-            # disclose which candidate failed, or include exception/resource text.
             log.warning(
                 "discord.dm.discovery_failed",
                 tenant_id=str(tenant.id),
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
+            # They are a verified member who may use Daimon there, so a refusal says why and
+            # in which server. Any other error may name our own parts, so it stays unsaid.
+            refused = isinstance(exc, AdmissionDenied)
+            where = tenant.external_id
             try:
                 if tell_failure is not None:
-                    await tell_failure(_NOT_STARTED)
+                    await tell_failure(
+                        self._failure(exc, _NOT_STARTED, where) if refused else _NOT_STARTED
+                    )
                 else:
-                    await self._post(message, notice_card(_DISCOVERY_FAILURE_NOTICE))
+                    await self._post(
+                        message,
+                        self._failure_card(exc, _NOT_STARTED, where)
+                        if refused
+                        else notice_card(_DISCOVERY_FAILURE_NOTICE),
+                    )
             finally:
                 # After the notice: a failing database must not delay it.
                 await self._report(tenant.id, "discovery", message)
@@ -817,6 +832,22 @@ class DirectMessageCog(commands.Cog):
     def _server_name(self, workspace_id: str) -> str:
         return server_name(self.bot, workspace_id) or "an unavailable server"
 
+    def _failure(self, exc: Exception, fallback: str, workspace_id: str) -> str:
+        """What the DM says about `exc`; a refusal names the server it is about."""
+        return _error_text(
+            exc,
+            fallback,
+            settings=self.bot.runtime.settings,
+            server=server_name(self.bot, workspace_id),
+        )
+
+    def _failure_card(
+        self, exc: Exception, fallback: str, workspace_id: str
+    ) -> discord.ui.LayoutView:
+        """`_failure` as a card. A refusal has Change: someone else may still answer."""
+        card = change_card if isinstance(exc, AdmissionDenied) else notice_card
+        return card(self._failure(exc, fallback, workspace_id))
+
     async def _who(self, conversation: DirectMessageRow) -> tuple[str | None, str, str]:
         """Who answers `conversation`, not the server's default: the agent's id, name and server."""
         sessions = self.bot.runtime.sessionmaker
@@ -993,9 +1024,6 @@ class DirectMessageCog(commands.Cog):
         current = await self._conversation(
             _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
         )
-        if current is None and interaction.message is None:
-            await answer(notice_card(_NO_CONVERSATION_NOTICE))
-            return
         tenants = await list_tenants_by_platform(self.bot.runtime.sessionmaker, platform="discord")
         listing = self._listing(tenants)
         looks = [(t, await self._look(t, interaction.user.id, listing)) for t in tenants]
@@ -1015,6 +1043,7 @@ class DirectMessageCog(commands.Cog):
                     if gone
                     else talking_to(name, server)
                 )
+            heading += "\n-# Switching starts a new conversation."
         rows = await self._agent_rows(looks, None if current is None else (current, agent_id))
         if not rows:
             text = (
@@ -1224,10 +1253,10 @@ class DirectMessageCog(commands.Cog):
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
-            failure = _error_text(
+            failure = self._failure(
                 exc,
                 f"I couldn't switch to {named(move.row.name, move.row.server)}.\n\n{_CHANGE_AGAIN}",
-                settings=self.bot.runtime.settings,
+                move.tenant.external_id,
             )
         if moved is None and dropped:
             failure += f"\n\n{_DROPPED_NOTICE}"
@@ -1301,6 +1330,7 @@ class DirectMessageCog(commands.Cog):
         had is gone and nothing chooses another, so they must."""
         request = _DmRequest(id=interaction.id, author=interaction.user, channel=channel)
         text = f"I couldn't start a new conversation.\n\n{_CHANGE_AGAIN}"
+        current: DirectMessageRow | None = None
 
         async def tell_failure(failure: str) -> None:
             nonlocal text
@@ -1335,7 +1365,7 @@ class DirectMessageCog(commands.Cog):
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
-            text = _error_text(exc, text, settings=self.bot.runtime.settings)
+            text = self._failure(exc, text, current.workspace_id if current is not None else "")
         return change_card(text)
 
     async def start_private_answer(
@@ -1431,16 +1461,12 @@ class DirectMessageCog(commands.Cog):
                         error_type=type(exc).__name__,
                     )
                     return "failed"
-                guild = self.bot.get_guild(int(tenant.external_id))
-                server_name = guild.name if guild else tenant.external_id
                 shown = admission.display_name(admission.config.agent_name or admission.agent.name)
                 try:
                     # First, so a closed DM makes no conversation.
+                    who = named(shown, self._server_name(tenant.external_id))
                     await channel.send(
-                        view=notice_card(
-                            f"Private answer from {shown} in "
-                            f"{server_name}.\n\nReply here to follow up.",
-                        ),
+                        view=notice_card(f"Private answer from {who}.\n\nReply here to follow up."),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 except discord.HTTPException:
@@ -2218,11 +2244,11 @@ class DirectMessageCog(commands.Cog):
         cards: list[DiscordTurnLifecycle],
         exc: Exception,
         fallback: str,
+        workspace_id: str,
     ) -> None:
         if cards and cards[-1].delivered_answer_chunk_ids:
             fallback = _REST_UNSENT_NOTICE
-        error = _error_text(exc, fallback, settings=self.bot.runtime.settings)
-        await self._say_ended(message, cards, notice_card(error))
+        await self._say_ended(message, cards, self._failure_card(exc, fallback, workspace_id))
 
     async def _tell_refused(
         self,
@@ -2274,7 +2300,7 @@ class DirectMessageCog(commands.Cog):
             isinstance(exc, AdmissionDenied) and is_transient_denial(exc) and not exc.send_attempted
         ):
             return
-        await self._say_failed(message, cards, exc, _WORK_FAILED_NOTICE)
+        await self._say_failed(message, cards, exc, _WORK_FAILED_NOTICE, conversation.workspace_id)
 
     def _unchecked(
         self, conversation: DirectMessageRow, again: str = "Send your message again"
@@ -2705,7 +2731,9 @@ class DirectMessageCog(commands.Cog):
                 return False
             if cards and cards[-1].outcome_shown:
                 return False  # the card already shows how the turn ended
-            await self._say_failed(message, cards, exc, _REPLY_FAILED_NOTICE)
+            await self._say_failed(
+                message, cards, exc, _REPLY_FAILED_NOTICE, conversation.workspace_id
+            )
             await self._report(conversation.tenant_id, "reply", message)
             return False
         finally:

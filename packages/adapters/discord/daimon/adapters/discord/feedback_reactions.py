@@ -63,7 +63,7 @@ from daimon.core.message_feedback import (
     should_trigger_feedback_dm,
     vote_for_reaction,
 )
-from daimon.core.notice_facts import fact_lines, thing_in
+from daimon.core.notice_facts import thing_in, with_server
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.identity import find_platform_principal
@@ -155,9 +155,9 @@ def support_offer(
 
     `server` names the answer's server; a refusal, which names no answer, says it as a fact."""
     if not view.active:
-        return _with_server(ended_text(view, now=datetime.now(UTC)), server)
+        return with_server(ended_text(view, now=datetime.now(UTC)), server)
     if (refused := offer_refusal(view, asked=asked)) is not None:
-        return _with_server(refused, server)
+        return with_server(refused, server)
     if view.menu is not None:
         return menu_message(origin, view, server)
     # Persistent: the button dispatches by its custom_id (`SupportEscalateButton`).
@@ -175,11 +175,6 @@ def support_offer(
         )
     footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
     return _prompt_card(origin.link, footer, controls, server)
-
-
-def _with_server(text: str, server: str | None) -> str:
-    where = fact_lines(("Server", server))
-    return f"{text}\n\n{where}" if where else text
 
 
 # Cap on the per-process memo of resolved author verdicts. The fallback is

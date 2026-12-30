@@ -223,7 +223,7 @@ async def test_dm_admits_and_records_the_channel_it_ran_in(
     )
     reply = shown_text(client.chat_postEphemeral.await_args.kwargs)
     if over_budget:
-        assert reply.startswith("This channel's budget is used up."), reply
+        assert reply.startswith("The channel budget for this conversation is used up."), reply
         client.conversations_open.assert_not_awaited()
         start_dm.assert_not_awaited()
     else:
@@ -263,7 +263,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     )
 
     reply = shown_text(client.chat_postMessage.await_args.kwargs)
-    assert reply.startswith("This channel's budget is used up."), reply
+    assert reply.startswith("The channel budget for this conversation is used up."), reply
     assert "thread_ts" not in client.chat_postMessage.await_args.kwargs
 
 

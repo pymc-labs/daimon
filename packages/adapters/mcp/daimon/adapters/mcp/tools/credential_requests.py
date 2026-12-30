@@ -31,7 +31,7 @@ from daimon.adapters.mcp.tools.discord import (
     _post_credential_button_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._credential_button import (
-    edit_card_replaced as edit_discord_card_replaced,
+    edit_card_state as edit_discord_card_state,
 )
 from daimon.adapters.mcp.tools.reachability import (
     target_facts,
@@ -582,7 +582,7 @@ async def _mint_and_post(
         elif auth.platform == "teams":
             await edit_teams_card_state(runtime, row=old, state="replaced")
         else:
-            await edit_discord_card_replaced(runtime, row=old)
+            await edit_discord_card_state(runtime, row=old, state="replaced")
     return RequestCredentialResult(
         kind=kind,
         target=target,

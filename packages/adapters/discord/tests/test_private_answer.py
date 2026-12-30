@@ -453,6 +453,7 @@ async def test_a_press_during_an_existing_dm_conversation_starts_a_fresh_private
 ) -> None:
     tenant_id = await _tenant(db_session_factory, "720000972")
     bot, cog = _world(db_session_factory)
+    bot.get_guild = MagicMock(return_value=SimpleNamespace(name="Acme"))
     fakes = _admitted(monkeypatch, cog)
     order: list[str] = []
     fakes["turn"].side_effect = lambda *_a, **_k: order.append("turn")
@@ -474,6 +475,8 @@ async def test_a_press_during_an_existing_dm_conversation_starts_a_fresh_private
     request, conversation, batch = fakes["turn"].await_args.args
     assert isinstance(request, _DmRequest) and request.content == QUESTION
     assert conversation.scope_id == "dm:private" and batch == ()
+    notice = asker.create_dm.return_value.send.await_args.kwargs["view"]
+    assert _text(notice).startswith("Private answer from **helper** in **Acme**.")
     interaction.channel.send.assert_not_awaited()
 
 

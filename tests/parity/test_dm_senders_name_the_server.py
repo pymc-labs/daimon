@@ -37,7 +37,7 @@ S = "packages/adapters/scheduler/daimon/adapters/scheduler"
 #: sender -> text in its outermost function that carries the server.
 COVERED = {
     f"{D}/bot.py::DaimonBot._post_to_guild": "_naming",
-    f"{D}/bot.py::DaimonBot._go_on_in_private.tell": '"Server"',
+    f"{D}/bot.py::DaimonBot._go_on_in_private.tell": "with_server(",
     f"{D}/bot.py::DaimonBot._poll_watch_import_notices.deliver": "server_of",
     f"{D}/bot.py::DaimonBot._run_dm_timer": "server_of",
     f"{D}/bot.py::DaimonBot._run_watch_report": "server_of",

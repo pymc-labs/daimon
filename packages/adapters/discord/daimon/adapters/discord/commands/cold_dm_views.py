@@ -211,8 +211,7 @@ class AgentPicker(CardView):
         self.clear_items()
         shown = [row for row in self.rows if self._server in (None, row.tenant_id)]
         listed = [row for row in shown if row.matches(self._query)]
-        hint = "" if self._leave is None else "\n-# Switching starts a new conversation."
-        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay[Any](self._heading + hint)]
+        items: list[discord.ui.Item[Any]] = [discord.ui.TextDisplay[Any](self._heading)]
         if problem:
             items.append(discord.ui.TextDisplay[Any](problem))
         items += card_rows(self._server_dropdown())
@@ -242,7 +241,9 @@ class AgentPicker(CardView):
     def _result(self, count: int) -> str:
         query = f"“{discord.utils.escape_markdown(self._query)}”"
         if not count:
-            return f"No agent matches {query}."
+            server = next((row.server for row in self.rows if row.tenant_id == self._server), None)
+            where = "" if server is None else f" in {bold(server)}"
+            return f"No agent{where} matches {query}."
         return f"1 agent matches {query}." if count == 1 else f"{count} agents match {query}."
 
     def _server_dropdown(self) -> list[discord.ui.Select[Any]]:
@@ -320,7 +321,7 @@ class AgentPicker(CardView):
         )
 
     def _about(self, row: AgentRow) -> str:
-        """What sets an agent apart, naming its server when there are several."""
+        """What sets an agent apart, naming its server while those of several are listed."""
         what, joined = (
             ("Talking now", ", in")
             if row.is_current
@@ -328,7 +329,8 @@ class AgentPicker(CardView):
             if row.is_default
             else ("", "In")
         )
-        return f"{what}{joined} {row.server}" if self._name_servers else what
+        several = self._name_servers and self._server is None
+        return f"{what}{joined} {row.server}" if several else what
 
     def _buttons(self, *, searchable: bool) -> list[discord.ui.Button[Any]]:
         buttons: list[discord.ui.Button[Any]] = []

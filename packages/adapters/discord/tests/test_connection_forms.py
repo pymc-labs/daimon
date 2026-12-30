@@ -66,6 +66,7 @@ from daimon.testing.connect_contract import (
     PrivateRooms,
     Told,
     Who,
+    asked,
     private_rooms,
 )
 from daimon.testing.connection_server import (
@@ -128,6 +129,8 @@ class Scene:
     server: ConnectionServer
     tenant_id: uuid.UUID
     accounts: dict[int, uuid.UUID]
+    guilds: list[SimpleNamespace] = field(default_factory=list[SimpleNamespace])
+    """The servers the bot can name."""
 
     def interaction(
         self, user_id: int, *, form: bool = False, private: int | None = None
@@ -138,7 +141,7 @@ class Scene:
         if private is None:
             user.guild_permissions = _member(user_id).guild_permissions
         interaction = MagicMock()
-        interaction.client.runtime = self.runtime
+        interaction.client.runtime, interaction.client.guilds = self.runtime, self.guilds
         interaction.guild_id, interaction.guild.owner_id = _GUILD_ID, 1
         interaction.user = user
         kinds = discord.InteractionType
@@ -552,6 +555,18 @@ class _Private(_Chat):
 @pytest.mark.parametrize("rule", (*CONTRACT, *PRIVATE_CONTRACT), ids=lambda rule: rule.__name__)
 async def test_a_private_chat_does_what_a_channel_does_and_goes_on(scene: Scene, rule: Any) -> None:
     await rule(await _Private.of(scene))
+
+
+async def test_a_private_chat_says_which_server_everyone_is_in(scene: Scene) -> None:
+    scene.guilds.append(SimpleNamespace(id=_GUILD_ID, name="Acme"))
+    scene.server.wants = "key"
+    row = await asked(await _Private.of(scene), "member", room=False)
+    pressed = await scene.press(MEMBER, row, "everyone")
+    form = pressed.response.send_modal.call_args.args[0]
+    notes = [i.content for i in form.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+    assert notes == ["-# Everyone in Acme will use this key too."]
+    card = _public_card(await scene.enter(MEMBER, row, modal=form)).splitlines()
+    assert {"-# Server: Acme", "-# Everyone in Acme can use it."} <= set(card)
 
 
 async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene: Scene) -> None:

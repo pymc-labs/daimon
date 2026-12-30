@@ -181,6 +181,12 @@ class TestCreditDepletedMessage:
             "Your team's Daimon credit has run out.\n\nAn admin can top up with `/billing`."
         )
 
+    def test_a_dm_points_at_a_server_since_the_command_is_not_in_dms(self) -> None:
+        settings = MagicMock()
+        settings.discord = DiscordSettings(bot_token=SecretStr("test-bot-token"))
+        text = admission_refusal_message("balance_depleted", settings, in_dm=True)
+        assert text.endswith("An admin can top up with `/billing` in a server channel.")
+
     def test_a_provider_refusal_carries_the_reference_it_asks_for(self) -> None:
         settings = MagicMock()
         settings.discord = DiscordSettings(bot_token=SecretStr("test-bot-token"))

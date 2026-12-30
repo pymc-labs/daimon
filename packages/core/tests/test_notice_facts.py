@@ -3,7 +3,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from daimon.core.notice_facts import brief, fact_lines, moment, small_line, thing_in
+from daimon.core.notice_facts import (
+    brief,
+    fact_lines,
+    moment,
+    small_line,
+    thing_in,
+    with_server,
+)
 
 
 def test_each_known_fact_is_one_line() -> None:
@@ -29,6 +36,11 @@ def test_a_thing_is_named_with_its_server_or_alone() -> None:
     assert thing_in('Watch "Prices"', None) == 'Watch "Prices"', "an unreadable name is left out"
     assert small_line("Morning report", "Acme") == "-# Morning report in Acme"
     assert small_line("Morning report", None) == "-# Morning report"
+
+
+def test_a_notice_ends_with_its_server_when_it_is_known() -> None:
+    assert with_server("Out of credit.", "Acme") == "Out of credit.\n\nServer: Acme"
+    assert with_server("Out of credit.", None) == "Out of credit."
 
 
 def test_a_brief_keeps_whole_words_and_marks_the_cut() -> None:

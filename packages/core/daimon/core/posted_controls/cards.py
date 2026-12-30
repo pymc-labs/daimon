@@ -119,8 +119,9 @@ RefusalReason = Literal[
 #: `requested` footer, with the two placeholders each renderer fills from
 #: `requester_platform_user_id` and `expires_at_unix`.
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
-#: The footer of a card that asks which way to connect a server.
+#: The same in the requester's own direct message, where nobody else could press.
 DIRECT_FOOTER_TEMPLATE: Final[str] = "Expires {expires}."
+#: The footer of a card that asks which way to connect a server.
 CHOICE_FOOTER_TEMPLATE: Final[str] = "Only {requester} can answer this. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
 ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
@@ -238,16 +239,20 @@ class PostedCard(BaseModel):
 
 def dm_card(card: PostedCard, server: str | None) -> PostedCard:
     """`card` as its requester's own direct message shows it: it names the server it is from,
-    since they may be in several, and does not say who may press, since nobody else is there.
-
-    A connection's card is left as it is: it keeps its own words wherever it is shown.
-    """
-    if card.kind in connect_card.CONNECT_KINDS:
+    since they may be in several, and does not say who may press, since nobody else is there."""
+    if card.state == "requested" and "{requester}" in (card.footer or ""):
+        card = card.model_copy(update={"footer": DIRECT_FOOTER_TEMPLATE})
+    if server is None:
         return card
-    facts = card.facts if server is None else (fact_lines(("Server", server)), *card.facts)
-    direct = card.state == "requested" and "{requester}" in (card.footer or "")
+    facts, buttons = card.facts, card.buttons
+    if card.kind in connect_card.CONNECT_KINDS:
+        facts = tuple(connect_card.in_server(fact, server) for fact in facts)
+        buttons = tuple(
+            button.model_copy(update={"label": connect_card.in_server(button.label, server)})
+            for button in buttons
+        )
     return card.model_copy(
-        update={"facts": facts, "footer": DIRECT_FOOTER_TEMPLATE if direct else card.footer}
+        update={"facts": (fact_lines(("Server", server)), *facts), "buttons": buttons}
     )
 
 

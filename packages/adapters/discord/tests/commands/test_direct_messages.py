@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _GUILD = 700000101
 _PARENT = 2
 _THREAD = 3
-_OVER_BUDGET = "This channel's budget is used up.\n\nAn admin can raise it."
+_OVER_BUDGET = "The channel budget for this conversation is used up.\n\nAn admin can raise it."
 
 
 @pytest.mark.parametrize(
@@ -284,6 +284,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     member.guild_permissions.administrator = False
     member.guild_permissions.manage_guild = False
     guild = MagicMock()
+    guild.name = "Acme"
     guild.owner_id = 1
     guild.fetch_member = AsyncMock(return_value=member)
     bot = MagicMock()
@@ -315,7 +316,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     reply = "\n".join(
         component_text(message.channel.send.await_args.kwargs["view"].to_components())
     )
-    assert reply == _OVER_BUDGET, "the member is told why the DM stopped"
+    assert reply == f"{_OVER_BUDGET}\n\nServer: Acme", "the member is told why, and where"
     assert bot.turn_queue.in_flight() == 0, "the slot is returned"
 
 
