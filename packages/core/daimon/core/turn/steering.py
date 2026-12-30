@@ -85,8 +85,8 @@ class Reply:
         self._confirmation_events: dict[str, asyncio.Event] = {}
         self.recorded: Callable[[str], Awaitable[bool]] | None = None
         self.persist_processed: Callable[[str, str], Awaitable[None]] | None = None
-        self.on_open: Callable[[], Awaitable[None]] | None = None
-        self._recovery: asyncio.Task[None] | None = None
+        self.on_open: Callable[[], asyncio.Task[str | None] | None] | None = None
+        self._recovery: asyncio.Task[str | None] | None = None
 
     def confirm(self, key: str) -> None:
         """The running turn journaled the harness's proof that it took this input."""
@@ -132,18 +132,21 @@ class Reply:
             self._steer, self._end = in_turn, end_in_turn
             self.recorded = recorded
             if self.on_open is not None:
-                on_open = self.on_open
-
-                async def recover() -> None:
-                    await on_open()
-
-                self._recovery = asyncio.create_task(recover())
+                # Registration is synchronous: settle may begin before another
+                # task gets a turn, and must already see this recovery offer.
+                self._recovery = self.on_open()
 
     async def wait_recovery(self) -> None:
         """A reattached turn's saved offer is queried before its finish decision."""
         if self._recovery is not None:
             try:
                 await asyncio.shield(self._recovery)
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+                if not self._recovery.cancelled():
+                    raise
             except Exception:
                 log.warning("steering.recovery_failed", exc_info=True)
 
@@ -193,12 +196,12 @@ class Reply:
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
         turn, so its answer becomes final. One undecided at the bound waits for `took`."""
-        await self.wait_recovery()
         self._closed = True
         offers = [(key, task) for key, task in self._offers.items() if not self.confirmed(key)]
         for key, _ in offers:
             _hold(_unsettled, key, self)
         try:
+            await self.wait_recovery()
             await asyncio.gather(*(self._settle_offer(key, task) for key, task in offers))
         finally:
             if (caller := asyncio.current_task()) is not None and caller.cancelling():
@@ -308,6 +311,13 @@ def bind(
     reply.person, reply.session = person, session
     reply.profile, reply.model_input = profile, model_input
     return reply
+
+
+def register_offer(
+    reply: Reply, person: str, text: str, key: str
+) -> asyncio.Task[str | None] | None:
+    """Register a recovery offer synchronously before settlement can close the reply."""
+    return reply.offer(person, text, key)
 
 
 async def offer(

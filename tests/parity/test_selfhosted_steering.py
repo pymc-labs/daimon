@@ -152,7 +152,7 @@ def _offer_callers(paths: list[tuple[Path, Path]]) -> set[tuple[str, str, str]]:
                         self.functions.update(
                             alias.asname or alias.name
                             for alias in node.names
-                            if alias.name == "offer"
+                            if alias.name in {"offer", "register_offer"}
                         )
                 if isinstance(node, ast.Import):
                     self.modules.update(
@@ -180,7 +180,7 @@ def _offer_callers(paths: list[tuple[Path, Path]]) -> set[tuple[str, str, str]]:
             direct = isinstance(node.func, ast.Name) and node.func.id in self.functions
             module = (
                 isinstance(node.func, ast.Attribute)
-                and node.func.attr == "offer"
+                and node.func.attr in {"offer", "register_offer"}
                 and (
                     isinstance(node.func.value, ast.Name)
                     and node.func.value.id in self.modules

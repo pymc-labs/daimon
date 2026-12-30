@@ -618,6 +618,71 @@ async def test_mcp_keeps_the_receipt_of_the_reply_it_offered_to(world, turns) ->
     assert [request.message for request in harness.requests] == ["first"]
 
 
+async def test_refused_successor_keeps_an_active_senders_receipt(world, turns, monkeypatch) -> None:
+    harness = Harness()
+    agent_chats = turns.process(harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="A")
+    await turns.ready(agent_chats, harness, row)
+    sessions = world.deps.sessionmaker
+    sender_parked, release_sender = asyncio.Event(), asyncio.Event()
+    sending: asyncio.Task[Any] | None = None
+
+    class GatedSessions:
+        def __call__(self):
+            return sessions()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(sessions, name)
+
+        @asynccontextmanager
+        async def begin(self):
+            if asyncio.current_task() is sending:
+                sender_parked.set()
+                await release_sender.wait()
+            async with sessions.begin() as db:
+                yield db
+
+    world.deps.sessionmaker = GatedSessions()
+    sending = asyncio.create_task(
+        agent_chats.continue_(row.tenant_id, row.id, account_id=world.account.id, message="B")
+    )
+    await sender_parked.wait()  # B has a committed processed receipt, before its row decision.
+    reply = agent_chats._runners[row.id].reply
+    assert reply is not None
+    (offer_key,) = reply._offers
+    async with sessions.begin() as db:
+        queued = await conversations.queue_next(
+            db,
+            tenant_id=row.tenant_id,
+            conversation_id=row.id,
+            turn_id="C",
+            message="C",
+            sender=conversations.Sender(
+                platform="discord", external_user_id="revoked", surface="agent_chat"
+            ),
+            now=NOW,
+        )
+        assert queued is not None
+    prior = chats.admit
+
+    async def refuse_c(deps: Any, **kw: Any) -> Admission:
+        if kw.get("external_user_id") == "revoked":
+            raise AdmissionDenied(reason="invoker_not_allowed")
+        return await prior(deps, **kw)
+
+    monkeypatch.setattr(chats, "admit", refuse_c)
+    harness.release.set()
+    await turns.join(agent_chats)
+    release_sender.set()
+    sent = await sending
+    await turns.join(agent_chats)
+    assert sent.next_message is None
+    assert [request.message for request in harness.requests] == ["A"], (
+        "B's committed receipt survives C's refused admission"
+    )
+    assert offer_key not in sent.processed_offers, "B's sender consumes its receipt"
+
+
 @pytest.mark.parametrize("proof", ["receipt", "event"])
 async def test_sender_rechecks_proof_after_reply_finishes_before_row_lock(
     world, turns, proof
@@ -1274,6 +1339,90 @@ async def test_reattach_keeps_uncertain_queued_work_for_its_own_admission(
     else:
         assert [request.message for request in harness.requests] == ["first", "A\n\nB"]
         assert done.status == "idle"
+
+
+async def test_recovery_offer_uses_the_opener_bound_to_the_running_reply(world, turns) -> None:
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
+    other_surface = conversations.Sender(platform="slack", external_user_id="U2", surface="web")
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision=chats.agent_revision(world.current["admission"]),
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(
+            db, **key, turn_id="first", message="first", sender=other_surface, now=NOW
+        )
+        await conversations.set_session(db, **key, session_id="session-1")
+    await PostgresStateStore(world.deps.sessionmaker).put_binding(
+        ProviderBinding(
+            id="binding-" + uuid.uuid4().hex,
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(key["tenant_id"]), platform="discord", channel_id="channel"
+                ),
+                thread_id=chats.agent_chat_scope(key["conversation_id"]),
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "session-1"},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    async with world.deps.sessionmaker.begin() as db:
+        queued = await conversations.queue_next(
+            db,
+            **key,
+            turn_id="follow-up",
+            message="follow-up",
+            sender=other_surface,
+            offer_key="follow-up",
+            now=NOW,
+        )
+        assert queued is not None
+        db.add(
+            Journal(
+                session_id="session-1",
+                sequence=0,
+                tenant_id=key["tenant_id"],
+                source_key="selfhosted:message:steer:follow-up",
+                revision=0,
+                preview=False,
+                event={
+                    "type": "user.message",
+                    "payload": {
+                        "input_id": "follow-up",
+                        "mode": "steer",
+                        "content": [{"type": "text", "text": "follow-up"}],
+                    },
+                },
+            )
+        )
+        await db.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(runner_seen_at=NOW - timedelta(days=1))
+        )
+    harness = Harness()
+    harness.release.set()
+    restarted = turns.process(harness)
+    assert await restarted.reattach_stale() == 1
+    await turns.join(restarted)
+    assert harness.offered == [("follow-up", "follow-up")]
+    assert [request.message for request in harness.requests] == ["first"]
 
 
 @pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())

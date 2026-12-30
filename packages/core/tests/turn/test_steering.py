@@ -345,6 +345,41 @@ async def test_unsettled_key_stays_visible_until_its_receipt_is_persisted(monkey
     assert steering.unsettled_keys(("m1",)) == ()
 
 
+async def test_settle_cancellation_registers_a_recovery_offer_before_waiting() -> None:
+    entered, release, tick = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def steer(text: str, key: str, media: object) -> str:
+        entered.set()
+        await release.wait()
+        return "queued"
+
+    async def end() -> None:
+        return None
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session") is reply
+
+    def recover() -> asyncio.Task[str | None] | None:
+        return reply.offer("ann", "follow-up", "recovered")
+
+    reply.on_open = recover
+    reply.open("session", steer, end)
+    await entered.wait()
+    settling = asyncio.create_task(reply.settle())
+    asyncio.get_running_loop().call_soon(tick.set)
+    await tick.wait()  # settle has reached its recovery wait, with no elapsed timeout.
+    settling.cancel()  # The bounded settle window ended while the harness was still held.
+    await asyncio.gather(settling, return_exceptions=True)
+    try:
+        assert reply._closed
+        assert steering.unsettled_keys(("recovered",)) == ("recovered",)
+    finally:
+        release.set()
+        await reply.wait_recovery()
+        if steering.unsettled_keys(("recovered",)):
+            await steering.resolve_unsettled("recovered")
+
+
 async def test_a_message_with_files_is_read_once_and_resent_as_first_posted():
     reads: list[str] = []
 
@@ -470,6 +505,48 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
     )
     assert finished == [[("ann", "m1")]]
     assert ran == [[("ann", "m0")], [("bob", "m2")]]
+
+
+async def test_thread_drain_reads_arrivals_after_journal_reconciliation() -> None:
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    held.add("thread")
+    reply = held.reply_for("thread")
+    assert reply is not None
+    checking, release = asyncio.Event(), asyncio.Event()
+    finished: list[list[str]] = []
+    answered: list[str] = []
+
+    async def recorded(key: str) -> bool:
+        if key == "A":
+            checking.set()
+            await release.wait()
+            return True
+        return False
+
+    async def finish(messages: list[str]) -> None:
+        finished.append(messages)
+
+    async def run(message: str) -> None:
+        answered.append(message)
+
+    reply.recorded = recorded
+    queue.enqueue("thread", "A")
+    draining = asyncio.create_task(
+        queue.drain(
+            "thread",
+            compose=lambda messages: messages,
+            run=run,
+            steered=(str, finish),
+        )
+    )
+    await checking.wait()
+    queue.enqueue("thread", "B")
+    release.set()
+    await draining
+    assert finished == [["A"]]
+    assert answered == ["B"]
+    assert queue.pending == {}
 
 
 async def test_a_dm_burst_drops_what_its_reply_took():

@@ -171,18 +171,22 @@ class ThreadQueue[Key: Hashable, Message]:
         steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]] | None,
         recorded: list[Callable[[str], Awaitable[bool]]],
     ) -> list[Message]:
-        queued = self.pending.pop(key, [])
         if steered is None:
-            return queued
+            return self.pending.pop(key, [])
         key_of, finish = steered
 
         async def was_recorded(message_key: str) -> bool:
             return any([await check(message_key) for check in recorded])
 
-        taken, waiting = await steering.partition_followups(queued, key_of, recorded=was_recorded)
-        if taken:
-            await finish(taken)
-        return waiting
+        while queued := self.pending.pop(key, []):
+            taken, waiting = await steering.partition_followups(
+                queued, key_of, recorded=was_recorded
+            )
+            if taken:
+                await finish(taken)
+            if waiting:
+                return waiting
+        return []
 
 
 def claim_dispatch[Key: Hashable, DispatchKey: Hashable, Request](

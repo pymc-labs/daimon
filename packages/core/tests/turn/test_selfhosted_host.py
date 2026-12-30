@@ -2626,8 +2626,10 @@ async def test_recovered_send_opens_its_reply_with_the_saved_root(composed) -> N
     reply = steering.begin()
     assert steering.bind("ann", prepared.session_ref.id) is reply
 
-    async def recover() -> None:
-        assert await steering.offer(reply, "ann", "follow-up", "follow-up")
+    def recover() -> asyncio.Task[str | None] | None:
+        task = reply.offer("ann", "follow-up", "follow-up")
+        assert task is not None
+        return task
 
     reply.on_open = recover
     await io.send([{"type": "user.message", "content": [{"type": "text", "text": "first"}]}])

@@ -593,7 +593,6 @@ class AgentChats:
         error: str | None,
         cost_usd: Decimal | None,
         now: datetime,
-        retain_processed: Callable[[], Sequence[str]] | None = None,
     ) -> AgentChatConversationRow | None:
         """Resolve each locked queue key outside its row lock, then decide from saved proof."""
         while True:
@@ -607,7 +606,9 @@ class AgentChats:
                         error=error,
                         cost_usd=cost_usd,
                         now=now,
-                        retain_processed=retain_processed,
+                        retain_processed=lambda: tuple(
+                            self._pending_sends.get(conversation_id, ())
+                        ),
                     )
             except conversations.UnsettledOffers as pending:
                 for offer_key in pending.keys:
@@ -659,7 +660,7 @@ class AgentChats:
         wait: bool,
     ) -> AgentChatConversationRow:
         runner = self._runners.get(row.id)
-        person = row.external_user_id
+        person = _opener_of(row).external_user_id
         offer_key = turn_id if runner is not None else None
         if runner is not None:
             reply = runner.reply
@@ -785,13 +786,13 @@ class AgentChats:
                 if runner.recover_offer is not None:
                     offer_key, offer_text = runner.recover_offer
 
-                    async def recover_offer(
+                    def recover_offer(
                         key: str = offer_key,
                         text: str = offer_text,
-                        person: str = _caller_of(row).external_user_id,
-                    ) -> None:
+                        person: str = _opener_of(row).external_user_id,
+                    ) -> asyncio.Task[str | None] | None:
                         assert runner.reply is not None
-                        await steering.offer(runner.reply, person, text, key)
+                        return steering.register_offer(runner.reply, person, text, key)
 
                     runner.reply.on_open = recover_offer
                     runner.recover_offer = None
@@ -806,9 +807,6 @@ class AgentChats:
                     error=error,
                     cost_usd=cost,
                     now=self._clock(),
-                    retain_processed=lambda conversation_id=row.id: tuple(
-                        self._pending_sends.get(conversation_id, ())
-                    ),
                 )
                 admitted = await self._next(following)
                 if admitted is None:
