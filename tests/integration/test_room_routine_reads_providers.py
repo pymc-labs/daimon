@@ -4,6 +4,7 @@ Claude: the same decision, told by the fire's own live turn."""
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
@@ -183,7 +184,9 @@ async def test_a_turn_an_older_fire_left_is_not_the_new_fire(world: World) -> No
             return
         # The worker is lost, but its turn goes on: another one takes the next fire.
         async with world.sessions.begin() as db:
-            await db.execute(sql("UPDATE routines SET next_fire_at = now()"))
+            # On the scheduler's clock, which decides what is due.
+            due = {"now": datetime.now(UTC)}
+            await db.execute(sql("UPDATE routines SET next_fire_at = :now"), due)
         await _tick(world, hosted_run=run_provider_routine)
 
     await _start(world)
