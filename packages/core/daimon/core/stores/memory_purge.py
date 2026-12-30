@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from daimon.core._models import (
@@ -112,11 +113,15 @@ async def move_store_id_exists(sessions: async_sessionmaker[AsyncSession], store
 
 async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
     async with sessions() as session:
-        # Acknowledged erasure rows are history. The erasure worker's own pending
-        # query excludes them and work whose account is still live.
-        erasures = len(await pending_erasure_ids(session))
-        retirements = await session.scalar(select(func.count()).select_from(TenantRetirement))
-        return erasures, retirements or 0
+        return await pending_work_in_session(session)
+
+
+async def pending_work_in_session(session: AsyncSession) -> tuple[int, int]:
+    # Acknowledged erasure rows are history. The erasure worker's own pending
+    # query excludes them and work whose account is still live.
+    erasures = len(await pending_erasure_ids(session))
+    retirements = await session.scalar(select(func.count()).select_from(TenantRetirement))
+    return erasures, retirements or 0
 
 
 async def selfhosted_entries(
@@ -154,8 +159,12 @@ async def delete_selfhosted_entry(
     tenant_id: str,
     store_id: str,
     file_ids: list[str],
+    before_delete: Callable[[AsyncSession], Awaitable[None]],
 ) -> str:
-    """Delete inventoried files before their store, atomically; never follow a changed owner."""
+    """Check after the lock and identity reads, then before each SQL delete.
+
+    A request already sent is not rechecked.
+    """
     store_uuid = uuid.UUID(store_id)
     tenant_uuid = uuid.UUID(tenant_id)
     inventoried_files = {uuid.UUID(value) for value in file_ids}
@@ -179,21 +188,41 @@ async def delete_selfhosted_entry(
         if current_files != inventoried_files:
             return "changed"
         if inventoried_files:
-            await session.execute(
-                delete(SelfHostedMemory).where(
-                    SelfHostedMemory.store_id == store_uuid,
-                    SelfHostedMemory.id.in_(inventoried_files),
-                )
-            )
-        deleted = await session.scalar(
-            delete(SelfHostedMemoryStore)
-            .where(
-                SelfHostedMemoryStore.id == store_uuid,
-                SelfHostedMemoryStore.tenant_id == tenant_uuid,
-            )
-            .returning(SelfHostedMemoryStore.id)
-        )
+            await _delete_own_files_now(session, store_uuid, inventoried_files, before_delete)
+        deleted = await _delete_own_store_now(session, store_uuid, tenant_uuid, before_delete)
         return "done" if deleted is not None else "changed"
+
+
+async def _delete_own_files_now(
+    session: AsyncSession,
+    store_id: uuid.UUID,
+    file_ids: set[uuid.UUID],
+    before_delete: Callable[[AsyncSession], Awaitable[None]],
+) -> None:
+    await before_delete(session)
+    await session.execute(
+        delete(SelfHostedMemory).where(
+            SelfHostedMemory.store_id == store_id,
+            SelfHostedMemory.id.in_(file_ids),
+        )
+    )
+
+
+async def _delete_own_store_now(
+    session: AsyncSession,
+    store_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    before_delete: Callable[[AsyncSession], Awaitable[None]],
+) -> uuid.UUID | None:
+    await before_delete(session)
+    return await session.scalar(
+        delete(SelfHostedMemoryStore)
+        .where(
+            SelfHostedMemoryStore.id == store_id,
+            SelfHostedMemoryStore.tenant_id == tenant_id,
+        )
+        .returning(SelfHostedMemoryStore.id)
+    )
 
 
 async def memory_table_counts(

@@ -32,21 +32,26 @@ uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-
 ```
 
 The inventory is an owner-only file of store IDs, own-memory file IDs, row
-keys, fetch results and deletion classes. The dry run shows only counts for
-Daimon's own memory stores and files per workspace, never file IDs, names,
-paths or content. Its in-use count covers known kinds only and never blocks
-deletion. Review the counts and entries before `--apply`.
+keys, fetch results and deletion classes. Command output, including refusals,
+shows counts only; it never prints store or file IDs, names, paths or content.
+Its in-use count covers known kinds only and never blocks deletion. Review the
+counts and entries before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
 files before their store rows in the selected workspaces.
 
 A provider-refused in-use store and its pointer remain for a later run. Before
-each provider or own-memory deletion, the command checks that the inventory is
-at most 24 hours old,
-all three switches are off and locked, and no erasure or retirement is pending.
+each provider store, pointer row, own file or own store delete, the command
+checks the three locked-off switches and pending erasure or retirement work.
+It also checks that the inventory is at most 24 hours old. These checks are
+the last step before each delete, after
+its pacing or lock wait and sends a provider delete without automatic retries.
+It cannot recheck a request already sent.
+
 If a check fails part-way, completed entries stay done and later deletions stop.
 Rerun the saved file after restoring the preconditions; an expired file needs a
-fresh inventory. A confirmed-gone entry can still clear its pointer. A
+fresh inventory. An entry saved as confirmed gone can still clear its pointer
+without these preconditions. A
 different provider key is refused. Stores without ownership proof remain for a
 person to review.
 
@@ -61,7 +66,9 @@ metadata names that workspace. A deployment-wide verify reports stores that
 appeared after inventory when their metadata names a local workspace or their
 ID appears in a move record. It also fails on stores with no owner evidence,
 because their owner cannot be ruled out. A one-workspace verify counts those
-stores without failing for that count alone.
+stores without failing for that count alone. Verify prints counts and saves
+appeared-store IDs in the owner-only inventory file's
+`appeared_after_inventory_ids` field.
 
 Run record: switches locked at [DATE AND TIME]; no provider workspace move until
 the deletion proof: [CONFIRMED]; longest local turn limit 45

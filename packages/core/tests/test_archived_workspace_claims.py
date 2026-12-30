@@ -315,6 +315,9 @@ _EXEMPT: dict[tuple[str, str], str] = {
     ("stores/memory_purge.py", "pending_work"): (
         "archived workspaces may still owe erasure or retirement work; deletion waits for it"
     ),
+    ("stores/memory_purge.py", "pending_work_in_session"): (
+        "archived workspaces may still owe erasure or retirement work; deletion checks it inside the lock"
+    ),
     ("stores/memory_purge.py", "known_in_use_counts"): (
         "the dry-run count includes known work in archived workspaces; it never blocks deletion"
     ),

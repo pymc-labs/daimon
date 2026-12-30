@@ -4,6 +4,8 @@ The inventory is an owner-only checkpoint, not a source of ownership by itself:
 apply fetches every candidate again and verifies disappearance before clearing a
 binding. No store found only through provider listing is deleted without a move
 record. No not-found binding is cleared without positive same-key listing proof.
+Each delete checks preconditions as its last step after controlled waits. A
+request already sent cannot be rechecked.
 """
 
 from __future__ import annotations
@@ -27,8 +29,7 @@ from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
-from daimon.core.features.deployment import deployment_value
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.deployment import memory_creation_locked_off
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.stores.agent_memory_stores import clear_memory_store_if_matches
 from daimon.core.stores.memory_purge import (
@@ -38,12 +39,14 @@ from daimon.core.stores.memory_purge import (
     move_store_id_exists,
     move_store_ids,
     pending_work,
+    pending_work_in_session,
     pointer_rows,
     selfhosted_entries,
     workspace_ids,
 )
 from daimon.core.workspace_move_copy import Workspace
 from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession
 
 MAX_INVENTORY_AGE = timedelta(hours=24)
 _MIN_REQUEST_INTERVAL = 0.2
@@ -150,6 +153,7 @@ def _load(path: Path) -> dict[str, Any]:
 class _Provider:
     def __init__(self, rt: CliRuntime) -> None:
         self.workspace = Workspace.of(rt.anthropic)
+        self.delete_workspace = Workspace.of(rt.anthropic.with_options(max_retries=0))
         self.next_at = 0.0
 
     async def _pace(self) -> None:
@@ -162,7 +166,10 @@ class _Provider:
 
     async def list(self) -> list[Any]:
         await self._pace()
-        return await self.workspace.memory_stores(include_archived=True)
+        try:
+            return await self.workspace.memory_stores(include_archived=True)
+        except APIError as exc:
+            raise PurgeRefused("The provider listing failed; no deletion was made.") from exc
 
     async def fetch(self, store_id: str) -> tuple[str, Any | None]:
         await self._pace()
@@ -173,14 +180,27 @@ class _Provider:
         except APIError:
             return "error", None
 
-    async def delete(self, store_id: str) -> None:
+    async def delete(self, store_id: str, *, rt: CliRuntime, data: dict[str, Any]) -> None:
+        """Pace, check, then send one delete request without automatic retries.
+
+        A request already sent is not rechecked.
+        """
         await self._pace()
-        await self.workspace.delete_memory_store(store_id)
+        await _may_delete_now(rt, data)
+        await self.delete_workspace.delete_memory_store(store_id)
 
 
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
     value = (store.metadata or {}).get(MA_METADATA_KEY_TENANT)
-    return value if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    # Database workspace IDs are canonical UUIDs. Keep untrusted metadata that
+    # is not an exact ID out of both the inventory file and printed counts.
+    return value if str(parsed) == value else None
 
 
 def _delete_refused_in_use(error: APIError) -> bool:
@@ -207,6 +227,7 @@ _APPLY_ACTION = {
     None: _ApplyAction("new", True),
     "error": _ApplyAction("new", True),  # Earlier files may hold an ambiguous error.
 }
+_TARGET_CLASSES = frozenset({"deletable_row", "deletable_move", "already_gone"})
 
 
 def _apply_action(entry: dict[str, Any]) -> _ApplyAction:
@@ -389,21 +410,43 @@ def _check_file(rt: CliRuntime, data: dict[str, Any], selected: str | None) -> N
         raise PurgeRefused("The provider key or endpoint differs from the inventory run.")
 
 
-async def _may_delete_now(rt: CliRuntime, data: dict[str, Any]) -> None:
-    if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
-        raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
-    if any(
-        (value := deployment_value(rt.settings, FEATURES[key])) is None
-        or value.value != "off"
-        or not value.locked
-        for key in ("memory_shared", "memory_channel", "memory_personal")
-    ):
-        raise PurgeRefused("All three memory switches must be off and locked for this deployment.")
-    erasures, retirements = await pending_work(rt.sessionmaker)
+async def _may_delete_now(
+    rt: CliRuntime, data: dict[str, Any], *, session: AsyncSession | None = None
+) -> None:
+    erasures, retirements = (
+        await pending_work_in_session(session)
+        if session is not None
+        else await pending_work(rt.sessionmaker)
+    )
     if erasures or retirements:
         raise PurgeRefused(
             f"Memory deletion is blocked by {erasures} erasure jobs and "
             f"{retirements} workspace retirements."
+        )
+    if not all(
+        memory_creation_locked_off(kind, rt.settings) for kind in ("shared", "channel", "personal")
+    ):
+        raise PurgeRefused("All three memory switches must be off and locked for this deployment.")
+    if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
+        raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
+
+
+async def _clear_pointer_now(
+    rt: CliRuntime, data: dict[str, Any], entry: dict[str, Any], *, saved_gone: bool
+) -> bool:
+    """A saved verified-gone checkpoint alone may clear without preconditions."""
+    async with rt.sessionmaker.begin() as session:
+        if not saved_gone:
+            await _may_delete_now(rt, data, session=session)
+        return await clear_memory_store_if_matches(
+            session,
+            kind=entry["kind"],
+            tenant_id=uuid.UUID(entry["tenant_id"]),
+            agent_id=uuid.UUID(entry["agent_id"]),
+            memory_store_id=entry["store_id"],
+            account_id=uuid.UUID(entry["account_id"]) if entry["account_id"] else None,
+            platform=entry["platform"],
+            channel_id=entry["channel_id"],
         )
 
 
@@ -413,11 +456,7 @@ async def apply(
     selected = _selected(workspace_id, all_workspaces)
     data = _load(path)
     _check_file(rt, data, selected)
-    targets = [
-        entry
-        for entry in data["entries"]
-        if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
-    ]
+    targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
     actions = [(_apply_action(entry), entry) for entry in targets]
     own_entries = data["selfhosted_entries"]
     if any(entry["state"] not in ("pending", "done", "changed") for entry in own_entries):
@@ -498,14 +537,12 @@ async def apply(
                     _save(path, data)
                     continue
             try:
-                await _may_delete_now(rt, data)
+                await provider.delete(store_id, rt=rt, data=data)
             except PurgeRefused as exc:
                 delete_refusal = exc
                 failures += 1
                 _save(path, data)
                 continue
-            try:
-                await provider.delete(store_id)
             except APIError as exc:
                 # Ambiguous mutation: fetch again on the next run. Never clear
                 # its pointer based on an error, even when the request may have landed.
@@ -527,17 +564,15 @@ async def apply(
             if entry["class"] == "deletable_move":
                 _record_entry_state(entry, "done")
             else:
-                async with rt.sessionmaker.begin() as session:
-                    cleared = await clear_memory_store_if_matches(
-                        session,
-                        kind=entry["kind"],
-                        tenant_id=uuid.UUID(entry["tenant_id"]),
-                        agent_id=uuid.UUID(entry["agent_id"]),
-                        memory_store_id=store_id,
-                        account_id=uuid.UUID(entry["account_id"]) if entry["account_id"] else None,
-                        platform=entry["platform"],
-                        channel_id=entry["channel_id"],
+                try:
+                    cleared = await _clear_pointer_now(
+                        rt, data, entry, saved_gone=action.name == "finish"
                     )
+                except PurgeRefused as exc:
+                    delete_refusal = exc
+                    failures += 1
+                    _save(path, data)
+                    continue
                 _record_entry_state(entry, "done" if cleared else "row_changed")
                 failures += not cleared
             _save(path, data)
@@ -547,19 +582,23 @@ async def apply(
         if delete_refusal is not None:
             failures += 1
             continue
+
+        async def before_own_delete(session: AsyncSession) -> None:
+            await _may_delete_now(rt, data, session=session)
+
         try:
-            await _may_delete_now(rt, data)
+            entry["state"] = await delete_selfhosted_entry(
+                rt.sessionmaker,
+                tenant_id=entry["tenant_id"],
+                store_id=entry["store_id"],
+                file_ids=entry["file_ids"],
+                before_delete=before_own_delete,
+            )
         except PurgeRefused as exc:
             delete_refusal = exc
             failures += 1
             _save(path, data)
             continue
-        entry["state"] = await delete_selfhosted_entry(
-            rt.sessionmaker,
-            tenant_id=entry["tenant_id"],
-            store_id=entry["store_id"],
-            file_ids=entry["file_ids"],
-        )
         failures += entry["state"] != "done"
         _save(path, data)
     incomplete = sum(_apply_action(entry).name != "skip" for entry in targets) + sum(
@@ -582,8 +621,7 @@ async def verify(
     data = _load(path)
     _check_file(rt, data, selected)
     provider = _Provider(rt)
-    target_classes = ("deletable_row", "deletable_move", "already_gone")
-    targets = [entry for entry in data["entries"] if entry["class"] in target_classes]
+    targets = [entry for entry in data["entries"] if entry["class"] in _TARGET_CLASSES]
     still_found = 0
     fetch_errors = 0
     for entry in data["entries"]:
@@ -612,6 +650,8 @@ async def verify(
             else _metadata_workspace(store) == selected
         )
     )
+    data["appeared_after_inventory_ids"] = appeared_after_inventory
+    _save(path, data)
     no_owner_evidence = sum(
         _metadata_workspace(store) not in local_workspaces and store.id not in all_moved
         for store in fresh
@@ -633,7 +673,6 @@ async def verify(
         "inventory_fetch_errors": fetch_errors,
         "listed_ids_remaining": len(listed_ids & (inventory_ids | moved)),
         "appeared_after_inventory": len(appeared_after_inventory),
-        "appeared_after_inventory_ids": appeared_after_inventory,
         "no_owner_evidence": no_owner_evidence,
         "incomplete": incomplete,
         "in_use_stores": sum(entry["state"] == "in_use" for entry in targets),
@@ -729,6 +768,6 @@ def register(memory_app: typer.Typer) -> None:
                 if as_json:
                     console.print_json(data=result)
                 else:
-                    console.print(result)
+                    console.print(result, markup=False)
 
         run_cli(run(), console=console)
