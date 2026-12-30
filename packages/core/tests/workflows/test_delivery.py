@@ -692,8 +692,11 @@ async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_w
     [finish, notice] = [r for r in await _rows(world) if r.kind in ("finish", "notice")]
     assert finish.status == "skipped", finish
     assert notice.target["kind"] == "dm", "the home channel is not where to say it failed"
-    assert "its result was not posted" in notice.payload["text"], notice.payload
-    assert "not in that channel" in notice.payload["text"], "in words, not the code"
+    assert notice.payload["title"] == "T: result not posted", notice.payload
+    assert notice.payload["text"].startswith("Run: 1\nTried: <!date^"), notice.payload
+    assert notice.payload["text"].endswith("\nCause: Daimon is not in that channel."), (
+        "in words, not the code"
+    )
     async with world.sm() as session:
         fresh = await workflow_runs.get_run(session, run.id)
         assert fresh is not None

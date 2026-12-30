@@ -1492,6 +1492,26 @@ def _stage_flush_failure_then_repair_ok(fake: Any, *, error: str) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("channel", "step"),
+    [("D_TEST", "Send your message again."), ("C_TEST", "@mention Daimon to try again.")],
+)
+async def test_an_answer_that_could_not_be_sent_says_how_to_ask_again(
+    fake_slack_web_client: Any, channel: str, step: str
+) -> None:
+    """Nobody has to mention Daimon in a direct message."""
+    _stage_flush_failure_then_repair_ok(fake_slack_web_client, error="msg_too_long")
+    lc, *_ = _make_lifecycle(fake_slack_web_client)
+    lc._channel = channel
+    await lc.post_initial()
+    await lc.on_terminal_success(
+        TurnState(content=[TextBlock(kind="text", text="The answer is 42.")])
+    )
+    said = _block_text(_last_update_blocks(fake_slack_web_client))
+    assert "I couldn't send the full answer." in said
+    assert step in said
+
+
 async def test_terminal_success_flush_failure_repairs_status_message(
     fake_slack_web_client: Any,
 ) -> None:

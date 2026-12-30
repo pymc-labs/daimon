@@ -141,13 +141,17 @@ async def share_secret_with_impl(
                     label=cleaned,
                     key_name=key_name,
                     expires_at=share.expires_at,
+                    server=guild.name,
                 )
                 card = share_card(
                     text, words.build_custom_id(tenant, share_id, confirm=True), "Send"
                 )
             else:
                 text = words.card_text(
-                    sender=asker, recipient=recipient, label=cleaned, expires_at=share.expires_at
+                    sender=asker,
+                    label=cleaned,
+                    expires_at=share.expires_at,
+                    server=guild.name,
                 )
                 card = share_card(text, words.build_custom_id(tenant, share_id), "Reveal")
             dm = await card_to.create_dm()

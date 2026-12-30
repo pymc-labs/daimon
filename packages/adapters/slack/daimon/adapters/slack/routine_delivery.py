@@ -108,7 +108,7 @@ async def _dm_fallback(
                 sessionmaker,
                 tenant_id=job.tenant_id,
                 platform="slack",
-                text=render_fallback_dm(job, reason, await routine_agent_name(sessionmaker, job)),
+                text=render_fallback_dm(job, reason),
             )
         )
         for chunk in split_fenced(text, 11800, word_boundary=True):

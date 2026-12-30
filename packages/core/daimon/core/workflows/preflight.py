@@ -91,7 +91,7 @@ _GRANT_LABELS: Final = {
     "untrusted_waiver": "Trusting outside input in every step ({detail})",
     "sealed": "Sealed runs",
 }
-_GATE_MESSAGES: Final = {
+GATE_MESSAGES: Final = {
     "balance_depleted": "The team's balance is used up. Ask an admin to add funds.",
     "budget_exceeded": "The home channel's budget is used up. Ask an admin to raise it.",
     "allowance_exhausted": "The person this runs as has no allowance left. Ask an admin.",
@@ -245,7 +245,7 @@ async def spend_block(
         markup=settings.billing.markup,
         now=now,
     )
-    return None if block is None else Refusal(block, _GATE_MESSAGES[block])
+    return None if block is None else Refusal(block, GATE_MESSAGES[block])
 
 
 async def check(

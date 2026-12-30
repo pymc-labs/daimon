@@ -35,6 +35,7 @@ from typing import TypedDict
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.membership import GatewayMembershipResolver
+from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.output_delivery import upload_limit, upload_output_file
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.access_policy import TenantAccessPolicy
@@ -55,6 +56,7 @@ from daimon.core.fire.delivery import DeliveryJob, Poster, routine_poster
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.message_split import split_fenced
+from daimon.core.notice_facts import small_line
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.permissions import any_agent_rules, any_own_readers
@@ -68,6 +70,7 @@ from daimon.core.routine_delivery import (
     render_fallback_dm,
     render_fallback_post,
     routine_agent_name,
+    routine_label,
     routine_requester_name,
     tenant_dm_still_open,
 )
@@ -268,6 +271,9 @@ def make_discord_poster(
         GatewayMembershipResolver(client) if client is not None else None
     )
 
+    def _server(guild_id: str) -> str | None:
+        return server_name(client, guild_id) if client is not None else None
+
     def refusal(job: DeliveryJob, reason: str) -> DeliveryOutcome:
         if reason == ROUTINE_CREATOR_ACCESS_UNAVAILABLE:
             return DeliveryOutcome(
@@ -446,7 +452,7 @@ def make_discord_poster(
                 await _untagged(
                     sessionmaker,
                     job,
-                    render_fallback_dm(job, reason, await routine_agent_name(sessionmaker, job)),
+                    render_fallback_dm(job, reason, _server(guild_id)),
                 ),
                 _DISCORD_MAX_CHARS,
                 word_boundary=True,
@@ -548,17 +554,8 @@ def make_discord_poster(
             try:
                 dm = await open_dm(int(tenant.external_id), int(job.destination_id))
                 text = (
-                    f"Routine {job.trigger_message[:60]}\n"
-                    f"Run {job.id} / {job.last_fired_at}\n\n"
-                    + await _untagged(
-                        sessionmaker,
-                        job,
-                        render_fallback_post(
-                            job,
-                            agent_name=await routine_agent_name(sessionmaker, job),
-                            header=job.header,
-                        ),
-                    )
+                    f"{small_line(routine_label(job), _server(tenant.external_id))}\n\n"
+                    + await _untagged(sessionmaker, job, render_fallback_post(job, header=False))
                 )
                 for chunk in split_fenced(text, _DISCORD_MAX_CHARS, word_boundary=True):
                     if (refused := await creator_still_cleared(job)) is not None:

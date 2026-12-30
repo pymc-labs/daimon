@@ -8,7 +8,6 @@ another person.
 
 from __future__ import annotations
 
-import unicodedata
 import uuid
 from typing import Annotated, Literal
 
@@ -31,6 +30,7 @@ from daimon.core.privacy import (
     collect_purge_preview,
     deletion_scope,
     held_lines,
+    place_names,
 )
 from daimon.core.purge import (
     AccountPurgeFailed,
@@ -136,22 +136,6 @@ class DeleteReceiptOut(BaseModel):
     receiver_cleanup_queued: bool
     # What Daimon is still deleting from Anthropic, in the words the chat apps use.
     warnings: list[str] = Field(default_factory=list[str])
-
-
-def _place_name_key(name: str) -> str:
-    """Compare place names without changing the displayed spelling."""
-    visible = "".join(
-        c
-        for c in name
-        if c.isspace()
-        or (
-            unicodedata.category(c) not in {"Cc", "Cf"}
-            and c not in "\u034f\u180b\u180c\u180d\u180f"
-            and not "\ufe00" <= c <= "\ufe0f"
-            and not "\U000e0100" <= c <= "\U000e01ef"
-        )
-    )
-    return " ".join(unicodedata.normalize("NFKC", visible).split()).casefold()
 
 
 def _place_label(platform: Platform) -> str:
@@ -393,20 +377,14 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         if platform is None:
             raise HTTPException(status_code=404, detail=GONE)
         place_label = _place_label(platform)
-        workspace_name = person.workspace_name.strip()
-        key = _place_name_key(person.workspace_name)
-        repeated = any(
-            p.tenant_id != person.tenant_id
-            and (other := platforms.get(p.tenant_id)) is not None
-            and _place_label(other) == place_label
-            and _place_name_key(p.workspace_name) == key
+        names = {
+            p.tenant_id: p.workspace_name
             for p in people
-        )
-        reference = f"#{person.tenant_id.hex[:8]}"
-        if not key:
-            workspace_name = reference
-        elif repeated:
-            workspace_name = f"{workspace_name} {reference}"
+            if (other := platforms.get(p.tenant_id)) is not None
+            and _place_label(other) == place_label
+        }
+        names[person.tenant_id] = person.workspace_name
+        workspace_name = place_names(names)[person.tenant_id]
 
         preview = await collect_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
         providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)

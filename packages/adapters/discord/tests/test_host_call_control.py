@@ -43,8 +43,11 @@ def _interaction() -> MagicMock:
     interaction.message = MagicMock()
     interaction.message.id = _MESSAGE
     interaction.message.edit = AsyncMock()
-    interaction.response.defer = AsyncMock()
+    interaction.response.defer = AsyncMock(
+        side_effect=lambda *a, **k: interaction.response.is_done.configure_mock(return_value=True)
+    )
     interaction.response.send_message = AsyncMock()
+    interaction.response.is_done = MagicMock(return_value=False)
     interaction.followup.send = AsyncMock()
     interaction.client.runtime = MagicMock()
     return interaction

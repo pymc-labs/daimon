@@ -18,8 +18,9 @@ from weakref import WeakValueDictionary
 
 import aiohttp
 import structlog
-from daimon.adapters.discord.card import card_rows, card_view, notice_card
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.errors import log_bg_task_exception
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.config import DoorServer
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_execution import Sessions
@@ -415,7 +416,7 @@ class FileEditCards:
             if refused is None:
                 await interaction.response.defer()
             else:
-                await interaction.response.send_message(view=notice_card(refused), ephemeral=True)
+                await tell_presser(interaction, refused)
         except _DISCORD as error:
             # The press is stored all the same, so the card still changes.
             log.info("file_edit.press_not_answered", error_type=type(error).__name__)

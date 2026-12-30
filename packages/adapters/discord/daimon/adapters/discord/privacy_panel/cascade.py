@@ -5,13 +5,10 @@ Confirm → opens DeleteConfirmModal. Cancel → re-renders the main panel.
 
 from __future__ import annotations
 
-import uuid
-
 from daimon.adapters.discord import layout
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
-from daimon.adapters.discord.privacy_panel.state import PurgePreview
-from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.privacy_panel.state import PrivacyPanel, PurgePreview
+from daimon.adapters.discord.privacy_panel.view import PrivacyCard
 from daimon.core.privacy import DELETE_PAUSED, cascade_lines, delete_scope_lines
 
 import discord
@@ -23,10 +20,12 @@ def build_cascade_preview_container(
     bot_display_name: str = "daimon",
     providers: tuple[str, ...] = (),
     scope: tuple[str, ...] | None = None,
+    servers: str = "",
 ) -> discord.ui.Container[discord.ui.LayoutView]:
     """V2 container for the cascade delete preview; its header says it is irreversible.
 
-    Opens on what Delete removes and leaves (`delete_scope_lines`).
+    Opens on `servers` (`servers_line`), then what Delete removes and leaves
+    (`delete_scope_lines`).
 
     Pure: no I/O, no ActionRows. The view shell appends hairline + ActionRow.
     """
@@ -67,40 +66,31 @@ def build_cascade_preview_container(
             "🗑 Confirm delete",
             subtext="**irreversible** — re-onboarding starts from scratch",
         ),
-        discord.ui.TextDisplay("\n\n".join(scope)),
+        discord.ui.TextDisplay("\n\n".join(filter(None, (servers, *scope)))),
         layout.hairline(),
         discord.ui.TextDisplay("\n".join(body_rows)),
     )
     return container
 
 
-class CascadePreviewView(discord.ui.LayoutView):
-    #: The bot's way-in gate lets this through in a server the allowed list refuses.
-    answers_when_refused = True
+def servers_line(panel: PrivacyPanel) -> str:
+    """Which servers' data goes, for a panel opened in a direct message; else empty."""
+    where = panel.chosen.where(bold=True)
+    if not where:
+        return ""
+    line = f"Your data in {where} will be deleted."
+    if len(panel.chosen.servers) > 1:
+        line += " These servers share one account."
+    if len(panel.accounts) > 1:
+        line += " Your data in other servers stays."
+    return line
 
+
+class CascadePreviewView(PrivacyCard):
     def __init__(
-        self,
-        *,
-        runtime: DiscordRuntime,
-        tenant_id: uuid.UUID,
-        account_id: uuid.UUID,
-        allowed_user_id: int,
-        user_name: str,
-        preview: PurgePreview,
-        scope: tuple[str, ...],
-        monitored: bool = False,
-        providers: tuple[str, ...] = (),
+        self, panel: PrivacyPanel, *, preview: PurgePreview, scope: tuple[str, ...]
     ) -> None:
-        super().__init__(timeout=600)
-        self.providers = providers
-        self.runtime = runtime
-        self.tenant_id = tenant_id
-        self.account_id = account_id
-        self.allowed_user_id = allowed_user_id
-        self.user_name = user_name
-        self.preview = preview
-        self.monitored = monitored
-
+        super().__init__(panel)
         # Programmatic buttons — decorator pattern does not work on LayoutView subclasses
         confirm_btn: discord.ui.Button[CascadePreviewView] = discord.ui.Button(
             label="🗑 I understand — confirm",
@@ -117,55 +107,26 @@ class CascadePreviewView(discord.ui.LayoutView):
         action_row: discord.ui.ActionRow[CascadePreviewView] = discord.ui.ActionRow(
             confirm_btn, cancel_btn
         )
-        bot_display_name = (
-            runtime.settings.discord.bot_display_name
-            if runtime.settings.discord is not None
-            else "daimon"
-        )
         container = build_cascade_preview_container(
-            preview, bot_display_name=bot_display_name, providers=providers, scope=scope
+            preview,
+            bot_display_name=panel.bot_name,
+            providers=panel.providers,
+            scope=scope,
+            servers=servers_line(panel),
         )
         container.add_item(layout.hairline())
         container.add_item(action_row)
         self.add_item(container)
 
     async def _on_confirm(self, interaction: discord.Interaction) -> None:
-        if not self.runtime.settings.privacy.delete_enabled:
-            await interaction.response.send_message(view=notice_card(DELETE_PAUSED), ephemeral=True)
+        if not self.panel.runtime.settings.privacy.delete_enabled:
+            await self.tell(interaction, DELETE_PAUSED)
             return
-        await interaction.response.send_modal(
-            DeleteConfirmModal(
-                runtime=self.runtime,
-                tenant_id=self.tenant_id,
-                account_id=self.account_id,
-                allowed_user_id=self.allowed_user_id,
-                user_name=self.user_name,
-            )
-        )
+        await interaction.response.send_modal(DeleteConfirmModal(self.panel, card=self))
+        self.form_opened()
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
         # Lazy import to avoid circular: cascade.py <-> panel.py
         from daimon.adapters.discord.privacy_panel.panel import PrivacyPanelView
 
-        new_view = PrivacyPanelView(
-            runtime=self.runtime,
-            tenant_id=self.tenant_id,
-            account_id=self.account_id,
-            allowed_user_id=self.allowed_user_id,
-            user_name=self.user_name,
-            monitored=self.monitored,
-            providers=self.providers,
-        )
-        await interaction.response.edit_message(
-            view=new_view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
-        if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(
-                view=notice_card("Only the command invoker can use these buttons."),
-                ephemeral=True,
-            )
-            return False
-        return True
+        await self.turn_into(interaction, PrivacyPanelView(self.panel))

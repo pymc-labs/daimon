@@ -28,6 +28,7 @@ from daimon.core.connections.people import person_of
 from daimon.core.connections.presser import Presser, actor_of
 from daimon.core.cron_words import routine_phrase
 from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.mcp_oauth.handshake import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores import connection_run_asks as asks
@@ -68,6 +69,16 @@ class Task:
     where: str | None = None
 
 
+def _named(link: str, platform: str) -> str:
+    """A sign-in link behind a name, since its address fills the screen. A Teams toast is plain
+    text, so it shows the address."""
+    if platform == "teams":
+        return link
+    if platform == "slack":
+        return f"<{link}|{INVITE_BUTTON_LABEL}>"
+    return f"[{INVITE_BUTTON_LABEL}]({link})"
+
+
 def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, str] | None:
     match = _CUSTOM_ID.fullmatch(custom_id)
     return None if match is None else (uuid.UUID(match["id"]), match["action"])
@@ -96,9 +107,10 @@ def stop_button(tenant_id: uuid.UUID, kind: messages.Kind) -> CardButton:
 
 
 def shared_facts(reach: Reach) -> tuple[str, ...]:
-    """Whose connection it is and where it goes, for every card that asks for a yes."""
+    """Whose connection it is and where it goes, for every card that asks for a yes. "Server" is
+    the chat's own word on a Discord DM's cards, so where it goes is its address."""
     by = (f"Shared by {card_words(reach.shared_by, limit=80)}",) if reach.shared_by else ()
-    return (*by, f"Server: {shown_host(reach.connection)}")
+    return (*by, f"Address: {shown_host(reach.connection)}")
 
 
 def ask_card(ask: RunAskRow, task: Task, reach: Reach) -> PostedCard:
@@ -242,7 +254,9 @@ async def press(
         return (
             link
             if isinstance(link, Refused)
-            else Refused(SIGN_IN.format(name=conn.name, link=link), notice=True)
+            else Refused(
+                SIGN_IN.format(name=conn.name, link=_named(link, person.platform)), notice=True
+            )
         )
     done = await approval.approve(sm, person, conn.id, now=now)
     return done if isinstance(done, Refused) else outcome_card(conn.name, allowed=True)

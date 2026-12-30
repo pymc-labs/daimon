@@ -66,18 +66,17 @@ def _bold(label: str) -> str:
     return "**" + re.sub(r"([\\*_~|`>#<@\[\]()-])", r"\\\1", label) + "**"
 
 
-def card_text(*, sender: str, recipient: str, label: str, expires_at: datetime) -> str:
+def card_text(*, sender: str, label: str, expires_at: datetime, server: str | None = None) -> str:
+    """The card in the recipient's DMs, so it speaks to them."""
+    where = f" in {_bold(server)}" if server else ""
     return (
-        f"<@{recipient}>: <@{sender}> shared {_bold(label)} with you. Only you can reveal it, "
-        f"and only once. It expires <t:{int(expires_at.timestamp())}:R>."
+        f"<@{sender}> shared {_bold(label)} with you{where}. You can reveal it once. "
+        f"It expires <t:{int(expires_at.timestamp())}:R>."
     )
 
 
-def revealed_text(*, sender: str, recipient: str, label: str, at: datetime) -> str:
-    return (
-        f"{_bold(label)} from <@{sender}> was revealed by <@{recipient}> "
-        f"at <t:{int(at.timestamp())}:F>."
-    )
+def revealed_text(*, sender: str, label: str, at: datetime) -> str:
+    return f"You revealed {_bold(label)} from <@{sender}> on <t:{int(at.timestamp())}:F>."
 
 
 def expired_text(*, sender: str, label: str) -> str:
@@ -88,11 +87,14 @@ def reveal_reply(*, sender: str, label: str, value: str) -> str:
     return f"{_bold(label)} from <@{sender}>:\n```\n{value}\n```\nShown once; it is deleted now."
 
 
-def confirm_text(*, recipient: str, label: str, key_name: str, expires_at: datetime) -> str:
+def confirm_text(
+    *, recipient: str, label: str, key_name: str, expires_at: datetime, server: str | None = None
+) -> str:
     key = key_name.replace("`", "")
+    where = f" in {_bold(server)}" if server else ""
     return (
-        f"Send {_bold(label)} (the key `{key}`) to <@{recipient}>? Only they can reveal it, once. "
-        f"This expires <t:{int(expires_at.timestamp())}:R>."
+        f"Send {_bold(label)} (the key `{key}`) to <@{recipient}>{where}? Only they can reveal "
+        f"it, once. This expires <t:{int(expires_at.timestamp())}:R>."
     )
 
 

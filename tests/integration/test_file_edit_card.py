@@ -164,25 +164,9 @@ class Chat:
                 await asyncio.sleep(0.01)
 
     async def press(self, button, *, cards=None, user=ASKER, **changes):
-        """Press one button. Answers with the words only the presser sees, if any."""
-        message, control = button
-        pressed = discord.Interaction(
-            data={
-                "id": "730000000000000900",
-                "application_id": "12",
-                "type": 3,
-                "token": "token",
-                "version": 1,
-                "attachment_size_limit": 0,
-                "channel": {"id": ROUTE, "type": 1, "recipients": []},
-                "channel_id": ROUTE,
-                "user": self.http._user(user),
-                "message": message,
-                "data": {"custom_id": control, "component_type": 2},
-            }
-            | changes,
-            state=self.http.state,
-        )
+        """Press one button. Answers with the words the presser is told, if any: the line under
+        the pressed message, or a notice only they see."""
+        pressed = self.http.press_on(*button, user=user, **changes)
         before = len(self.http.replies)
         if cards is None:
             self.bot._file_edit_cards = self.cards
@@ -190,8 +174,10 @@ class Chat:
         else:
             assert await cards.handle_press(pressed)
         await self.drawn()
-        (reply,) = self.http.replies[before:]
-        return json.dumps(reply, ensure_ascii=False) if reply["type"] == 4 else None
+        *_, reply = self.http.replies[before:]
+        if reply["type"] == 4:
+            return json.dumps(reply, ensure_ascii=False)
+        return self.http.line(pressed)
 
     def says(self, words="Change the plan", *, at=None):
         when = at or datetime.now(UTC)

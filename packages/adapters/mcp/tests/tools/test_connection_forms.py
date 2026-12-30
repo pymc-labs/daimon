@@ -277,6 +277,9 @@ async def test_a_private_chat_gets_the_card(scene: Scene) -> None:
     [row], [post] = await scene.requests(), scene.posts
     assert (row.channel_id, row.origin_thread_id, row.posted_message_id) == ("333", DM, "9001")
     assert "Only for me" in repr(post) and "http" not in said, "the card is there, so no link"
+    for words in ("Server: test-guild", "For everyone in test-guild"):
+        assert words in repr(post), "nobody else is here, and its person may be in several"
+    assert "<@" not in repr(post), "its one reader is not named"
 
 
 @pytest.mark.parametrize(

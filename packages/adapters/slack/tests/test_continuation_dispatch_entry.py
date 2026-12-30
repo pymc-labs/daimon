@@ -150,8 +150,6 @@ async def _seed_pending_row(
     *,
     workspace_id: str,
     requested_work: str | None,
-    channel: str = _CHANNEL,
-    thread_id: str = _THREAD_ID,
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     """Seed one pending continuation; return (tenant_id, account_id, key)."""
     tenant = await make_tenant(db_session, platform="slack", workspace_id=workspace_id)
@@ -164,8 +162,8 @@ async def _seed_pending_row(
         ContinuationRequest(
             tenant_id=tenant.id,
             platform="slack",
-            parent_channel_id=channel,
-            thread_id=thread_id,
+            parent_channel_id=_CHANNEL,
+            thread_id=_THREAD_ID,
             requester_account_id=requester.account_id,
             requester_external_user_id="U_REQUESTER",
             target_ma_agent_id=_AGENT_ID,
@@ -769,33 +767,24 @@ async def test_continuation_runs_with_the_requesters_organisation_from_users_inf
 
 
 @pytest.mark.parametrize(
-    ("place", "protect", "posts"),
-    [("channel", False, 1), ("channel", True, 0), ("dm", False, 1)],
-    ids=["thread", "protected-during-the-bind", "direct-message"],
+    ("protect", "posts"),
+    [(False, 1), (True, 0)],
+    ids=["thread", "protected-during-the-bind"],
 )
 async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    place: str,
     protect: bool,
     posts: int,
 ) -> None:
-    """A follow-up binds before it has a card, so its notice is a post: in the thread, or in a
-    direct message with no thread. The bind can be slow, so a channel protected meanwhile hears
-    nothing."""
-    channel, thread_id = (
-        ("D_DM", "dm:3f1c0a52-0000-4000-8000-000000000000")
-        if place == "dm"
-        else (_CHANNEL, _THREAD_ID)
-    )
+    """A follow-up binds before it has a card, so its notice is a post in the thread. The bind
+    can be slow, so a channel protected meanwhile hears nothing."""
     tenant_id, account_id, key = await _seed_pending_row(
         db_session,
         db_session_factory,
         workspace_id="T_CONT_ENTRY",
         requested_work="pick up the report",
-        channel=channel,
-        thread_id=thread_id,
     )
     app = _make_app(db_session_factory, tenant_id_str=str(tenant_id))
 
@@ -805,7 +794,7 @@ async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
                 await set_access_policy(
                     session,
                     tenant_id=tenant_id,
-                    policy=TenantAccessPolicy(protected_channel_ids=(channel,)),
+                    policy=TenantAccessPolicy(protected_channel_ids=(_CHANNEL,)),
                 )
         raise ProviderError("overloaded", retryable=True)
 
@@ -819,8 +808,8 @@ async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
         await app.dispatch_continuations_in_thread(
             web_client=fake_slack_web_client.client,
             tenant_id=tenant_id,
-            channel=channel,
-            thread_id=thread_id,
+            channel=_CHANNEL,
+            thread_id=_THREAD_ID,
             account_id=account_id,
             team_id="T_CONT_ENTRY",
         )
@@ -837,8 +826,8 @@ async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
     ]
     assert len(notices) == posts
     for notice in notices:
-        assert notice["channel"] == channel
-        assert notice.get("thread_ts") == (None if place == "dm" else thread_id)
+        assert notice["channel"] == _CHANNEL
+        assert notice.get("thread_ts") == _THREAD_ID
         assert shown_text(notice).startswith(
             "Daimon's AI service is busy.\n\nTry again in a minute."
         )
