@@ -83,6 +83,7 @@ from daimon.core.helper_spend import (
     HelperPrice,
     allow_what_is_left,
     helper_price,
+    session_cost,
 )
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
@@ -131,9 +132,11 @@ from daimon.core.thread_model_switch import (
     pick_helper_model,
 )
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn import host_spend_cap
 from daimon.core.turn.admission import Admission, AdmitRequest, HelperCall
 from daimon.core.turn.ceiling import HELPER_MARGIN_S, helper_deadline, turn_deadline
 from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.driver import cancel_and_drain
 from daimon.core.turn.errors import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.helper_sessions import end_later
 from daimon.core.turn.host_spend_cap import SpendLimitPassed
@@ -896,30 +899,37 @@ class _Desk:
                 # Its cost could not be counted toward the budget: it never starts.
                 raise HelperRefused(UNPRICED)
         runs: list[_Quiet] = []
+        leads: dict[str, _Quiet] = {}
 
         def tally(run: _Quiet, ended: bool, *, final: bool = False) -> None:
             if price is None:
                 return
-            self.count(ask.conversation, run, price.cost(run.seen, ended=final), ended=ended)
+            cost = price.cost(run.seen, ended=final)
             # The copies its provider ran for it, which its own usage leaves out.
-            sides = [side.usd for side in observation.side_costs.values()]
-            copies = sum((usd for usd in sides if usd is not None), Decimal(0))
+            sides = [side.usd for key, side in observation.side_costs.items() if led_by(key) is run]
+            cost += sum((usd for usd in sides if usd is not None), Decimal(0))
             if final and None in sides:
-                copies += UNREPORTED_USD
-            self.count(ask.conversation, observation.id, copies, ended=ended)
+                cost += UNREPORTED_USD
+            self.count(ask.conversation, run, cost, ended=ended)
+
+        def led_by(copy: str) -> _Quiet:
+            """The run a copy worked for: the one that ran when it was first seen."""
+            return leads.setdefault(copy, runs[-1])
 
         def counted() -> _Quiet:
+            for copy in observation.side_costs if runs else ():
+                led_by(copy)
             runs.append(_Quiet(tally))
             return runs[-1]
 
-        def heard(usd: Decimal) -> None:
+        def heard(usd: Decimal, run: _Quiet | None = None) -> None:
             """Its cost as it runs, which some providers leave out of its state until it is
             over. This may be all it cost, so the helper that passes the limit stops the
             others, and itself only once it costs more: then it still runs."""
             if self.budget.refusal() is not None:
                 for event in self.stops[ask.conversation]:
                     event.set()
-            self.count(ask.conversation, runs[-1], usd, ended=True)
+            self.count(ask.conversation, run or runs[-1], usd, ended=True)
 
         if price is not None:
             observation.on_spend = heard
@@ -944,7 +954,23 @@ class _Desk:
         )
         if ask.lane is not None:
             self.lanes[call.thread_key] = prepared
-        await allow_what_is_left(deps, prepared)
+        before = await allow_what_is_left(deps, prepared)
+
+        async def follow_cost(before: Decimal) -> None:
+            """Claude tells what the copies it leads cost only once the turn is over. Its
+            session, which may be replaced partway, tells what all of them cost so far."""
+            while True:
+                await asyncio.sleep(host_spend_cap.POLL_INTERVAL_S)
+                session_id = observation.session_id or prepared.ma_session_id
+                try:
+                    usd, _ = await session_cost(deps, admission, session_id)
+                except Exception as error:
+                    log.warning(
+                        "helpers.cost_unread", err_type=type(error).__name__, exc_info=error
+                    )
+                    continue
+                first = session_id == prepared.ma_session_id
+                heard(usd - before if first else usd, runs[0 if first else -1])
 
         async def mount(session_id: str) -> Mounted | None:
             if folder is None or not needs_mounts(deps, admission, tenant_id=request.tenant_id):
@@ -1027,6 +1053,11 @@ class _Desk:
             def label() -> AskedBy | None:
                 return self.labels.get(ask.conversation)
 
+            following = (
+                [asyncio.create_task(follow_cost(before), name="helpers.follow_cost")]
+                if price is not None and before is not None
+                else []
+            )
             try:
                 outcome = await run_prepared_turn(
                     deps,
@@ -1057,6 +1088,7 @@ class _Desk:
                 for run in runs:
                     tally(run, True, final=True)
                     self.unfinished[ask.id] = run.written() or self.unfinished.get(ask.id, "")
+                await cancel_and_drain(*following)
         if cancel.is_set():
             return "stopped", f"{ask.helper_name} was stopped before it finished."
         stop = outcome.state.stop_reason
