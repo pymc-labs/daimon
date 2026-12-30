@@ -277,9 +277,10 @@ async def test_create_429_falls_back_within_budget_and_respects_cooldown(
         return hook
 
     channel.create_webhook = AsyncMock(side_effect=create)
-    monkeypatch.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.01)
     transport = _discord_post_transport(client, channel)
-    await transport.send(content="first")
+    with monkeypatch.context() as first_send:
+        first_send.setattr(post_transport, "_CREATE_WAIT_SECONDS", 0.01)
+        await transport.send(content="first")
     channel.send.assert_awaited_once_with(content="-# Research\nfirst")
     release.set()
     await post_transport._creation_tasks[channel.id]  # pyright: ignore[reportPrivateUsage]

@@ -239,21 +239,21 @@ async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are
         writer.close()
 
     async def watch(self: TurnContext, start: float, limit: int, _: int | None = None) -> str:
-        await asyncio.sleep(0.2)
         return "Over."
 
     server = await asyncio.start_server(hold, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     monkeypatch.setenv("HARNESS_TOOL_ENV", json.dumps({"HTTPS_PROXY": f"http://127.0.0.1:{port}"}))
-    monkeypatch.setattr(TurnContext, "watch_disk", watch)
     runtime = context(tmp_path)
     clone = {
         "files": [],
         "repositories": [{"url": "https://example.invalid/o/r", "path": "o/r", "ref": None}],
     }
     async with server:
-        with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
-            await setup(runtime, clone, SetupReply)
+        with monkeypatch.context() as setup_watch:
+            setup_watch.setattr(TurnContext, "watch_disk", watch)
+            with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
+                await setup(runtime, clone, SetupReply)
     assert not runtime.process_groups
     await runtime.bash("head -c 2M /dev/zero > big")
     monkeypatch.setenv("HARNESS_DISK_MB", "1")
