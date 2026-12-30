@@ -103,6 +103,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ClientFactory = Callable[[], httpx.AsyncClient]
 _log = logging.getLogger(__name__)
+
+
+class _SaveAuthorityChanged(Exception):
+    """The account or invitation lost save authority while confirmation waited."""
+
+
 ADMIN_RETRY = "Couldn't confirm you're still an admin. Try again in a minute."
 _CHANGED = "The agent's repos changed. Reload and try again."
 _NO_LONGER_MANAGES = "You can no longer manage this agent."
@@ -1407,25 +1413,6 @@ class GitHubConnectFlow:
         save_stage = "check_authority"
         try:
             async with self._sessionmaker.begin() as session:
-                await session.execute(sql_text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
-                transaction_requester = await get_account_with_tenant(
-                    session, account_id=invitation.requester_account_id
-                )
-                # The authority proved above is the one re-checked here: an owner
-                # must still own the agent, never fall back to a stale stored role.
-                manages = transaction_requester is not None and (
-                    await self._requester_owns_agent(session, invitation, live)
-                    if acts_as_owner
-                    else await self._may_manage_agent(
-                        session, invitation, transaction_requester, live
-                    )
-                )
-                if not manages:
-                    return _error(_NO_LONGER_MANAGES, 403)
-                if follow_id is not None and (
-                    transaction_requester is None or transaction_requester.role is not Role.ADMIN
-                ):
-                    return _error("Ask an admin to turn this on.", 403)
                 workspace_lock = "no_key_update" if follow_id is not None else "share"
                 await acquire_github_locks(
                     session,
@@ -1433,6 +1420,20 @@ class GitHubConnectFlow:
                     workspace=workspace_lock,
                     grants=True,
                 )
+                transaction_requester = await get_account_with_tenant(
+                    session, account_id=invitation.requester_account_id
+                )
+                manages = transaction_requester is not None and (
+                    await self._requester_owns_agent(session, invitation, live)
+                    or (still_admin and transaction_requester.role is Role.ADMIN)
+                    or (invitation.operator_issued and transaction_requester.role is Role.ADMIN)
+                )
+                if not manages:
+                    return _error(_NO_LONGER_MANAGES, 403)
+                if follow_id is not None and (
+                    transaction_requester is None or transaction_requester.role is not Role.ADMIN
+                ):
+                    return _error("Ask an admin to turn this on.", 403)
                 save_stage = "lock_requests"
                 prelocked_request_ids = await lock_confirmed_request_repos(
                     session,
@@ -1453,6 +1454,30 @@ class GitHubConnectFlow:
                     expected_agent_snapshot=snapshot,
                 )
                 if saved:
+                    # confirm has locked both rows. A demotion or invitation change
+                    # during the outer-lock wait cannot borrow the earlier attestation.
+                    current_invitation = await github_connect.invitation_after_confirm(
+                        session, invitation.token_hash
+                    )
+                    locked_requester = await get_account_with_tenant(
+                        session, account_id=invitation.requester_account_id
+                    )
+                    if current_invitation is None or locked_requester is None:
+                        raise _SaveAuthorityChanged
+                    owns_now = await self._requester_owns_agent(session, current_invitation, live)
+                    if (
+                        current_invitation.requester_account_id != invitation.requester_account_id
+                        or not (
+                            owns_now
+                            or (still_admin and locked_requester.role is Role.ADMIN)
+                            or (
+                                current_invitation.operator_issued
+                                and locked_requester.role is Role.ADMIN
+                            )
+                        )
+                        or (follow_id is not None and locked_requester.role is not Role.ADMIN)
+                    ):
+                        raise _SaveAuthorityChanged
                     save_stage = "record_installations"
                     await _record_installations(session, details, repos, observed_refreshes)
                     save_stage = "remove_grants"
@@ -1579,6 +1604,8 @@ class GitHubConnectFlow:
             github_app_installations.StaleInstallationSnapshotError,
         ):
             return _error(_CHANGED, 409, retry_confirm_url)
+        except _SaveAuthorityChanged:
+            return _error(_NO_LONGER_MANAGES, 403, retry_confirm_url)
         except github_access.InstallationLimitError as exc:
             return _error(
                 str(exc),

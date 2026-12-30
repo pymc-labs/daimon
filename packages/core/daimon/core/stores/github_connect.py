@@ -560,6 +560,12 @@ async def get_invitation(
     return Invitation.model_validate(row)
 
 
+async def invitation_after_confirm(session: AsyncSession, token_hash: str) -> Invitation | None:
+    """Return the invitation as confirmed under this transaction's row lock."""
+    row = await session.get(GitHubConnectInvitation, token_hash, populate_existing=True)
+    return Invitation.model_validate(row) if row is not None else None
+
+
 async def invitation_status(
     session: AsyncSession, token_hash: str, *, settings: Settings | None = None
 ) -> tuple[Literal["invalid", "used", "expired", "requester_left", "active"], Invitation | None]:

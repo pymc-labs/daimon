@@ -52,7 +52,6 @@ from daimon.adapters.discord.dm_github_requests import (
     show_connected,
     show_expired,
     show_ready,
-    show_settled,
 )
 from daimon.adapters.discord.document_versions import (
     DocumentVersions,
@@ -1538,7 +1537,6 @@ class DaimonBot(commands.Bot):
                     self.runtime.sessionmaker,
                     platform="discord",
                     post=self._post_github_request_expiry,
-                    settle_dm=lambda request: show_settled(self, self.runtime, request),
                     should_stop=lambda: self.draining or self.is_closed(),
                     retire_form=lambda row: edit_posted_card(self, row=row, state="expired"),
                     retire_sign_ins=lambda: connection_cards.retire_lapsed_sign_ins(

@@ -41,7 +41,6 @@ from daimon.adapters.slack.agent_setup.channel_skills import (
     evaluate_channel_skills_submission,
     run_channel_skills_submission,
 )
-from daimon.adapters.slack.agent_setup.github_requests import update_requester_card
 from daimon.adapters.slack.agent_setup.operator_tokens import (
     evaluate_operator_token_submission,
     run_operator_token_submission,
@@ -298,8 +297,6 @@ from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.fire.delivery import routine_poster
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
-from daimon.core.github_person_decisions import settled_card_text
-from daimon.core.github_request_cards import dm_card_parts
 from daimon.core.github_request_expiry import run_request_expiry_poller
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -316,7 +313,6 @@ from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import Role, TaskContinuationRow
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
-from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
 from daimon.core.stores.slack_event_dedup import insert_if_new
 from daimon.core.stores.slack_turn_contexts import (
@@ -916,7 +912,6 @@ class SlackApp:
                 self.runtime.sessionmaker,
                 platform="slack",
                 post=self._post_github_request_expiry,
-                settle_dm=self._post_github_dm_settlement,
                 should_stop=lambda: self.draining,
                 retire_sign_ins=lambda: retire_lapsed_sign_ins(self.runtime),
             )
@@ -1022,48 +1017,6 @@ class SlackApp:
                 "channel_not_found",
                 "is_archived",
             )
-
-    async def _post_github_dm_settlement(self, request: AccessRequest) -> bool:
-        async with self.runtime.sessionmaker() as session:
-            tenant = await get_tenant(session, request.tenant_id)
-        if tenant is None:
-            return True
-        client = await resolve_web_client(self.runtime, team_id=tenant.external_id)
-        if client is None:
-            return False
-        refused = request.dm_settled_outcome == "refused"
-        sentence = settled_card_text("refused" if refused else "limit")
-        title, body = dm_card_parts(
-            sentence,
-            server=self._workspace_names.get(tenant.external_id) or tenant.external_id,
-            repo_names=request.repo_names,
-        )
-        link_url = None
-        if refused:
-            root = self.runtime.settings.mcp.app_root_url or (
-                self.runtime.connections.app_root_url if self.runtime.connections else None
-            )
-            if root is None:
-                return False
-            async with self.runtime.sessionmaker.begin() as session:
-                link_url = await mint_link(
-                    session,
-                    tenant_id=request.tenant_id,
-                    account_id=request.requester_account_id,
-                    platform="slack",
-                    platform_user_id=request.requester_platform_user_id,
-                    root_url=str(root),
-                )
-        return await update_requester_card(
-            self.runtime,
-            client,
-            tenant_id=request.tenant_id,
-            request_id=request.id,
-            text="\n\n".join((title, body)),
-            can_cancel=False,
-            link_url=link_url,
-            link_label="Use another GitHub account",
-        )
 
     def start_delivery_poller(self) -> asyncio.Task[None]:
         """Post routine results and budget alerts to their destinations until draining."""
@@ -4167,7 +4120,12 @@ class SlackApp:
         """
         if thread_id.startswith(DM_SCOPE_PREFIX):
             await go_on_in_private(
-                self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
+                self.runtime,
+                web_client,
+                tenant_id=tenant_id,
+                team_id=team_id,
+                scope_id=thread_id,
+                workspace_name=self._workspace_names.get(team_id),
             )
             async with self.runtime.sessionmaker() as session:
                 over = await private_chat_over(

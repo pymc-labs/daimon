@@ -14,6 +14,7 @@ import aiohttp
 import anthropic
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
+from daimon.adapters.slack.agent_setup.github_requests import update_requester_card
 from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_error
@@ -68,6 +69,8 @@ from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounc
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.features.staged import github_person_mode
+from daimon.core.github_request_cards import dm_card_parts
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -77,6 +80,7 @@ from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role, TaskContinuationRow
+from daimon.core.stores.github_access_requests import lookup_request
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
@@ -701,10 +705,38 @@ async def go_on_in_private(
     tenant_id: uuid.UUID,
     team_id: str,
     scope_id: str,
+    workspace_name: str | None = None,
 ) -> None:
     """Run the queued work of the private chat `scope_id` that is its next turn."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+        if row.reason == "github_access_ready":
+            async with runtime.sessionmaker() as session:
+                request = await lookup_request(session, request_id=row.idempotency_key)
+                mode = (
+                    await github_person_mode(session, tenant_id, request.agent_id)
+                    if request is not None
+                    else "off"
+                )
+            if request is not None and request.status == "ready":
+                sentence = (
+                    f"✓ An admin added this repo. {request.agent_name} is continuing."
+                    if mode == "on"
+                    else f"✓ GitHub access is ready. {request.agent_name} is continuing."
+                )
+                title, body = dm_card_parts(
+                    sentence,
+                    server=workspace_name or team_id,
+                    repo_names=request.repo_names,
+                )
+                await update_requester_card(
+                    runtime,
+                    client,
+                    tenant_id=tenant_id,
+                    request_id=request.id,
+                    text="\n\n".join((title, body)),
+                    can_cancel=False,
+                )
         user_id = chat.external_user_id
         groups = await lookup_dm_groups(
             runtime.sessionmaker,

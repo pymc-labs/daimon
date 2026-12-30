@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import uuid
@@ -14,6 +15,7 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
+import asyncpg
 import httpx
 import pytest
 from cryptography.fernet import Fernet
@@ -40,6 +42,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import get_account_with_tenant, set_role
 from daimon.core.stores.domain import AccountIdentityRow, Role
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.factories import (
     make_account,
@@ -50,7 +53,9 @@ from daimon.testing.factories import (
     mark_principal_foreign,
     set_github_installation_snapshot,
 )
+from daimon.testing.hang_limit import hang_limit
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -803,6 +808,28 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
         assert [repo.scope for repo in repos] == ["agent"], "an owner's repos are agent-scoped"
 
 
+async def _editor_waits_for_grants(
+    editor: _Editor, writer_pid: int, save: asyncio.Task[httpx.Response]
+) -> None:
+    engine = editor.sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    watcher = await asyncpg.connect(
+        dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    )
+    try:
+        async with hang_limit("editor to wait on the grants writer"):
+            while not await watcher.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                "$1::integer = ANY(pg_blocking_pids(pid)) "
+                "AND query LIKE '%pg_advisory_xact_lock%')",
+                writer_pid,
+            ):
+                assert not save.done(), "editor finished before acquiring the grants lock"
+    finally:
+        await watcher.close()
+
+
+@pytest.mark.asyncio
 async def test_editor_save_with_a_new_lower_repo_answers_changed(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -812,53 +839,82 @@ async def test_editor_save_with_a_new_lower_repo_answers_changed(
         first, _ = await editor.page()
         assert (await editor.save(first, repo="201")).status_code == 200
         stale, _ = await editor.page()
-        original_snapshot = github_connect.agent_repo_snapshot
-        added = False
-
-        async def snapshot_then_add(*args: Any, **kwargs: Any) -> str:
-            nonlocal added
-            snapshot = await original_snapshot(*args, **kwargs)
-            if not added:
-                added = True
-                async with editor.sessionmaker.begin() as writer:
-                    await set_github_installation_snapshot(
-                        writer,
-                        installation_id=77,
-                        repo_full_names=["alpha/repo-100", "alpha/repo-201"],
-                        refreshed_at=datetime.now(UTC),
-                    )
-                    await make_tenant_github_repo(
-                        writer,
-                        tenant_id=editor.tenant_id,
-                        repo_id=100,
-                        full_name="alpha/repo-100",
-                        installation_id=77,
-                    )
-                    await github_app_installations.upsert_github_app(
-                        writer,
-                        installation_id=77,
-                        account_id=55,
-                        account_login="alpha",
-                        account_type="Organization",
-                        repository_selection="all",
-                        suspended_at=None,
-                    )
-                    await github_access.stage_grant(
-                        writer,
-                        tenant_id=editor.tenant_id,
-                        agent_id=editor.agent_id,
-                        repo_id=100,
-                        baseline_access="none",
-                        ceiling_access="write",
-                        granted_by_account_id=editor.account_id,
-                    )
-            return snapshot
-
-        monkeypatch.setattr(github_connect, "agent_repo_snapshot", snapshot_then_add)
-        response = await editor.save(stale, working="clear")
-        assert added
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(stale, working="clear"))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await set_github_installation_snapshot(
+                    writer,
+                    installation_id=77,
+                    repo_full_names=["alpha/repo-100", "alpha/repo-201"],
+                    refreshed_at=datetime.now(UTC),
+                )
+                await make_tenant_github_repo(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    repo_id=100,
+                    full_name="alpha/repo-100",
+                    installation_id=77,
+                )
+                await github_app_installations.upsert_github_app(
+                    writer,
+                    installation_id=77,
+                    account_id=55,
+                    account_login="alpha",
+                    account_type="Organization",
+                    repository_selection="all",
+                    suspended_at=None,
+                )
+                await github_access.stage_grant(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    agent_id=editor.agent_id,
+                    repo_id=100,
+                    baseline_access="none",
+                    ceiling_access="write",
+                    granted_by_account_id=editor.account_id,
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to answer after grant insertion"):
+            response = await saving
         assert response.status_code == 409, (response.status_code, response.text[:300])
         assert "The agent's repos changed. Reload and try again." in html.unescape(response.text)
+
+
+@pytest.mark.asyncio
+async def test_editor_save_refuses_a_demoted_admin_after_the_grants_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        hidden, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, repo="101"))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await set_role(writer, editor.account_id, Role.USER)
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to answer after admin demotion"):
+            response = await saving
+        assert response.status_code == 403
+        assert await editor.grants() == {}
 
 
 @pytest.mark.asyncio

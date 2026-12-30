@@ -39,7 +39,8 @@ def test_waits_for_production_uses_do_not_grow() -> None:
         "adapters/mcp/daimon/adapters/mcp/tools/github_requests.py": 1,
         "core/alembic/versions/0311_github_person_request.py": 2,
         "core/daimon/core/_models.py": 1,
-        "core/daimon/core/stores/github_access_requests.py": 12,
+        # The scheduler also finds direct-message admin waits to continue after a grant.
+        "core/daimon/core/stores/github_access_requests.py": 13,
         # Classify the committed outcome of a sign-in under the request's lock.
         "core/daimon/core/stores/github_linked_request_outcomes.py": 1,
     }

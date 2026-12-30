@@ -29,10 +29,7 @@ from daimon.core.features.service import FeatureActor, change_feature, sync_agen
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.github_app_session import AppSessionAccess, AppToken, finish_app_delivery
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.github_request_expiry import (
-    poll_expired_requests_once,
-    poll_settled_dm_requests_once,
-)
+from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.stores import (
     github_access,
     github_app_installations,
@@ -125,6 +122,11 @@ class SqlRecorder:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
         self.events: list[LockEvent] = []
+        self.by_connection: dict[int, list[LockEvent]] = {}
+
+    def _add(self, conn: Connection, *items: LockEvent) -> None:
+        self.events.extend(items)
+        self.by_connection.setdefault(id(conn), []).extend(items)
 
     def __enter__(self) -> SqlRecorder:
         event.listen(self.engine.sync_engine, "before_cursor_execute", self._statement)
@@ -136,7 +138,7 @@ class SqlRecorder:
         event.listen(self.engine.sync_engine, "rollback_savepoint", self._rollback_savepoint)
         return self
 
-    def __exit__(self, *_unused: object) -> None:
+    def __exit__(self, exc_type: object, *_unused: object) -> None:
         event.remove(self.engine.sync_engine, "before_cursor_execute", self._statement)
         event.remove(self.engine.sync_engine, "begin", self._begin)
         event.remove(self.engine.sync_engine, "commit", self._commit)
@@ -144,28 +146,32 @@ class SqlRecorder:
         event.remove(self.engine.sync_engine, "savepoint", self._savepoint)
         event.remove(self.engine.sync_engine, "release_savepoint", self._release_savepoint)
         event.remove(self.engine.sync_engine, "rollback_savepoint", self._rollback_savepoint)
+        if exc_type is None:
+            for events in self.by_connection.values():
+                for transaction in _transactions(events):
+                    _assert_inside_snapshot_floor(transaction)
 
-    def _begin(self, _conn: Connection) -> None:
-        self.events.append(LockEvent("transaction", "begin", "boundary"))
+    def _begin(self, conn: Connection) -> None:
+        self._add(conn, LockEvent("transaction", "begin", "boundary"))
 
-    def _commit(self, _conn: Connection) -> None:
-        self.events.append(LockEvent("transaction", "commit", "boundary"))
+    def _commit(self, conn: Connection) -> None:
+        self._add(conn, LockEvent("transaction", "commit", "boundary"))
 
-    def _rollback(self, _conn: Connection) -> None:
-        self.events.append(LockEvent("transaction", "rollback", "boundary"))
+    def _rollback(self, conn: Connection) -> None:
+        self._add(conn, LockEvent("transaction", "rollback", "boundary"))
 
-    def _savepoint(self, _conn: Connection, name: str) -> None:
-        self.events.append(LockEvent(f"savepoint:{name}", "begin", "boundary"))
+    def _savepoint(self, conn: Connection, name: str) -> None:
+        self._add(conn, LockEvent(f"savepoint:{name}", "begin", "boundary"))
 
-    def _release_savepoint(self, _conn: Connection, name: str, _context: object) -> None:
-        self.events.append(LockEvent(f"savepoint:{name}", "release", "boundary"))
+    def _release_savepoint(self, conn: Connection, name: str, _context: object) -> None:
+        self._add(conn, LockEvent(f"savepoint:{name}", "release", "boundary"))
 
-    def _rollback_savepoint(self, _conn: Connection, name: str, _context: object) -> None:
-        self.events.append(LockEvent(f"savepoint:{name}", "rollback", "boundary"))
+    def _rollback_savepoint(self, conn: Connection, name: str, _context: object) -> None:
+        self._add(conn, LockEvent(f"savepoint:{name}", "rollback", "boundary"))
 
     def _statement(
         self,
-        _conn: Connection,
+        conn: Connection,
         _cursor: object,
         statement: str,
         _parameters: object,
@@ -174,7 +180,72 @@ class SqlRecorder:
     ) -> None:
         compiled = getattr(context, "compiled_parameters", None)
         values = compiled[0] if compiled else {}
-        self.events.extend(_lock_events(statement, values))
+        sql = " ".join(statement.split())
+        items = list(_lock_events(statement, values))
+        if re.match(r"SET TRANSACTION ISOLATION LEVEL", sql, re.I):
+            items.append(LockEvent("transaction", "isolation", "isolation"))
+        if sql.lstrip().upper().startswith("SELECT"):
+            for table in sorted(
+                _DECISION_TABLES.intersection(re.findall(r"\b(?:FROM|JOIN) ([a-z_]+)", sql, re.I))
+            ):
+                items.append(LockEvent(table, "read", "read"))
+        self._add(conn, *items)
+
+
+_DECISION_TABLES = frozenset(
+    {
+        "accounts",
+        "agent_github_grants",
+        "agent_github_grant_drafts",
+        "tenant_github_repos",
+        "github_app_installations",
+        "feature_values",
+        "github_person_switch",
+        "account_github_links",
+        "github_user_links",
+        "github_account_access",
+        "github_repo_facts",
+        "github_access_requests",
+    }
+)
+
+
+def _transactions(events: list[LockEvent]) -> list[list[LockEvent]]:
+    transactions: list[list[LockEvent]] = []
+    current: list[LockEvent] = []
+    for item in events:
+        if item == LockEvent("transaction", "begin", "boundary"):
+            current = [item]
+        elif current:
+            current.append(item)
+            if item.resource == "transaction" and item.effect == "boundary":
+                transactions.append(current)
+                current = []
+    return transactions
+
+
+def _assert_inside_snapshot_floor(events: list[LockEvent]) -> None:
+    outer = next(
+        (
+            index
+            for index, item in enumerate(events)
+            if item.resource.startswith("github-tenant-grants:") and item.effect == "wait"
+        ),
+        None,
+    )
+    if outer is None:
+        return
+    assert not any(item.effect == "isolation" for item in events), events
+    before = {item.resource for item in events[:outer] if item.effect == "read"}
+    # Fixture setup may write its own installation in this transaction before an
+    # entry point starts. That read is not a decision from a concurrent snapshot.
+    written = {item.resource.partition(":")[0] for item in events[:outer] if item.effect == "write"}
+    before -= written
+    after = {item.resource for item in events[outer + 1 :] if item.effect == "read"}
+    assert before <= after, (
+        "decision read before the grants lock was not read again",
+        before - after,
+    )
 
 
 def _locks(events: list[LockEvent]) -> list[LockEvent]:
@@ -607,7 +678,7 @@ async def test_real_request_approval_removal_and_retirement_record_their_locks(
         )  # fmt: skip
 
     async def granted_dm(session: AsyncSession) -> None:
-        await go_on_with_granted_dms(session)
+        await go_on_with_granted_dms(session, tenant_id=tenant.id)
 
     await record("dm_grant", dm_grant)
     await record("granted_dm", granted_dm)
@@ -824,33 +895,6 @@ async def test_real_expiry_poller_records_its_outside_request_lock(
             == 1
         )
     locks = _locks(recorder.events)
-    assert any(item.resource.startswith("github_access_requests:") for item in locks)
-    assert not any(item.resource.startswith("github-tenant-grants:") for item in locks)
-    assert not any(item.resource.startswith("tenants:") for item in locks)
-
-    async with committing_sessionmaker.begin() as session:
-        settled = await request_access(
-            session, tenant_id=tenant.id, requester_account_id=asker.id,
-            requester_platform_user_id="person", platform="discord",
-            parent_channel_id="room", thread_id="dm:recording-settled",
-            agent_id=uuid.uuid4(), ma_agent_id="settled-agent", agent_name="Helper",
-            repo_name="sample/repo", requested_work="Continue task", is_admin=False,
-        )  # fmt: skip
-        await session.execute(
-            text(
-                "UPDATE github_access_requests SET status = 'cancelled', "
-                "dm_settled_outcome = 'refused' WHERE id = :id"
-            ),
-            {"id": settled.id},
-        )
-    with SqlRecorder(engine) as settlement:
-        assert (
-            await poll_settled_dm_requests_once(
-                committing_sessionmaker, platform="discord", post=posted
-            )
-            == 1
-        )
-    locks = _locks(settlement.events)
     assert any(item.resource.startswith("github_access_requests:") for item in locks)
     assert not any(item.resource.startswith("github-tenant-grants:") for item in locks)
     assert not any(item.resource.startswith("tenants:") for item in locks)

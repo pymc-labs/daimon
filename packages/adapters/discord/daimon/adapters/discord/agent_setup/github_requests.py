@@ -11,7 +11,7 @@ from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import PressRefused, card_presser, is_member_guild_admin
 from daimon.adapters.discord.names import server_name
-from daimon.adapters.discord.press import tell_presser
+from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
@@ -165,14 +165,19 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     data = interaction.data or {}
     custom_id = str(data.get("custom_id") or "")
     if custom_id.startswith("github_person_link:"):
+        if interaction.guild_id is None:
+            await acknowledge(interaction)
         try:
             account_id = uuid.UUID(custom_id.removeprefix("github_person_link:"))
         except ValueError:
             account_id = None
         if account_id is None:
-            await interaction.response.send_message(
-                view=notice_card("This link is unavailable."), ephemeral=True
-            )
+            if interaction.guild_id is None:
+                await tell_presser(interaction, "This link is unavailable.")
+            else:
+                await interaction.response.send_message(
+                    view=notice_card("This link is unavailable."), ephemeral=True
+                )
             return True
         tenant_id = (
             derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
@@ -208,9 +213,12 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             or principal.account_id != account_id
             or root is None
         ):
-            await interaction.response.send_message(
-                view=notice_card("This link is unavailable."), ephemeral=True
-            )
+            if interaction.guild_id is None:
+                await tell_presser(interaction, "This link is unavailable.")
+            else:
+                await interaction.response.send_message(
+                    view=notice_card("This link is unavailable."), ephemeral=True
+                )
             return True
         if interaction.guild_id is None:
             try:
@@ -252,11 +260,10 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             async with runtime.sessionmaker() as session:
                 tenant = await get_tenant(session, tenant_id)
             name = server_name(interaction.client, tenant.external_id) if tenant else None
-            await tell_presser(
-                interaction,
-                f"Server: {name or 'your server'}\nLink GitHub.",
-                card=github_card(
-                    "Link GitHub.",
+            await interaction.edit_original_response(
+                view=github_card(
+                    f"Server: {name or 'your server'}\n"
+                    "Link GitHub. Open GitHub to link your account.",
                     controls=card_rows(
                         [
                             discord.ui.Button(
@@ -265,6 +272,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                         ]
                     ),
                 ),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return True
         await interaction.response.send_message(

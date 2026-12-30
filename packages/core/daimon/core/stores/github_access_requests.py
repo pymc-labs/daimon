@@ -20,6 +20,7 @@ from daimon.core._models import (
     GitHubAccessRequestDelivery,
     PlatformPrincipal,
 )
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
@@ -91,8 +92,6 @@ class AccessRequest(BaseModel):
     admin_card_message_id: str | None = None
     resumed_at: datetime | None
     expiry_notice_sent_at: datetime | None = None
-    dm_settled_outcome: str | None = None
-    dm_settled_delivered_at: datetime | None = None
 
 
 class RequestDelivery(BaseModel):
@@ -307,13 +306,19 @@ async def list_thread_requests(
 
 
 async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
-    """Find live workspaces with an unexpired personal wait."""
+    """Find live workspaces with an unexpired personal wait or direct-message admin wait."""
     return list(
         await session.scalars(
             select(GitHubAccessRequest.tenant_id)
             .where(
                 GitHubAccessRequest.status.in_(_ACTIVE),
-                GitHubAccessRequest.waits_for == "person",
+                or_(
+                    GitHubAccessRequest.waits_for == "person",
+                    and_(
+                        GitHubAccessRequest.waits_for.is_(None),
+                        GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
+                    ),
+                ),
                 GitHubAccessRequest.expires_at > datetime.now(UTC),
                 GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
             )
@@ -366,8 +371,34 @@ async def resume_settled(
                 current_mode = await lock_request_mode(
                     session, tenant_id=tenant_id, agent_id=request.agent_id
                 )
-                if (current_mode != "on" or (mode == current_mode and settled)) and (
-                    await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id)
+                locked = await acquire_github_locks(
+                    session,
+                    tenant_id=tenant_id,
+                    request_query=select(GitHubAccessRequest).where(
+                        GitHubAccessRequest.id == request.id
+                    ),
+                )
+                current = locked.requests[0] if locked.requests else None
+                if (
+                    current is None
+                    or current.agent_id != request.agent_id
+                    or current.requester_account_id != request.requester_account_id
+                ):
+                    continue
+                if current_mode == "on":
+                    from daimon.core.stores.github_access import request_repositories
+
+                    stored = await request_repositories(
+                        session,
+                        tenant_id=tenant_id,
+                        agent_id=current.agent_id,
+                        asker=current.requester_account_id,
+                    )
+                    may_continue = stored.state == "known" and stored.settled
+                else:
+                    may_continue = True
+                if may_continue and await ready_and_continue(
+                    session, tenant_id=tenant_id, request_id=current.id
                 ):
                     continued.add(request.id)
         except httpx.HTTPError:
@@ -570,45 +601,6 @@ async def ready_and_continue(
             available_at=current,
         )
     return True
-
-
-async def pending_dm_settlements(session: AsyncSession, *, platform: str) -> list[uuid.UUID]:
-    """Workspaces with a committed DM outcome whose card still needs an update."""
-    rows = await session.scalars(
-        select(GitHubAccessRequest.tenant_id)
-        .where(
-            GitHubAccessRequest.platform == platform,
-            GitHubAccessRequest.dm_settled_outcome.is_not(None),
-            GitHubAccessRequest.dm_settled_delivered_at.is_(None),
-        )
-        .distinct()
-        .order_by(GitHubAccessRequest.tenant_id)
-    )
-    return list(rows)
-
-
-async def claim_dm_settlement(
-    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str
-) -> AccessRequest | None:
-    """Claim one card update by request ID, without the grants or workspace lock."""
-    locked = await acquire_github_locks(
-        session,
-        tenant_id=tenant_id,
-        request_query=select(GitHubAccessRequest).where(
-            GitHubAccessRequest.tenant_id == tenant_id,
-            GitHubAccessRequest.platform == platform,
-            GitHubAccessRequest.dm_settled_outcome.is_not(None),
-            GitHubAccessRequest.dm_settled_delivered_at.is_(None),
-        ),
-        request_skip_locked=True,
-    )
-    return AccessRequest.model_validate(locked.requests[0]) if locked.requests else None
-
-
-async def mark_dm_settlement_delivered(session: AsyncSession, *, request_id: uuid.UUID) -> None:
-    row = await session.get(GitHubAccessRequest, request_id)
-    if row is not None:
-        row.dm_settled_delivered_at = datetime.now(UTC)
 
 
 async def claim_due_expiry_group(

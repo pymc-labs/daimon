@@ -1223,9 +1223,9 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
         )
 
     request = await ask("example/repo")
-    assert await go_on_with_granted_dms(db_session) == 0, "nobody gave it yet"
+    assert await go_on_with_granted_dms(db_session, tenant_id=tenant.id) == 0, "nobody gave it yet"
     await grant("write")
-    assert await go_on_with_granted_dms(db_session) == 1
+    assert await go_on_with_granted_dms(db_session, tenant_id=tenant.id) == 1
 
     async def queued() -> str:
         work = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
@@ -1242,9 +1242,9 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
     assert await queued() == "cancelled", "a request that ended does no work"
 
 
-@pytest.mark.parametrize(("own_level", "continues"), [("write", True), ("read", False)])
-async def test_dm_grant_scheduler_uses_the_person_decision_when_on(
-    db_session: AsyncSession, own_level: str, continues: bool
+@pytest.mark.parametrize("own_level", ["write", "read"])
+async def test_dm_grant_scheduler_only_continues_when_on(
+    db_session: AsyncSession, own_level: str
 ) -> None:
     tenant = await make_tenant(db_session)
     asker = await make_account(db_session, tenant=tenant)
@@ -1284,10 +1284,8 @@ async def test_dm_grant_scheduler_uses_the_person_decision_when_on(
         db_session, tenant_id=tenant.id, agent_id=agent_id, repo_id=7001,
         baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
     )  # fmt: skip
-    assert await go_on_with_granted_dms(db_session) == 1
+    assert await go_on_with_granted_dms(db_session, tenant_id=tenant.id) == 1
     saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
-    assert saved is not None and (saved.status == "ready") == continues
-    assert saved.status == ("ready" if continues else "cancelled")
-    assert saved.dm_settled_outcome == (None if continues else "refused")
+    assert saved is not None and saved.status == "ready"
     continuation = await get_continuation(db_session, idempotency_key=request.id)
-    assert (continuation is not None) == continues
+    assert continuation is not None

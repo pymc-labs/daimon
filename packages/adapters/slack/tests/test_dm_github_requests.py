@@ -9,37 +9,54 @@ agent's turns are real.
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.github_requests import request_github_access_impl
 from daimon.adapters.slack.agent_setup.github_requests import handle_action, update_requester_card
 from daimon.adapters.slack.blockkit import NEUTRAL_COLOR
 from daimon.adapters.slack.credential_submissions import run_env_credential_submission
+from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.credential_requests import mint_request_token
-from daimon.core.github_request_expiry import (
-    poll_expired_requests_once,
-    poll_settled_dm_requests_once,
-)
+from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import github_app_installations
+from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import set_dm_enabled, start_conversation
-from daimon.core.stores.domain import ContinuationReason
+from daimon.core.stores.domain import ContinuationReason, FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
+    list_asker_requests,
     lookup_request,
     record_delivery,
     request_access,
 )
 from daimon.core.stores.github_connect_notices import ConnectNotice
-from daimon.core.stores.task_continuations import list_pending_continuations
+from daimon.core.stores.github_links import save_verified_link
+from daimon.core.stores.github_person_identity import pair
+from daimon.core.stores.github_request_actions import go_on_with_granted_dms
+from daimon.core.stores.task_continuations import get_continuation, list_pending_continuations
+from daimon.core.turn_origin import turn_origin
 from daimon.testing.connect_contract import AGENT, ANSWER, Who
-from daimon.testing.factories import make_tenant_github_repo
+from daimon.testing.factories import (
+    make_github_account_access,
+    make_github_repo_facts,
+    make_tenant_github_repo,
+)
 from mux.errors import ProviderError
+from pydantic import HttpUrl, SecretStr
+from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 
 from .conftest import shown_text
@@ -149,6 +166,256 @@ async def test_an_admin_adds_the_repo_and_reads_it_in_the_direct_message(scene: 
     assert await grants(chat) == 1
 
 
+@pytest.mark.parametrize("mode", ["on", "off", "shadow"])
+async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mode: str) -> None:
+    chat = await _Private.of(scene)
+    if mode != "on":
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        app_settings = GithubAppSettings(
+            app_id="1",
+            private_key=SecretStr(
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ).decode()
+            ),
+        )
+        settings = scene.runtime.settings.model_copy(update={"github_app": app_settings})
+        turns = replace(scene.runtime.turn_deps, settings=settings, agent_github_app=app_settings)
+        scene.runtime = replace(scene.runtime, settings=settings, turn_deps=turns)
+        chat.app.runtime = scene.runtime
+    request = await ask(chat, "member")
+    if mode != "on":
+        async with scene.runtime.sessionmaker.begin() as session:
+            await save_verified_link(
+                session, intent_account_id=request.requester_account_id,
+                platform="slack", platform_user_id=MEMBER,
+                github_user_id=2211, login="member", access_token="a", refresh_token="r",
+                expires_in=3600, refresh_expires_in=7200,
+                fernet=scene.deps.upstream.fernet,
+            )  # fmt: skip
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+        await github_access.stage_grant(
+            session, tenant_id=scene.tenant_id, agent_id=request.agent_id, repo_id=701,
+            baseline_access="none", ceiling_access="write",
+            granted_by_account_id=scene.accounts[ADMIN],
+        )  # fmt: skip
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
+    async with scene.runtime.sessionmaker() as session:
+        after = await lookup_request(session, request_id=request.id)
+    assert after is not None and after.status == "ready", after
+    if mode != "on":
+        real_send = httpx.AsyncHTTPTransport.handle_async_request
+
+        async def app_request(
+            transport: httpx.AsyncHTTPTransport, request: httpx.Request
+        ) -> httpx.Response:
+            if request.url.host == "api.github.com":
+                return httpx.Response(201, json={"token": "installation-token"}, request=request)
+            return await real_send(transport, request)
+
+        with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", app_request):
+            said = await chat.poll()
+    else:
+        said = await chat.poll()
+    assert ANSWER in "\n".join(said), "the continued turn ran"
+    card = "\n".join(reached(scene, "D_MEMBER"))
+    expected = (
+        "✓ An admin added this repo. helper is continuing."
+        if mode == "on"
+        else "✓ GitHub access is ready. helper is continuing."
+    )
+    assert expected in card
+    assert await grants(chat) == 1, "the turn kept the grant"
+
+
+@pytest.mark.parametrize(
+    ("own_level", "expected"),
+    [("write", "ready"), ("read", "unavailable"), (None, "waiting"), ("unsettled", "waiting")],
+)
+async def test_continued_private_turn_calls_the_request_tool(
+    scene: Scene, own_level: str | None, expected: str
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    app_settings = GithubAppSettings(
+        app_id="1",
+        private_key=SecretStr(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode()
+        ),
+        app_slug="sample-app",
+        client_id="client",
+        client_secret=SecretStr("secret"),
+    )
+    mcp_settings = McpSettings(
+        public_url=HttpUrl("https://mcp.test/mcp"),
+        app_root_url=HttpUrl("https://mcp.test"),
+    )
+    settings = scene.runtime.settings.model_copy(
+        update={"github_app": app_settings, "mcp": mcp_settings}
+    )
+    turns = replace(scene.runtime.turn_deps, settings=settings, agent_github_app=app_settings)
+    scene.runtime = replace(scene.runtime, settings=settings, turn_deps=turns)
+    chat.app.runtime = scene.runtime
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await github_access.stage_grant(
+            session, tenant_id=scene.tenant_id, agent_id=request.agent_id,
+            repo_id=701, baseline_access="write", ceiling_access="write",
+            granted_by_account_id=scene.accounts[ADMIN],
+        )  # fmt: skip
+        if own_level is not None:
+            await pair(
+                session, tenant_id=scene.tenant_id, account_id=request.requester_account_id,
+                platform=None, platform_user_id=None, github_user_id=2211,
+                login="member", made_by=request.requester_account_id,
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            await make_github_repo_facts(
+                session, tenant_id=scene.tenant_id, repo_id=701, checked_at=now
+            )
+            if own_level != "unsettled":
+                await make_github_account_access(
+                    session, tenant_id=scene.tenant_id, account_id=request.requester_account_id,
+                    repo_id=701, level=own_level, github_user_id=2211,
+                    checked_at=now, fresh_until=now + timedelta(hours=1),
+                )  # fmt: skip
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
+
+    results: list[Any] = []
+    sent: list[dict[str, Any]] = []
+    runtime = McpRuntime(
+        session_factory=scene.runtime.sessionmaker,
+        client=chat.rooms.turns.anthropic,
+        settings=settings,
+        deployment_default=scene.runtime.deployment_default,
+        fernet=scene.deps.upstream.fernet,
+    )
+    member = chat.person("member")
+    conversation = chat.rooms.chats["member"]
+    auth = AuthIdentity(
+        account_id=member.account_id, tenant_id=scene.tenant_id,
+        role=Role.USER, platform="slack", external_id=_TEAM,
+        platform_user_id=MEMBER, chat_session_id="scripted-private-turn",
+    )  # fmt: skip
+
+    async def call_tool() -> None:
+        async with turn_origin(
+            scene.runtime.sessionmaker, tenant_id=scene.tenant_id,
+            account_id=member.account_id, platform="slack",
+            parent_channel_id=conversation.channel_id, thread_id=conversation.scope_id,
+            responder_ma_agent_id=AGENT, responder_name="helper", role=Role.USER,
+            sender_foreign=False, shared_channel=False,
+            chat_session_id="scripted-private-turn",
+        ) as origin:  # fmt: skip
+
+            async def slack_call(
+                _client: AsyncWebClient, api_method: str, **kwargs: Any
+            ) -> dict[str, Any]:
+                if api_method in {"chat.postEphemeral", "chat.postMessage", "chat.update"}:
+                    sent.append({"method": api_method, **kwargs})
+                    return {"ok": True, "ts": "9101", "message_ts": "9101"}
+                raise AssertionError(f"unexpected Slack call: {api_method}")
+
+            with patch.object(AsyncWebClient, "api_call", slack_call):
+                results.append(
+                    await request_github_access_impl(
+                        runtime,
+                        auth,
+                        origin_context_id=str(origin.id),
+                        repo_name=SITE,
+                        required_ability="write",
+                        remaining_work="Fix the footer of the site",
+                    )
+                )
+
+    class ScriptedStream(httpx.AsyncByteStream):
+        def __init__(self, response: httpx.Response) -> None:
+            self.response = response
+
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            await call_tool()
+            async for chunk in self.response.aiter_bytes():
+                yield chunk
+
+        async def aclose(self) -> None:
+            await self.response.aclose()
+
+    transport = chat.rooms.turns.anthropic._client._transport  # type: ignore[attr-defined]
+    original = transport.handle_async_request
+
+    async def scripted(request: httpx.Request) -> httpx.Response:
+        response = await original(request)
+        if request.url.path.endswith("/events/stream"):
+            return httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                stream=ScriptedStream(response),
+                request=request,
+            )
+        return response
+
+    real_send = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def app_request(
+        app_transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(201, json={"token": "installation-token"}, request=request)
+        return await real_send(app_transport, request)
+
+    with (
+        patch.object(transport, "handle_async_request", scripted),
+        patch.object(httpx.AsyncHTTPTransport, "handle_async_request", app_request),
+    ):
+        assert ANSWER in "\n".join(await chat.poll())
+    assert len(results) == 1 and results[0].status == expected
+    assert "✓ An admin added this repo. helper is continuing." in "\n".join(
+        reached(scene, "D_MEMBER")
+    )
+    assert await grants(chat) == 1
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 0
+    assert all("D_MEMBER" in str(post) for post in sent), sent
+    async with scene.runtime.sessionmaker() as session:
+        original_request = await lookup_request(session, request_id=request.id)
+        wake = await get_continuation(session, idempotency_key=request.id)
+        open_rows = await list_asker_requests(
+            session, tenant_id=scene.tenant_id, account_id=member.account_id
+        )
+    assert original_request is not None and original_request.status == "ready" and wake is not None
+    assert not any(row.waits_for is None for row in open_rows)
+    if own_level == "read":
+        assert any("Use another GitHub account" in str(post) for post in sent)
+        assert all("Cancel request" not in str(post) for post in sent)
+        assert open_rows == []
+    elif own_level is None:
+        assert any("Link GitHub" in str(post) for post in sent)
+        assert any("Cancel request" in str(post) for post in sent)
+        assert len(open_rows) == 1 and open_rows[0].waits_for == "person"
+    elif own_level == "unsettled":
+        assert any("checking your GitHub access" in str(post) for post in sent)
+        assert all("Link GitHub" not in str(post) for post in sent)
+        assert len(open_rows) == 1 and open_rows[0].waits_for == "person"
+    else:
+        assert sent == [] and open_rows == []
+
+
 async def test_what_happens_to_a_request_reaches_the_requesters_direct_message(
     scene: Scene,
 ) -> None:
@@ -159,63 +426,6 @@ async def test_what_happens_to_a_request_reaches_the_requesters_direct_message(
         text="Declined.", can_cancel=False,
     )  # fmt: skip
     assert any("Declined." in said for said in reached(scene, "D_MEMBER"))
-
-
-@pytest.mark.parametrize(
-    ("outcome", "word", "button"),
-    [
-        ("refused", "doesn't have access", "Use another GitHub account"),
-        ("limit", "team's limit", None),
-    ],
-)
-async def test_committed_person_outcome_reaches_private_card(
-    scene: Scene, outcome: str, word: str, button: str | None
-) -> None:
-    chat = await _Private.of(scene)
-    request = await ask(chat, "member")
-    async with scene.runtime.sessionmaker.begin() as session:
-        await session.execute(
-            text(
-                "UPDATE github_access_requests SET status = 'cancelled', "
-                "dm_settled_outcome = :outcome WHERE id = :id"
-            ),
-            {"outcome": outcome, "id": request.id},
-        )
-
-    async def unavailable(_request: AccessRequest) -> bool:
-        return False
-
-    assert (
-        await poll_settled_dm_requests_once(
-            scene.runtime.sessionmaker, platform="slack", post=unavailable
-        )
-        == 0
-    )
-    async with scene.runtime.sessionmaker() as session:
-        pending = await lookup_request(session, request_id=request.id)
-    assert pending is not None and pending.status == "cancelled"
-    assert pending.dm_settled_delivered_at is None
-    assert (
-        await poll_settled_dm_requests_once(
-            scene.runtime.sessionmaker, platform="slack", post=chat.app._post_github_dm_settlement
-        )
-        == 1
-    )
-    async with scene.runtime.sessionmaker() as session:
-        saved = await lookup_request(session, request_id=request.id)
-    assert saved is not None and saved.status == "cancelled"
-    assert saved.dm_settled_outcome == outcome and saved.dm_settled_delivered_at is not None
-    blocks = str(private_posts(scene)[-1]["blocks"])
-    said = reached(scene, "D_MEMBER")
-    assert any(word in line and "Repo: acme/site" in line for line in said)
-    assert (button in blocks) if button else "Use another GitHub account" not in blocks
-    assert "Cancel request" not in blocks
-    assert (
-        await poll_settled_dm_requests_once(
-            scene.runtime.sessionmaker, platform="slack", post=chat.app._post_github_dm_settlement
-        )
-        == 0
-    )
 
 
 async def test_a_request_of_a_replaced_conversation_can_only_be_cancelled(scene: Scene) -> None:

@@ -428,7 +428,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                                     assert not running.done(), "callback ended before lock release"
                         finally:
                             await watcher.close()
-                elif pause_at in ("before_snapshot", "before_grants", "before_workspace"):
+                elif pause_at in ("before_grants", "before_workspace"):
                     await flip_mode()
                 else:
                     flip_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
