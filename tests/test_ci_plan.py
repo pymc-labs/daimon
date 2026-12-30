@@ -90,6 +90,7 @@ def _ci() -> dict[str, Any]:
         (".github/PULL_REQUEST_TEMPLATE.md", "tooling"),
         ("apps/harness/README.md", "tooling"),
         (".gitignore", "tooling"),
+        (".pre-commit-config.yaml", "repo"),
         ("LICENSE", "prose"),
         ("README.md", "prose"),
         ("AGENTS.md", "repo"),

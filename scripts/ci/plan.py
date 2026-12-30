@@ -37,7 +37,8 @@ FILES: dict[str, str] = {
     "LICENSE": "prose",
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
-    ".pre-commit-config.yaml": "tooling",
+    # The core repo test checks the hook that runs the deadline ratchet.
+    ".pre-commit-config.yaml": "repo",
     "azure.yaml": "repo",
     "Makefile": "repo",
     # The conventions tests check that each message names a section of these.
