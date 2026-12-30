@@ -79,6 +79,8 @@ def test_check_command_uses_only_read_only_sessions() -> None:
     assert "capture_source=channel_backend.NO_CAPTURE" in source
     assert "planned = await service.plan_revision(" in source
     assert "target_refusal=refusal" in source
+    assert "service.enabled" not in source
+    assert "feature_disabled" not in source
     assert "async with revision_view(session, planned):" in source
     assert "signed_pairs_for_agent(" in source and "session=session" in source
     assert "async with readonly() as session" in source
@@ -328,6 +330,41 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
             accepted_with_address.output,
             accepted_with_address.exception,
         )
+        monkeypatch.setenv("DAIMON_TURN__CHANNEL_BACKENDS", "false")
+        disabled = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "openai",
+                "--json",
+            ],
+        )
+        assert disabled.exit_code == 1, (disabled.output, disabled.exception)
+        disabled_rows = json.loads(disabled.output[disabled.output.index('{\n  "sections"') :])[
+            "sections"
+        ]
+        assert [(item["verdict"], item["reason"]) for item in disabled_rows["target"]] == [
+            ("breaks", "feature_disabled")
+        ]
+        disabled_help = await asyncio.to_thread(
+            CliRunner().invoke, app, ["agents", "backend", "--help"]
+        )
+        assert disabled_help.exit_code == 0
+        assert "check" in disabled_help.output
+        assert "set" not in disabled_help.output
+        monkeypatch.setenv("DAIMON_TURN__CHANNEL_BACKENDS", "true")
+        enabled_help = await asyncio.to_thread(
+            CliRunner().invoke, app, ["agents", "backend", "--help"]
+        )
+        assert enabled_help.exit_code == 0
+        assert "set" in enabled_help.output
         async with sessions.begin() as db:
             await db.execute(
                 text(

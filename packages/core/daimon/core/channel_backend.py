@@ -2025,6 +2025,7 @@ class AgentBackendService:
         preview_out: list[CompatibilityPreview] | None = None,
     ) -> AgentBackendRevision:
         """Build the exact revision the writer would save, without actor policy or a write."""
+        self._require_enabled()
         if operation == "set" and backend is not None:
             model = picked_model(backend, model)
         current, _, _, backend, model, settings = await _plan_change(
