@@ -1224,7 +1224,7 @@ async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it
         await carry()
     assert failed == [failed_id]
     assert not state.stores[failed_id].get("archived_at"), "the store whose retire failed stays"
-    source_before = list(state.memories[failed_id])
+    source_before = {m["path"]: m["content"] for m in state.memories[failed_id]}
     new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
     destination = await selfhosted_store(
         db_session_factory, tenant_id=tenant.id, agent_id=new, scope=failed_scope
@@ -1256,7 +1256,9 @@ async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it
         )
         assert await _contents(destination) == destination_before, "the old copy is unchanged"
         assert not state.stores[failed_id].get("archived_at"), "the source stays live"
-        assert state.memories[failed_id] == source_before, "the source content is unchanged"
+        assert {m["path"]: m["content"] for m in state.memories[failed_id]} == source_before, (
+            "the source content is unchanged"
+        )
         async with db_session_factory() as session:
             if failed_kind == "shared":
                 still_bound = await bindings.get_memory_store_id(
@@ -1367,18 +1369,33 @@ async def test_a_rerun_after_the_new_record_wrote_memory_finishes_and_keeps_both
 
 @pytest.mark.parametrize("failed_kind", ["shared", "channel"])
 @pytest.mark.parametrize("locked_retry", [False, True], ids=["retry-finishes", "retry-locked"])
+@pytest.mark.parametrize("store_order", ["shared-first", "channel-first"])
 async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     failed_kind: str,
     locked_retry: bool,
+    store_order: str,
 ) -> None:
     """A retry keeps the new agent's edit and leaves a locked source reachable."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
     claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    list_live = selfhosted_memory.list_live_stores_for_agent
+
+    async def ordered_stores(*args: Any, **kwargs: Any) -> Any:
+        stores = await list_live(*args, **kwargs)
+        return sorted(
+            stores,
+            key=lambda row: row[0] != SHARED_SCOPE,
+            reverse=store_order == "channel-first",
+        )
+
+    monkeypatch.setattr(  # patch-ok: force both possible database row orders for the retry
+        selfhosted_memory, "list_live_stores_for_agent", ordered_stores
+    )
     for scope, memories in (
         (SHARED_SCOPE, {"/a.md": "one", "/b.md": "two"}),
         (channel_scope("discord", "c1"), {"/c.md": "three"}),
@@ -1389,13 +1406,15 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
         assert store is not None
         for path, content in memories.items():
             await store.create(path, content)
-    creates: list[str] = []
+    failed_path = "/c.md" if failed_kind == "channel" else "/b.md"
+    failed = False
     real_create = memory_store.create_memory  # pyright: ignore[reportPrivateImportUsage]
     settings: Settings | None = None
 
-    async def fail_second(*args: Any, **kwargs: Any) -> Any:
-        creates.append(args[2])
-        if len(creates) == (1 if failed_kind == "channel" else 2):
+    async def fail_selected_path(*args: Any, **kwargs: Any) -> Any:
+        nonlocal failed
+        if args[2] == failed_path and not failed:
+            failed = True
             raise RuntimeError("cut")
         return await real_create(*args, **kwargs)
 
@@ -1410,9 +1429,10 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
             settings=settings,
         )
 
-    monkeypatch.setattr(memory_store, "create_memory", fail_second)
+    monkeypatch.setattr(memory_store, "create_memory", fail_selected_path)
     with pytest.raises(RuntimeError, match="cut"):
         await carry()
+    assert failed, f"the selected {failed_kind} file caused the failure"
     async with db_session_factory() as session:
         if failed_kind == "shared":
             target_id = await bindings.get_memory_store_id(
@@ -1468,16 +1488,15 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
                 await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
                 == shared_before
             )
-            assert (
+            assert set(
                 await bindings.list_channel_memory_stores_for_agent(
                     session, tenant_id=tenant.id, agent_id=claude
                 )
-                == channel_before
-            ), "no destination binding changed"
+            ) == set(channel_before), "no destination binding changed"
             live = await selfhosted_memory.list_live_stores_for_agent(
                 session, tenant_id=tenant.id, agent_id=claude
             )
-        assert live == live_before, "the source rows remain live"
+        assert set(live) == set(live_before), "the source rows remain live"
         for scope, _, store_id in live:
             source = await selfhosted_store(
                 db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=scope
