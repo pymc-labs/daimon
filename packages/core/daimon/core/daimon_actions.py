@@ -18,6 +18,8 @@ from typing import Final, Literal
 
 #: The reserved server name an Action's tool key uses for a Daimon action.
 DAIMON_ACTIONS_SERVER: Final = "daimon-actions"
+#: The action that lists the team's work emails; whoever can open its workflow sees them.
+COMPANY_EMAILS_TOOL: Final = f"{DAIMON_ACTIONS_SERVER}/company_emails"
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,9 @@ class DaimonAction:
     #: A read whose result holds nothing from outside Daimon (no mail, web or chat text).
     #: Left False, a read's result is outside content, as any third-party read's is.
     trusted_output: bool = False
+    #: Only an admin may run it: the person the run acts as must be one now
+    #: (`daimon.core.admin_steps`).
+    admin_only: bool = False
 
 
 #: Every Daimon action, by name. Actions take no arguments: the run they belong to is all
@@ -46,6 +51,10 @@ DAIMON_ACTIONS: Final = MappingProxyType[str, DaimonAction](
         # Ids only: marking a lead with nothing to look up is its one write.
         "lead_intake_research_due": DaimonAction(
             "write", "List the leads to research", repeatable=True, trusted_output=True
+        ),
+        # Emails and chat ids Daimon holds about the team, so only an admin's run reads them.
+        "company_emails": DaimonAction(
+            "read", "List the team's work emails", trusted_output=True, admin_only=True
         ),
     }
 )

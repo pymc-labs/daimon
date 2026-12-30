@@ -348,7 +348,7 @@ async def provider_refusals(
     company: Mapping[str, object] | None = None
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
-        if not isinstance(inner, AgentNode):
+        if not isinstance(inner, AgentNode | ActionNode):
             continue
         provider = await _provider(session, settings, place, inner, platform, home)
         if provider != DEFAULT_BACKEND and offer is None:
@@ -363,7 +363,9 @@ async def provider_refusals(
         if any(tool in (company or {}) for tool in named):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
-        elif (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
+        elif isinstance(inner, AgentNode) and (
+            refused := _step_refusal(node_id, inner, provider, place, offer)
+        ):
             found.append(refused)
     return found
 
@@ -464,11 +466,11 @@ async def _provider(
     session: AsyncSession,
     settings: Settings,
     place: Place,
-    node: AgentNode,
+    node: AgentNode | ActionNode,
     platform: str,
     home: str | None,
 ) -> Provider:
-    """The provider agent step `node` runs on, with `home` as its workflow's home."""
+    """The provider step `node` runs on, with `home` as its workflow's home."""
     from daimon.core.routine_provider import place_provider
     from daimon.core.workflows.place import workflow_subject
 

@@ -134,10 +134,11 @@ from daimon.core.workflows.runs import (
     maker_of,
     maybe_changed,
     over_step_budget,
+    running_action_work,
     running_agent_node,
     running_agent_work,
 )
-from daimon.core.workflows.spec import AgentNode, OtherTools, WriteScope, parse_duration
+from daimon.core.workflows.spec import ActionNode, AgentNode, OtherTools, WriteScope, parse_duration
 from daimon.core.workflows.step_calls import (
     ASKED,
     NOT_RUN,
@@ -147,7 +148,7 @@ from daimon.core.workflows.step_calls import (
     recorded_text,
 )
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
-from daimon.core.workflows.taint import SkillPin, named_tools
+from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -956,7 +957,7 @@ async def running_step_decider(
 
 @dataclass(frozen=True)
 class StepLimits:
-    """A running agent step, with the tool policy and the tools it has."""
+    """A running step, with the tool policy and the tools it has."""
 
     work: StepWork
     policy: ToolSafetyPolicy
@@ -992,6 +993,29 @@ async def running_step_limits(
     policy = step_policy(settings.tool_safety, node.writes, scopes, test=test, more=said)
     tools = tools_of(node, other_tools_of(work.spec, node))
     return StepLimits(work, policy, tools, frozenset() if test else approved)
+
+
+async def running_action_limits(
+    sm: Sessions,
+    settings: Settings,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    step_id: uuid.UUID | None,
+) -> StepLimits | None:
+    """Running Action `step_id`, limited to its own tool. None for one that reads no company
+    data: its credential never reaches a connection."""
+    async with sm() as s:
+        found = await running_action_work(
+            s, settings, tenant_id=tenant_id, run_id=run_id, step_id=step_id
+        )
+    node = None if found is None else found[0].node
+    if found is None or not isinstance(node, ActionNode):
+        return None
+    if not reads_company_data(node, found[0].catalog):
+        return None
+    only = frozenset({ServerTool(*node.tool.split("/", 1))})
+    return StepLimits(found[0], settings.tool_safety, StepTools(tool_allowlist=only))
 
 
 async def running_step_tools(

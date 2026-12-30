@@ -1381,3 +1381,166 @@ async def test_personal_email_lookup_failure_is_not_missing_evidence(
         assert await store.personal_email(reader, **evidence) is None, (
             "a successful lookup may establish that the tie is absent"
         )
+
+
+def _tie(tenant_id: uuid.UUID, account: uuid.UUID, value: str, **fields: str) -> AccountExternalId:
+    return AccountExternalId(
+        **{
+            "tenant_id": tenant_id,
+            "account_id": account,
+            "kind": EMAIL,
+            "value": value,
+            "how": store.IMPORTED,
+            "platform": "discord",
+            "platform_user_id": f"u-{value.split('@')[0].lower()}",
+            "status": "active",
+        }
+        | fields
+    )
+
+
+async def test_company_emails_list_what_personal_email_reads_for_every_account(
+    db_session: AsyncSession,
+) -> None:
+    """Each case is an account whose tie `personal_email` accepts, refuses or does not see;
+    the listing holds exactly the ones it accepts, under their chat user."""
+    tenant = await make_tenant(db_session)
+    other = await make_tenant(db_session)
+    cases: dict[str, dict[str, str]] = {
+        "allowed": {},
+        "removed": {},
+        "other_how": {"how": "admin"},
+        "broken": {"status": "broken"},
+        "wrong_platform": {"platform": "cli"},
+        "wrong_user": {"platform_user_id": "someone-else"},
+        "odd_spelling": {"value": "Odd_Spelling@example.com"},
+        "malformed": {"value": "malformed"},
+        "taken": {},
+        "alone_in_another_workspace": {},
+    }
+    accounts: dict[str, uuid.UUID] = {}
+    for name, fields in cases.items():
+        account = await make_account(db_session, tenant=tenant)
+        accounts[name] = account.id
+        await make_platform_principal(
+            db_session, platform="discord", external_id=f"u-{name}", tenant=tenant, account=account
+        )
+        if name == "removed":
+            continue
+        value = fields.get("value", f"{name}@example.com")
+        tie = {"platform_user_id": f"u-{name}"} | {k: v for k, v in fields.items() if k != "value"}
+        db_session.add(_tie(tenant.id, account.id, value, **tie))
+    # Two accounts share one address, the second's tie made another way; a third's twin
+    # is in another workspace and competes with no one.
+    twin = await make_account(db_session, tenant=tenant)
+    db_session.add(_tie(tenant.id, twin.id, "TAKEN@example.com", how="admin"))
+    stranger = await make_account(db_session, tenant=other)
+    db_session.add(_tie(other.id, stranger.id, "alone_in_another_workspace@example.com"))
+    await db_session.flush()
+
+    listed = await store.company_emails(db_session, tenant_id=tenant.id)
+
+    read: dict[str, str] = {}
+    for name, account_id in accounts.items():
+        try:
+            email = await store.personal_email(
+                db_session, tenant_id=tenant.id, account_id=account_id, platform_user_id=f"u-{name}"
+            )
+        except store.PersonalEmailUnreadable:
+            continue  # a tie it cannot read is left out
+        if email is not None:
+            read[email] = f"u-{name}"
+    assert listed == read, "the listing and `personal_email` read the same ties"
+    assert listed == {
+        "allowed@example.com": "u-allowed",
+        "alone_in_another_workspace@example.com": "u-alone_in_another_workspace",
+    }, "the rest are refused, unseen or contradict themselves"
+    await store.unlink(db_session, account_id=twin.id, kind=EMAIL)
+    again = await store.company_emails(db_session, tenant_id=tenant.id)
+    assert again["taken@example.com"] == "u-taken", "a removed competing tie frees the address"
+
+
+async def test_company_emails_add_the_ties_an_import_holds_and_drop_an_address_two_people_hold(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    other = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u-linked", tenant=tenant, account=account
+    )
+    db_session.add(_tie(tenant.id, account.id, "linked@example.com", platform_user_id="u-linked"))
+    twin = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u-twin", tenant=tenant, account=twin
+    )
+    db_session.add(_tie(tenant.id, twin.id, "twin@example.com", platform_user_id="u-twin"))
+
+    async def hold(
+        user: str, value: str, *, how: str = store.IMPORTED, platform: str = "discord"
+    ) -> None:
+        await store.hold(
+            db_session,
+            tenant_id=tenant.id,
+            platform=platform,
+            platform_user_id=user,
+            tie=ExternalId(EMAIL, value, how),
+        )
+
+    await hold("u-held", "held@example.com")
+    await hold("u-held-and-linked", "linked@example.com")  # an account holds it too
+    await hold("u-a", "both@example.com")
+    await hold("u-b", "both@example.com")  # two chat users hold it
+    await hold("u-odd", "Odd@example.com")  # not in its one spelling
+    await hold("u-admin", "admin@example.com", how="admin")
+    await hold("u-slack", "slack@example.com", platform="slack")
+    await store.hold(
+        db_session,
+        tenant_id=other.id,
+        platform="discord",
+        platform_user_id="u-elsewhere",
+        tie=ExternalId(EMAIL, "elsewhere@example.com", store.IMPORTED),
+    )
+    await db_session.flush()
+
+    listed = await store.company_emails(db_session, tenant_id=tenant.id)
+
+    assert listed == {"held@example.com": "u-held", "twin@example.com": "u-twin"}
+
+
+async def test_company_emails_take_the_same_statements_for_two_people_as_for_many(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    statements: list[str] = []
+    bind = db_session.bind.sync_engine  # type: ignore[union-attr]
+
+    def count(_conn: object, _cur: object, statement: str, *_rest: object) -> None:
+        statements.append(statement)
+
+    async def listing() -> int:
+        statements.clear()
+        event.listen(bind, "before_cursor_execute", count)
+        try:
+            await store.company_emails(db_session, tenant_id=tenant.id)
+        finally:
+            event.remove(bind, "before_cursor_execute", count)
+        return len(statements)
+
+    few = await listing()
+    for n in range(12):
+        account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, platform="discord", external_id=f"u-{n}", tenant=tenant, account=account
+        )
+        db_session.add(_tie(tenant.id, account.id, f"p{n}@example.com", platform_user_id=f"u-{n}"))
+        await store.hold(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            platform_user_id=f"h-{n}",
+            tie=ExternalId(EMAIL, f"h{n}@example.com", store.IMPORTED),
+        )
+    await db_session.flush()
+    assert await listing() == few
+    assert len(await store.company_emails(db_session, tenant_id=tenant.id)) == 24

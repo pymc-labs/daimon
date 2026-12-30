@@ -39,6 +39,16 @@ _STATE = _W + "test_state.py::"
 _POLLS = _W + "test_polls.py::"
 _BOARD = _W + "test_board.py::"
 _WINDOW = "packages/adapters/mcp/tests/test_read_window.py::"
+_ADMIN_STEPS = (
+    "packages/core/tests/test_admin_steps.py::"
+    "test_an_admin_is_allowed_a_member_refused_and_a_platform_that_cannot_answer_is_unknown",
+    "packages/adapters/scheduler/tests/test_company_emails_action.py::"
+    "test_a_members_run_and_a_run_that_cannot_be_checked_list_nothing",
+    "packages/adapters/mcp/tests/tools/test_away_action_step.py::"
+    "test_an_admins_step_saves_a_member_and_an_unreachable_platform_are_told_why",
+)
+_ADMIN_PUBLISH = _W + "test_publish_admin_steps.py::"
+_EMAILS = "packages/core/tests/stores/test_external_ids.py::test_company_emails_"
 _PUBLISH_OWN = (
     _W + "test_publish_checks.py::test_a_sealed_or_own_tool_spec_publishes_only_where_it_can_run"
 )
@@ -70,6 +80,14 @@ _DATA_LIMITED = _DATA + "test_the_sessions_own_rules_refuse_a_write_its_step_onl
 _APPROVED = _DATA + "test_an_approved_tool_runs_at_ask_first_and_never_at_no_access"
 _NOWHERE = _DATA + "test_a_step_that_works_nowhere_never_reads_for_someone_elses_draft"
 _AUDIT = _OTHER + "test_a_run_shows_what_each_call_sent_and_who_approved_it"
+_ACTION = "tests/integration/test_workflow_action_data.py::"
+_ACTION_READS = _ACTION + "test_an_action_reads_through_daimons_own_server"
+_ACTION_STOPS = _ACTION + "test_a_running_action_loses_the_data_server_at_once"
+_ACTION_FREE = (
+    "tests/integration/test_workflow_leave_list.py::"
+    "test_an_admins_workflow_saves_who_is_away_and_never_loses_a_list_it_could_not_read"
+)
+_ACTION_WRITES = _ACTION + "test_an_action_never_changes_company_data"
 _DATA_REFUSED = (
     _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
     _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
@@ -472,7 +490,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "keeps the earlier publisher and their approvals": (_PC + _DATA_EDIT, _PC + _ONLY_DATA),
     "An editor can so change the data": _PC + _DATA_EDIT,
     "A run keeps its version until it ends": _KEEPS,
-    "cuts a running Agent step off from company data and Daimon's tools": _KEEPS,
+    "Pausing the workflow stops new runs.": _KEEPS,
+    "It cuts a running step off from company data": (_KEEPS, _ACTION_STOPS),
     "A run in progress otherwise goes on": _GOES_ON,
     "It stops at its next Agent or Action step once its publisher leaves": (
         _W + "test_runs.py::test_a_running_run_stops_at_its_next_step_once_its_publisher_left"
@@ -677,9 +696,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a message trigger needs channels or a match]",
     ),
     "Its `message` has `text`": _MSG + "test_a_message_trigger_reads_the_message_it_was_given",
-    "A workflow that runs no agent, code, tool or other workflow costs nothing.": (
+    "A workflow that runs no agent, code or other workflow costs nothing.": (
         _MSG + _AWAY_TEST,
         _W + "test_spec.py::test_a_spec_spends_only_through_a_step_that_costs",
+        _W
+        + "test_runs.py::test_a_run_of_free_steps_finishes_on_an_empty_balance_and_an_agent_step_is_held",
     ),
     "`react` goes on a Post or Finish step": (
         _REACT,
@@ -866,6 +887,27 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _WINDOW + "test_an_excluded_channel_takes_its_threads_with_it",
     ),
     "publishes only where `DAIMON_MCP__PUBLIC_URL`": _PUBLISH_OWN,
+    "Two Actions are for admins": _ADMIN_STEPS,
+    "lists the work emails the team has linked": (
+        "packages/adapters/scheduler/tests/test_company_emails_action.py::"
+        "test_an_admins_run_lists_the_linked_emails",
+        _EMAILS + "list_what_personal_email_reads_for_every_account",
+    ),
+    "An address that more than one person holds is left out": (
+        _EMAILS + "add_the_ties_an_import_holds_and_drop_an_address_two_people_hold",
+        "packages/adapters/scheduler/tests/test_company_emails_action.py::"
+        "test_a_team_with_no_linked_email_fails_the_step_saying_so",
+    ),
+    "saves the [away list]": _ADMIN_STEPS[2],
+    "Both run as the person who published the workflow": _ADMIN_STEPS,
+    "Publish refuses the workflow from anyone else": _ADMIN_PUBLISH
+    + "test_a_member_is_refused_on_the_admin_only_step_in_plain_words",
+    "Where the chat platform cannot answer, publish warns": _ADMIN_PUBLISH
+    + "test_a_platform_that_cannot_answer_is_a_warning_and_each_run_asks_again",
+    "Everyone who can open a shared workflow sees": _ADMIN_PUBLISH
+    + "test_a_workflow_others_can_open_warns_that_they_see_the_listed_emails",
+    "That list is Daimon's own data, not outside input": "packages/adapters/scheduler/tests/"
+    "test_company_emails_action.py::test_the_action_reads_trusted_data_and_is_for_admins_only",
     "with `sealed: true` runs only as its owner": (_SEALED, _PUBLISH_OWN),
     "A run's inputs, outputs and messages show only to the person it ran as": _SEALED,
     "Only that person can rerun or fork a sealed run": _SEALED,
@@ -918,10 +960,28 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "An Agent step can use a company data server": _DATA_WRITES[0],
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
+    "An Action can read company data too": (
+        _ACTION_READS,
+        _ACTION_FREE,
+    ),
+    "It calls one tool, and `steps.<id>.output.result` holds": (
+        _ACTION_READS,
+        _ACTION + "test_the_answer_reaches_the_workflow_as_the_server_gave_it",
+    ),
+    "Set `defaults.agent`: the Action follows": (
+        _DATA_PUBLISH + "test_an_action_reads_company_data_with_the_workflows_own_agent",
+        _ACTION_STOPS,
+    ),
+    "It works where its run started, or with no place.": _ACTION_READS,
+    "It only reads, so a change needs an Agent step.": _ACTION_WRITES,
+    "An `action` reads company data only with `defaults.agent` set": (
+        _DATA_PUBLISH + "test_an_action_reads_company_data_with_the_workflows_own_agent",
+        _ACTION_WRITES,
+    ),
     "A step on OpenAI needs its built-in tools approved": _SHELL,
     "The agent must be allowed to use connections": _DATA
     + "test_running_step_loses_the_data_server_at_once",
-    "The step changes company data only in a live run": _DATA_WRITES,
+    "An Agent step changes company data only in a live run": _DATA_WRITES,
     "A step with no place works as the publisher's own private chat": (
         _NOWHERE,
         "tests/integration/test_workflow_step_data_providers.py::"
@@ -936,7 +996,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A test run only reads.": _DATA_WRITES[2],
     "Publish again to let a step use tools added to the server": _DATA
     + "test_a_version_published_without_the_data_server_never_gets_it",
-    "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
+    "Publish refuses a company data tool in a poll": _DATA_REFUSED,
     "It also refuses one off Discord": _DATA_REFUSED,
     "They hold for whoever published the step": _DATA_AUTHOR,
     "In a test run they hold for the tester and": _DATA_AUTHOR,
