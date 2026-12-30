@@ -65,7 +65,7 @@ async def load_target(deps: AgentEditDeps, *, actor: AgentActor, ma_agent_id: st
         )
     async with deps.session_factory() as session:
         policy = await load_access_policy(session, tenant_id=actor.tenant_id)
-    # A private channel's own agent changes, and shows its memory, only inside the channel.
+    # A private channel's own agent changes only inside the channel.
     # Only an admin is held to it: an owner's own view of the agent stays as it was.
     sealed = (
         sealed_outside(
@@ -128,7 +128,6 @@ VIEW_ONLY_READERS = frozenset(
         ("coding_keys.py", "list_agent_coding_keys"),
         ("coding_key_connect.py", "connect_status"),
         ("agent_google.py", "get_binding"),
-        ("agent_knowledge.py", "list_stores"),
     }
 )
 
@@ -136,7 +135,7 @@ VIEW_ONLY_READERS = frozenset(
 def require_setup(target: AgentTarget, what: str, *, read_only: bool = False) -> None:
     """Refuse unless the actor sees the agent's setup (an admin, or its owner).
 
-    A change, or memory text, of a private channel's own agent also needs the actor inside
+    A change to a private channel's own agent also needs the actor inside
     that channel. A `read_only` view of the setup does not.
     """
     if target.sealed and not read_only:

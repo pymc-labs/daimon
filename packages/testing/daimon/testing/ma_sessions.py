@@ -119,6 +119,7 @@ from mux.testing.drivers.anthropic.ma import (
     json_body,
     ma_id,
     not_found_response,
+    read_tool_enabled,
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
@@ -484,6 +485,12 @@ def _handle_session_create(state: FakeSessionsState, request: httpx.Request) -> 
     if err is not None:
         return err
     assert agent is not None
+    # Observed provider rule: a session with skills must offer the read tool,
+    # both on creation and on later updates.
+    if agent.skills and not read_tool_enabled(
+        [tool.model_dump(mode="json") for tool in agent.tools]
+    ):
+        return _error_response(400, "agent.tools: skills require the read tool; keep read enabled.")
 
     session_id = ma_id("session")
     resources_out: list[SessionResource] = []
@@ -545,21 +552,6 @@ def _validate_metadata_patch(current: dict[str, str], patch: dict[str, str | Non
     return None
 
 
-def _read_enabled(tools: list[dict[str, Any]]) -> bool:
-    """Whether any built-in toolset in `tools` leaves the `read` tool on."""
-    for entry in tools:
-        if not str(entry.get("type", "")).startswith("agent_toolset"):
-            continue
-        default = cast("dict[str, Any]", entry.get("default_config") or {})
-        on = default.get("enabled") is not False
-        for config in cast("list[dict[str, Any]]", entry.get("configs") or []):
-            if config.get("name") == "read" and config.get("enabled") is not None:
-                on = bool(config["enabled"])
-        if on:
-            return True
-    return False
-
-
 def _handle_session_update(
     state: FakeSessionsState, session_id: str, request: httpx.Request
 ) -> httpx.Response:
@@ -586,7 +578,7 @@ def _handle_session_update(
         if (
             "tools" in agent_patch
             and state.sessions[session_id].agent.skills
-            and not _read_enabled(agent_patch["tools"] or [])
+            and not read_tool_enabled(agent_patch["tools"] or [])
         ):
             return _error_response(
                 400, "agent.tools: skills require the read tool; keep read enabled."

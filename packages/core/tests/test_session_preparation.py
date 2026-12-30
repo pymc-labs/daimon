@@ -35,8 +35,20 @@ from anthropic.types.beta.beta_managed_agents_custom_tool_input_schema import (
     BetaManagedAgentsCustomToolInputSchema,
 )
 from anthropic.types.beta.session_create_params import Resource
+from anthropic.types.beta.sessions.beta_managed_agents_agent_message_event import (
+    BetaManagedAgentsAgentMessageEvent,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_session_end_turn import (
+    BetaManagedAgentsSessionEndTurn,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import (
+    BetaManagedAgentsSessionStatusIdleEvent,
+)
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
+    BetaManagedAgentsTextBlock,
 )
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools._ctx import _admission_recheck
@@ -45,8 +57,10 @@ from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpIdentitySettings, McpSettings
 from daimon.core.credential_env import assemble_env_bytes
+from daimon.core.features.deployment import env_features
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, ResolvedConfig
@@ -104,8 +118,13 @@ from daimon.core.usage_sweep import settle_stamped_session
 from daimon.testing.builders import admit_chat, new_agent_file, new_thread_session, plain_turn_deps
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
-from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.ma_sessions import (
+    FakeSessionsState,
+    make_fake_sessions_handler,
+    session_turn_sse,
+)
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -165,6 +184,22 @@ def _agent(
         name="daimon",
         model=model_id,
         tools=list(tools) if tools else [],
+        created_at=_NOW,
+    )
+
+
+def _agent_with_read() -> BetaManagedAgentsAgent:
+    return ma_agent(
+        id=_AGENT_ID,
+        name="daimon",
+        model=_MODEL,
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            }
+        ],
         created_at=_NOW,
     )
 
@@ -1592,12 +1627,15 @@ async def test_a_channels_skills_are_added_at_create_and_read_as_current_on_the_
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     deps = _deps(db_session_factory, transport)
     extra = (
         BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest"),
         BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7"),
     )
-    with_skill = replace(_admission(account=account), channel_skills=extra)
+    with_skill = replace(
+        _admission(account=account, agent=_agent_with_read()), channel_skills=extra
+    )
 
     first = await _prepare(deps, with_skill, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
@@ -1612,7 +1650,9 @@ async def test_a_channels_skills_are_added_at_create_and_read_as_current_on_the_
     assert second.ma_session_id == first.ma_session_id, "the channel's skills are not drift"
     assert transport.creates == 1
 
-    third = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    third = await _prepare(
+        deps, _admission(account=account, agent=_agent_with_read()), tenant=tenant, account=account
+    )
     assert isinstance(third, PreparedTurn)
     assert third.ma_session_id != first.ma_session_id, "a removed channel skill leaves the session"
     assert transport.state.sessions[third.ma_session_id].agent.skills == []
@@ -1734,9 +1774,10 @@ async def test_identity_features_keep_a_live_session_and_apply_on_new(
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     deps = _deps(db_session_factory, transport)
     extra = (BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7"),)
-    on = replace(_admission(account=account), channel_skills=extra)
+    on = replace(_admission(account=account, agent=_agent_with_read()), channel_skills=extra)
     off = _with_features(on, channel_skills="off")
 
     first = await _prepare(deps, on, tenant=tenant, account=account)
@@ -2335,12 +2376,13 @@ async def test_a_refused_platform_skill_is_left_out_without_a_message_or_a_repla
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
+    _register(transport.state, _agent_with_read())
     transport.refuse_skill = "docx"
     deps = _deps(db_session_factory, transport)
     team = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="v7")
     docx = BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest")
     admission = replace(
-        _admission(account=account),
+        _admission(account=account, agent=_agent_with_read()),
         channel_skills=(docx, team),
         platform_skill_ids=frozenset({"docx"}),
     )
@@ -5602,6 +5644,123 @@ def test_an_unscoped_snapshot_serialises_without_a_scope() -> None:
 
 
 _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel": "off"}
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+@pytest.mark.parametrize("snapshot_state", ["saved", "null"])
+@pytest.mark.parametrize("locked", [True, False], ids=["locked-off", "not-locked"])
+@pytest.mark.parametrize("source", ["environment", "settings"])
+async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    kind: str,
+    snapshot_state: str,
+    locked: bool,
+    source: str,
+) -> None:
+    """The next two messages use real rows and the provider's recorded conversation."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first_features = dict(_NO_MEMORY)
+    first_features[f"memory_{kind}"] = "on"
+    admission = _with_features(
+        replace(
+            _admission(account=account),
+            hold=_HELD if kind == "channel" else None,
+            budget_channel_id="channel-a",
+        ),
+        **first_features,
+    )
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert len(_mounted_stores(transport, first)) == 1
+    assert first.snapshot is not None
+    assert SessionIdentity.frozen(first.snapshot.identity_features).on(f"memory_{kind}")
+    assert first.mapping_id is not None
+
+    table = {
+        "shared": "agent_memory_store",
+        "personal": "agent_personal_memory_store",
+        "channel": "agent_channel_memory_store",
+    }[kind]
+    async with db_session_factory.begin() as session:
+        if snapshot_state == "null":
+            await session.execute(
+                text("UPDATE thread_sessions SET effective_config = NULL WHERE id = :id"),
+                {"id": first.mapping_id},
+            )
+        await session.execute(
+            text(f"DELETE FROM {table} WHERE tenant_id = :tenant_id"),
+            {"tenant_id": tenant.id},
+        )
+
+    values = {key: "off:locked" if locked else "off" for key in _NO_MEMORY}
+    if source == "settings":
+        deployment = bare_settings()
+        deployment.features.update(values)
+        deps = replace(deps, settings=deployment)
+    else:
+        for key, value in values.items():
+            monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", value)
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+
+    before_creates = len(transport.paths("POST", "/v1/memory_stores"))
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id, "the deleted binding replaces the session"
+    assert len(transport.paths("POST", "/v1/memory_stores")) - before_creates == (
+        0 if locked else 1
+    )
+    bound = await _bound_store_ids(db_session_factory, tenant=tenant)
+    assert len(bound[kind]) == (0 if locked else 1)
+    if locked:
+        assert all(not ids for ids in bound.values())
+        assert _mounted_stores(transport, second) == []
+
+    async def answer(prepared: PreparedTurn, message: str) -> None:
+        transport.state.stream_scripts[prepared.ma_session_id] = [
+            session_turn_sse(
+                BetaManagedAgentsAgentMessageEvent(
+                    id=f"sevt_{message}",
+                    type="agent.message",
+                    content=[BetaManagedAgentsTextBlock(type="text", text=f"Answered {message}")],
+                    processed_at=_NOW,
+                ),
+                BetaManagedAgentsSessionStatusIdleEvent(
+                    id=f"idle_{message}",
+                    type="session.status_idle",
+                    stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+                    processed_at=_NOW,
+                ),
+            )
+        ]
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-1",
+            user_message=message,
+        )
+        assert outcome.state.error is None
+        assert any(
+            getattr(block, "text", None) == f"Answered {message}" for block in outcome.state.content
+        )
+
+    await answer(second, "second")
+    if locked:
+        third = await _prepare_message(deps, second, tenant=tenant, account=account)
+        assert third.ma_session_id == second.ma_session_id and third.reused
+        await answer(third, "third")
+        assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
+        assert all(
+            not ids for ids in (await _bound_store_ids(db_session_factory, tenant=tenant)).values()
+        )
 
 
 async def test_a_relay_agents_channel_turns_never_reuse_a_session_or_carry_work(

@@ -48,9 +48,11 @@ from daimon.core.stores import (
     workflow_waits,
     workflows,
 )
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.web_people import update_person
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from daimon.core.turn.approvals import RoomWriteHost
@@ -70,6 +72,7 @@ from daimon.testing.factories import (
     make_ledger_entry,
     make_platform_principal,
     make_tenant_config,
+    make_web_person,
 )
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import ObserverCaller, UnattendedCaller, read_document
@@ -118,6 +121,8 @@ class Flow:
     run_id: UUID | None = None
     #: How the step's own turn ends, whatever it did; None as it really ended.
     ends: engine.Outcome | None = None
+    #: The agent and environment a step works as.
+    targets: runs.Targets | None = None
 
     async def step_status(self, key: str = "a") -> str:
         async with self.world.sessions() as db:
@@ -216,6 +221,7 @@ async def _flow(
     agent: str = AGENT,
     older_name: str | None = None,
     home: str | None = None,
+    defaults: dict[str, Any] | None = None,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -240,7 +246,7 @@ async def _flow(
         "name": "Weekly",
         "start": "a",
         "nodes": nodes or {"a": _step(**step), "end": {"kind": "finish"}},
-    }
+    } | ({"defaults": defaults} if defaults else {})
     tools = {"reader": [f"{older_name or 'tools'}/{name}" for name in known]}
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
@@ -321,7 +327,10 @@ async def _flow(
         return made.ends or outcome
 
     made = Flow(
-        world, flow.id, WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1")
+        world,
+        flow.id,
+        WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1"),
+        targets=turn.targets,
     )
     return made
 
@@ -642,6 +651,15 @@ async def _deleted(flow: Flow) -> None:
         )
 
 
+async def _person_suspended(flow: Flow) -> None:
+    async with flow.world.sessions.begin() as db:
+        tenant = await get_tenant(db, flow.world.room.tenant_id)
+        account = await get_account(db, flow.world.admission.account_id)
+        assert tenant is not None and account is not None, "the person has an account"
+        person = await make_web_person(db, tenant=tenant, account=account)
+        await update_person(db, person_id=person.id, status="suspended")
+
+
 async def _change_room(flow: Flow, raw: Any) -> None:
     flow.world.discord.load(raw)
     await mark_material_change(flow.world.sessions, flow.world.room.tenant_id)
@@ -697,6 +715,7 @@ async def _agent_asks(flow: Flow) -> None:
     [
         _step_ends,
         _deleted,
+        _person_suspended,
         _left_space,
         _cannot_read_room,
         _guest_reads_room,
@@ -919,7 +938,7 @@ async def test_a_schedule_asks_people_then_changes_data_with_the_publishers_yes(
     assert await flow.step_status() == "succeeded" and len(later) == 2, "and asks nobody else"
 
 
-@pytest.mark.parametrize("change", [_step_ends, _left_space, _operator_denies])
+@pytest.mark.parametrize("change", [_step_ends, _person_suspended, _left_space, _operator_denies])
 async def test_a_step_that_works_nowhere_loses_the_data_server_at_once(
     world: World, change: Callable[[Flow], Awaitable[None]]
 ) -> None:

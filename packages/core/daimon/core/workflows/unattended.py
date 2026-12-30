@@ -18,7 +18,9 @@ from typing import Final, Literal
 from daimon.core.continuity.watch_projection import project
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.lead_intake_execution import is_decide_step, is_research_step
+from daimon.core.own_tools import REPEATABLE_STEP_TOOLS
 from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
     ToolAnnotations,
     ToolSafetyPolicy,
     classify_tool,
@@ -162,6 +164,10 @@ def may_run_again(policy: ToolSafetyPolicy, node: ActionNode) -> bool:
         # Daimon knows whether its own action is safe twice; the author cannot say so.
         action = daimon_action(server, tool)
         return action is not None and (action.repeatable or action.effect == "read")
+    if server == DAIMON_SERVER_NAME and tool in REPEATABLE_STEP_TOOLS:
+        # Replacing a whole feed changes nothing the second time, so a refusal or a failed
+        # check is a plain failure to retry, never "it may have gone out".
+        return True
     return (
         bool(node.idempotent) or classify_tool(policy, server_name=server, tool_name=tool) == "read"
     )

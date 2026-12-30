@@ -14,6 +14,7 @@ from daimon.core import db
 from daimon.core.db_transient import sqlstate
 from daimon.core.defaults._reconcile import _reconcile_core, reconcile_lock_key
 from daimon.core.purge import sweep_privacy_session_deletes
+from daimon.core.stores.gemini_retention import single_runner
 from daimon.core.stores.privacy_session_deletes import ensure_work, get_work
 from daimon.testing.db import DatabasePreflight
 from sqlalchemy import event, text
@@ -290,3 +291,21 @@ async def test_provider_transaction_idle_respects_caller_timeout(
         await session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '2s'"))
         await db.allow_provider_transaction_idle(session)
         assert await session.scalar(text("SHOW idle_in_transaction_session_timeout")) == "2s"
+
+
+async def test_retention_runner_disables_the_app_role_idle_timeout(
+    db_preflight: DatabasePreflight,
+) -> None:
+    observed: list[str] = []
+    async with _engine(db_preflight) as app:
+
+        @event.listens_for(app.sync_engine, "before_cursor_execute")
+        def capture(conn, _cursor, statement, _parameters, _context, _executemany):
+            if "pg_try_advisory_xact_lock" in statement:
+                observed.append(
+                    conn.exec_driver_sql("SHOW idle_in_transaction_session_timeout").scalar_one()
+                )
+
+        async with single_runner(async_sessionmaker(app)) as mine:
+            assert mine
+    assert observed == ["0"]

@@ -2249,12 +2249,9 @@ async def run(
                     settings,
                     DaimonActionsClient(
                         tool_client,
-                        # Lead intake's actions need the deployment's keys; without them none runs.
                         daimon_action_handlers(
                             sm, settings, push_resync_fernet, client, resolver_cache
-                        )
-                        if push_resync_fernet is not None
-                        else {},
+                        ),
                     ),
                 ),
                 "workflow": WorkflowStepExecutor(sm, settings),

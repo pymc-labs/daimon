@@ -1,6 +1,7 @@
 """The tool client Actions and approved proposals call through: the step agent's attached
 MCP server, with the agent's own credential for that exact URL, as the watch poller does, or a
-connection of the person the run runs as, through `connections.calls`."""
+connection of the person the run runs as, through `connections.calls`. A company data server
+is read through Daimon's own server, which alone holds the key that signs for it."""
 
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from daimon.core.connections.agent_use import AgentTurn, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.upstream import asked_here
 from daimon.core.continuity.poll_tools import (
     SourceChanged,
     ToolUnlisted,
@@ -182,52 +184,99 @@ class McpToolClient:
         channel: str | None = None,
         claim: Claim | None = None,
     ) -> JsonValue:
-        own = url == self._own_url()
-        jti: uuid.UUID | None = None
-        if own:
-            server, limits = DAIMON_SERVER_NAME, _OWN_LIMITS
-            agent_id, token, jti = await self._own_token(work, tool)
-        else:
-            try:
-                agent_id, agent = await self._agent(work)
-            except anthropic.APIError:
-                raise ToolFailed(
-                    "Daimon couldn't load the step's agent.", sent=False, transient=True
-                ) from None
-            names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
-            if not names and self.connections is not None:
-                held = await connection_at(self.sm, work.run, agent_id, url)
-                if held is not None:
-                    return await self._call_connection(
-                        self.connections,
-                        work,
-                        agent_id,
-                        held,
-                        tool,
-                        args,
-                        timeout_s=timeout_s,
-                        asked=asked,
-                        channel=channel,
-                        claim=claim,
+        own = self._own_url()
+        if own is not None and url == own:
+            if tool not in ACTION_STEP_TOOLS:
+                raise ToolFailed("An Action cannot call this Daimon tool.", sent=False)
+            return await self._call_own(work, own, tool, args, timeout_s=timeout_s, claim=claim)
+        try:
+            agent_id, agent = await self._agent(work)
+        except anthropic.APIError:
+            raise ToolFailed(
+                "Daimon couldn't load the step's agent.", sent=False, transient=True
+            ) from None
+        names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
+        if not names and self.connections is not None:
+            held = await connection_at(self.sm, work.run, agent_id, url)
+            if held is not None:
+                name, conn = held
+                if own is not None and not asked_here(self.connections.upstream, conn):
+                    # Its own rules, the agent's and the room's are all decided there.
+                    through: dict[str, JsonValue]
+                    through = {"connection": name, "tool": tool, "arguments": args}
+                    return await self._call_own(
+                        work, own, "use_tool", through, timeout_s=timeout_s, claim=claim
                     )
-            if (
-                len(names) != 1
-                or names[0] == DAIMON_SERVER_NAME
-                or not _enabled(agent, names[0], tool)
-            ):
-                raise ToolFailed(
-                    "The agent no longer allows this tool.",
-                    sent=False,
-                    step="Ask an admin to allow it for the agent.",
+                return await self._call_connection(
+                    self.connections,
+                    work,
+                    agent_id,
+                    name,
+                    tool,
+                    args,
+                    timeout_s=timeout_s,
+                    asked=asked,
+                    channel=channel,
+                    claim=claim,
                 )
-            server, limits = names[0], INTERACTIVE_LIMITS
-            await self._check_rule(work, agent_id, server, tool, url, channel=channel, asked=asked)
-            token = await self._token(work, agent_id, url)
+        if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
+            raise ToolFailed(
+                "The agent no longer allows this tool.",
+                sent=False,
+                step="Ask an admin to allow it for the agent.",
+            )
+        server = names[0]
+        await self._check_rule(work, agent_id, server, tool, url, channel=channel, asked=asked)
+        token = await self._token(work, agent_id, url)
+        return await self._send(
+            work, agent_id, server, url, token, tool, args, timeout_s=timeout_s, claim=claim
+        )
+
+    async def _call_own(
+        self,
+        work: StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None,
+        claim: Claim | None,
+    ) -> JsonValue:
+        """`tool` of Daimon's own server, with a credential that ends with the call."""
+        agent_id, token, jti = await self._own_token(work)
+        server = DAIMON_SERVER_NAME
+        try:
+            return await self._send(
+                work, agent_id, server, url, token, tool, args, timeout_s=timeout_s, claim=claim
+            )
+        finally:
+            async with self.sm.begin() as s:
+                await revoke_mcp_token(s, jti=jti, now=datetime.now(UTC))
+
+    async def _send(
+        self,
+        work: StepWork,
+        agent_id: str,
+        server: str,
+        url: str,
+        token: str | None,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None,
+        claim: Claim | None,
+    ) -> JsonValue:
+        own = server == DAIMON_SERVER_NAME
+        limits = _OWN_LIMITS if own else INTERACTIVE_LIMITS
+        net: dict[str, Any] = {}
+        if own and self.connections is not None:
+            upstream = self.connections.upstream
+            net = {"resolve": upstream.resolve, "transport": upstream.wire}
         sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:
             async with (
                 asyncio.timeout(timeout_s),
-                mcp_tool_session(ascii_mcp_url(url), token, limits=limits) as s,
+                mcp_tool_session(ascii_mcp_url(url), token, limits=limits, **net) as s,
             ):
                 if claim is not None and not await claim():
                     raise NotClaimed
@@ -239,22 +288,20 @@ class McpToolClient:
         except McpCallError as err:
             kind = failure_kind(err)
             if own and kind == "tool_error" and err.text:
-                # Daimon's own words: why the step failed, and whether a retry may help.
-                retry = err.text.endswith(RETRY_HINT)
-                raise ToolFailed(err.text, sent=sent, transient=retry) from err
+                # Daimon's own words: why the step failed, and whether a retry may help. A
+                # connection's refusals say so in several ways.
+                again = err.text.endswith(RETRY_HINT) or (
+                    tool == "use_tool" and "try again" in err.text.casefold()
+                )
+                raise ToolFailed(err.text, sent=sent, transient=again) from err
             turned_away = (
-                not own
-                and token is None
+                token is None
                 and not sent
                 and err.asks_sign_in
                 and not await self._stored(work, agent_id, url)
             )
             text, step = failure_text(kind, server, no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
-        finally:
-            if jti is not None:
-                async with self.sm.begin() as s:
-                    await revoke_mcp_token(s, jti=jti, now=datetime.now(UTC))
 
     async def _call_connection(
         self,
@@ -367,11 +414,11 @@ class McpToolClient:
             else "Bind this Action to an Approval, or ask an admin to allow the tool.",
         )
 
-    async def _own_token(self, work: StepWork, tool: str) -> tuple[str, str, uuid.UUID]:
-        """A one-call credential for one of Daimon's own `ACTION_STEP_TOOLS`: the run-as
-        person with no admin standing, signed with the run and the step, which the server
-        checks is this running Action's own tool. `call` revokes it."""
-        if tool not in ACTION_STEP_TOOLS or work.run.run_as_account_id is None:
+    async def _own_token(self, work: StepWork) -> tuple[str, str, uuid.UUID]:
+        """A one-call credential for Daimon's own server: the run-as person with no admin
+        standing, signed with the run and the step. The server checks that the call is for this
+        running Action's own tool. `_call_own` revokes it."""
+        if work.run.run_as_account_id is None:
             raise ToolFailed("An Action cannot call this Daimon tool.", sent=False)
         try:
             agent_id, _ = await self.targets(work)

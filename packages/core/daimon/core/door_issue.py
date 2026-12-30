@@ -350,7 +350,7 @@ async def issue_approval(
             if isinstance(result, IssuedApproval) and turn_ends_at <= loop.time():
                 raise ExecutionRefused("expired")
             return result
-    except (*WRITE_EXECUTION_REFUSALS, ReadRefused, AdmissionDenied) as refused:
+    except (ExecutionRefused, WriteAuthorityRefused, ReadRefused, AdmissionDenied) as refused:
         return _refuse("expired" if turn_ends_at <= loop.time() else refused.reason)
     except TimeoutError:
         return _refuse("expired" if turn_ends_at <= loop.time() else "unavailable")

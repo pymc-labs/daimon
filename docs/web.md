@@ -123,9 +123,9 @@ From then on, invite people and grant roles under **Admin** > **People**.
 
 ## Your profile
 
-Everyone signed in opens **Profile** from the user menu. It lists what each
-agent remembers about you, with **Forget**, your sign-ins (Discord, Slack, Microsoft)
-and the accounts connected to you (Microsoft 365 and tool servers), each with a disconnect. Disconnecting
+Everyone signed in opens **Profile** from the user menu. It lets you clear all
+your notes with an agent, and lists your sign-ins (Discord, Slack, Microsoft)
+and connected accounts (Microsoft 365 and tool servers). Disconnecting
 deletes what Daimon holds; it does not revoke the grant at the other service.
 It also lists your coding keys, which you can revoke.
 
@@ -194,8 +194,6 @@ On an agent's canvas, its owners and admins also see:
   tool has connected or that the prompt expired, with New prompt for a fresh one.
   The prompt names the agent only by a `daimon-` server key. The Token option
   makes a key by hand, shown once. Either way the key lists its tool.
-- **Knowledge**: the agent's shared memory to read. Admins also read each
-  channel's memory.
 - **People**: owners and co-owners. Admins change them.
 - **Tools**: admins set the agent's own tool rules, including for Daimon's own
   tools and for routines. They need tool safety and `agent_rules` on, except

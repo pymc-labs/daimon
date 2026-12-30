@@ -23,11 +23,11 @@ from typing import Any, Final, cast
 from uuid import UUID
 
 import structlog
-from daimon.core._models import AccountExternalId, PendingIdentityLink
-from sqlalchemy import CursorResult, Select, delete, func, select, text, update
+from daimon.core._models import AccountExternalId, PendingIdentityLink, PlatformPrincipal
+from sqlalchemy import CursorResult, Exists, Select, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 
 EMAIL: Final = "email"
 GITHUB: Final = "github"
@@ -227,43 +227,36 @@ async def accounts_with(
 class PersonalEmailUnreadable(Exception): ...
 
 
-async def personal_email(
-    session: AsyncSession,
-    *,
-    tenant_id: UUID,
-    account_id: UUID,
-    platform_user_id: str,
-) -> str | None:
-    from daimon.core.stores import read_persisted_columns
+IMPORT_PLATFORM: Final = "discord"
+"""The chat platform an import's email ties come from; no other is read as a personal email."""
 
+
+def _competing_holder(tenant_id: UUID, account: UUID | InstrumentedAttribute[UUID]) -> Exists:
+    """Whether another account of the tenant holds the tie's address, in any state: the one
+    competing-holder rule of `personal_email` and `company_emails`."""
     holder = aliased(AccountExternalId)
-    competing_holder = (
+    return (
         select(holder.account_id)
         .where(
             holder.tenant_id == tenant_id,
             holder.kind == EMAIL,
             func.lower(holder.value) == func.lower(AccountExternalId.value),
-            holder.account_id != account_id,
+            holder.account_id != account,
         )
         .exists()
     )
-    # One statement, so the address and its competing holders share one snapshot even at
-    # READ COMMITTED, where a second statement could miss a holder whose tie was just removed.
-    statement = select(
-        AccountExternalId.tenant_id,
-        AccountExternalId.value,
-        AccountExternalId.how,
-        AccountExternalId.platform,
-        AccountExternalId.platform_user_id,
-        AccountExternalId.status,
-        competing_holder.label("competing"),
-    ).where(AccountExternalId.account_id == account_id, AccountExternalId.kind == EMAIL)
-    row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
-    if row is None or row.status != "active" or row.how != IMPORTED:
+
+
+def _imported_email(row: Any, *, tenant_id: UUID, platform_user_id: str) -> str | None:  # noqa: ANN401 - a row of `_EMAIL_TIE` plus `competing`
+    """The address of an account's email tie when it is an active import made from the same
+    chat user in the same workspace, in its one spelling, held by no other account. None for
+    a tie that is gone, not active or made another way; raises `PersonalEmailUnreadable` for
+    one that is meant to count but contradicts itself."""
+    if row.status != "active" or row.how != IMPORTED:
         return None
     if (
         row.tenant_id != tenant_id
-        or row.platform != "discord"
+        or row.platform != IMPORT_PLATFORM
         or row.platform_user_id != platform_user_id
     ):
         raise PersonalEmailUnreadable
@@ -275,6 +268,93 @@ async def personal_email(
     if canonical != value or row.competing:
         raise PersonalEmailUnreadable
     return value
+
+
+_EMAIL_TIE: Final = (
+    AccountExternalId.tenant_id,
+    AccountExternalId.value,
+    AccountExternalId.how,
+    AccountExternalId.platform,
+    AccountExternalId.platform_user_id,
+    AccountExternalId.status,
+)
+
+
+async def personal_email(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+    platform_user_id: str,
+) -> str | None:
+    from daimon.core.stores import read_persisted_columns
+
+    # One statement, so the address and its competing holders share one snapshot even at
+    # READ COMMITTED, where a second statement could miss a holder whose tie was just removed.
+    statement = select(
+        *_EMAIL_TIE, _competing_holder(tenant_id, account_id).label("competing")
+    ).where(AccountExternalId.account_id == account_id, AccountExternalId.kind == EMAIL)
+    row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+    if row is None:
+        return None
+    return _imported_email(row, tenant_id=tenant_id, platform_user_id=platform_user_id)
+
+
+async def company_emails(session: AsyncSession, *, tenant_id: UUID) -> dict[str, str]:
+    """Each work email the workspace has linked to one chat user, with that user's id: what
+    `personal_email` reads for every account (a tie it cannot read is left out), and the ties
+    an import holds for chat users with no account yet. An address more than one person holds,
+    in either place, is left out. Two statements, whatever the number of people."""
+    from daimon.core.stores import read_persisted_columns
+
+    statement = (
+        select(
+            *_EMAIL_TIE,
+            PlatformPrincipal.external_id.label("chat_user"),
+            _competing_holder(tenant_id, AccountExternalId.account_id).label("competing"),
+        )
+        .join(
+            PlatformPrincipal,
+            (PlatformPrincipal.account_id == AccountExternalId.account_id)
+            & (PlatformPrincipal.tenant_id == tenant_id)
+            & (PlatformPrincipal.platform == IMPORT_PLATFORM),
+        )
+        .where(AccountExternalId.tenant_id == tenant_id, AccountExternalId.kind == EMAIL)
+    )
+    holders: dict[str, set[str]] = {}
+    for row in (await read_persisted_columns(session, statement, reject_new=True)).all():
+        try:
+            found = _imported_email(row, tenant_id=tenant_id, platform_user_id=row.chat_user)
+        except PersonalEmailUnreadable:
+            continue
+        if found is not None:
+            holders.setdefault(found, set()).add(row.chat_user)
+    # A held tie competes with every account's tie of the address, readable or not.
+    on_accounts = set(
+        await session.scalars(
+            select(func.lower(AccountExternalId.value)).where(
+                AccountExternalId.tenant_id == tenant_id, AccountExternalId.kind == EMAIL
+            )
+        )
+    )
+    contested: set[str] = set()
+    for tie in await held_by_import(session, tenant_id=tenant_id, platform=IMPORT_PLATFORM):
+        if tie.kind != EMAIL or tie.platform_user_id is None:
+            continue
+        try:
+            canonical = normal_value(EMAIL, tie.value)
+        except ValueError:
+            continue
+        if canonical != tie.value:
+            continue
+        holders.setdefault(canonical, set()).add(tie.platform_user_id)
+        if canonical in on_accounts:
+            contested.add(canonical)
+    return {
+        value: next(iter(users))
+        for value, users in sorted(holders.items())
+        if len(users) == 1 and value not in contested
+    }
 
 
 async def unlink(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> str | None:

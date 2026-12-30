@@ -180,6 +180,7 @@ async def test_command_in_a_channel_is_answered_privately_in_the_thread(
     [
         ("help", ("help", "")),
         ("/Memory /notes.md", ("memory", "/notes.md")),
+        ("/memory mine", ("memory", "mine")),
         ("help me set up", None),
         ("new idea: fit a GLM", None),
         ("memory leak in prod", None),

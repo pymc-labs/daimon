@@ -129,6 +129,7 @@ def message(message_id=101):
     msg.id = message_id
     msg.author = SimpleNamespace(id=999, bot=False, mutual_guilds=[])
     msg.channel = dm_channel()
+    msg.reference = None
     sent = SimpleNamespace(id=888, edit=AsyncMock(), delete=AsyncMock())
     msg.channel.send = AsyncMock(return_value=sent)
     msg.content = "original private question"
