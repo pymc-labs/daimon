@@ -1528,6 +1528,9 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # Erasure bookkeeping: the work queue of upstream deletes, and the bare
             # tombstone that refuses a stale writer naming an erased account.
             "privacy_session_deletes",
+            # Saved provider object ids, kinds and retry counts must outlive account
+            # erasure so deletion can finish there; tenant deletion cascades them.
+            "gemini_pending_deletes",
             "erased_account",
             # A receiver relationship survives account and tenant deletion. Confirmation
             # removes it. An unconfirmed closure clears account_id and keeps the restricted
