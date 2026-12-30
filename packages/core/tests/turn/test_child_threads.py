@@ -14,9 +14,11 @@ from typing import Any
 
 import pytest
 from daimon.core._models import UsageEvent
+from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, asked_by_line
 from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
 from daimon.core.stores.session_settle_state import list_settle_requests
-from daimon.core.tool_safety import ToolCall
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.turn.approvals import interactive_decider
 from daimon.core.turn.outcomes import (
     SideCost,
     TurnObservation,
@@ -25,6 +27,7 @@ from daimon.core.turn.outcomes import (
 )
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.turn.status_lines import format_helper_lines, turn_helpers
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_sweep import sweep_headless_usage
 from daimon.testing.builders import plain_turn_deps
@@ -225,6 +228,62 @@ async def test_an_answer_reaches_the_child_that_asked(
     assert received == [("sevt_ask", "allow", None) if allow else ("sevt_ask", "deny", "Not now.")]
     assert not any(e["type"] == "user.tool_confirmation" for e in ma.state.thread_events[SECOND]), (
         "the other child gets no answer"
+    )
+
+
+async def test_an_approval_card_names_the_copy_that_asked(observation: TurnObservation) -> None:
+    """Both children run the lead's own agent here, so the card numbers their lines. Each asks
+    for a write, and then the lead does; the events of the asks are synthetic."""
+    events = [
+        {**event, "agent_name": LEAD} if "agent_name" in event else event
+        for event in recorded("fanout")
+        if event["type"] != "agent.thread_message_sent"
+    ]
+    start = _at(events, "session.thread_status_idle", FIRST)
+    when = events[start]["processed_at"]
+    asks = [
+        {
+            "id": f"sevt_{who}",
+            "type": "agent.mcp_tool_use",
+            "name": "create_issue",
+            "mcp_server_name": "linear",
+            "input": {"title": who},
+            "processed_at": when,
+            "evaluated_permission": "ask",
+            "session_thread_id": thread_id,
+        }
+        for who, thread_id in (("first", FIRST), ("second", SECOND), ("lead", None))
+    ]
+    paused = {
+        "id": "sevt_paused",
+        "type": "session.status_idle",
+        "processed_at": when,
+        "stop_reason": {"type": "requires_action", "event_ids": [ask["id"] for ask in asks]},
+    }
+    ma = FanoutMA()
+    ma.state.events[FANOUT] = [*events[:start], *asks, paused]
+    ma.state.stream_scripts[FANOUT] = [
+        sse_response([*events[:start], *asks, paused, *events[start:]])
+    ]
+    asked: list[str | None] = []
+
+    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.append(asked_by_line(prompt.asked_by))
+        return "approved"
+
+    await run_turn_on_leg(
+        anthropic=ma.client,
+        session_id=FANOUT,
+        tool_confirmation=PolicyApproval(
+            decide=interactive_decider(
+                ToolSafetyPolicy(enabled=True), requester_platform_user_id="U1", confirm=confirm
+            )
+        ),
+    )
+
+    assert format_helper_lines(turn_helpers())[1].endswith("Copy 2")
+    assert asked == ["Asked by a helper, Copy 1", "Asked by a helper, Copy 2", None], (
+        "each copy as its own line says, the lead not at all"
     )
 
 

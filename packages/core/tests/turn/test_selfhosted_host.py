@@ -2634,6 +2634,94 @@ async def test_a_selfhosted_agents_copies_reach_the_card_and_never_the_reply(com
         current_outcome.reset(token)
 
 
+async def test_an_approval_card_names_the_worker_that_asked(composed):
+    """The reply and both its workers ask for a write, under one call id."""
+    from daimon.core.confirmation import asked_by_line
+    from daimon.core.turn.outcomes import TurnObservation, current_outcome, drain_outcomes
+
+    request, wire, _, _ = composed
+    callers = {"act-m": None, "act-1": "w1", "act-2": "w2"}
+    actions, asked = [], []
+
+    def scripted(call):
+        if call.method != "POST" or call.url.path == "/v0/healthz":
+            return None
+        body = json.loads(call.content)
+
+        def emit(kind, data, thread=None):
+            turn = wire.turns["asks"]
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=turn["session_id"],
+                    turn_id=turn["turn_id"],
+                    at=datetime.now(UTC).isoformat(),
+                    type=kind,
+                    data=data,
+                    **({"thread_id": thread} if thread else {}),
+                )
+            )
+
+        if call.url.path.endswith("/actions"):
+            actions.append((body["action_id"], body["decision"]))
+            if len(actions) == len(callers):
+                usage = {"request_id": "r", "model": "gpt-6-luna", "input_tokens": 1}
+                usage |= {"cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": 0}
+                text = {"message_id": "m", "parts": [{"type": "text", "text": "All written."}]}
+                emit("usage", usage)
+                emit("agent_message", text)
+                emit("turn_ended", {"outcome": "completed"})
+            return httpx.Response(200, json={"accepted": True})
+        wire.turns["asks"] = body
+        emit("status_running", {})
+        for thread in ("w1", "w2"):
+            emit("thread_started", {"thread_id": thread, "title": "Check the sums"}, thread)
+        for action, thread in callers.items():
+            tool = {"call_id": "call-1", "name": "docs/update_page", "input": {}, "executor": "mcp"}
+            emit("tool_use", tool, thread)
+            emit("requires_action", {"action_id": action, **tool}, thread)
+        return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
+
+    wire.intercept = scripted
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    async def confirm(prompt):
+        asked.append(asked_by_line(prompt.asked_by))
+        return "approved"
+
+    token = current_outcome.set(TurnObservation(request.deps.sessionmaker, TENANT, "slack"))
+    try:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="asks",
+            confirm_write=confirm,
+        )
+        await drain_outcomes()
+    finally:
+        current_outcome.reset(token)
+    assert outcome.state.error is None, outcome.state.error
+    assert sorted(actions) == [(action, "allow") for action in sorted(callers)]
+    assert asked == [
+        None,
+        "Asked by a helper, Copy 1: Check the sums",
+        "Asked by a helper, Copy 2: Check the sums",
+    ], "each worker as its own line says, the reply itself not at all"
+
+
 async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
     """The agent's own choice prepares and replies like a channel pin, shared threads too.
 

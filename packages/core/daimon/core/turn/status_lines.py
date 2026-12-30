@@ -540,8 +540,19 @@ def format_helper_lines(helpers: Sequence[HelperLine]) -> tuple[str, ...]:
 
 
 def turn_helpers() -> tuple[HelperLine, ...]:
-    """The helpers the turn's agent asked, then a self-hosted agent's copies."""
+    """The helpers the turn's agent asked, then the copies its provider runs."""
     observation = current_outcome.get()
     if observation is None:
         return ()
     return (*observation.helpers, *observation.workers.values())
+
+
+def worker_of_call(tool_use_id: str) -> HelperLine | None:
+    """The copy that made a tool call, as its own line on the card reads; None for the agent's
+    own call."""
+    observation = current_outcome.get()
+    if observation is None:
+        return None
+    lines = labelled_helpers(turn_helpers())[len(observation.helpers) :]
+    by_thread = dict(zip(observation.workers, lines, strict=True))
+    return by_thread.get(observation.worker_calls.get(tool_use_id, ""))

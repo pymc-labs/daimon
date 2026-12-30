@@ -151,6 +151,12 @@ def note_worker(event_type: str, data: Mapping[str, object]) -> None:
         observation.workers[thread] = HelperLine("Copy", title, status)
 
 
+def note_worker_call(tool_use_id: str, thread_id: str) -> None:
+    """Record which worker made a tool call, whose approval card names it."""
+    if (observation := current_outcome.get()) is not None:
+        observation.worker_calls[tool_use_id] = thread_id
+
+
 @dataclass
 class ChildThread:
     """A copy or subagent Claude runs in the session's own thread, as this turn saw it."""
@@ -245,6 +251,10 @@ def note_threads(events: Iterable[SessionEvent], *, stopped: bool = False) -> No
     threads = observation.child_threads
     for event in events:
         threads.note(event)
+        if (
+            event.type == "agent.tool_use" or event.type == "agent.mcp_tool_use"
+        ) and event.session_thread_id is not None:
+            note_worker_call(event.id, event.session_thread_id)
     if stopped:
         threads.stop()
     for thread_id, child in threads.by_id.items():
@@ -294,6 +304,9 @@ class TurnObservation:
     workers: dict[str, HelperLine] = field(default_factory=dict[str, HelperLine], kw_only=True)
     """The copies and subagents the agent's own provider runs, by thread id, as `note_worker`
     (self-hosted) and `note_threads` (Claude) keep them."""
+    worker_calls: dict[str, str] = field(default_factory=dict[str, str], kw_only=True)
+    """The thread in `workers` that made a tool call, by the call's `tool_use_id`, so its
+    approval card can name it. The agent's own calls are not here."""
     child_threads: ChildThreads = field(default_factory=ChildThreads, kw_only=True)
     """What Claude's session events said of its own copies and subagents this turn."""
     side_costs: dict[str, SideCost] = field(default_factory=dict[str, SideCost], kw_only=True)

@@ -33,6 +33,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
+    AskedBy,
     CardRefusal,
     ConfirmationHook,
     ConnectionCard,
@@ -89,6 +90,7 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon.core.turn.status_lines import worker_of_call
 from daimon_door import needs_exact_card
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1229,6 +1231,9 @@ def interactive_decider(
                 connection_card=connection_card,
                 page_publish=page_decision,
             )
+            if (worker := worker_of_call(call.tool_use_id)) is not None:
+                asker = AskedBy(name=worker.name, title=worker.title)
+                prompt = prompt.model_copy(update={"asked_by": asker})
             if policy.enabled and policy.agent_rules:
                 prompt = prompt.model_copy(update={"tool_rules_enabled": True})
             if (

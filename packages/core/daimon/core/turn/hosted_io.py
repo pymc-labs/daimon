@@ -43,7 +43,7 @@ from daimon.core.turn.hosted_codec import (
     display_batch,
 )
 from daimon.core.turn.io import TurnConnectionLost, TurnEvent, TurnStream
-from daimon.core.turn.outcomes import note_worker
+from daimon.core.turn.outcomes import note_worker, note_worker_call
 from daimon.core.turn.persistence import UncertainSend
 from daimon.core.turn.posture import approved_on_card
 from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation, UserToolResult
@@ -1206,6 +1206,7 @@ class SelfHostedTurnIO(HostedTurnIO):
             return action
         key = selfhosted_state.call_key(action.call_id, thread_id)
         self._worker_calls[key] = (thread_id, action.call_id)
+        note_worker_call(self.codec.tool_display_id(key), thread_id)
         return action.model_copy(update={"call_id": key})
 
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
