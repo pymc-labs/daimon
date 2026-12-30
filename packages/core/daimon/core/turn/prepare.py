@@ -839,6 +839,7 @@ async def create_ma_session(
             agent=admission.agent,
             environment=admission.environment,
             mcp_settings=deps.mcp,
+            settings=deps.settings,
             # A shared thread's session carries no caller's credentials.
             account_id=None if admission.shared_owner is not None else admission.account_id,
             # Leaves off every server somebody connected through their own OAuth.

@@ -48,7 +48,7 @@ from daimon.core.caller_resources import (
     CALLER_VAULT_PREFIX,
 )
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import GithubAppSettings, McpSettings
+from daimon.core.config import GithubAppSettings, McpSettings, Settings
 from daimon.core.credential_env import (
     ENV_REQUIREMENT_PREFIX,
     KEY_FILE_UNSPECIFIED,
@@ -757,6 +757,7 @@ async def create_session(
     agent: BetaManagedAgentsAgent,
     environment: BetaEnvironment,
     mcp_settings: McpSettings | None = None,
+    settings: Settings | None = None,
     account_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
     agent_uuid: uuid.UUID | None = None,
@@ -1277,18 +1278,19 @@ async def create_session(
                 # everyone there, so nothing agent-wide or personal can leak in.
                 if identity.channel_memory:
                     try:
-                        resources.append(
-                            await ensure_channel_memory_store_and_mount(
-                                anthropic,
-                                session_factory,
-                                tenant_id=tenant_id,
-                                agent_id=agent_uuid,
-                                platform=memory_hold.platform,
-                                channel_id=memory_hold.channel_id,
-                                agent_name=resource_agent.name,
-                                read_only=memory_read_only,
-                            )
+                        channel_mount = await ensure_channel_memory_store_and_mount(
+                            anthropic,
+                            session_factory,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            platform=memory_hold.platform,
+                            channel_id=memory_hold.channel_id,
+                            agent_name=resource_agent.name,
+                            read_only=memory_read_only,
+                            settings=settings,
                         )
+                        if channel_mount is not None:
+                            resources.append(channel_mount)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.channel_mount_failed",
@@ -1310,6 +1312,7 @@ async def create_session(
                             account_id=account_id,
                             agent_name=agent.name,
                             read_only=memory_read_only,
+                            settings=settings,
                         )
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
@@ -1332,8 +1335,10 @@ async def create_session(
                             personal_mounted=personal_mount is not None,
                             shared_memory_read_only=shared_memory_read_only,
                             expected_memory_store_id=None,
+                            settings=settings,
                         )
-                        resources.append(memory_resource)
+                        if memory_resource is not None:
+                            resources.append(memory_resource)
                     except (anthropic_pkg.APIError, StoreError) as exc:
                         _log.warning(
                             "memory_store.mount_failed",
