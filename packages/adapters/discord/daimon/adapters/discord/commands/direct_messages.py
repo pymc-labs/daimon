@@ -265,6 +265,13 @@ class _PendingSelection:
         return f"{self.refusal}\n\n{_DROPPED_NOTICE}" if self.refusal else _DROPPED_NOTICE
 
 
+@dataclass(frozen=True)
+class _LostStart:
+    """The first message's burst must close before its dropped notice is posted."""
+
+    tenant_id: uuid.UUID
+
+
 def _not_checked(server: str) -> str:
     return f"I couldn't check that you're still in {bold(server)}."
 
@@ -628,7 +635,7 @@ class DirectMessageCog(commands.Cog):
         message: discord.Message | _DmRequest,
         *,
         tried: list[uuid.UUID] | None = None,
-    ) -> DirectMessageRow | _PendingSelection | None:
+    ) -> DirectMessageRow | _PendingSelection | _LostStart | None:
         """`tried` collects each server looked at, so a failure can name the last one."""
         if self._unloaded or not self._claim_discovery(message.author.id):
             return None
@@ -675,9 +682,9 @@ class DirectMessageCog(commands.Cog):
                     external_user_id=str(message.author.id),
                 )
                 if started is None:
-                    await self._tell_dropped(message, reason="start_lost", tenant_id=tenant.id)
+                    return _LostStart(tenant.id)
             # With one server there is nothing to tell apart, so its answer comes alone.
-            if started is not None and by_choice:
+            if by_choice:
                 await self._show_if_several(message, started, at=datetime.now(UTC))
             return started
         servers = [tenant for tenant, _ in admitted] + asking + by_choice
@@ -735,9 +742,7 @@ class DirectMessageCog(commands.Cog):
                     route_key=str(message.channel.id),
                     external_user_id=str(message.author.id),
                 )
-                if started is None:
-                    self._suppress(message, "selection_superseded")
-                else:
+                if started is not None:
                     _, name, server = await self._who(started)
                     pending.started_identity = (name, server)
             if started is not None:
@@ -791,9 +796,13 @@ class DirectMessageCog(commands.Cog):
                 name, server = pending.started_identity or (row.name, row.server)
                 await self._show(pending.picker.message, identity_card(name, server))
             else:
-                pending.told = await self._show(
-                    pending.picker.message, notice_card(pending.drop_notice)
-                )
+                # The question is responsible for the notice. Release its messages
+                # before editing it, so a resend during that edit starts a new burst.
+                pending.told = True
+                await self._bursts.refuse_and_end(pending)
+                self._drop(pending)
+                if not await self._show(pending.picker.message, notice_card(pending.drop_notice)):
+                    await self._post(pending.message, notice_card(pending.drop_notice))
         finally:
             self._drop(pending)
 
@@ -1278,6 +1287,8 @@ class DirectMessageCog(commands.Cog):
                 expected_scope_id=current.scope_id if current is not None else None,
                 remember_pick=move.remember,
             )
+            if moved is None:
+                self._suppress(message, "start_lost")
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.switch_failed",
@@ -1389,6 +1400,7 @@ class DirectMessageCog(commands.Cog):
                 if started is not None:
                     _, name, server = await self._who(started)
                     return change_card(f"New conversation with {named(name, server)}")
+                self._suppress(request, "start_lost")
                 text = _MOVED_NOTICE
         except _DM_FAILURES as exc:
             log.warning(
@@ -1883,6 +1895,7 @@ class DirectMessageCog(commands.Cog):
         with self.bot.runtime.turn_deps.running_turns.track():
             burst = self._bursts.open(burst_key, message)
             found: DirectMessageRow | None = None
+            lost_start: uuid.UUID | None = None
             fresh = False
             selected_scope: str | Literal[False] | None = None
             try:
@@ -1894,6 +1907,8 @@ class DirectMessageCog(commands.Cog):
                             opened = await self._open(message)
                             if isinstance(opened, _PendingSelection):
                                 pending = burst_key = opened
+                            elif isinstance(opened, _LostStart):
+                                lost_start = opened.tenant_id
                             else:
                                 found = opened
                 if pending is not None:
@@ -1941,6 +1956,8 @@ class DirectMessageCog(commands.Cog):
                             await burst.answer(seconds, self._react, answer)
                             return
                 await self._bursts.end(burst_key, burst)
+                if lost_start is not None:
+                    await self._tell_dropped(message, reason="start_lost", tenant_id=lost_start)
                 if pending is not None and pending.consumed:
                     await self._tell_dropped(
                         message,
@@ -1962,7 +1979,9 @@ class DirectMessageCog(commands.Cog):
                         else pending.drop_notice,
                     )
 
-    async def _open(self, message: discord.Message) -> DirectMessageRow | _PendingSelection | None:
+    async def _open(
+        self, message: discord.Message
+    ) -> DirectMessageRow | _PendingSelection | _LostStart | None:
         """Open a first chat or offer a picker. Return None if discovery refused it."""
         tried: list[uuid.UUID] = []
         try:

@@ -556,11 +556,7 @@ async def _answer_burst(
             return
         if conversation is None:
             if isinstance(route, DmStart):
-                await runtime.dm_bursts.end(key, burst)
-                log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
-                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel_id, **notice_fields(COLD_DM_START_LOST)
-                )
+                await _tell_lost_cold_start(runtime, client, key, burst=burst)
             return  # a pick that ended already told the person
     else:
         groups = await lookup_dm_groups(
@@ -571,6 +567,31 @@ async def _answer_burst(
         )
     answer = _answerer(runtime, client, conversation, key, groups=groups, thread=thread)
     await burst.answer(seconds, react, answer)
+
+
+async def _tell_lost_cold_start(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    key: tuple[str, str, str],
+    *,
+    burst: DmBurst[dict[str, Any]] | None = None,
+    message_ts: str = "",
+) -> None:
+    """Release a lost start's messages before its one notice is posted."""
+    team_id, channel_id, user_id = key
+    if burst is None:
+        await runtime.dm_bursts.refuse_and_end(key)
+    else:
+        await runtime.dm_bursts.end(key, burst)
+    log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
+    if message_ts:
+        await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel_id, ts=message_ts, **notice_fields(COLD_DM_START_LOST)
+        )
+    else:
+        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel_id, **notice_fields(COLD_DM_START_LOST)
+        )
 
 
 def _answerer(
@@ -1100,7 +1121,7 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
             await client.chat_postMessage(channel=channel_id, **notice_fields(refusal))  # pyright: ignore[reportUnknownMemberType]
             runtime.dm_bursts.refuse((team_id, channel_id, user_id))
             return
-        await _start_cold(
+        started = await _start_cold(
             runtime,
             client,
             team_id=team_id,
@@ -1111,6 +1132,14 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
             groups=groups,
             remember_pick=True,
         )
+        if started is None:
+            await _tell_lost_cold_start(
+                runtime,
+                client,
+                (team_id, channel_id, user_id),
+                message_ts=message_ts,
+            )
+            return
         runtime.dm_bursts.wake((team_id, channel_id, user_id))
     except TURN_ERRORS as exc:
         log.warning(

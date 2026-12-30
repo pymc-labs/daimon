@@ -134,8 +134,13 @@ class DmBurst[T]:
         await self.mark(self.unanswered[0], react)
         deadline = monotonic() + seconds
         while not self._stopped:
+            if self._refused:
+                break
             self._wake.clear()
-            if (found := await picked()) is not None:
+            found = await picked()
+            if self._refused:
+                break
+            if found is not None:
                 self._flush = self._picked = True
                 return found
             remaining = deadline - monotonic()
@@ -296,6 +301,14 @@ class DmBursts[K: Hashable, T]:
         """A pick for `key` was refused: its held burst ends now."""
         if (burst := self._open.get(key)) is not None:
             burst.refuse()
+
+    async def refuse_and_end(self, key: K) -> list[T]:
+        """Release a refused pick before its notice can admit another message."""
+        burst = self._open.pop(key, None)
+        if burst is None:
+            return []
+        burst.refuse()
+        return await burst.close()
 
     def stop(self) -> None:
         """Skip every wait, now and in bursts opened later: the process is stopping."""
