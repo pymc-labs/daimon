@@ -57,7 +57,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -466,7 +466,7 @@ async def test_request_agent_key_creates_row_and_posts_button(
 
 
 async def test_the_key_tools_signature_exposes_no_secret_bearing_parameter() -> None:
-    mcp = FastMCP(name="test")
+    mcp = MCPTestServer(name="test")
     register_credential_request_tools(mcp, _runtime(MagicMock()))  # type: ignore[arg-type]
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}

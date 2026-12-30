@@ -35,6 +35,7 @@ from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.seeded_skills import record_seeded_skill
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
@@ -816,7 +817,7 @@ class _SeedAuthMiddleware(Middleware):
 
 
 def _registered_mcp(client: AsyncAnthropic, auth: AuthIdentity) -> FastMCP:
-    mcp = FastMCP(name="t")
+    mcp = MCPTestServer(name="t")
     mcp.add_middleware(_SeedAuthMiddleware(auth))
     register_skill_tools(mcp, _runtime(client))
     return mcp

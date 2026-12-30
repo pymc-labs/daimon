@@ -73,6 +73,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1010,7 +1011,6 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     )
     from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
     from daimon.core.workflows import runs, step_tools
-    from fastmcp import FastMCP
 
     # Every refusal of a step reads the same, in words: never its code.
     refusal = refusal_words(WORKFLOW_REFUSED)
@@ -1049,7 +1049,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
 
     async with running_step("step", own) as (run, claimed, attempt):
         # Every tool the lead intake module registers, read from its registration.
-        probe = FastMCP(name="probe")
+        probe = MCPTestServer(name="probe")
         register_lead_intake_tools(probe, MagicMock())
         lead_tools = sorted(t.name for t in await probe.list_tools())
         assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"

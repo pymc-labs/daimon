@@ -28,8 +28,9 @@ from daimon.core.workflows import engine
 from daimon.core.workflows.spec import ActionNode
 from daimon.core.workflows.taint import untrusted_output
 from daimon.testing.factories import make_account
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.workflows import World, make_world
-from fastmcp import Client, FastMCP
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,7 +89,7 @@ async def _action(
 ) -> dict[str, Any]:
     """The step's output: the real tool behind the step's gate, read as the engine reads it."""
     assert await capability_gate.step_refusal(runtime, auth, tool, args) is None
-    mcp = FastMCP("t")
+    mcp = MCPTestServer("t")
     mcp.add_middleware(_Seat(auth))
     register_artifact_tools(mcp, runtime)
     async with Client(mcp) as client:

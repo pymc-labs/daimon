@@ -118,6 +118,7 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_agent_payload, ma_environment
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.session_outputs import SessionOutputs
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -411,7 +412,7 @@ async def test_narrowing_agent_id_claim_returns_only_agent_chat_tools(sessionmak
     client = build_fake_anthropic(router.dispatch)
     mock_sessionmaker = sessionmaker
 
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name="narrowing-test",
         auth=StaticTokenVerifier(tokens={token: token_claims}),
     )
@@ -467,7 +468,7 @@ def _full_stack_mcp(token: str, claims: dict[str, str], sessionmaker) -> FastMCP
     match_all disable then hides — the subclass must yield to the narrowing.
     """
     mock_sessionmaker = sessionmaker
-    mcp = FastMCP(name="full-stack-181", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = MCPTestServer(name="full-stack-181", auth=StaticTokenVerifier(tokens={token: claims}))
     mcp.add_middleware(production_identity_middleware(mock_sessionmaker))
     mcp.add_transform(Visibility(False, tags={"admin"}))
     mcp.add_transform(Visibility(False, tags={"agent-chat"}))
@@ -1490,7 +1491,7 @@ async def test_deliver_turn_charts_falls_back_when_boundary_has_no_timestamp() -
 async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
     router = MARouter()
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
-    mcp = FastMCP(name="agent-chat-annotations")
+    mcp = MCPTestServer(name="agent-chat-annotations")
     register_agent_chat_tools(
         mcp,
         _runtime(build_fake_anthropic(router.dispatch)),
@@ -1821,7 +1822,7 @@ async def test_agent_chat_tools_have_no_agent_id_parameter() -> None:
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
     client = build_fake_anthropic(router.dispatch)
 
-    mcp = FastMCP(name="test")
+    mcp = MCPTestServer(name="test")
     runtime = _runtime(client)
     register_agent_chat_tools(mcp, runtime, billing_config=None)
 
@@ -2036,7 +2037,7 @@ async def test_list_events_admits_thread_status_events_through_fastmcp(sessionma
     )
 
     mock_sessionmaker = sessionmaker
-    mcp = FastMCP(name="list-events-schema", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = MCPTestServer(name="list-events-schema", auth=StaticTokenVerifier(tokens={token: claims}))
     mcp.add_middleware(production_identity_middleware(mock_sessionmaker))
     mcp.add_transform(Visibility(False, tags={"agent-chat"}))
     runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=mock_sessionmaker)
@@ -2103,7 +2104,7 @@ async def test_turn_tools_refuse_over_balance_tenant_before_creating_session(
     }
 
     router = MARouter()
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name="admission-over-balance",
         auth=StaticTokenVerifier(tokens={token: claims}),
     )
@@ -3928,7 +3929,7 @@ async def test_turn_tools_refuse_an_invoker_outside_the_allowlist_before_creatin
         "platform_user_id": "guest",
         "client_id": "test",
     }
-    mcp = FastMCP(name="admission-invoker", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = MCPTestServer(name="admission-invoker", auth=StaticTokenVerifier(tokens={token: claims}))
     identity = production_identity_middleware(db_session_factory)
     mcp.add_middleware(identity)
     mcp.add_transform(Visibility(False, tags={"agent-chat"}))
@@ -4011,7 +4012,7 @@ async def test_turn_tools_refuse_a_pinned_agent_before_creating_session(
         "platform_user_id": "member",
         "client_id": "test",
     }
-    mcp = FastMCP(name="admission-pin", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = MCPTestServer(name="admission-pin", auth=StaticTokenVerifier(tokens={token: claims}))
     identity = production_identity_middleware(db_session_factory)
     mcp.add_middleware(identity)
     mcp.add_transform(Visibility(False, tags={"agent-chat"}))

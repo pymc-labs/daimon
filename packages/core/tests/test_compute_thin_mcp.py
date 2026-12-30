@@ -15,7 +15,7 @@ from daimon.core.compute_thin_mcp import (
     READ_BYTE_COST,
     call_thin_mcp,
 )
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 
 # The JSON-RPC wrapper, the other result fields and the longest path, twice over.
 _ENVELOPE_BYTES = 64 * 1024
@@ -26,7 +26,7 @@ def test_the_largest_read_fits_the_response_limit_in_its_worst_case():
 
 
 async def _read(content: str) -> object:
-    thin = FastMCP("thin-test")
+    thin = MCPTestServer("thin-test")
 
     @thin.tool
     async def read_file(path: str, offset: int, limit: int):
@@ -72,7 +72,7 @@ async def test_a_chunk_whose_cost_reaches_the_response_limit_is_refused(byte, co
 @pytest.mark.parametrize("json_response", [True, False])
 @pytest.mark.parametrize("stateless", [True, False])
 async def test_an_inline_call_works_over_every_server_transport_mode(json_response, stateless):
-    thin = FastMCP("thin-test")
+    thin = MCPTestServer("thin-test")
 
     @thin.tool
     async def run_bash(command: str, timeout_s: int):

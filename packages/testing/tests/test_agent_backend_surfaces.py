@@ -75,7 +75,7 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.ma_models import ma_agent, ma_environment
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
@@ -314,7 +314,7 @@ async def test_flag_off_panels_and_mcp_registration_do_not_expose_backend_contro
         isinstance(item, discord.ui.Select) and item.placeholder == "Model"
         for item in view.walk_children()
     )
-    mcp = FastMCP()
+    mcp = MCPTestServer()
     mcp_agents.register_agent_tools(mcp, seam.runtime)
     assert "set_agent_backend" not in {tool.name for tool in await mcp.list_tools()}
     seam.loader.assert_not_awaited()
@@ -322,7 +322,7 @@ async def test_flag_off_panels_and_mcp_registration_do_not_expose_backend_contro
 
 
 async def test_direct_mcp_tool_registered_once_when_enabled(seam):
-    mcp = FastMCP()
+    mcp = MCPTestServer()
     mcp_agents.register_agent_tools(mcp, seam.runtime)
     names = [tool.name for tool in await mcp.list_tools()]
     assert names.count("set_agent_backend") == 1
@@ -752,7 +752,7 @@ async def test_cli_disabled_refuses_before_database_or_agent_lookup(seam):
 
 
 async def test_mcp_set_clear_schema_requires_explicit_target(seam):
-    mcp = FastMCP()
+    mcp = MCPTestServer()
     mcp_agents.register_agent_tools(mcp, seam.runtime)
     tool = next(tool for tool in await mcp.list_tools() if tool.name == "set_agent_backend")
     assert "backend" in tool.parameters["required"]

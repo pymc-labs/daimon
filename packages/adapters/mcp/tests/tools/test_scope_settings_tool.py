@@ -29,7 +29,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_account, make_tenant
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -243,7 +243,7 @@ async def test_get_settings_reads_the_origin_place_and_no_tool_names_a_place(
     world["origin"] = None
     with pytest.raises(ToolError):
         await tool._get_settings_impl(_runtime(), make_auth(), "ctx")  # pyright: ignore[reportPrivateUsage]
-    mcp = FastMCP("settings")
+    mcp = MCPTestServer("settings")
     tool.register_scope_settings_tools(mcp, _runtime())
     tools = {t.name: t for t in await mcp.local_provider.list_tools()}
     assert set(tools["change_setting"].parameters["properties"]) == {

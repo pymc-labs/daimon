@@ -58,6 +58,7 @@ from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings, with_open_workspace_list
 from daimon.testing.turn_router import AGENT_TEXT
@@ -1619,7 +1620,6 @@ async def test_signed_dm_execution_cannot_be_borrowed_by_concurrent_headless_or_
     from daimon.core.turn import io as turn_io_module
     from daimon.testing.asgi import call_mcp_tool
     from daimon.testing.legacy_mcp_tokens import mint_internal_mcp_token
-    from fastmcp import FastMCP
     from pydantic import HttpUrl, SecretStr
 
     # Which turn I/O every turn in this test (two DM replies, two headless runs)
@@ -1831,7 +1831,7 @@ async def test_signed_dm_execution_cannot_be_borrowed_by_concurrent_headless_or_
             encrypted_token=mcp_runtime.fernet.encrypt(b"xoxp-test"),
             scopes="im:history",
         )
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name="dm-provenance-test",
         auth=DaimonJWTVerifier(secret=secret, sessionmaker=db_session_factory),
     )

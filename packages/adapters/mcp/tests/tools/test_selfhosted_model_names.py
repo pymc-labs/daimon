@@ -22,6 +22,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.pytest_plugin import db_preflight as db_preflight
 from daimon.testing.selfhosted_offer import offer_hosted_models
 from fastmcp import Client, FastMCP
@@ -79,7 +80,7 @@ class _As(Middleware):
 
 
 def _server(runtime: McpRuntime, auth: object) -> FastMCP:
-    mcp = FastMCP("models", middleware=[_As(auth)])
+    mcp = MCPTestServer("models", middleware=[_As(auth)])
     register_agent_tools(mcp, runtime)
     register_model_tools(mcp, runtime)
     register_thread_model_tools(mcp, runtime)

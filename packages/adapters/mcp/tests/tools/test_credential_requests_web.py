@@ -25,7 +25,7 @@ from daimon.core.stores.turn_origins import create_origin
 from daimon.core.stores.web_notices import WEB_NOTICE_CHANNEL, parse_web_notice
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -190,7 +190,7 @@ async def test_a_web_turn_refuses_a_key_file(
 
 
 async def test_only_the_key_request_is_offered_in_web_turns() -> None:
-    mcp = FastMCP("t")
+    mcp = MCPTestServer("t")
     credential_requests.register_credential_request_tools(mcp, MagicMock())
     tags = {tool.name: tool.tags for tool in await mcp.list_tools()}
     assert "web" in tags["request_agent_key"], "web turns can ask for a key"

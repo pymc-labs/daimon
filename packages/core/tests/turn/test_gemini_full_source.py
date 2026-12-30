@@ -45,6 +45,7 @@ from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runti
 from daimon.testing import f2_mcp_binding
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.f2_mcp_binding import AgentMCPAuthority, AgentMCPBinding
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import ConfigRevision
@@ -222,12 +223,11 @@ async def source_mcp(switched_request, request):
         production_tenant_resolver,
     )
     from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-    from fastmcp import FastMCP
 
     callspec = getattr(request.node, "callspec", None)
     params = callspec.params.get("switched_request", {}) if callspec is not None else {}
     added, request = isolated_tools_of(request), switched_request[0]
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         "source-catalogue",
         auth=DaimonJWTVerifier(
             secret=request.deps.mcp.jwt_secret.get_secret_value().encode(),

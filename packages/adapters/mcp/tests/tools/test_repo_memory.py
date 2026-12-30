@@ -23,7 +23,7 @@ from daimon.core.config import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.github_access import AgentGrant, AuthorizedRepo
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from pydantic import PostgresDsn, SecretStr
 
@@ -207,7 +207,7 @@ def _settings(**extra: object) -> Settings:
 
 async def test_native_family_needs_setup_and_a_feature_not_locked_off() -> None:
     async def names(settings: Settings) -> set[str]:
-        mcp = FastMCP()
+        mcp = MCPTestServer()
         tools.register_repo_memory_tools(mcp, cast(McpRuntime, SimpleNamespace(settings=settings)))
         return {t.name for t in await mcp.local_provider.list_tools()}
 

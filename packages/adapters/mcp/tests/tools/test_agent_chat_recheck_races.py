@@ -11,7 +11,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_tenant
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.transforms import Visibility
 from mux.testing.drivers.anthropic.ma import session_response
@@ -88,7 +88,7 @@ async def test_pin_changed_during_recheck_agent_lookup_prevents_send(
         "agent_id": str(derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT_ID)),
         "client_id": "test",
     }
-    mcp = FastMCP(name="sol-review", auth=StaticTokenVerifier(tokens={token: claims}))
+    mcp = MCPTestServer(name="sol-review", auth=StaticTokenVerifier(tokens={token: claims}))
     identity = production_identity_middleware(pooled_sessionmaker)
     mcp.add_middleware(identity)
     mcp.add_transform(Visibility(False, tags={"agent-chat"}))
@@ -103,8 +103,6 @@ async def test_pin_changed_during_recheck_agent_lookup_prevents_send(
             arguments={"handle": "ses_existing", "message": "hello"},
         )
     finally:
-        # This direct FastMCP server has no production lifespan to drain its audit writer.
-        await identity.drain_audit()
         await drain_outcomes()
     assert changed, (lookups, result)
     assert sent == [], f"user event sent after pin changed: count={len(sent)}, result={result}"

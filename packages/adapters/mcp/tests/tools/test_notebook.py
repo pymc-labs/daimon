@@ -28,7 +28,8 @@ from daimon.core.config import (
 )
 from daimon.core.notebooks.publish import _principal_prefix  # pyright: ignore[reportPrivateUsage]
 from daimon.core.scope import DeploymentDefault
-from fastmcp import Client, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -264,7 +265,7 @@ async def test_upload_urls_are_held_before_anything_is_minted(
 
     monkeypatch.setattr(notebook_mod, "_auth", auth)
     monkeypatch.setattr(notebook_mod, "require_publishable", held)
-    mcp = FastMCP("notebook")
+    mcp = MCPTestServer("notebook")
     register_notebook_tools(mcp, _make_runtime(_make_settings()))
     async with Client(mcp) as client:
         with pytest.raises(ToolError, match="held"):

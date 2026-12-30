@@ -106,6 +106,7 @@ from daimon.testing.factories import (
     make_web_person,
 )
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience, link_discord_member
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -191,7 +192,7 @@ class Rig:
 
     def server(self, identity: AuthIdentity) -> FastMCP:
         """A server whose every request is dispatched as `identity`."""
-        server = FastMCP("test")
+        server = MCPTestServer("test")
 
         def delete_allowance(allowance_id: str) -> str:
             return self._record("delete_allowance", {"allowance_id": allowance_id})

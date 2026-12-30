@@ -32,6 +32,7 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
 from daimon.testing.eventually import eventually
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import ConfigRevision
@@ -85,9 +86,8 @@ async def handoff_mcp(
         production_tenant_resolver,
     )
     from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-    from fastmcp import FastMCP
 
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         "source-catalogue",
         auth=DaimonJWTVerifier(
             secret=request.deps.mcp.jwt_secret.get_secret_value().encode(),

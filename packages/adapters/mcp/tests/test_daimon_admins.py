@@ -21,7 +21,8 @@ from daimon.core.stores.daimon_admins import change_grant, list_admins
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.stores.security_audit import list_events
 from daimon.testing.factories import make_platform_principal, make_tenant
-from fastmcp import Client, Context, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client, Context
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,7 +54,7 @@ async def test_mcp_refuses_stale_admin_claim_after_revoke(
     monkeypatch.setattr(DiscordRestMembershipResolver, "resolve", membership)
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
     now = [0.0]
-    mcp = FastMCP(name="delegation test")
+    mcp = MCPTestServer(name="delegation test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=AsyncMock(return_value=str(principal.account_id)),

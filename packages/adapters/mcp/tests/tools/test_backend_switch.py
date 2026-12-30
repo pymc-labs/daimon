@@ -11,6 +11,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.agents import _request_agent_backend_switch_impl
 from daimon.core.stores.domain import Role
 from daimon.testing.db import db_nullpool_engine  # noqa: F401
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 
 from ..harness import auth_identity
@@ -352,11 +353,10 @@ async def test_a_switch_without_this_threads_session_refuses_before_capturing_th
 async def test_registration_uses_only_the_existing_backend_flags(channel_backends):
     from daimon.adapters.mcp.tools.agents import register_agent_tools
     from daimon.core.config import TurnSettings
-    from fastmcp import FastMCP
 
     runtime = MagicMock()
     runtime.settings.turn = TurnSettings(channel_backends=channel_backends)
-    mcp = FastMCP()
+    mcp = MCPTestServer()
     register_agent_tools(mcp, cast(McpRuntime, runtime))
     tools = await mcp.local_provider.list_tools()
     names = [tool.name for tool in tools]
@@ -1404,7 +1404,6 @@ async def test_an_older_callers_consent_fields_are_ignored_and_the_switch_applie
     import daimon.adapters.mcp.tools.agents as agents_mod
     from daimon.adapters.mcp.tools.agents import AgentBackendSwitchInfo, register_agent_tools
     from daimon.core.config import TurnSettings
-    from fastmcp import FastMCP
 
     seen: dict[str, object] = {}
 
@@ -1427,7 +1426,7 @@ async def test_an_older_callers_consent_fields_are_ignored_and_the_switch_applie
     monkeypatch.setattr(agents_mod, "_auth", AsyncMock(return_value=MagicMock()))
     runtime = MagicMock()
     runtime.settings.turn = TurnSettings(channel_backends=True, agent_backends=True)
-    mcp = FastMCP(name="t")
+    mcp = MCPTestServer(name="t")
     register_agent_tools(mcp, runtime)
     result = await mcp.call_tool(
         "request_agent_backend_switch",

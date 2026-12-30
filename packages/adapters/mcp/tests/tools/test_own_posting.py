@@ -40,6 +40,7 @@ from daimon.core.tool_safety import PUBLISH_TOOLS, ToolCall, ToolSafetyPolicy, d
 from daimon.core.turn import reducers
 from daimon.core.turn.state import TurnState
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import TextContent
@@ -92,7 +93,7 @@ def _server(
             return identity
 
         monkeypatch.setattr(module, "_auth", auth)
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     register(mcp)
     return mcp
 

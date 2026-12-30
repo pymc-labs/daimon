@@ -40,6 +40,7 @@ from daimon.core.stores import routines as routines_store
 from daimon.core.stores.daimon_admins import change_grant, list_admins
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
@@ -54,7 +55,7 @@ TARGET = "333333333333333333"  # what the delegate wants promoted
 
 
 def _mcp(verifier: DaimonJWTVerifier, sessions, settings) -> FastMCP:
-    mcp = FastMCP(name="repro", auth=verifier)
+    mcp = MCPTestServer(name="repro", auth=verifier)
     mcp.add_middleware(production_identity_middleware(sessions, settings=settings))
     return mcp
 

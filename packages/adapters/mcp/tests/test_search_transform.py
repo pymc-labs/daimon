@@ -29,6 +29,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
 from daimon.core.turn_hold import TurnHold
 from daimon.core.workflows.agent_step import OWN_TOOLS
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -56,7 +57,7 @@ _DECIDE_NAMES = {k.split("/", 1)[1] for k in DECIDE_STEP_TOOLS}
 def _server(
     running_step: RunningStep | None = None, private_routine: PrivateRoutine | None = None
 ) -> FastMCP:
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     calls: list[str] = []
 
     def register(name: str) -> None:

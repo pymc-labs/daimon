@@ -36,6 +36,7 @@ from daimon.core.turn.prepare import CONTINUED, admitted_session_scope
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
 from daimon.testing.eventually import eventually
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
@@ -2374,11 +2375,10 @@ async def test_the_server_refuses_gated_tools_for_a_provider_turn_credential(
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import mint_agent_mcp_token
     from daimon.testing.asgi import mcp_session
-    from fastmcp import FastMCP
 
     request, *_ = template
     secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
-    app = FastMCP(
+    app = MCPTestServer(
         "gated", auth=DaimonJWTVerifier(secret=secret, sessionmaker=request.deps.sessionmaker)
     )
     identity = IdentityMiddleware(

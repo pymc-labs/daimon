@@ -11,8 +11,8 @@ from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows.step_tools import RECORDED
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.workflows import make_world
-from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,7 +44,7 @@ async def test_complete_step_records_for_the_owner_and_refuses_others(
         return auth_identity(who["account"], world.tenant_id)
 
     monkeypatch.setattr(workflow_step, "_auth", auth)
-    mcp = FastMCP("t")
+    mcp = MCPTestServer("t")
     runtime = SimpleNamespace(session_factory=world.sm)
     workflow_step.register_workflow_step_tools(mcp, cast(McpRuntime, runtime))
     tool = await mcp.get_tool("complete_step")
@@ -99,7 +99,7 @@ async def test_a_step_that_decides_lead_mail_cannot_finish_in_its_own_words(
         return auth_identity(world.owner, world.tenant_id)
 
     monkeypatch.setattr(workflow_step, "_auth", auth)
-    mcp = FastMCP("t")
+    mcp = MCPTestServer("t")
     workflow_step.register_workflow_step_tools(
         mcp, cast(McpRuntime, SimpleNamespace(session_factory=world.sm))
     )

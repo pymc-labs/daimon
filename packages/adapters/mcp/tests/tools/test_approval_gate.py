@@ -11,13 +11,14 @@ from daimon.adapters.mcp.tools.channel_rules import register_channel_rule_tools
 from daimon.adapters.mcp.tools.scope_settings import register_scope_settings_tools
 from daimon.core.features.registry import FEATURES
 from daimon.core.tool_safety import CARDED_TOOLS, PERMISSION_SETTER_TOOLS, gate_protected_tool
-from fastmcp import Client, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 
 async def test_raw_approval_gate_setter_is_not_registered_or_callable() -> None:
     runtime = MagicMock()
-    mcp = FastMCP("native approval controls only")
+    mcp = MCPTestServer("native approval controls only")
     register_channel_rule_tools(mcp, runtime)
     register_scope_settings_tools(mcp, runtime)
     assert "set_approval_gate" not in {tool.name for tool in await mcp.local_provider.list_tools()}
@@ -28,7 +29,7 @@ async def test_raw_approval_gate_setter_is_not_registered_or_callable() -> None:
 
 
 async def test_the_approvals_setter_is_carded_and_protected() -> None:
-    mcp = FastMCP("settings")
+    mcp = MCPTestServer("settings")
     register_scope_settings_tools(mcp, MagicMock())
     tools = {tool.name: tool for tool in await mcp.local_provider.list_tools()}
     assert tools["change_setting"].parameters["properties"]["key"]["type"] == "string"

@@ -21,8 +21,9 @@ from daimon.core.membership import Membership
 from daimon.core.stores import identity
 from daimon.core.stores.lead_intake import workflow_execution
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.workflows import World, make_world
-from fastmcp import Context, FastMCP
+from fastmcp import Context
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -79,7 +80,7 @@ async def test_a_step_credential_signs_its_run_and_grant(
                 routine_execution=held,
             )
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
-    mcp = FastMCP(name="t", auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=world.sm))
+    mcp = MCPTestServer(name="t", auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=world.sm))
     mcp.add_middleware(production_identity_middleware(world.sm, settings=settings))
     seen: dict[str, Any] = {}
 

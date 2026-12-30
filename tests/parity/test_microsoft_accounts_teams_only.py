@@ -24,7 +24,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.microsoft._person import require_person
 from daimon.adapters.mcp.tools.microsoft.register import register_microsoft_tools
 from daimon.core.stores.domain import Role
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 
 TOOLS = {
@@ -39,7 +39,7 @@ OID = "00000000-0000-4000-8000-0000000000bb"
 
 
 async def test_every_microsoft_tool_is_tagged_teams_only() -> None:
-    mcp = FastMCP("microsoft")
+    mcp = MCPTestServer("microsoft")
     register_microsoft_tools(mcp, cast(McpRuntime, MagicMock()))
     tags = {tool.name: tool.tags for tool in await mcp.list_tools()}
     assert set(tags) == TOOLS, f"the Microsoft tool set changed: {sorted(tags)}"

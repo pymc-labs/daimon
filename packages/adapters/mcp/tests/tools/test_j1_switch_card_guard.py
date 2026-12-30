@@ -41,6 +41,7 @@ from daimon.testing.factories import (
     make_thread_session,
 )
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.pytest_plugin import db_preflight as db_preflight
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
@@ -240,9 +241,8 @@ async def fresh_chat(request, db_preflight, db_nullpool_engine, monkeypatch):
 
 async def _switch_tool_description(runtime) -> str:
     from daimon.adapters.mcp.tools.agents import register_agent_tools
-    from fastmcp import FastMCP
 
-    mcp = FastMCP("guard")
+    mcp = MCPTestServer("guard")
     register_agent_tools(mcp, runtime)
     tool = await mcp.get_tool("request_agent_backend_switch")
     return tool.description or ""

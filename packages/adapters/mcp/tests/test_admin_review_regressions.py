@@ -57,6 +57,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -122,7 +123,7 @@ async def test_real_chat_mint_verifier_middleware_preserves_config_but_refuses_h
         AsyncMock(return_value=Membership(is_member=True, is_admin=kind == "platform")),
     )
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
-    mcp = FastMCP(name="real-chat", auth=verifier)
+    mcp = MCPTestServer(name="real-chat", auth=verifier)
     mcp.add_middleware(production_identity_middleware(db_session_factory, settings=settings))
     observed: list[AuthIdentity] = []
 
@@ -206,7 +207,7 @@ async def test_an_action_steps_credential_holds_no_admin_standing(
     )
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
     verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=db_session_factory)
-    mcp = FastMCP(name="action-step", auth=verifier)
+    mcp = MCPTestServer(name="action-step", auth=verifier)
     mcp.add_middleware(production_identity_middleware(db_session_factory, settings=settings))
     observed: list[AuthIdentity] = []
 
@@ -378,7 +379,7 @@ async def test_malformed_execution_binding_never_becomes_a_personal_credential(
     claims[binding] = 42
     malformed = jwt.encode(claims, SECRET, algorithm="HS256")
     verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=db_session_factory)
-    mcp = FastMCP(name="malformed-user-execution", auth=verifier)
+    mcp = MCPTestServer(name="malformed-user-execution", auth=verifier)
     mcp.add_middleware(production_identity_middleware(db_session_factory))
     invoked = False
 
@@ -433,7 +434,7 @@ async def test_only_personal_cli_tokens_can_exercise_human_authority(
     )
     settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
     runtime = SimpleNamespace(session_factory=db_session_factory, settings=settings)
-    mcp = FastMCP(name="personal-only", auth=verifier)
+    mcp = MCPTestServer(name="personal-only", auth=verifier)
     mcp.add_middleware(production_identity_middleware(db_session_factory, settings=settings))
 
     @mcp.tool
@@ -536,7 +537,7 @@ async def _platform_admin_app(
         ttl_days=1,
     )
     await db_session.commit()
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name="platform-admin",
         auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=db_session_factory),
     )

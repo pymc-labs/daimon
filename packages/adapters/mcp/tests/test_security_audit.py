@@ -6,7 +6,8 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
 from daimon.testing.factories import make_account, make_tenant
-from fastmcp import Client, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.tools.base import ToolResult
 
@@ -38,7 +39,7 @@ def make_audited_server(sessionmaker, tenant, account):
     async def role(_ctx):
         return "user"
 
-    mcp = FastMCP("audit-test")
+    mcp = MCPTestServer("audit-test")
     mcp.add_middleware(
         IdentityMiddleware(
             subject_resolver=subject,
@@ -74,7 +75,6 @@ async def test_allowed_and_denied_calls_write_exactly_one_metadata_event(committ
         await client.call_tool("attempt", {"deny": False, "secret": "NEVER_SAVE_THIS"})
         with pytest.raises(Exception, match="sensitive error"):
             await client.call_tool("attempt", {"deny": True, "secret": "NEVER_SAVE_THIS"})
-    await drain(server)
     async with sessionmaker() as session:
         rows = await list_events(session, tenant_id=tenant)
         listings = [row for row in rows if row.tool_name == "tools/list"]
@@ -123,7 +123,7 @@ async def test_http_claims_and_hidden_tool_denial_are_audited(committing_session
     tenant, account, agent = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     await seed_identity(committing_sessionmaker, tenant, account)
     token = "audit-test-credential"
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         "claim-audit",
         auth=StaticTokenVerifier(
             tokens={

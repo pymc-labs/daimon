@@ -25,7 +25,8 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, list_live_agent_facts
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
-from fastmcp import Client, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from mux.contracts.ids import ModelRef, Scope
@@ -184,7 +185,7 @@ async def test_real_neutral_tools_resolve_local_isolation(
     async def no(_ctx: object) -> str:
         return "false"
 
-    mcp = FastMCP(name="neutral-local-reads")
+    mcp = MCPTestServer(name="neutral-local-reads")
     middleware = IdentityMiddleware(
         subject_resolver=subject,
         tenant_resolver=tenant_resolver,

@@ -19,6 +19,7 @@ from daimon.adapters.mcp.tools import web_workspace_settings as settings_tool
 from daimon.core.config import WebSettings
 from daimon.core.stores.domain import SpendAllowanceRow, WebInviteRow
 from daimon.core.web_admin import AgentAccess, WebAdminError
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 
 from .parity_fakes import fake_runtime, make_auth
@@ -652,9 +653,8 @@ async def test_change_settings_tool_requires_origin_context_id() -> None:
     from daimon.adapters.mcp.tools.web_workspace_settings import (
         register_web_workspace_settings_tool,
     )
-    from fastmcp import FastMCP
 
-    mcp = FastMCP("t")
+    mcp = MCPTestServer("t")
     register_web_workspace_settings_tool(mcp, fake_runtime())
     tool = await mcp.get_tool("change_workspace_settings")
     assert "origin_context_id" in tool.parameters["required"], "required in the tool signature"

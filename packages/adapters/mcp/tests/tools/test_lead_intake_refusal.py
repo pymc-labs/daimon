@@ -1,5 +1,7 @@
 """Which destination write-check errors close a route, and which only failed for now."""
 
+from daimon.testing.mcp_server import MCPTestServer
+
 
 def test_only_a_refusal_of_the_channel_closes_a_route() -> None:
     from daimon.adapters.mcp.tools._channel_policy import (
@@ -23,9 +25,8 @@ async def test_the_resume_tool_says_its_batch_size() -> None:
 
     from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
     from daimon.core.lead_intake_service import RESUME_BATCH
-    from fastmcp import FastMCP
 
-    probe = FastMCP(name="probe")
+    probe = MCPTestServer(name="probe")
     register_lead_intake_tools(probe, MagicMock())
     resume = next(t for t in await probe.list_tools() if t.name == "lead_intake_resume")
     assert f"up to {RESUME_BATCH} pending records" in (resume.description or "")

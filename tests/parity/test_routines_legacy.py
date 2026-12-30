@@ -28,7 +28,7 @@ from daimon.adapters.teams.routines_card import panel_card
 from daimon.core.credit_report import channel_entry
 from daimon.core.credit_views import ChannelSpend
 from daimon.core.routines import LEGACY
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,7 +66,7 @@ def _credit_row() -> str:
 
 
 async def _mcp() -> str:
-    mcp = FastMCP("routines-legacy")
+    mcp = MCPTestServer("routines-legacy")
     register_routines_tools(mcp, cast(McpRuntime, None))
     register_routine_run_tool(mcp, cast(McpRuntime, None))
     tools = await mcp.local_provider.list_tools()

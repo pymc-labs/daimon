@@ -6,12 +6,12 @@ import json
 from unittest.mock import MagicMock
 
 from daimon.adapters.mcp.tools.progress_plans import register_progress_plan_tools
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 
 
 async def test_update_plan_asks_only_for_steps_and_acknowledges() -> None:
     """The schema holds steps alone: no field may invite the model's reasoning into a tool input."""
-    mcp = FastMCP(name="t")
+    mcp = MCPTestServer(name="t")
     register_progress_plan_tools(mcp, MagicMock())
     tool = next(tool for tool in await mcp.list_tools() if tool.name == "update_plan")
     schema = json.dumps(tool.parameters).lower()

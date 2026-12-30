@@ -25,6 +25,7 @@ from daimon.core.stores.domain import FeatureTarget, MonitoredEventRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import FastMCP
 from fastmcp.exceptions import AuthorizationError, ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -54,7 +55,7 @@ async def _seed(sm: async_sessionmaker[AsyncSession], *, monitored: bool) -> tup
 def _server(
     sm: async_sessionmaker[AsyncSession], tenant: uuid.UUID, account: uuid.UUID, **claims: object
 ) -> FastMCP:
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         "monitoring",
         auth=StaticTokenVerifier(
             tokens={

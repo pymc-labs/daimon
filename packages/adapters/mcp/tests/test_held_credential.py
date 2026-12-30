@@ -50,7 +50,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.context import Context
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -242,7 +242,7 @@ def _identity_app(
         "chat_agent_id": str(uuid.uuid4()),
         HOLD_CLAIM: {"platform": "slack", "channel_id": "C-SYN-1", "client": True},
     }
-    mcp = FastMCP(
+    mcp = MCPTestServer(
         name="held-identity",
         auth=StaticTokenVerifier(tokens={"t": {"client_id": "c", "scopes": [], **claims}}),
     )

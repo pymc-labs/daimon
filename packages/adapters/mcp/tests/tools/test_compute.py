@@ -16,7 +16,7 @@ from daimon.core.compute_models import ComputeSession
 from daimon.core.compute_thin_mcp import MAX_READ_BYTES
 from daimon.core.config import ComputeProfile, ComputeSettings
 from daimon.core.stores.domain import Role, TurnOriginRow
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 
 from ..harness import auth_identity
@@ -272,7 +272,7 @@ async def skipped(monkeypatch):
         get=AsyncMock(return_value=SimpleNamespace(source_metadata={})),
     )
     monkeypatch.setattr(compute, "ComputeSessions", lambda *a, **k: service)
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     image = "registry.example/mmm@sha256:abc"
     settings = ComputeSettings(
         profiles={
@@ -725,7 +725,7 @@ async def test_read_limit_is_the_largest_chunk_the_session_answer_can_carry():
     ):
         with pytest.raises(ToolError, match=f"{MAX_READ_BYTES // 1024} KiB"):
             compute._read_arguments(path, offset, limit)
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=None,
         settings=SimpleNamespace(compute=ComputeSettings()),
@@ -808,7 +808,7 @@ async def test_the_owner_lists_and_stops_a_machine_from_another_conversation(
     auth = AsyncMock()
     monkeypatch.setattr(compute, "_auth", auth)
     monkeypatch.setattr(compute, "source_metadata_readable", AsyncMock(return_value=True))
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=sm, settings=SimpleNamespace(compute=settings), compute_provider=fake
     )
@@ -1007,7 +1007,7 @@ async def woken(committing_sessionmaker, monkeypatch):
     )
     # The owner's conversation, which only a background start replays.
     replay = _managed_agents_record(monkeypatch, [])
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=sm,
         settings=SimpleNamespace(compute=settings),
@@ -1255,7 +1255,7 @@ async def owned_machine(committing_sessionmaker, monkeypatch):
     monkeypatch.setattr(compute, "_auth", AsyncMock(return_value=identity))
     readable = AsyncMock(return_value=True)
     monkeypatch.setattr(compute, "source_metadata_readable", readable)
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=sm, settings=SimpleNamespace(compute=settings), compute_provider=fake
     )
@@ -1416,7 +1416,7 @@ async def test_a_status_check_waits_at_most_40_seconds_and_says_to_end_the_reply
     caller = SimpleNamespace(origin=place if agent_chat else None)
     monkeypatch.setattr(compute, "_caller", AsyncMock(return_value=(None, caller)))
     monkeypatch.setattr(compute, "source_metadata_readable", AsyncMock(return_value=True))
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=None,
         settings=SimpleNamespace(compute=ComputeSettings()),
@@ -1674,7 +1674,7 @@ async def agent_chatting(committing_sessionmaker, monkeypatch):
         "ComputeSessions",
         functools.partial(ComputeSessions, clock=lambda: clock["now"], sleep=sleep),
     )
-    mcp = FastMCP("test")
+    mcp = MCPTestServer("test")
     runtime = SimpleNamespace(
         session_factory=sm,
         settings=SimpleNamespace(compute=settings),

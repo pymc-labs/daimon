@@ -20,7 +20,8 @@ from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
-from fastmcp import Client, FastMCP
+from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -550,7 +551,7 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
         "McpRuntime",
         SimpleNamespace(client=object(), settings=None, session_factory=db_session_factory),
     )
-    mcp = FastMCP()
+    mcp = MCPTestServer()
     tools.register_agent_memory_tools(mcp, runtime)
     shared_refusal = {
         "held": "Memory is off in this channel.",

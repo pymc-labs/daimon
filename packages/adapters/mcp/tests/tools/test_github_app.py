@@ -42,7 +42,7 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
-from fastmcp import FastMCP
+from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import SecretStr
@@ -469,7 +469,7 @@ async def test_post_app_install_link_rejects_caller_without_send_permission(
 
 
 async def test_post_github_app_install_link_is_registered() -> None:
-    mcp = FastMCP(name="test")
+    mcp = MCPTestServer(name="test")
     register_github_app_tools(mcp, _runtime())
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
