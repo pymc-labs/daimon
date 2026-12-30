@@ -1,0 +1,606 @@
+"""Operator memory deletion requires fetched ownership and durable proof."""
+
+from __future__ import annotations
+
+import json
+import stat
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+from anthropic.types.beta import BetaManagedAgentsSession
+from daimon.adapters.cli.commands.memory_purge import (
+    apply,
+    classify_row,
+    inventory,
+    print_counts,
+    verify,
+)
+from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core._models import (
+    AgentChannelMemoryStore,
+    AgentMemoryStore,
+    AgentPersonalMemoryStore,
+    WorkspaceMoveMap,
+)
+from daimon.testing.factories import make_tenant
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    FakeMemoryStoreState,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_ma_handler,
+    make_fake_memory_store_handler,
+)
+from pydantic import SecretStr
+from rich.console import Console
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def test_row_classification_requires_fetched_workspace() -> None:
+    assert classify_row("workspace-a", "workspace-a", found=True) == "deletable_row"
+    assert classify_row("workspace-a", "workspace-b", found=True) == "for_person_metadata"
+    assert classify_row("workspace-a", None, found=True) == "for_person_metadata"
+
+
+@pytest.fixture(autouse=True)
+def _no_provider_pacing(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL", 0)
+
+
+def _runtime(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    state: FakeMemoryStoreState,
+    *,
+    key: str = "test-key",
+) -> CliRuntime:
+    settings = SimpleNamespace(
+        anthropic=SimpleNamespace(api_key=SecretStr(key), base_url="https://api.test"),
+        features={
+            "memory_shared": "off:locked",
+            "memory_channel": "off:locked",
+            "memory_personal": "off:locked",
+        },
+    )
+    return cast(
+        CliRuntime,
+        SimpleNamespace(
+            sessionmaker=db_session_factory,
+            anthropic=build_fake_anthropic(make_fake_memory_store_handler(state)),
+            settings=settings,
+        ),
+    )
+
+
+async def _with_conversation(
+    rt: CliRuntime, state: FakeMemoryStoreState, store_id: str
+) -> tuple[CliRuntime, FakeSessionsState, BetaManagedAgentsSession]:
+    sessions = FakeSessionsState(ma=FakeMAState())
+    client = build_fake_anthropic(
+        combine_handlers(
+            make_fake_memory_store_handler(state),
+            make_fake_sessions_handler(sessions),
+            make_fake_ma_handler(sessions.ma),
+        )
+    )
+    with_sessions = cast(
+        CliRuntime,
+        SimpleNamespace(
+            sessionmaker=rt.sessionmaker,
+            anthropic=client,
+            settings=rt.settings,
+        ),
+    )
+    agent = await client.beta.agents.create(name="test", model="claude-sonnet-5")
+    conversation = await client.beta.sessions.create(
+        agent=agent.id,
+        environment_id="env_test",
+        resources=[{"type": "memory_store", "memory_store_id": store_id}],
+    )
+    return with_sessions, sessions, conversation
+
+
+async def _plant(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> tuple[CliRuntime, FakeMemoryStoreState, uuid.UUID, uuid.UUID, dict[str, str]]:
+    tenant = await make_tenant(db_session, workspace_id="purge-one")
+    other = await make_tenant(db_session, workspace_id="purge-two")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    client = rt.anthropic
+    agent_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    agent = await client.beta.memory_stores.create(
+        name="PLANTED-NAME",
+        description="PLANTED-CONTENT",
+        metadata={"daimon_tenant": str(tenant.id)},
+    )
+    room = await client.beta.memory_stores.create(
+        name="room", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    personal = await client.beta.memory_stores.create(
+        name="personal", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    await client.beta.memory_stores.archive(personal.id)
+    moved = await client.beta.memory_stores.create(
+        name="orphan", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    provider_only = await client.beta.memory_stores.create(
+        name="PLANTED-OTHER", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    wrong = await client.beta.memory_stores.create(
+        name="wrong", metadata={"daimon_tenant": str(other.id)}
+    )
+    other_store = await client.beta.memory_stores.create(
+        name="other workspace", metadata={"daimon_tenant": str(other.id)}
+    )
+    db_session.add_all(
+        [
+            AgentMemoryStore(tenant_id=tenant.id, agent_id=agent_id, memory_store_id=agent.id),
+            AgentChannelMemoryStore(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                platform="discord",
+                channel_id="PLANTED-ROOM",
+                memory_store_id=room.id,
+            ),
+            AgentPersonalMemoryStore(
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                account_id=account_id,
+                memory_store_id=personal.id,
+            ),
+            AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=wrong.id),
+            AgentMemoryStore(tenant_id=other.id, agent_id=agent_id, memory_store_id=other_store.id),
+            AgentMemoryStore(
+                tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id="memstore_missing"
+            ),
+            WorkspaceMoveMap(kind="memory_store", old_id="memstore_old", new_id=moved.id),
+        ]
+    )
+    await db_session.commit()
+    return (
+        rt,
+        state,
+        tenant.id,
+        other.id,
+        {
+            "agent": agent.id,
+            "room": room.id,
+            "personal": personal.id,
+            "moved": moved.id,
+            "provider_only": provider_only.id,
+            "wrong": wrong.id,
+            "other_store": other_store.id,
+        },
+    )
+
+
+async def test_inventory_and_apply_one_workspace(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, other, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "inventory.json"
+    data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert {entry["class"] for entry in data["entries"]} == {
+        "deletable_row",
+        "deletable_move",
+        "already_gone",
+        "for_person_unbound",
+        "for_person_metadata",
+    }
+    assert len(data["entries"]) == 7
+    assert len(state.stores) == 7
+    serialized = path.read_text()
+    for marker in ("PLANTED-NAME", "PLANTED-CONTENT", "PLANTED-OTHER"):
+        assert marker not in serialized
+    assert set(json.loads(serialized)) == {
+        "version",
+        "created_at",
+        "key_fingerprint",
+        "provider_workspace",
+        "selected_workspace",
+        "listed_ids",
+        "entries",
+    }
+    console = Console(record=True, width=300)
+    print_counts(console, data, as_json=False)
+    assert "deletable_row" in console.export_text()
+    assert "PLANTED" not in console.export_text()
+    json_console = Console(record=True, width=300)
+    print_counts(json_console, data, as_json=True)
+    table = {
+        (row["workspace_id"], row["kind"]): row for row in json.loads(json_console.export_text())
+    }
+    assert table[(str(tenant), "agent")]["rows"] == 3
+    assert table[(str(tenant), "agent")]["already_gone"] == 1
+    assert table[(str(tenant), "agent")]["for_person_metadata"] == 1
+    assert table[(str(tenant), "room")]["deletable_row"] == 1
+    assert table[(str(tenant), "personal")]["deletable_row"] == 1
+    assert table[(str(tenant), "unbound")]["deletable_move"] == 1
+    assert table[(str(tenant), "unbound")]["for_person_unbound"] == 1
+    assert table[("TOTAL", "TOTAL")]["rows"] == 5
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert set(state.stores) == {ids["provider_only"], ids["wrong"], ids["other_store"]}
+    async with rt.sessionmaker() as session:
+        rows = (await session.scalars(select(AgentMemoryStore))).all()
+        assert len(rows) == 2 and {row.tenant_id for row in rows} == {tenant, other}
+    proof = await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert proof["deleted_fetched"] == 4
+    assert proof["rows_left"] == 1
+
+
+async def test_wrong_key_never_clears_not_found_rows(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    state.stores.clear()
+    path = tmp_path / "wrong-key.json"
+    data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert all(
+        entry["class"] == "for_person_not_found"
+        for entry in data["entries"]
+        if entry["kind"] != "unbound"
+    )
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    async with rt.sessionmaker() as session:
+        assert len((await session.scalars(select(AgentMemoryStore))).all()) == 4
+    assert ids["agent"] not in state.stores
+
+
+async def test_repointed_row_is_kept(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "repoint.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    async with rt.sessionmaker.begin() as session:
+        row = (
+            await session.scalars(
+                select(AgentMemoryStore).where(
+                    AgentMemoryStore.tenant_id == tenant,
+                    AgentMemoryStore.memory_store_id == ids["agent"],
+                )
+            )
+        ).one()
+        row.memory_store_id = "memstore_new"
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    with pytest.raises(PurgeRefused, match="left for review"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["agent"] in state.stores
+    async with rt.sessionmaker() as session:
+        row = (
+            await session.scalars(
+                select(AgentMemoryStore).where(
+                    AgentMemoryStore.tenant_id == tenant,
+                    AgentMemoryStore.memory_store_id == "memstore_new",
+                )
+            )
+        ).one()
+        assert row.memory_store_id == "memstore_new"
+
+
+async def test_provider_failure_resumes_from_file(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "resume.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    state.delete_failures.add(ids["room"])
+    with pytest.raises(PurgeRefused, match="left for review"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    checkpoint = json.loads(path.read_text())
+    assert (
+        next(e for e in checkpoint["entries"] if e["store_id"] == ids["room"])["state"] == "error"
+    )
+    assert set(state.stores) == {
+        ids["room"],
+        ids["provider_only"],
+        ids["wrong"],
+        ids["other_store"],
+    }
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["room"] not in state.stores
+    assert (await verify(rt, path, workspace_id=tenant, all_workspaces=False))["rows_left"] == 1
+
+
+async def test_changed_store_metadata_is_skipped(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    rt, state, tenant, other, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "changed.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    state.stores[ids["agent"]]["metadata"]["daimon_tenant"] = str(other)
+    with pytest.raises(PurgeRefused, match="left for review"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["agent"] in state.stores
+    async with rt.sessionmaker() as session:
+        assert (
+            await session.scalars(
+                select(AgentMemoryStore).where(
+                    AgentMemoryStore.tenant_id == tenant,
+                    AgentMemoryStore.memory_store_id == ids["agent"],
+                )
+            )
+        ).one()
+
+
+async def test_verify_detects_reappeared_store(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    path = tmp_path / "verify.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    old = dict(state.stores[ids["agent"]])
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    state.stores[ids["agent"]] = old
+    with pytest.raises(PurgeRefused, match="Verification failed"):
+        await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+
+
+async def test_provider_listing_reads_archived_and_all_pages() -> None:
+    import httpx
+    from daimon.core.workspace_move_copy import Workspace
+
+    state = FakeMemoryStoreState()
+    seen: list[httpx.Request] = []
+    handler = make_fake_memory_store_handler(state)
+
+    def recorded(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    client = build_fake_anthropic(recorded)
+    first = await client.beta.memory_stores.create(name="first", description="test")
+    for number in range(101):
+        store = dict(state.stores[first.id])
+        store["id"] = f"memstore_extra_{number}"
+        store["archived_at"] = store["created_at"]
+        state.stores[store["id"]] = store
+    listed = await Workspace.of(client).memory_stores(include_archived=True)
+    assert len(listed) == 102
+    list_calls = [
+        request
+        for request in seen
+        if request.url.path == "/v1/memory_stores" and request.method == "GET"
+    ]
+    assert len(list_calls) == 2
+    assert all(request.url.params.get("include_archived") == "true" for request in list_calls)
+    assert list_calls[1].url.params.get("page") == "100"
+
+
+async def test_apply_refuses_wrong_key_age_and_unlocked_switch(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+
+    rt, state, tenant, _, _ = await _plant(db_session, db_session_factory)
+    path = tmp_path / "guards.json"
+    with pytest.raises(PurgeRefused, match="Choose"):
+        await inventory(rt, path, workspace_id=None, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="Choose"):
+        await inventory(rt, path, workspace_id=tenant, all_workspaces=True)
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="key or endpoint"):
+        await apply(
+            _runtime(db_session_factory, state, key="another-key"),
+            path,
+            workspace_id=tenant,
+            all_workspaces=False,
+        )
+    saved = json.loads(path.read_text())
+    saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
+    path.write_text(json.dumps(saved))
+    with pytest.raises(PurgeRefused, match="older than 24 hours"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    saved["created_at"] = datetime.now(UTC).isoformat()
+    path.write_text(json.dumps(saved))
+    rt.settings.features["memory_shared"] = "on"
+    with pytest.raises(PurgeRefused, match="off and locked"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert len(state.stores) == 7
+
+
+async def test_apply_refuses_pending_work_and_unreadable_active_turn(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+    from daimon.core._models import ErasureWork, TenantRetirement, ThreadSession
+
+    rt, state, tenant, _, _ = await _plant(db_session, db_session_factory)
+    path = tmp_path / "work.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    async with rt.sessionmaker.begin() as session:
+        session.add(
+            ErasureWork(
+                request_id=uuid.uuid4(),
+                account_id=uuid.uuid4(),
+                workspace="test",
+                server="test",
+                issuer="test",
+                origin="test",
+                op="erase",
+            )
+        )
+        session.add(TenantRetirement(tenant_id=tenant, pending={}))
+    with pytest.raises(PurgeRefused, match="1 erasure jobs and 1 workspace retirements"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    async with rt.sessionmaker.begin() as session:
+        await session.execute(delete(ErasureWork))
+        await session.execute(delete(TenantRetirement))
+        session.add(
+            ThreadSession(
+                tenant_id=tenant,
+                platform="discord",
+                thread_id="active-test",
+                ma_session_id="session_missing",
+                public_thread=False,
+                status="live",
+                active_turn_started_at=datetime.now(UTC),
+            )
+        )
+    with pytest.raises(PurgeRefused, match="active_unreadable=1"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert len(state.stores) == 7
+
+
+async def test_other_workspace_pointer_prevents_unbound_deletion(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, other, ids = await _plant(db_session, db_session_factory)
+    async with rt.sessionmaker.begin() as session:
+        row = (
+            await session.scalars(
+                select(AgentMemoryStore).where(
+                    AgentMemoryStore.tenant_id == other,
+                )
+            )
+        ).one()
+        row.memory_store_id = ids["moved"]
+    path = tmp_path / "other-pointer.json"
+    data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["moved"] not in {
+        entry["store_id"] for entry in data["entries"] if entry["class"] == "deletable_move"
+    }
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["moved"] in state.stores
+
+
+async def test_apply_refuses_waiting_workflow_with_store_or_unreadable_conversation(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from decimal import Decimal
+
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+    from daimon.core._models import Workflow, WorkflowLane, WorkflowRun
+
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    rt, _sessions, conversation = await _with_conversation(rt, state, ids["agent"])
+    path = tmp_path / "waiting.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    workflow_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    async with rt.sessionmaker.begin() as session:
+        session.add(
+            Workflow(
+                id=workflow_id,
+                tenant_id=tenant,
+                name="test",
+                draft_spec={},
+                state={},
+            )
+        )
+        await session.flush()
+        session.add(
+            WorkflowRun(
+                id=run_id,
+                tenant_id=tenant,
+                workflow_id=workflow_id,
+                version=1,
+                number=1,
+                status="waiting",
+                triggered_by={},
+                trigger_kind="manual",
+                trigger_key="test",
+                inputs={},
+                budget_usd=Decimal("1"),
+                cost_usd=Decimal("0"),
+            )
+        )
+        await session.flush()
+        session.add(
+            WorkflowLane(
+                tenant_id=tenant,
+                run_id=run_id,
+                lane_key="main",
+                agent_id="agent_test",
+                session_id="session_unreadable",
+            )
+        )
+        session.add(
+            WorkflowLane(
+                tenant_id=tenant,
+                run_id=run_id,
+                lane_key="store",
+                agent_id="agent_test",
+                session_id=conversation.id,
+            )
+        )
+    with pytest.raises(PurgeRefused, match="waiting_with_store=1, waiting_unreadable=1"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert len(state.stores) == 7
+
+
+async def test_inventory_lists_unbound_stores_outside_selection(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, other, _ = await _plant(db_session, db_session_factory)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="other workspace", metadata={"daimon_tenant": str(other)}
+    )
+    path = tmp_path / "outside.json"
+    data = await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    found = next(entry for entry in data["entries"] if entry["store_id"] == store.id)
+    assert found["class"] == "for_person_other_workspace"
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert store.id in state.stores
+
+
+async def test_active_conversation_with_store_blocks_but_store_free_one_does_not(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from daimon.adapters.cli.commands.memory_purge import PurgeRefused
+    from daimon.core._models import ThreadSession
+
+    rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
+    rt, sessions, conversation = await _with_conversation(rt, state, ids["agent"])
+    async with rt.sessionmaker.begin() as session:
+        session.add(
+            ThreadSession(
+                tenant_id=tenant,
+                platform="discord",
+                thread_id="active-with-store",
+                ma_session_id=conversation.id,
+                public_thread=False,
+                status="live",
+                active_turn_started_at=datetime.now(UTC),
+            )
+        )
+    path = tmp_path / "active.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="active_with_store=1"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["agent"] in state.stores
+    sessions.sessions[conversation.id] = conversation.model_copy(update={"resources": []})
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ids["agent"] not in state.stores

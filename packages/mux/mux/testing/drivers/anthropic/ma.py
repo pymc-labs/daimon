@@ -656,6 +656,7 @@ class FakeMemoryStoreState:
     memories: dict[str, list[dict[str, Any]]] = field(
         default_factory=dict[str, list[dict[str, Any]]]
     )
+    delete_failures: set[str] = field(default_factory=set[str])
 
 
 def _memory_store_response(
@@ -726,6 +727,19 @@ def make_fake_memory_store_handler(
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+
+        if method == "GET" and path == "/v1/memory_stores":
+            include_archived = request.url.params.get("include_archived") == "true"
+            stores = [
+                store
+                for store in st.stores.values()
+                if include_archived or store.get("archived_at") is None
+            ]
+            page = int(request.url.params.get("page", "0"))
+            limit = int(request.url.params.get("limit", "100"))
+            segment = stores[page : page + limit]
+            next_page = str(page + limit) if page + limit < len(stores) else None
+            return httpx.Response(200, json={"data": segment, "next_page": next_page})
 
         if method == "POST" and path == "/v1/memory_stores":
             body = json_body(request)
@@ -823,6 +837,15 @@ def make_fake_memory_store_handler(
         m = re.fullmatch(r"/v1/memory_stores/(?P<sid>[^/]+)", path)
         if m and method == "DELETE":
             sid = m.group("sid")
+            if sid in st.delete_failures:
+                st.delete_failures.remove(sid)
+                return httpx.Response(
+                    400,
+                    json={
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": "simulated refusal"},
+                    },
+                )
             if sid not in st.stores:
                 return not_found_response("no such store")
             del st.stores[sid]

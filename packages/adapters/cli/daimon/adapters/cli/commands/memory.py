@@ -39,7 +39,7 @@ from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
 from pydantic import BaseModel
 from rich.console import Console
 
-memory_app = typer.Typer(help="Inspect an agent's persistent memory (read-only)")
+memory_app = typer.Typer(help="Inspect or remove stored agent memory")
 
 _VALID_PLATFORMS = ("discord", "cli", "slack", "teams")
 
@@ -276,3 +276,8 @@ def memory_personal_report_command(
             )
 
     run_cli(_with_defaults(), console=console)
+
+
+from daimon.adapters.cli.commands.memory_purge import register as _register_purge  # noqa: E402
+
+_register_purge(memory_app)
