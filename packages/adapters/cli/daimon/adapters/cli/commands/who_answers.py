@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -27,7 +28,7 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.dm_access import decide_dm, list_dm_agents, source_is_sealed
+from daimon.core.dm_access import decide_dm, list_dm_agents, permits_dm, source_is_sealed
 from daimon.core.dm_routing import DmChoose, DmRefused, DmStart, DmUnchecked
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.membership import MembershipResolver
@@ -96,6 +97,14 @@ async def inspect_answer(
         channel = channel_row if isinstance(channel_row, ChannelConfigRow) else None
         tenant = tenant if isinstance(tenant, TenantConfigRow) else None
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
+        principal = (
+            await find_platform_principal(
+                session, tenant_id=tenant_id, platform="discord", external_id=user
+            )
+            if user is not None
+            else None
+        )
+        foreign = principal is not None and principal.foreign_home_id is not None
         mirrored_roles = (
             await member_role_ids(session, tenant_id=tenant_id, user_id=user)
             if user is not None
@@ -103,7 +112,9 @@ async def inspect_answer(
         )
         standing_roles: list[tuple[str, ...]] = []
         standing_person = (
-            await person_standing(
+            "not_internal"
+            if foreign and mode != "off"
+            else await person_standing(
                 session,
                 tenant_id=tenant_id,
                 user_id=user,
@@ -154,7 +165,7 @@ async def inspect_answer(
             known=standing_person,
             mode=mode,
         )
-        client = requester_is_client(requester_org)
+        client = requester_is_client(requester_org, foreign=foreign)
         subject = build_subject(
             is_admin=False,
             client=client,
@@ -164,7 +175,7 @@ async def inspect_answer(
             verified_membership=verified_membership,
         )
         if user is not None and (kind == "dm" or policy.invoker_role_ids or membership_resolver):
-            subject, _ = await resolve_subject_authority(
+            subject, platform_admin = await resolve_subject_authority(
                 sessions,
                 membership_resolver,
                 tenant_id=tenant_id,
@@ -172,6 +183,7 @@ async def inspect_answer(
                 require_fresh=kind == "dm",
                 session=session,
             )
+            subject = replace(subject, is_admin=platform_admin and not client, client=client)
         category_id = None
         category_unresolved = kind == "room" and any_writers_none(policy, categories_only=True)
         if kind == "room" and room is not None:
@@ -217,13 +229,6 @@ async def inspect_answer(
         ):
             return f"{evidence}The configured web agent is not available."
         if kind == "dm":
-            principal = (
-                await find_platform_principal(
-                    session, tenant_id=tenant_id, platform="discord", external_id=user
-                )
-                if user is not None
-                else None
-            )
             agents = await list_dm_agents(
                 session, tenant_id=tenant_id, anthropic=anthropic, records=sessions
             )
@@ -268,14 +273,15 @@ async def inspect_answer(
                     (agent for agent in agents if agent.name == binding.responder_name), None
                 )
                 sealed = source_is_sealed(policy, conversation)
-                allowed = bound is not None and bool(
-                    authorize(
-                        policy,
-                        subject=subject,
-                        action=Action.RUN_AGENT,
-                        surface=Surface.DM,
-                        agent=bound.ref,
-                    )
+                allowed = bound is not None and await permits_dm(
+                    session,
+                    settings,
+                    policy,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    agent=bound,
+                    subject=subject,
+                    admin_exempt=not conversation.is_cold,
                 )
                 if sealed or not allowed:
                     existing_dm = "Existing DM: access refused."

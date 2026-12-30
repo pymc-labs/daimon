@@ -192,7 +192,7 @@ def test_user_and_role_cannot_be_combined() -> None:
             True,
             None,
             "guest",
-            'Row 1: agent "space-agent" answers.',
+            "Turn refused: membership_unavailable.",
         ),
     ],
 )
@@ -380,7 +380,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
         "For a member with these roles. "
         if user is None and roles
         else "From a live membership check. "
-        if resolver == "guest" and user is not None
+        if resolver == "guest" and user is not None and user != "foreign-unmirrored"
         else "A real DM asks Discord at that moment; this is the stored record. "
         if user is not None and kind == "dm"
         else "From the stored member record. "
@@ -616,7 +616,9 @@ async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding
             membership_resolver=CachedMembershipResolver(membership),
         )
     assert 'New DM: agent "beta" answers.' in result
-    assert 'Existing DM: agent "alpha" answers.' in result
+    assert (
+        "Existing DM: access refused." if locked else 'Existing DM: agent "alpha" answers.'
+    ) in result
 
 
 @pytest.mark.asyncio
