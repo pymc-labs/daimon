@@ -5857,6 +5857,27 @@ class GeminiRecord(Base):
     refs: Mapped[list[str]] = mapped_column(server_default=text("'{}'::text[]"))
 
 
+class GeminiPendingDelete(Base):
+    """A provider object still owed a delete for one owner and project."""
+
+    __tablename__ = "gemini_pending_deletes"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "account_id", "project", "kind", "provider_id"),
+        CheckConstraint(
+            "kind IN ('interaction', 'environment')", name="ck_gemini_pending_deletes_kind"
+        ),
+        Index("ix_gemini_pending_deletes_due", "next_attempt_at"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = _tenant_fk()
+    account_id: Mapped[uuid.UUID]
+    project: Mapped[str]
+    kind: Mapped[str]
+    provider_id: Mapped[str]
+    attempts: Mapped[int] = mapped_column(server_default=text("0"))
+    next_attempt_at: Mapped[TsNow]
+
+
 class Watch(Base):
     """Owner-registered source and immutable conversation binding."""
 

@@ -1,0 +1,1 @@
+- **Stored provider runs can be deleted by id.** Daimon has the transport call and an empty pending-delete table for stored runs and environments. No requests enter the queue yet.

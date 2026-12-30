@@ -270,6 +270,10 @@ class FakeTransport:
             raise ProviderError("not_found", retryable=False)
         return deepcopy(self.saved[interaction_id])
 
+    async def delete_interaction(self, interaction_id: str) -> None:
+        if self.saved.pop(interaction_id, None) is None:
+            raise ProviderError("not_found", retryable=False)
+
     async def cancel(self, interaction_id: str) -> Object:
         if interaction_id in self.attached:  # observed 2026-12-25
             raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
