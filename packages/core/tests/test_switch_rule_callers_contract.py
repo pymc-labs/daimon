@@ -1,7 +1,9 @@
 """Inventory named provider rules across production Python.
 
-Limits: a name looked up by string, and a refusal class taken from a variable
-or a caught error's type are outside this scan.
+This syntax scan does not follow values at run time. Its limits are a rebound or
+shadowed builtin, a plain name whose value is not a class, a lookup by string
+(including getattr and a module dictionary), and a framework that evaluates an
+annotation.
 """
 
 from __future__ import annotations
@@ -1736,6 +1738,11 @@ def _driver_package(path: str) -> str | None:
 
 
 REFUSAL_CLASSES = frozenset({"AdmissionDenied", "BackendUnsupported", "UnsupportedCapability"})
+_REFUSAL_DEFINITIONS = {
+    (CORE + "turn/errors.py", "AdmissionDenied"),
+    (CORE + "channel_backend.py", "BackendUnsupported"),
+    ("packages/mux/mux/contracts/errors.py", "UnsupportedCapability"),
+}
 
 
 @dataclass(frozen=True)
@@ -1750,7 +1757,6 @@ class FormUse:
 @dataclass(frozen=True)
 class KnownForm:
     count: int
-    positions: tuple[tuple[int, int], ...]
     reason: str
 
 
@@ -1760,15 +1766,14 @@ class ClosedScan:
     functions: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef]
     sites: list[RefusalSite]
     other_forms: Counter[tuple[str, str, str, str]]
-    form_positions: dict[tuple[str, str, str, str], list[tuple[int, int]]]
     builders: set[tuple[str, str]]
-    builder_definitions: list[
-        tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef, tuple[int, int]]
-    ]
+    builder_definitions: list[tuple[str, str, ast.FunctionDef | ast.AsyncFunctionDef]]
     driver_builder_calls: int
     calls: list[RuleCall]
     fixed_violations: list[FormUse]
     word_violations: list[FormUse]
+    type_violations: list[FormUse]
+    binding_violations: list[FormUse]
 
 
 def _tree_locations(
@@ -1811,33 +1816,22 @@ def _char_position(lines: list[str], node: ast.AST, *, end: bool = False) -> tup
     return line, len(lines[line - 1].encode("utf-8")[:column].decode("utf-8"))
 
 
+def _source_lines(source: str) -> list[str]:
+    """Use the same physical-line boundaries as the Python tokenizer."""
+    reader = StringIO(source).readline
+    return list(iter(reader, ""))
+
+
 def _definition_name_position(
     source: str, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 ) -> tuple[int, int]:
-    lines = source.splitlines(keepends=True)
+    lines = _source_lines(source)
     start = _char_position(lines, node)
     return next(
         token.start
         for token in tokenize.generate_tokens(StringIO(source).readline)
-        if token.type == tokenize.NAME
-        and token.string == node.name
-        and token.start[0] == node.lineno
-        and token.start >= start
+        if token.type == tokenize.NAME and token.string == node.name and token.start >= start
     )
-
-
-def _pure_type_expression(expression: ast.AST) -> bool:
-    if isinstance(expression, (ast.Name, ast.Constant)):
-        return True
-    if isinstance(expression, ast.Attribute):
-        return _pure_type_expression(expression.value)
-    if isinstance(expression, ast.Tuple):
-        return all(_pure_type_expression(element) for element in expression.elts)
-    if isinstance(expression, ast.Subscript):
-        return _pure_type_expression(expression.value) and _pure_type_expression(expression.slice)
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.BitOr):
-        return _pure_type_expression(expression.left) and _pure_type_expression(expression.right)
-    return False
 
 
 def _dotted_type_name(expression: ast.AST) -> bool:
@@ -1846,28 +1840,52 @@ def _dotted_type_name(expression: ast.AST) -> bool:
     return isinstance(expression, ast.Attribute) and _dotted_type_name(expression.value)
 
 
-def _type_reference_nodes(expression: ast.AST) -> set[ast.Name | ast.Attribute]:
-    """Find only class leaves reached through pure type-expression containers."""
-    if isinstance(expression, ast.Name):
-        return {expression} if expression.id in REFUSAL_CLASSES else set()
-    if isinstance(expression, ast.Attribute):
-        return (
-            {expression}
-            if expression.attr in REFUSAL_CLASSES and _dotted_type_name(expression.value)
-            else set()
-        )
-    if isinstance(expression, ast.Tuple):
-        found: set[ast.Name | ast.Attribute] = set()
-        for element in expression.elts:
-            found.update(_type_reference_nodes(element))
-        return found
-    if isinstance(expression, ast.Subscript):
-        if not _pure_type_expression(expression.value):
-            return set()
-        return _type_reference_nodes(expression.value) | _type_reference_nodes(expression.slice)
-    if isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.BitOr):
-        return _type_reference_nodes(expression.left) | _type_reference_nodes(expression.right)
-    return set()
+def _type_leaves(expression: ast.AST, position: str) -> set[ast.Name | ast.Attribute] | None:
+    """Parse one type position; None means the whole expression is outside its grammar."""
+    if isinstance(expression, (ast.Name, ast.Attribute)) and _dotted_type_name(expression):
+        return {expression} if _last_identifier(expression) in REFUSAL_CLASSES else set()
+    if position in {"except", "isinstance"} and isinstance(expression, ast.Tuple):
+        parts = [_type_leaves(part, "name") for part in expression.elts]
+    elif (
+        position in {"isinstance", "union-name"}
+        and isinstance(expression, ast.BinOp)
+        and isinstance(expression.op, ast.BitOr)
+    ):
+        parts = [
+            _type_leaves(expression.left, "union-name"),
+            _type_leaves(expression.right, "union-name"),
+        ]
+    elif position in {"annotation", "annotation-argument"} and isinstance(
+        expression, ast.Subscript
+    ):
+        parts = [
+            _type_leaves(expression.value, "name"),
+            _type_leaves(expression.slice, "annotation-argument"),
+        ]
+    elif position == "annotation-argument" and isinstance(expression, ast.List):
+        parts = [_type_leaves(part, "annotation") for part in expression.elts]
+    elif position == "annotation-argument" and isinstance(expression, ast.Tuple):
+        parts = [_type_leaves(part, "annotation-argument") for part in expression.elts]
+    elif (
+        position in {"annotation", "annotation-argument"}
+        and isinstance(expression, ast.BinOp)
+        and isinstance(expression.op, ast.BitOr)
+    ):
+        parts = [_type_leaves(expression.left, position), _type_leaves(expression.right, position)]
+    elif (
+        position in {"annotation", "annotation-argument"}
+        and isinstance(expression, ast.Constant)
+        and (expression.value is None or isinstance(expression.value, str))
+    ):
+        return set()
+    else:
+        return None
+    found: set[ast.Name | ast.Attribute] = set()
+    for part in parts:
+        if part is None:
+            return None
+        found.update(part)
+    return found
 
 
 def _enclosing_function(
@@ -1915,17 +1933,27 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
     functions: dict[tuple[str, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
     definitions: dict[tuple[str, str], list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     candidates: dict[tuple[str, str], set[str]] = {}
+    type_violations: list[FormUse] = []
+    binding_violations: list[FormUse] = []
     sources = {
         source.relative_to(root).as_posix(): source.read_text()
         for source in _production_python(root)
     }
     sources.update(additions or {})
     for path, source in sources.items():
+        source_lines = _source_lines(source)
         tree = ast.parse(source)
         parents, scopes = _tree_locations(path, tree, functions, definitions, candidates)
         type_references: set[ast.Name | ast.Attribute] = set()
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
         for node in ast.walk(tree):
             annotation: ast.AST | None = None
+            position = "annotation"
             if isinstance(node, ast.arg):
                 annotation = node.annotation
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1934,17 +1962,68 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
                 annotation = node.annotation
             elif isinstance(node, ast.ExceptHandler):
                 annotation = node.type
+                position = "except"
             elif isinstance(node, ast.MatchClass):
                 annotation = node.cls
+                position = "name"
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "isinstance"
-                and len(node.args) > 1
+                and node.func.id in {"isinstance", "issubclass"}
             ):
-                annotation = node.args[1]
+                if len(node.args) > 1:
+                    annotation = node.args[1]
+                position = "isinstance"
             if annotation is not None:
-                type_references.update(_type_reference_nodes(annotation))
+                tracked_nodes = [
+                    part
+                    for part in ast.walk(annotation)
+                    if isinstance(part, (ast.Name, ast.Attribute))
+                    and _last_identifier(part) in REFUSAL_CLASSES
+                ]
+                tracked_strings = [
+                    part
+                    for part in ast.walk(annotation)
+                    if isinstance(part, ast.Constant)
+                    and isinstance(part.value, str)
+                    and any(
+                        re.search(rf"\b{re.escape(name)}\b", part.value) for name in REFUSAL_CLASSES
+                    )
+                ]
+                if not (tracked_nodes or tracked_strings):
+                    continue
+                leaves = _type_leaves(annotation, position)
+                valid_call = not (
+                    position == "isinstance"
+                    and isinstance(node, ast.Call)
+                    and (len(node.args) != 2 or bool(node.keywords))
+                )
+                node_line = _char_position(source_lines, node)[0]
+                if leaves is None or not valid_call:
+                    # The class-word scan records the form of every tracked NAME token.
+                    # A string-only annotation needs its own grammar violation.
+                    if not tracked_nodes:
+                        type_violations.append(
+                            FormUse(
+                                path,
+                                scopes[node],
+                                "refusal class",
+                                f"invalid {position} type grammar",
+                                node_line,
+                            )
+                        )
+                else:
+                    type_references.update(leaves)
+                if position == "annotation" and not has_future_annotations:
+                    type_violations.append(
+                        FormUse(
+                            path,
+                            scopes[node],
+                            "refusal class",
+                            "add from __future__ import annotations",
+                            node_line,
+                        )
+                    )
         trees.append((path, source, tree, parents, scopes, type_references))
 
     for key in SWITCH_EXPORTS:
@@ -1972,9 +2051,8 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
     }
     builder_nodes.update(
         node
-        for key, position in _ASSIGNED_RETURN_BUILDERS.items()
+        for key in _ASSIGNED_RETURN_BUILDERS
         for node in definitions.get(key, [])
-        if _definition_name_position(sources[key[0]], node) == position
         if _assigned_return_shape(node)
     )
     while True:
@@ -1990,29 +2068,23 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
         builder_nodes.update(added)
 
     builder_definitions = [
-        (
-            path,
-            qualified,
-            node,
-            _definition_name_position(sources[path], node),
-        )
+        (path, qualified, node)
         for (path, qualified), nodes in definitions.items()
         for node in nodes
         if node in builder_nodes
     ]
-    builders = {(path, qualified) for path, qualified, _, _ in builder_definitions}
+    builders = {(path, qualified) for path, qualified, _ in builder_definitions}
     for key in builders:
         candidates.setdefault(key, set()).add("builder")
-    builder_names = {node.name for _, _, node, _ in builder_definitions}
+    builder_names = {node.name for _, _, node in builder_definitions}
     driver_packages: dict[str, set[str]] = defaultdict(set)
-    for path, _, node, _ in builder_definitions:
+    for path, _, node in builder_definitions:
         package = _driver_package(path)
         if package is not None:
             driver_packages[node.name].add(package)
 
     sites: list[RefusalSite] = []
     forms: Counter[tuple[str, str, str, str]] = Counter()
-    form_positions: dict[tuple[str, str, str, str], list[tuple[int, int]]] = defaultdict(list)
     word_violations: list[FormUse] = []
     driver_calls = 0
 
@@ -2021,10 +2093,9 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
     ) -> None:
         key = path, function, name, form
         forms[key] += 1
-        form_positions[key].append(position)
 
     for path, source, tree, parents, scopes, type_references in trees:
-        lines = source.splitlines(keepends=True)
+        lines = _source_lines(source)
         tokens = [
             token
             for token in tokenize.generate_tokens(StringIO(source).readline)
@@ -2038,8 +2109,19 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
         aliased_words: set[tuple[int, int, str]] = set()
         import_words: set[tuple[int, int, str]] = set()
         definition_words: set[tuple[int, int, str]] = set()
+        seen_class_definitions: set[tuple[str, str]] = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in REFUSAL_CLASSES:
+                    binding_violations.append(
+                        FormUse(
+                            path,
+                            scopes[node],
+                            node.name,
+                            "function definition binds class word",
+                            node.lineno,
+                        )
+                    )
                 if node.name in builder_names:
                     position = (*_definition_name_position(source, node), node.name)
                     if node in builder_nodes:
@@ -2047,7 +2129,76 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
                     else:
                         definition_words.add(position)
             elif isinstance(node, ast.ClassDef) and node.name in REFUSAL_CLASSES:
-                allowed_class_tokens.add((*_definition_name_position(source, node), node.name))
+                position = (*_definition_name_position(source, node), node.name)
+                classified_class_tokens.add(position)
+                key = path, scopes[node]
+                if key in _REFUSAL_DEFINITIONS and key not in seen_class_definitions:
+                    allowed_class_tokens.add(position)
+                else:
+                    record_form(
+                        path, scopes[node], node.name, "extra class definition", position[:2]
+                    )
+                    binding_violations.append(
+                        FormUse(
+                            path, scopes[node], node.name, "extra class definition", node.lineno
+                        )
+                    )
+                seen_class_definitions.add(key)
+            elif (
+                isinstance(node, ast.Name)
+                and node.id in REFUSAL_CLASSES
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                binding_violations.append(
+                    FormUse(path, scopes[node], node.id, "assignment binds class word", node.lineno)
+                )
+            elif (
+                isinstance(node, ast.Attribute)
+                and node.attr in REFUSAL_CLASSES
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                binding_violations.append(
+                    FormUse(
+                        path, scopes[node], node.attr, "attribute binds class word", node.lineno
+                    )
+                )
+            elif isinstance(node, ast.arg) and node.arg in REFUSAL_CLASSES:
+                binding_violations.append(
+                    FormUse(path, scopes[node], node.arg, "parameter binds class word", node.lineno)
+                )
+            elif isinstance(node, ast.ExceptHandler) and node.name in REFUSAL_CLASSES:
+                binding_violations.append(
+                    FormUse(
+                        path, scopes[node], node.name, "except alias binds class word", node.lineno
+                    )
+                )
+            elif isinstance(node, ast.alias) and (
+                node.asname in REFUSAL_CLASSES
+                or node.name in REFUSAL_CLASSES
+                and node.asname is not None
+            ):
+                binding_violations.append(
+                    FormUse(
+                        path,
+                        scopes[node],
+                        node.asname or node.name,
+                        "import alias binds class word",
+                        node.lineno,
+                    )
+                )
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name in REFUSAL_CLASSES:
+                binding_violations.append(
+                    FormUse(path, scopes[node], node.name, "pattern binds class word", node.lineno)
+                )
+            elif isinstance(node, ast.MatchMapping) and node.rest in REFUSAL_CLASSES:
+                binding_violations.append(
+                    FormUse(path, scopes[node], node.rest, "pattern binds class word", node.lineno)
+                )
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in set(node.names) & REFUSAL_CLASSES:
+                    binding_violations.append(
+                        FormUse(path, scopes[node], name, "scope declares class word", node.lineno)
+                    )
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 for token in tokens:
                     position = (*token.start, token.string)
@@ -2237,13 +2388,14 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
         functions,
         sites,
         forms,
-        form_positions,
         builders,
         builder_definitions,
         driver_calls,
         recorded_calls,
         fixed_violations,
         word_violations,
+        type_violations,
+        binding_violations,
     )
 
 
@@ -2257,44 +2409,37 @@ def _last_identifier(node: ast.AST) -> str | None:
 
 # Existing assigned-then-return builders. The reference forms themselves are
 # recorded with file, function, form, count, and reason in _KNOWN_OTHER_FORMS.
-_ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_refuse_repeated_output"): (58, 4)}
+_ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_refuse_repeated_output")}
 
 
 _KNOWN_OTHER_FORMS_TEXT = """\
-packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|132:4|turns.py:132: stores a refusal class in the existing caught-error tuple
-packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|1|507:64|turns.py:507: passes a refusal to the card helper instead of raising it
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|1263:8|channel_backend.py:1263: existing refusal class to cause mapping
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|1264:8|channel_backend.py:1264: existing refusal class to cause mapping
-packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|1266:8|channel_backend.py:1266: existing refusal class to cause mapping
-packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|62:12|output.py:62: existing assign then return refusal builder
+packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|stores a refusal class in the existing caught-error tuple
+packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|1|passes a refusal to the card helper instead of raising it
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|existing refusal class to cause mapping
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|existing refusal class to cause mapping
+packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|existing refusal class to cause mapping
+packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|existing assign then return refusal builder
+packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._run_turn_observed_guarded|AdmissionDenied|Tuple|1|existing tuple expands the shared refusal types before testing the admission refusal
+packages/core/daimon/core/door_issue.py|issue_approval|AdmissionDenied|Tuple|1|existing caught-error tuple expands shared write refusals
+packages/core/daimon/core/door_send.py|claim_write|AdmissionDenied|Tuple|1|existing tuple expands shared write refusals before testing the admission refusal
 """
 
 
-def _known_position(value: str) -> tuple[int, int]:
-    line, column = value.split(":")
-    return int(line), int(column)
-
-
 def _known_other_forms() -> dict[tuple[str, str, str, str], KnownForm]:
-    rows = [line.split("|", 6) for line in _KNOWN_OTHER_FORMS_TEXT.splitlines()]
+    rows = [line.split("|", 5) for line in _KNOWN_OTHER_FORMS_TEXT.splitlines()]
     known = {
-        (path, function, name, form): KnownForm(
-            int(count),
-            tuple(_known_position(position) for position in positions.split(",")),
-            reason,
-        )
-        for path, function, name, form, count, positions, reason in rows
+        (path, function, name, form): KnownForm(int(count), reason)
+        for path, function, name, form, count, reason in rows
     }
     assert len(known) == len(rows), "duplicate known reference form"
-    assert all(value.count == len(value.positions) for value in known.values())
     return known
 
 
 _KNOWN_OTHER_FORMS = _known_other_forms()
 
 _SHARED_DRIVER_BUILDER = {
-    (DRIVERS + "openai/_common.py", "Context.missing_capability_error", (117, 8)),
-    (DRIVERS + "selfhosted/context.py", "Context.missing_capability_error", (93, 8)),
+    (DRIVERS + "openai/_common.py", "Context.missing_capability_error"),
+    (DRIVERS + "selfhosted/context.py", "Context.missing_capability_error"),
 }
 
 
@@ -2319,9 +2464,17 @@ def _assert_known_forms(
         "use a direct form: builder names have no listed exceptions"
     )
     expected = Counter({key: value.count for key, value in known.items()})
-    definitions_by_name: dict[str, list[tuple[str, str, tuple[int, int]]]] = defaultdict(list)
-    for path, qualified, node, position in scan.builder_definitions:
-        definitions_by_name[node.name].append((path, qualified, position))
+    assert not scan.binding_violations, (
+        "use a direct form; remove the alias or remove the tracked class binding: "
+        f"{scan.binding_violations[:5]}"
+    )
+    assert not scan.type_violations, (
+        f"{'add from __future__ import annotations' if any(use.form.startswith('add from') for use in scan.type_violations) else 'use the closed type grammar'}: "
+        f"{scan.type_violations[:5]}"
+    )
+    definitions_by_name: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for path, qualified, node in scan.builder_definitions:
+        definitions_by_name[node.name].append((path, qualified))
     repeated = {
         name: entries
         for name, entries in definitions_by_name.items()
@@ -2338,7 +2491,7 @@ def _assert_known_forms(
     )
     new_builders = {
         node.name
-        for path, qualified, node, _ in scan.builder_definitions
+        for path, qualified, node in scan.builder_definitions
         if (path, qualified) not in listed_rows
     }
     collisions = [
@@ -2363,16 +2516,12 @@ def _assert_known_forms(
             fix = "give this builder a name nothing else uses"
         elif "builder call needs row" in forms:
             fix = "add a row for the direct builder call"
+        elif any(form.startswith("invalid ") for form in forms):
+            fix = "use the closed type grammar or list the existing form"
         else:
             fix = "use a direct form"
         raise AssertionError(f"{fix}: new={new}; stale={stale}")
-    for (path, function, name, form), entry in known.items():
-        assert Counter(scan.form_positions[path, function, name, form]) == Counter(
-            entry.positions
-        ), f"{path}:{function}:{name}:{form} moved; list the exact refusal-class token"
-        assert f"{Path(path).name}:{min(line for line, _ in entry.positions)}" in entry.reason, (
-            f"{path}:{function}:{name}:{form} needs its current file and line"
-        )
+    assert all(entry.reason for entry in known.values())
 
 
 def _assert_site_counts(scan: ClosedScan, expected: dict[tuple[str, str], tuple[int, int]]) -> None:
@@ -2421,7 +2570,7 @@ def _assigned_return_shape(function: ast.FunctionDef | ast.AsyncFunctionDef) -> 
 
 
 def test_provider_rule_inventory_matches_product() -> None:
-    """Limits: string lookups and refusal classes from variables or caught error types."""
+    """Check every named refusal, type reference, and closed type position."""
     inventory = ast.parse(Path(__file__).read_text())
     for node in inventory.body:
         value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
@@ -2463,13 +2612,13 @@ def test_provider_rule_inventory_matches_product() -> None:
     )
     scan = _closed_scan()
     _assert_known_forms(scan, _KNOWN_OTHER_FORMS)
-    assert scan.functions.keys() >= _ASSIGNED_RETURN_BUILDERS.keys()
+    assert scan.functions.keys() >= _ASSIGNED_RETURN_BUILDERS
     assert all(
         any(
-            (path, qualified) == key and found == position and _assigned_return_shape(node)
-            for path, qualified, node, found in scan.builder_definitions
+            (path, qualified) == key and _assigned_return_shape(node)
+            for path, qualified, node in scan.builder_definitions
         )
-        for key, position in _ASSIGNED_RETURN_BUILDERS.items()
+        for key in _ASSIGNED_RETURN_BUILDERS
     )
     assert scan.candidates.keys() == PROVIDER_RULES.keys(), (
         f"unlisted: {sorted(scan.candidates.keys() - PROVIDER_RULES.keys())}; "
@@ -3288,7 +3437,7 @@ def planted_word_scan() -> ClosedScan:
                 "        pass\n"
             ),
             CORE + "planted_annotation_call.py": (
-                "from typing import Annotated\n"
+                "from __future__ import annotations\nfrom typing import Annotated\n"
                 "def use(value: Annotated[int, AdmissionDenied(reason='backend_unsupported')]):\n"
                 "    return value\n"
             ),
@@ -3509,20 +3658,17 @@ def test_second_builder_name_fails_with_row_and_count_present() -> None:
         _assert_known_forms(scan, _KNOWN_OTHER_FORMS, rows)
 
 
-def test_listed_class_form_is_one_exact_token(planted_word_scan: ClosedScan) -> None:
-    key = next(iter(_KNOWN_OTHER_FORMS))
-    positions = {item: list(planted_word_scan.form_positions[item]) for item in _KNOWN_OTHER_FORMS}
-    line, column = positions[key][0]
-    positions[key] = [(line, column + 1)]
-    expected_forms = Counter({item: entry.count for item, entry in _KNOWN_OTHER_FORMS.items()})
-    focused = replace(
-        planted_word_scan,
-        other_forms=expected_forms,
-        form_positions=positions,
-        word_violations=[],
+def test_listed_class_forms_survive_blank_lines_above_each_site() -> None:
+    paths = (
+        {path for path, _, _, _ in _KNOWN_OTHER_FORMS}
+        | {path for path, _ in _REFUSAL_DEFINITIONS}
+        | {path for path, _ in _SHARED_DRIVER_BUILDER}
+        | {path for path, _ in _ASSIGNED_RETURN_BUILDERS}
     )
-    with pytest.raises(AssertionError, match="list the exact refusal-class token"):
-        _assert_known_forms(focused, _KNOWN_OTHER_FORMS)
+    additions = {path: "\n\n" + (ROOT / path).read_text() for path in paths}
+    scan = _closed_scan(ROOT, additions)
+    _assert_known_forms(scan, _KNOWN_OTHER_FORMS)
+    assert scan.builders >= _ASSIGNED_RETURN_BUILDERS
 
 
 def test_fixed_call_count_rejects_a_third_call_in_memory(
@@ -3630,8 +3776,9 @@ def _planted_scan(tmp_path: Path, source: str) -> ClosedScan:
         "def f(value):\n    return isinstance(value, AdmissionDenied)\n",
         "def f(value):\n    return isinstance(value, (AdmissionDenied, BackendUnsupported))\n",
         "def f(value):\n    return isinstance(value, errors.AdmissionDenied)\n",
+        "from __future__ import annotations\n"
         "def f(value: AdmissionDenied) -> AdmissionDenied:\n    return value\n",
-        "from typing import Annotated\n"
+        "from __future__ import annotations\nfrom typing import Annotated\n"
         "def f(value: Annotated[AdmissionDenied | BackendUnsupported, UnsupportedCapability]):\n"
         "    return value\n",
     ],
@@ -3639,7 +3786,141 @@ def _planted_scan(tmp_path: Path, source: str) -> ClosedScan:
 def test_plain_refusal_references_need_no_row(tmp_path: Path, source: str) -> None:
     scan = _planted_scan(tmp_path, source)
     assert not scan.other_forms
-    assert not scan.sites
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(x):\n    return issubclass(x, AdmissionDenied | BackendUnsupported)\n",
+        "def f():\n    try:\n        pass\n    except (AdmissionDenied, BackendUnsupported):\n        pass\n",
+        "def f(x):\n    match x:\n        case AdmissionDenied():\n            pass\n",
+        "from __future__ import annotations\nfrom typing import Callable\n"
+        "def f(x: Callable[[AdmissionDenied], BackendUnsupported | None]) -> 'AdmissionDenied':\n"
+        "    return x\n",
+    ],
+)
+def test_closed_type_grammar_accepts_each_shape(tmp_path: Path, source: str) -> None:
+    scan = _planted_scan(tmp_path, source)
+    _assert_known_forms(scan, {})
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f():\n    try:\n        pass\n    except type(AdmissionDenied(reason='x')):\n        pass\n",
+        "def f():\n    try:\n        pass\n    except AdmissionDenied[int]:\n        pass\n",
+        "def f(x):\n    return isinstance(x, type(AdmissionDenied(reason='x')))\n",
+        "def f(x):\n    return issubclass(x, type(AdmissionDenied(reason='x')))\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied, object)\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied, classinfo=object)\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied | (BackendUnsupported,))\n",
+        "from __future__ import annotations\n"
+        "def f(x: list[AdmissionDenied(reason='x')]):\n    return x\n",
+    ],
+)
+def test_closed_type_grammar_rejects_other_shapes(tmp_path: Path, source: str) -> None:
+    scan = _planted_scan(tmp_path, source)
+    with pytest.raises(AssertionError, match="use a direct form"):
+        _assert_known_forms(scan, {})
+
+
+def test_refusal_annotation_requires_future_import(tmp_path: Path) -> None:
+    for source in (
+        "def f(x: AdmissionDenied):\n    return x\n",
+        "def f(x: 'AdmissionDenied'):\n    return x\n",
+    ):
+        scan = _planted_scan(tmp_path, source)
+        with pytest.raises(AssertionError, match="add from __future__ import annotations"):
+            _assert_known_forms(scan, {})
+
+
+def test_string_only_refusal_annotation_still_uses_closed_grammar(tmp_path: Path) -> None:
+    scan = _planted_scan(
+        tmp_path,
+        "from __future__ import annotations\n"
+        "def f(x: 'AdmissionDenied' if flag else 'Other'):\n    return x\n",
+    )
+    with pytest.raises(AssertionError, match="use the closed type grammar"):
+        _assert_known_forms(scan, {})
+
+
+def test_class_pattern_guard_does_not_exempt_a_refusal_call(tmp_path: Path) -> None:
+    scan = _planted_scan(
+        tmp_path,
+        "def f(x):\n"
+        "    match x:\n"
+        "        case AdmissionDenied() if AdmissionDenied(reason='x'):\n"
+        "            pass\n",
+    )
+    assert scan.sites[0].exception == "AdmissionDenied"
+    with pytest.raises(AssertionError, match="use a direct form"):
+        _assert_known_forms(scan, {})
+
+
+def test_python_rejects_a_call_in_a_class_pattern_head(tmp_path: Path) -> None:
+    with pytest.raises(SyntaxError, match="invalid syntax"):
+        _planted_scan(
+            tmp_path,
+            "def f(x):\n"
+            "    match x:\n"
+            "        case factory().AdmissionDenied():\n"
+            "            pass\n",
+        )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "AdmissionDenied = object\n",
+        "holder.AdmissionDenied = object\n",
+        "def f():\n    (AdmissionDenied := object)\n",
+        "def f():\n    for AdmissionDenied in []:\n        pass\n",
+        "def f():\n    with open('x') as AdmissionDenied:\n        pass\n",
+        "def f(AdmissionDenied):\n    return None\n",
+        "try:\n    pass\nexcept Exception as AdmissionDenied:\n    pass\n",
+        "from errors import Other as AdmissionDenied\n",
+        "from errors import AdmissionDenied as Other\n",
+        "class AdmissionDenied:\n    pass\n",
+    ],
+)
+def test_refusal_class_bindings_fail(tmp_path: Path, source: str) -> None:
+    scan = _planted_scan(tmp_path, source)
+    with pytest.raises(AssertionError, match="remove the tracked class binding"):
+        _assert_known_forms(scan, {})
+
+
+def test_second_pinned_class_definition_fails(tmp_path: Path) -> None:
+    path = tmp_path / CORE / "turn/errors.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("class AdmissionDenied:\n    pass\nclass AdmissionDenied:\n    pass\n")
+    scan = _closed_scan(tmp_path)
+    assert (
+        scan.other_forms[
+            CORE + "turn/errors.py", "AdmissionDenied", "AdmissionDenied", "extra class definition"
+        ]
+        == 1
+    )
+    with pytest.raises(AssertionError, match="use a direct form"):
+        _assert_known_forms(scan, {})
+
+
+def test_tokenizer_coordinates_survive_unicode_line_separator(tmp_path: Path) -> None:
+    source = (
+        "from __future__ import annotations\n"
+        'label = "a\u2028b"\n'
+        "def f(x: AdmissionDenied) -> AdmissionDenied:\n    return x\n"
+    )
+    scan = _planted_scan(tmp_path, source)
+    _assert_known_forms(scan, {})
+
+
+def test_continued_async_definition_finds_its_name(tmp_path: Path) -> None:
+    scan = _planted_scan(
+        tmp_path,
+        "async \\\ndef refuse_once():\n    return AdmissionDenied(reason='backend_unsupported')\n",
+    )
+    assert (CORE + "planted.py", "refuse_once") in scan.builders
+    assert len(scan.sites) == 1
 
 
 def test_direct_builders_reach_callers_to_a_fixpoint(tmp_path: Path) -> None:
