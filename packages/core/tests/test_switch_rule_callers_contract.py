@@ -1105,6 +1105,10 @@ _EXTRA_RULES = {
         "SlackApp._run_continuation_turn_observed",
     ): ProviderRule("runtime", "raises", "current chat turn, owner, or spend state"),
     (
+        "packages/adapters/slack/daimon/adapters/slack/watch_access.py",
+        "require_watch_post_access",
+    ): ProviderRule("runtime", "raises", "current watch owner and delivery access"),
+    (
         "packages/adapters/teams/daimon/adapters/teams/app.py",
         "TeamsApp._require_watch_owner",
     ): ProviderRule("runtime", "raises", "current chat turn, owner, or spend state"),
@@ -1288,13 +1292,13 @@ _SITE_COUNTS = {
     ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "_watch_of"): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "deliver_dm_report"): (
-        1,
+        2,
         0,
     ),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.guild_id",
-    ): (2, 1),
+    ): (4, 1),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_open",
@@ -1307,8 +1311,12 @@ _SITE_COUNTS = {
         "packages/adapters/slack/daimon/adapters/slack/app.py",
         "SlackApp._run_continuation_turn_observed",
     ): (2, 0),
+    (
+        "packages/adapters/slack/daimon/adapters/slack/watch_access.py",
+        "require_watch_post_access",
+    ): (1, 0),
     ("packages/adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._require_watch_owner"): (
-        1,
+        2,
         0,
     ),
     ("packages/adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._run_continuation"): (2, 0),
@@ -1783,6 +1791,25 @@ def _tree_locations(
     return parents, scopes
 
 
+def _direct_form(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> tuple[bool, bool]:
+    """An awaited call or conditional branch stands where its enclosing form stands."""
+    current: ast.AST = call
+    while True:
+        parent = parents.get(current)
+        if (
+            isinstance(parent, ast.Await)
+            and parent.value is current
+            or isinstance(parent, ast.IfExp)
+            and current in (parent.body, parent.orelse)
+        ):
+            current = parent
+        else:
+            return (
+                isinstance(parent, ast.Raise) and parent.exc is current,
+                isinstance(parent, ast.Return) and parent.value is current,
+            )
+
+
 def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> ClosedScan:
     """Find refusal sites and builder words without resolving Python bindings."""
     trees: list[
@@ -1809,6 +1836,8 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
                 annotation = node.annotation
             elif isinstance(node, ast.ExceptHandler):
                 annotation = node.type
+            elif isinstance(node, ast.MatchClass):
+                annotation = node.cls
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -1840,9 +1869,7 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
     builders: set[tuple[str, str]] = {
         (path, scopes[call])
         for path, call, parents, scopes in calls
-        if _last_identifier(call.func) in REFUSAL_CLASSES
-        and isinstance(parent := parents.get(call), ast.Return)
-        and parent.value is call
+        if _last_identifier(call.func) in REFUSAL_CLASSES and _direct_form(call, parents)[1]
     }
     builders.update(_ASSIGNED_RETURN_BUILDERS & functions.keys())
     while True:
@@ -1850,9 +1877,7 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
         added = {
             (path, scopes[call])
             for path, call, parents, scopes in calls
-            if _last_identifier(call.func) in builder_names
-            and isinstance(parent := parents.get(call), ast.Return)
-            and parent.value is call
+            if _last_identifier(call.func) in builder_names and _direct_form(call, parents)[1]
         } - builders
         if not added:
             break
@@ -1946,9 +1971,7 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
             function = scopes[node]
             parent = parents.get(node)
             if isinstance(parent, ast.Call) and parent.func is node:
-                outer = parents.get(parent)
-                direct_raise = isinstance(outer, ast.Raise) and outer.exc is parent
-                direct_return = isinstance(outer, ast.Return) and outer.value is parent
+                direct_raise, direct_return = _direct_form(parent, parents)
                 refusal = _refusal_call(parent)
                 reason = refusal[1] if refusal is not None else None
                 nonliteral = refusal[2] if refusal is not None else False
@@ -1973,9 +1996,7 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
             assert func.end_lineno is not None and func.end_col_offset is not None
             position = (func.end_lineno, func.end_col_offset - len(name), name)
             call_words.add(position)
-            parent = parents.get(call)
-            direct_raise = isinstance(parent, ast.Raise) and parent.exc is call
-            direct_return = isinstance(parent, ast.Return) and parent.value is call
+            direct_raise, direct_return = _direct_form(call, parents)
             function = scopes[call]
             if not (direct_raise or direct_return):
                 continue
@@ -2076,17 +2097,12 @@ _ASSIGNED_RETURN_BUILDERS = {(CORE + "turn/output.py", "_refuse_repeated_output"
 
 
 _KNOWN_OTHER_FORMS_TEXT = """\
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|_refuse_watch_dm_access|indirect call|1|watch_delivery.py:176: awaits the local refusal builder before raising it
-packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report.guild_id|_refuse_watch_dm_access|indirect call|2|watch_delivery.py:118,139: awaits the local refusal builder before raising it
-packages/adapters/slack/daimon/adapters/slack/watch_access.py|require_watch_post_access|pause_for_lost_access|indirect call|1|watch_access.py:64: awaits the imported refusal builder before raising it
-packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._require_watch_owner|pause_for_lost_access|indirect call|1|app.py:2574: awaits the imported refusal builder before raising it
 packages/adapters/web/daimon/adapters/web/turns.py||AdmissionDenied|Tuple|1|turns.py:132: stores a refusal class in the existing caught-error tuple
-packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|2|turns.py:503,507: constructs a refusal inside an awaited call
+packages/adapters/web/daimon/adapters/web/turns.py|WebTurns._admitted|AdmissionDenied|indirect call|1|turns.py:507: passes a refusal to the card helper instead of raising it
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|AdmissionDenied|Dict|1|channel_backend.py:1263: existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|BackendUnsupported|Dict|1|channel_backend.py:1264: existing refusal class to cause mapping
 packages/core/daimon/core/channel_backend.py|backend_refusal_causes|UnsupportedCapability|Dict|1|channel_backend.py:1266: existing refusal class to cause mapping
 packages/core/daimon/core/turn/output.py|_refuse_repeated_output|AdmissionDenied|indirect call|1|output.py:62: existing assign then return refusal builder
-packages/core/daimon/core/turn/termination.py|termination_reason|AdmissionDenied|MatchClass|1|termination.py:246: matches a caught refusal class
 """
 
 
@@ -2118,6 +2134,9 @@ def _assert_known_forms(
     scan: ClosedScan,
     known: dict[tuple[str, str, str, str], tuple[int, str]],
 ) -> None:
+    assert all(name in REFUSAL_CLASSES for _, _, name, _ in known), (
+        "use a direct form: builder names have no listed exceptions"
+    )
     expected = Counter({key: count for key, (count, _) in known.items()})
     new_builder_counts = Counter(
         name.rsplit(".", 1)[-1] for key, name in scan.builders if (key, name) not in PROVIDER_RULES
@@ -2205,9 +2224,7 @@ def _assigned_return_shape(function: ast.FunctionDef | ast.AsyncFunctionDef) -> 
 
 
 def test_provider_rule_inventory_matches_product() -> None:
-    """Silent inline comparisons, functions passed as values, string lookups,
-    and refusal classes taken from variables or caught error types are outside this scan.
-    """
+    """Limits: string lookups and refusal classes from variables or caught error types."""
     inventory = ast.parse(Path(__file__).read_text())
     for node in inventory.body:
         value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
@@ -3038,6 +3055,23 @@ def planted_word_scan() -> ClosedScan:
                 "from daimon.core.turn.admission import _backend_refusal as alias\n"
             ),
             CORE + "planted_value.py": "def use():\n    return consume(_backend_refusal)\n",
+            CORE + "planted_await_assignment.py": (
+                "from daimon.core.continuity.watch_turn import pause_for_lost_access\n"
+                "async def use():\n"
+                "    error = await pause_for_lost_access(None, None)\n"
+                "    raise error\n"
+            ),
+            CORE + "planted_await_without_row.py": (
+                "from daimon.core.continuity.watch_turn import pause_for_lost_access\n"
+                "async def use():\n    raise await pause_for_lost_access(None, None)\n"
+            ),
+            CORE + "planted_conditional_without_row.py": (
+                "def use(flag):\n"
+                "    raise AdmissionDenied(reason='backend_unsupported') if flag else RuntimeError()\n"
+            ),
+            CORE + "planted_class_collection.py": (
+                "PLANTED_CAUSES = {AdmissionDenied: 'planted'}\n"
+            ),
             CORE + "planted_class.py": (
                 "class Holder:\n"
                 "    if True:\n"
@@ -3098,6 +3132,27 @@ def planted_word_scan() -> ClosedScan:
             "use a direct form",
         ),
         (
+            CORE + "planted_await_assignment.py",
+            "use",
+            "pause_for_lost_access",
+            "indirect call",
+            "use a direct form",
+        ),
+        (
+            CORE + "planted_await_without_row.py",
+            "use",
+            "pause_for_lost_access",
+            "builder call needs row",
+            "add a row",
+        ),
+        (
+            CORE + "planted_class_collection.py",
+            "",
+            "AdmissionDenied",
+            "Dict",
+            "use a direct form",
+        ),
+        (
             CORE + "planted_class.py",
             "Holder.use",
             "_refuse_branch",
@@ -3149,6 +3204,21 @@ def test_unpacked_refusal_reason_is_a_nonliteral_site_in_memory(
         site for site in planted_word_scan.sites if (site.path, site.function) == (path, "refuse")
     )
     assert site.reason == "**kwargs" and site.nonliteral
+    relevant = [
+        site
+        for site in planted_word_scan.sites
+        if (site.path, site.function) in _SITE_COUNTS or site.path == path
+    ]
+    with pytest.raises(AssertionError, match="add a row or update its exact site count"):
+        _assert_site_counts(replace(planted_word_scan, sites=relevant), _SITE_COUNTS)
+
+
+def test_conditional_refusal_without_row_fails_in_memory(planted_word_scan: ClosedScan) -> None:
+    path = CORE + "planted_conditional_without_row.py"
+    site = next(
+        site for site in planted_word_scan.sites if (site.path, site.function) == (path, "use")
+    )
+    assert site.raised and site.reason == "backend_unsupported"
     relevant = [
         site
         for site in planted_word_scan.sites
@@ -3245,6 +3315,32 @@ def test_direct_builders_reach_callers_to_a_fixpoint(tmp_path: Path) -> None:
     )
     assert scan.other_forms[path, "wrap", "make", "builder call needs row"] == 1
     assert scan.other_forms[path, "use", "wrap", "builder call needs row"] == 1
+
+
+def test_awaited_and_conditional_calls_are_direct(tmp_path: Path) -> None:
+    path = CORE + "planted.py"
+    scan = _planted_scan(
+        tmp_path,
+        "async def make():\n    return AdmissionDenied(reason='backend_unsupported')\n"
+        "async def raise_it():\n    raise await make()\n"
+        "async def return_it():\n    return await make()\n"
+        "def choose(flag):\n"
+        "    raise AdmissionDenied(reason='a') if flag else BackendUnsupported('b')\n"
+        "def type_test(error):\n"
+        "    match error:\n"
+        "        case AdmissionDenied():\n"
+        "            return None\n",
+    )
+    assert scan.builders == {(path, "make"), (path, "return_it")}
+    assert {(site.function, site.exception, site.raised, site.returned) for site in scan.sites} == {
+        ("make", "AdmissionDenied", False, True),
+        ("raise_it", "make", True, False),
+        ("return_it", "make", False, True),
+        ("choose", "AdmissionDenied", True, False),
+        ("choose", "BackendUnsupported", True, False),
+    }
+    assert not any(key[1] == "type_test" for key in scan.other_forms)
+    assert not any(key[3] == "indirect call" for key in scan.other_forms)
 
 
 @pytest.mark.parametrize(
