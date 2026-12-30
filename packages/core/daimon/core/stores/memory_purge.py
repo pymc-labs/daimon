@@ -23,7 +23,7 @@ from daimon.core._models import (
 )
 from daimon.core.stores.erasure_work import pending_ids as pending_erasure_ids
 from daimon.core.stores.session_settle_state import count_recorded_agent_chats
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -118,10 +118,82 @@ async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int,
         return erasures, retirements or 0
 
 
-async def memory_table_counts(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
+async def selfhosted_entries(
+    sessions: async_sessionmaker[AsyncSession], selected: str | None
+) -> list[dict[str, Any]]:
+    """Store IDs and file counts for the selected workspaces, including archived stores."""
+    query = (
+        select(
+            SelfHostedMemoryStore.id,
+            SelfHostedMemoryStore.tenant_id,
+            func.count(SelfHostedMemory.id),
+        )
+        .outerjoin(SelfHostedMemory, SelfHostedMemory.store_id == SelfHostedMemoryStore.id)
+        .group_by(SelfHostedMemoryStore.id, SelfHostedMemoryStore.tenant_id)
+        .order_by(SelfHostedMemoryStore.tenant_id, SelfHostedMemoryStore.id)
+    )
+    if selected is not None:
+        query = query.where(SelfHostedMemoryStore.tenant_id == uuid.UUID(selected))
     async with sessions() as session:
-        stores = await session.scalar(select(func.count()).select_from(SelfHostedMemoryStore))
-        memories = await session.scalar(select(func.count()).select_from(SelfHostedMemory))
+        return [
+            {"tenant_id": str(tenant), "store_id": str(store), "files": files, "state": "pending"}
+            for store, tenant, files in (await session.execute(query)).tuples()
+        ]
+
+
+async def delete_selfhosted_entry(
+    sessions: async_sessionmaker[AsyncSession], *, tenant_id: str, store_id: str, files: int
+) -> str:
+    """Delete inventoried files before their store, atomically; never follow a changed owner."""
+    store_uuid = uuid.UUID(store_id)
+    tenant_uuid = uuid.UUID(tenant_id)
+    async with sessions.begin() as session:
+        owner = await session.scalar(
+            select(SelfHostedMemoryStore.tenant_id)
+            .where(SelfHostedMemoryStore.id == store_uuid)
+            .with_for_update()
+        )
+        if owner is None:
+            return "done"
+        if owner != tenant_uuid:
+            return "changed"
+        current_files = await session.scalar(
+            select(func.count())
+            .select_from(SelfHostedMemory)
+            .where(SelfHostedMemory.store_id == store_uuid)
+        )
+        if current_files != files:
+            return "changed"
+        await session.execute(
+            delete(SelfHostedMemory).where(SelfHostedMemory.store_id == store_uuid)
+        )
+        deleted = await session.scalar(
+            delete(SelfHostedMemoryStore)
+            .where(
+                SelfHostedMemoryStore.id == store_uuid,
+                SelfHostedMemoryStore.tenant_id == tenant_uuid,
+            )
+            .returning(SelfHostedMemoryStore.id)
+        )
+        return "done" if deleted is not None else "changed"
+
+
+async def memory_table_counts(
+    sessions: async_sessionmaker[AsyncSession], selected: str | None = None
+) -> tuple[int, int]:
+    async with sessions() as session:
+        store_query = select(func.count()).select_from(SelfHostedMemoryStore)
+        memory_query = (
+            select(func.count())
+            .select_from(SelfHostedMemory)
+            .join(SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id)
+        )
+        if selected is not None:
+            tenant_uuid = uuid.UUID(selected)
+            store_query = store_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
+            memory_query = memory_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
+        stores = await session.scalar(store_query)
+        memories = await session.scalar(memory_query)
         return stores or 0, memories or 0
 
 

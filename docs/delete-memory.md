@@ -2,10 +2,13 @@
 
 This operation cannot be undone. Start with one workspace. Turn off and lock
 shared, channel and personal memory on every service. Confirm every service
-runs a build where a locked switch overrides what a conversation recorded;
-this prevents an old chat from creating a replacement store.
+runs a build that creates no store while memory is locked off. A conversation
+that still has a deleted store attached goes on without it; nothing recreates
+the store.
 Finish erasure and workspace retirement work. Stop agent conversion and deletion
 while the run proceeds.
+Do not move to another provider workspace between locking memory off and
+completing the deletion proof.
 
 Record the date and time the three switches were locked on every service. The
 longest locally bounded chat, workflow, scheduled and operator turn is 45
@@ -30,11 +33,14 @@ uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-
 
 The inventory is an owner-only file of store IDs, row keys, fetch results and
 deletion classes. The dry run's in-use count covers known kinds only and never
-blocks deletion. Review the counts and entries before `--apply`.
+blocks deletion. It also counts Daimon's own memory stores and files per
+workspace without showing names, paths or content. Review the counts and
+entries before `--apply`.
 
-Apply can resume from the file after interruption, and leaves a provider-refused
-in-use store and its pointer for a later run. An inventory older than 24 hours cannot
-start a provider deletion, including an in-use retry. Deletion also requires
+Apply can resume from the file after interruption. It deletes Daimon's own memory
+files before their store rows in the selected workspaces. A provider-refused
+in-use store and its pointer remain for a later run. An inventory older than
+24 hours cannot start a provider deletion, including an in-use retry. Deletion also requires
 locked-off switches and no pending erasure or retirement. A confirmed-gone
 entry can still clear its pointer. A different provider key is refused.
 Stores without ownership proof remain for a person to review.
@@ -52,7 +58,8 @@ ID appears in a move record. It also fails on stores with no owner evidence,
 because their owner cannot be ruled out. A one-workspace verify counts those
 stores without failing for that count alone.
 
-Run record: switches locked at [DATE AND TIME]; longest local turn limit 45
+Run record: switches locked at [DATE AND TIME]; no provider workspace move until
+the deletion proof: [CONFIRMED]; longest local turn limit 45
 minutes; MCP provider turn upper limit **none proven**; deletion at [DATE AND
 TIME]. After deletion, send one
 message to an old chat thread, then list the provider's stores again and

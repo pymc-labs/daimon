@@ -32,12 +32,14 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.stores.agent_memory_stores import clear_memory_store_if_matches
 from daimon.core.stores.memory_purge import (
+    delete_selfhosted_entry,
     known_in_use_counts,
     memory_table_counts,
     move_store_id_exists,
     move_store_ids,
     pending_work,
     pointer_rows,
+    selfhosted_entries,
     workspace_ids,
 )
 from daimon.core.workspace_move_copy import Workspace
@@ -111,6 +113,8 @@ def _load(path: Path) -> dict[str, Any]:
         data: dict[str, Any] = json.load(source)
     if data.get("version") != 1:
         raise PurgeRefused("The inventory file has an unsupported version.")
+    if not isinstance(data.get("selfhosted_entries"), list):
+        raise PurgeRefused("The inventory lacks self-hosted memory; make a new inventory.")
     return data
 
 
@@ -265,6 +269,7 @@ async def inventory(
         "selected_workspace": selected,
         "listed_ids": sorted(listed_ids),
         "entries": [*rows, *sorted(other, key=lambda item: item["store_id"])],
+        "selfhosted_entries": await selfhosted_entries(rt.sessionmaker, selected),
         "known_in_use": await known_in_use_counts(rt.sessionmaker),
     }
     _save(path, data, new=True)
@@ -307,16 +312,44 @@ def _binding(row: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(row[key] for key in _ROW_BINDING)
 
 
+def _selfhosted_counts(data: dict[str, Any]) -> list[dict[str, Any]]:
+    groups: dict[str, Counter[str]] = defaultdict(Counter)
+    for entry in data["selfhosted_entries"]:
+        group = groups[entry["tenant_id"]]
+        group["stores"] += 1
+        group["files"] += entry["files"]
+    selected = data["selected_workspace"]
+    if selected is not None:
+        groups[selected]  # Show zero counts for an empty selected workspace.
+    return [
+        {"workspace_id": workspace, "stores": counts["stores"], "files": counts["files"]}
+        for workspace, counts in sorted(groups.items())
+    ]
+
+
 def print_counts(console: Console, data: dict[str, Any], *, as_json: bool) -> None:
     rows = _counts(data)
+    selfhosted = _selfhosted_counts(data)
     known = data.get("known_in_use", {})
     if as_json:
-        console.print_json(data={"stores": rows, "in_use": {"label": "known kinds only", **known}})
+        console.print_json(
+            data={
+                "stores": rows,
+                "selfhosted": selfhosted,
+                "in_use": {"label": "known kinds only", **known},
+            }
+        )
         return
     columns = ("workspace_id", "kind", *_COUNT_COLUMNS)
     console.print("  ".join(columns), markup=False)
     for row in rows:
         console.print("  ".join(str(row.get(column, 0)) for column in columns), markup=False)
+    console.print("selfhosted_memory  workspace_id  stores  files", markup=False)
+    for row in selfhosted:
+        console.print(
+            f"selfhosted_memory  {row['workspace_id']}  {row['stores']}  {row['files']}",
+            markup=False,
+        )
     console.print("In use (known kinds only): " + json.dumps(known, sort_keys=True), markup=False)
 
 
@@ -355,8 +388,13 @@ async def apply(
         if entry["class"] in ("deletable_row", "deletable_move", "already_gone")
     ]
     actions = [(_apply_action(entry), entry) for entry in targets]
+    own_entries = data["selfhosted_entries"]
+    if any(entry["state"] not in ("pending", "done", "changed") for entry in own_entries):
+        raise PurgeRefused("The inventory has an unknown self-hosted entry state.")
     delete_refusal: PurgeRefused | None = None
-    if any(action.may_delete_provider for action, _ in actions):
+    if any(action.may_delete_provider for action, _ in actions) or any(
+        entry["state"] == "pending" for entry in own_entries
+    ):
         try:
             if datetime.now(UTC) - datetime.fromisoformat(data["created_at"]) > MAX_INVENTORY_AGE:
                 raise PurgeRefused("The inventory is older than 24 hours; make a new inventory.")
@@ -474,7 +512,23 @@ async def apply(
                 _record_entry_state(entry, "done" if cleared else "row_changed")
                 failures += not cleared
             _save(path, data)
-    incomplete = sum(_apply_action(entry).name != "skip" for entry in targets)
+    for entry in own_entries:
+        if entry["state"] != "pending":
+            continue
+        if delete_refusal is not None:
+            failures += 1
+            continue
+        entry["state"] = await delete_selfhosted_entry(
+            rt.sessionmaker,
+            tenant_id=entry["tenant_id"],
+            store_id=entry["store_id"],
+            files=entry["files"],
+        )
+        failures += entry["state"] != "done"
+        _save(path, data)
+    incomplete = sum(_apply_action(entry).name != "skip" for entry in targets) + sum(
+        entry["state"] != "done" for entry in own_entries
+    )
     if failures or incomplete:
         in_use = sum(entry["state"] == "in_use" for entry in targets)
         raise PurgeRefused(
@@ -508,7 +562,7 @@ async def verify(
     listed_ids = {store.id for store in listed}
     all_moved = await move_store_ids(rt.sessionmaker)
     local_workspaces = await workspace_ids(rt.sessionmaker)
-    own_stores, own_memories = await memory_table_counts(rt.sessionmaker)
+    own_stores, own_memories = await memory_table_counts(rt.sessionmaker, selected)
     erasures, retirements = await pending_work(rt.sessionmaker)
     moved = (
         all_moved
@@ -538,7 +592,8 @@ async def verify(
     }
     remaining_by_class = Counter(deliberately_kept.get(_binding(row), "unexpected") for row in rows)
     unexpected_rows = remaining_by_class["unexpected"]
-    incomplete = sum(entry["state"] != "done" for entry in targets)
+    selfhosted_incomplete = sum(entry["state"] != "done" for entry in data["selfhosted_entries"])
+    incomplete = sum(entry["state"] != "done" for entry in targets) + selfhosted_incomplete
     result = {
         "inventory_fetched": len(data["entries"]),
         "deleted_fetched": sum(entry["state"] == "done" for entry in targets),
@@ -555,6 +610,7 @@ async def verify(
         "unexpected_rows": unexpected_rows,
         "selfhosted_stores": own_stores or 0,
         "selfhosted_memories": own_memories or 0,
+        "selfhosted_incomplete": selfhosted_incomplete,
         "erasure_jobs": erasures or 0,
         "workspace_retirements": retirements or 0,
     }

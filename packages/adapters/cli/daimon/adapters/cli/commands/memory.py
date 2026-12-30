@@ -1,9 +1,9 @@
-"""`daimon memory` — read-only view of an agent's MA memory store.
+"""`daimon memory` — inspect stored agent memory or run an inventory-led purge.
 
 `personal-report` scans every agent's SHARED store for entries that look
 personal (`daimon.core.memory_personal_scan`) and prints, per agent, a count
-and a few redacted examples. Like the rest of this group it only reads: it
-never moves, edits or deletes a memory.
+and a few redacted examples without changing memory. The purge commands
+inventory, delete and verify stored agent memory.
 """
 
 from __future__ import annotations

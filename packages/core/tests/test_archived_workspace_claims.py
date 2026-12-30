@@ -304,7 +304,13 @@ _EXEMPT: dict[tuple[str, str], str] = {
         "verification checks fresh provider stores against live and archived local workspaces"
     ),
     ("stores/memory_purge.py", "memory_table_counts"): (
-        "verification counts memory in archived workspaces because their provider stores remain"
+        "verification counts archived self-hosted stores and files until they are deleted"
+    ),
+    ("stores/memory_purge.py", "selfhosted_entries"): (
+        "inventory counts files in archived self-hosted stores for the selected workspaces"
+    ),
+    ("stores/memory_purge.py", "delete_selfhosted_entry"): (
+        "operator deletion includes inventoried archived self-hosted stores and files"
     ),
     ("stores/memory_purge.py", "pending_work"): (
         "archived workspaces may still owe erasure or retirement work; deletion waits for it"

@@ -29,6 +29,8 @@ from daimon.core._models import (
     AgentMemoryStore,
     AgentPersonalMemoryStore,
     ErasureWork,
+    SelfHostedMemory,
+    SelfHostedMemoryStore,
     SessionSettleState,
     TenantRetirement,
     ThreadSession,
@@ -40,6 +42,7 @@ from daimon.core._models import (
     WorkspaceMoveMap,
 )
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.stores.selfhosted_memory import content_sha256
 from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import (
@@ -51,8 +54,8 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from pydantic import SecretStr
 from rich.console import Console
-from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import delete, event, select
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 
 def test_row_classification_requires_fetched_workspace() -> None:
@@ -86,6 +89,11 @@ def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
     unsupported.chmod(0o600)
     with pytest.raises(PurgeRefused, match="unsupported version"):
         _load(unsupported)
+    incomplete = tmp_path / "old-inventory.json"
+    incomplete.write_text('{"version":1}')
+    incomplete.chmod(0o600)
+    with pytest.raises(PurgeRefused, match="lacks self-hosted memory"):
+        _load(incomplete)
 
 
 @pytest.fixture(autouse=True)
@@ -261,6 +269,7 @@ async def test_inventory_and_apply_one_workspace(
         "selected_workspace",
         "listed_ids",
         "entries",
+        "selfhosted_entries",
         "known_in_use",
     }
     assert data["provider_workspace"] is None
@@ -686,7 +695,9 @@ async def test_provider_in_use_refusal_leaves_only_that_store_for_retry(
     assert ids["room"] not in state.stores
 
 
-@pytest.mark.parametrize("blocker", ["switch", "erasure", "retirement", "age"])
+@pytest.mark.parametrize(
+    "blocker", ["switch_on", "switch_unlocked", "erasure", "retirement", "age"]
+)
 async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_finishes(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -708,6 +719,18 @@ async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_fi
         AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
         for store in stores
     )
+    own_store = SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+    db_session.add(own_store)
+    await db_session.flush()
+    db_session.add(
+        SelfHostedMemory(
+            store_id=own_store.id,
+            tenant_id=tenant.id,
+            path="/still-here.md",
+            content="still here",
+            content_sha256=content_sha256("still here"),
+        )
+    )
     await db_session.commit()
     path = tmp_path / "retry.json"
     await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
@@ -716,8 +739,8 @@ async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_fi
     by_id[stores[0].id]["state"] = "in_use"
     by_id[stores[1].id]["state"] = "verified_gone"
     await rt.anthropic.beta.memory_stores.delete(stores[1].id)
-    if blocker == "switch":
-        rt.settings.features["memory_shared"] = "on"
+    if blocker in ("switch_on", "switch_unlocked"):
+        rt.settings.features["memory_shared"] = "on" if blocker == "switch_on" else "off"
         expected = "off and locked"
     elif blocker == "age":
         saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
@@ -756,6 +779,132 @@ async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_fi
     async with rt.sessionmaker() as session:
         rows = (await session.scalars(select(AgentMemoryStore))).all()
         assert [row.memory_store_id for row in rows] == [stores[0].id]
+        assert await session.get(SelfHostedMemoryStore, own_store.id) is not None
+        assert (await session.scalars(select(SelfHostedMemory))).one().store_id == own_store.id
+    assert json.loads(path.read_text())["selfhosted_entries"][0]["state"] == "pending"
+
+
+async def test_selfhosted_memory_counts_deletes_files_first_and_verifies_by_workspace(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="own-memory")
+    other = await make_tenant(db_session, workspace_id="other-own-memory")
+    own = [
+        SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared"),
+        SelfHostedMemoryStore(
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            scope="personal:test",
+            account_id=uuid.uuid4(),
+            archived_at=datetime.now(UTC),
+        ),
+    ]
+    another = SelfHostedMemoryStore(tenant_id=other.id, agent_id=uuid.uuid4(), scope="shared")
+    db_session.add_all([*own, another])
+    await db_session.flush()
+    for index, store in enumerate([*own, another]):
+        content = f"PLANTED-SELFHOSTED-CONTENT-{index}"
+        db_session.add(
+            SelfHostedMemory(
+                store_id=store.id,
+                tenant_id=store.tenant_id,
+                path=f"/PLANTED-SELFHOSTED-PATH-{index}.md",
+                content=content,
+                content_sha256=content_sha256(content),
+            )
+        )
+    await db_session.commit()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    path = tmp_path / "selfhosted.json"
+    data = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert {entry["store_id"] for entry in data["selfhosted_entries"]} == {
+        str(store.id) for store in own
+    }
+    console = Console(record=True)
+    print_counts(console, data, as_json=True)
+    output = console.export_text()
+    human_console = Console(record=True)
+    print_counts(human_console, data, as_json=False)
+    human_output = human_console.export_text()
+    assert f"selfhosted_memory  {tenant.id}  2  2" in human_output
+    assert json.loads(output)["selfhosted"] == [
+        {"workspace_id": str(tenant.id), "stores": 2, "files": 2}
+    ]
+    all_path = tmp_path / "selfhosted-all.json"
+    all_data = await inventory(rt, all_path, workspace_id=None, all_workspaces=True)
+    all_console = Console(record=True)
+    print_counts(all_console, all_data, as_json=True)
+    assert json.loads(all_console.export_text())["selfhosted"] == sorted(
+        [
+            {"workspace_id": str(tenant.id), "stores": 2, "files": 2},
+            {"workspace_id": str(other.id), "stores": 1, "files": 1},
+        ],
+        key=lambda row: row["workspace_id"],
+    )
+    for marker in ("PLANTED-SELFHOSTED-PATH", "PLANTED-SELFHOSTED-CONTENT"):
+        assert marker not in output
+        assert marker not in human_output
+        assert marker not in path.read_text()
+        assert marker not in all_path.read_text()
+    with pytest.raises(PurgeRefused, match='"selfhosted_memories": 2'):
+        await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+
+    rt.settings.features["memory_shared"] = "off"
+    with pytest.raises(PurgeRefused, match="off and locked"):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert all(entry["state"] == "pending" for entry in data["selfhosted_entries"])
+    rt.settings.features["memory_shared"] = "off:locked"
+
+    deletes: list[str] = []
+
+    def record_delete(_conn: object, _cursor: object, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith("DELETE FROM SELFHOSTED_"):
+            deletes.append(statement)
+
+    connection = cast(AsyncConnection, db_session.bind).sync_connection
+    assert connection is not None
+    event.listen(connection, "before_cursor_execute", record_delete)
+    try:
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    finally:
+        event.remove(connection, "before_cursor_execute", record_delete)
+    assert ["selfhosted_memories" in statement for statement in deletes] == [True, False] * 2
+    assert all(
+        entry["state"] == "done" for entry in json.loads(path.read_text())["selfhosted_entries"]
+    )
+    proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert proof["selfhosted_stores"] == proof["selfhosted_memories"] == 0
+    async with rt.sessionmaker() as session:
+        assert [row.id for row in (await session.scalars(select(SelfHostedMemoryStore))).all()] == [
+            another.id
+        ]
+        assert len((await session.scalars(select(SelfHostedMemory))).all()) == 1
+
+    late = SelfHostedMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), scope="shared")
+    db_session.add(late)
+    await db_session.flush()
+    db_session.add(
+        SelfHostedMemory(
+            store_id=late.id,
+            tenant_id=tenant.id,
+            path="/late.md",
+            content="late",
+            content_sha256=content_sha256("late"),
+        )
+    )
+    await db_session.commit()
+    with pytest.raises(PurgeRefused, match='"selfhosted_memories": 1'):
+        await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    async with rt.sessionmaker.begin() as session:
+        await session.execute(delete(SelfHostedMemory).where(SelfHostedMemory.store_id == late.id))
+    with pytest.raises(PurgeRefused, match='"selfhosted_stores": 1'):
+        await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    async with rt.sessionmaker.begin() as session:
+        await session.execute(
+            delete(SelfHostedMemoryStore).where(SelfHostedMemoryStore.id == late.id)
+        )
+    proof = await verify(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert proof["selfhosted_stores"] == proof["selfhosted_memories"] == 0
 
 
 async def test_changed_store_metadata_is_skipped(
@@ -948,10 +1097,12 @@ async def test_world_readable_inventory_is_refused_before_apply_or_verify(
     assert len(state.stores) == 8
 
 
+@pytest.mark.parametrize("switch_value", ["on", "off"])
 async def test_apply_refuses_wrong_key_age_and_unlocked_switch(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    switch_value: str,
 ) -> None:
     from datetime import UTC, datetime, timedelta
 
@@ -982,7 +1133,7 @@ async def test_apply_refuses_wrong_key_age_and_unlocked_switch(
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     saved["created_at"] = datetime.now(UTC).isoformat()
     path.write_text(json.dumps(saved))
-    rt.settings.features["memory_shared"] = "on"
+    rt.settings.features["memory_shared"] = switch_value
     with pytest.raises(PurgeRefused, match="off and locked"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert len(state.stores) == 8
