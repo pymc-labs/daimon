@@ -234,11 +234,24 @@ def test_the_count_sees_through_modes_and_counts_a_hard_link_once(tmp_path: Path
 async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    connected = asyncio.Event()
+    holds = 0
+    process_group: int | None = None
+
     async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal holds
+        holds += 1
+        connected.set()
         await reader.read()  # the clone waits on its proxy until it is stopped
         writer.close()
 
-    async def watch(self: TurnContext, start: float, limit: int, _: int | None = None) -> str:
+    async def watch(self: TurnContext, start: float, limit: int, pid: int | None = None) -> str:
+        nonlocal process_group
+        process_group = pid
+        try:
+            await asyncio.wait_for(connected.wait(), 10)  # sleep-ok: bound a missing proxy
+        except TimeoutError:
+            pytest.fail("the clone did not reach its proxy before the disk watch stopped it")
         return "Over."
 
     server = await asyncio.start_server(hold, "127.0.0.1", 0)
@@ -255,6 +268,10 @@ async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are
             with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
                 await setup(runtime, clone, SetupReply)
     assert not runtime.process_groups
+    assert holds == 1, "the clone reached the proxy and was stopped while it waited"
+    assert process_group is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process_group, 0)
     await runtime.bash("head -c 2M /dev/zero > big")
     monkeypatch.setenv("HARNESS_DISK_MB", "1")
     upload = {"files": [["a.txt", base64.b64encode(b"a").decode()]]}

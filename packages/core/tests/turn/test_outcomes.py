@@ -129,6 +129,7 @@ async def test_ceiling_outcome_replays_once_after_a_lock_timeout(
     observation = TurnObservation(sm, tenant.id, "discord", session_id="session")
     attempts: list[OutcomeRecord] = []
     lock_failures: list[str | None] = []
+    normal_write_lock_timeout = outcomes._WRITE_LOCK_TIMEOUT_MS
     monkeypatch.setattr(outcomes, "_WRITE_LOCK_TIMEOUT_MS", 1)
 
     async with sm() as blocker, asyncio.timeout(30):
@@ -163,6 +164,7 @@ async def test_ceiling_outcome_replays_once_after_a_lock_timeout(
             except DBAPIError as exc:
                 lock_failures.append(getattr(exc.orig, "sqlstate", None))
                 await blocker.rollback()
+                monkeypatch.setattr(outcomes, "_WRITE_LOCK_TIMEOUT_MS", normal_write_lock_timeout)
                 raise
 
         monkeypatch.setattr(outcomes, "record", record_then_release)
