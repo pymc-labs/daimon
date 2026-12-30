@@ -262,6 +262,7 @@ async def ask(
                 refresh_expires_in=7200,
                 fernet=MultiFernet([Fernet(key.encode())]),
             )
+    async with dm.sessions.begin() as session:
         request = await request_access(
             session,
             tenant_id=dm.tenant_id,
