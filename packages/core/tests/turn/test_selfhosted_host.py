@@ -17,7 +17,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
-from daimon.core.shared_threads import shared_owner
+from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
 from daimon.core.turn import selfhosted_host
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
@@ -385,6 +385,19 @@ async def test_a_shared_thread_serves_a_second_person_from_the_owner_session(com
     )
     assert binding is not None and binding.id == str(OWNER)
     assert binding.legacy_account_id is None
+    from daimon.core.stores.mux_state import PostgresStateStore
+
+    if isinstance(store, PostgresStateStore):
+        async with request.deps.sessionmaker() as session:
+            assert (
+                await count_recent_shared_threads(
+                    session,
+                    tenant_id=TENANT,
+                    agent_id=request.admission.agent.id,
+                    since=datetime.now(UTC) - timedelta(days=30),
+                )
+                == 1
+            )
     assert wire.posts == 0
 
 

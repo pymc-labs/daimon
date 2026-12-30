@@ -1,0 +1,1 @@
+- **Review personal GitHub access before enabling it.** Operators can report each person's current and prospective repository access, including unchecked answers, keys that would be withheld, shared conversations, and installation load.

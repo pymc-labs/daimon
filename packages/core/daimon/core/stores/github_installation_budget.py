@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -10,6 +11,21 @@ from daimon.core._models import GitHubInstallationBudget
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def hour_limits(
+    session: AsyncSession, installation_ids: Collection[int]
+) -> dict[int, int | None]:
+    """The latest GitHub-reported hourly limit, including unknown installations."""
+    limits: dict[int, int | None] = {installation_id: None for installation_id in installation_ids}
+    if installation_ids:
+        rows = await session.execute(
+            select(
+                GitHubInstallationBudget.installation_id, GitHubInstallationBudget.hour_limit
+            ).where(GitHubInstallationBudget.installation_id.in_(installation_ids))
+        )
+        limits.update({installation_id: limit for installation_id, limit in rows})
+    return limits
 
 
 async def admit(
