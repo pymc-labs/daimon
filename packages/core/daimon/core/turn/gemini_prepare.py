@@ -22,6 +22,7 @@ from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -60,7 +61,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin, answering_agent_changed
+from daimon.core.who_answers import Origin, starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -227,8 +228,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
     prior = await store.get_binding(slot)
+    source = (
+        await binding_origin(prior, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker)
+        if prior is not None
+        else None
+    )
     space_label = resolve_space_label(
-        prior.native_refs.get("space_binding") if prior is not None else None,
+        source.space if source is not None else None,
         request.space_binding,
     )
     request = replace(request, space_binding=space_label.value)
@@ -372,6 +378,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             old=old,
             reasons=reasons,
             now_origin=Origin(agent=admission.agent.id, space=request.space_binding),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -383,13 +391,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         return replacement.binding, replacement.continuity
 
-    answer_changed = prior is not None and answering_agent_changed(
-        prior.native_refs, admission.agent.id
+    answer_changed = prior is not None and starts_over(
+        source.agent if source is not None else None, admission.agent.id
     )
     answer_notice = (
-        prior is not None
-        and (recorded_answer := prior.native_refs.get("answers")) is not None
-        and recorded_answer != admission.agent.id
+        source is not None and source.agent is not None and source.agent != admission.agent.id
     )
     decision = (
         None
@@ -501,7 +507,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             session_ref = session.ref
     if prior is not None and binding is prior:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
         )
     current = await reauthorize(request.deps, admission)
     if (
@@ -571,7 +583,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         _finalize=runtime.end_of_turn,
         _start_credential_renewal=runtime.start_credential_renewal,
         continuity=continuity,
-        space_binding=binding.native_refs.get("space_binding"),
+        space_binding=request.space_binding,
         _builtins_withheld=withheld and not (prior is not None and continuity.state == "continued"),
         env_sha256=env.sha256 if env is not None and placed else None,
     )

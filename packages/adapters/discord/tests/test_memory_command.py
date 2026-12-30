@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
+import pytest
 from daimon.adapters.discord.commands import memory as memory_module
 from daimon.adapters.discord.commands.memory import MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -318,6 +321,61 @@ async def test_memory_in_a_shared_channel_shows_the_channel_store_not_the_agent_
     assert "/channel.md" in _sent_text(listing) and "/wide.md" not in _sent_text(listing)
     assert "agreed here" in _sent_text(shown)
     assert "No memory file called" in _sent_text(wide)
+
+
+@pytest.mark.xfail(
+    strict=True, reason="owed before Space rollout: memory command still reads stored memory"
+)
+@pytest.mark.parametrize("in_thread", [False, True])
+async def test_guest_memory_never_shows_the_room_agents_store(
+    db_session, db_session_factory, in_thread: bool
+) -> None:
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.spaces import from_yaml_spaces
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.stores.workspace_members import upsert_member
+
+    runtime = await _setup(db_session, db_session_factory, seed={})
+    await _hold_channel(db_session, runtime, shared_files={"/room.md": "room private memory"})
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {"guest": {"rooms": ["42"], "guest_roles": ["456"], "agent": "space-agent"}},
+                strict_ids=False,
+            )
+        ),
+    )
+    await upsert_member(
+        db_session,
+        tenant_id=tenant_id,
+        platform_user_id="777",
+        is_admin=False,
+        role_ids=("456",),
+        now=datetime.now(UTC),
+    )
+    for key in ("spaces", "audience_hold"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    await db_session.commit()
+    interaction = _interaction(runtime)
+    if in_thread:
+        interaction.channel_id = 43
+        interaction.channel = MagicMock(spec=discord.Thread, parent_id=42)
+    cog = MemoryCog(MagicMock())
+    await cog.memory.callback(cog, interaction, path=None)
+    assert "/room.md" not in _sent_text(interaction)
 
 
 async def test_personal_memory_commands_say_it_is_not_used_in_a_shared_channel(

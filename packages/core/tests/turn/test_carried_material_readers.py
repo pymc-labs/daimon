@@ -200,3 +200,75 @@ def test_carried_material_scan_detects_a_synthetic_new_reader(guarded: bool) -> 
                 gates,
                 {("synthetic.py", "unexpected", "read_turns"): Row("new reader", True)},
             )
+
+
+def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
+    """Find reads that bypass the profile-aware binding origin reader."""
+    found: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and (
+                node.func.attr == "get"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "native_refs"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value in {"answers", "space_binding"}
+            )
+        ):
+            found.append(node.lineno)
+        if isinstance(node, ast.Subscript) and (
+            isinstance(node.value, ast.Attribute)
+            and node.value.attr == "native_refs"
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value in {"answers", "space_binding"}
+        ):
+            found.append(node.lineno)
+    return found
+
+
+def test_binding_origin_has_one_reader_for_every_provider() -> None:
+    paths = (
+        *sorted(ROOT.rglob("*.py")),
+        *sorted((ROOT.parents[2] / "adapters").rglob("*.py")),
+    )
+    bypasses = {
+        str(path): direct_binding_origin_reads(ast.parse(path.read_text()))
+        for path in paths
+        if path.name != "binding_origin.py" and "tests" not in path.parts
+    }
+    assert not {path: lines for path, lines in bypasses.items() if lines}
+    assert direct_binding_origin_reads(
+        ast.parse('def bypass(binding):\n    return binding.native_refs.get("answers")')
+    )
+    assert direct_binding_origin_reads(
+        ast.parse('def bypass(binding):\n    return binding.native_refs["space_binding"]')
+    )
+
+
+def test_both_dead_session_recovery_branches_use_the_same_carry_predicate() -> None:
+    tree = ast.parse((ROOT / "turn/run.py").read_text())
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_replace_dead_session_locked"
+    )
+    decisions = [
+        node.value
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "clean_start" for target in node.targets
+        )
+    ]
+    assert len(decisions) == 2
+    assert all(
+        isinstance(value, ast.UnaryOp)
+        and isinstance(value.op, ast.Not)
+        and isinstance(value.operand, ast.Call)
+        and isinstance(value.operand.func, ast.Name)
+        and value.operand.func.id == "may_carry"
+        for value in decisions
+    )

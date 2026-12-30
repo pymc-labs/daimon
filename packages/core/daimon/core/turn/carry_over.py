@@ -29,6 +29,7 @@ from daimon.core.media.files import MAX_FILES
 from daimon.core.mux_backend import TurnRuntime, managed_agents, resource_ref
 from daimon.core.stores.thread_sessions import claude_session_origin, get_thread_session_at
 from daimon.core.turn.admission import Admission
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import (
@@ -77,13 +78,6 @@ class CarriedOver:
     mounts: tuple[ResourceBinding, ...] = ()
     space_binding: str | None = None
     answer_changed: bool = False
-
-
-def _binding_origin(binding: ProviderBinding) -> Origin:
-    return Origin(
-        agent=binding.native_refs.get("answers"),
-        space=binding.native_refs.get("space_binding"),
-    )
 
 
 async def thread_predecessor(
@@ -264,6 +258,11 @@ async def replaced_session(
     """The session a host replacement ends: `own` when the host's driver reads it, else
     read through its provider's reader, so its conversation carries and it is archived.
     Unread, the successor starts with the lost framing and the person is told."""
+    source = await binding_origin(
+        binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
+    if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
+        return OldSession(binding=binding, ref=None, backend=None)
     return own if own is not None else await _old_session(request, store, binding)
 
 
@@ -339,7 +338,9 @@ async def carry_over(
 ) -> CarriedOver:
     """Read `predecessor`'s conversation (and files, given `target_artifacts`) for the
     slot's first session on its new provider, framed as a replacement's handoff."""
-    source = _binding_origin(predecessor)
+    source = await binding_origin(
+        predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
     if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
         return CarriedOver(
             continuity=ContinuityOutcome(
@@ -348,7 +349,9 @@ async def carry_over(
                 clean_start=True,
             ),
             space_binding=request.space_binding,
-            answer_changed=source.agent is not None and source.agent != request.admission.agent.id,
+            answer_changed=source is not None
+            and source.agent is not None
+            and source.agent != request.admission.agent.id,
         )
     old = await _old_session(request, store, predecessor)
     key = f"carry-over:{predecessor.id}:g{predecessor.generation}"
@@ -393,7 +396,9 @@ async def carry_over(
         space_binding=(
             request.space_binding
             if request.space_binding is not None
-            else predecessor.native_refs.get("space_binding")
+            else source.space
+            if source is not None
+            else None
         ),
     )
 
@@ -412,8 +417,14 @@ async def carry_on_adoption(
     predecessor = await thread_predecessor(request, store, slot) if request.reuse_existing else None
     if predecessor is None:
         return None
-    source = _binding_origin(predecessor)
-    answer_changed = source.agent is not None and source.agent != request.admission.agent.id
+    source = await binding_origin(
+        predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
+    answer_changed = (
+        source is not None
+        and source.agent is not None
+        and source.agent != request.admission.agent.id
+    )
     if not may_carry(source, Origin(agent=request.admission.agent.id, space=request.space_binding)):
         return CarriedOver(
             continuity=ContinuityOutcome(

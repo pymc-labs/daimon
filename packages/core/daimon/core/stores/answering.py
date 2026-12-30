@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from daimon.core.features.staged import switch_on
 from daimon.core.scope import (
@@ -137,6 +137,23 @@ def person_of(
         return Person(None, None)
     role_set = frozenset(roles)
     return Person(bool(role_set & set(internal_role_ids)), role_set)
+
+
+class RequesterFields(TypedDict):
+    requester_present: bool
+    requester_internal: bool | None
+    requester_role_ids: tuple[str, ...] | None
+
+
+def requester_fields(person: Person | None) -> RequesterFields:
+    """Use one resolved person for every scoped answer read in a request."""
+    return {
+        "requester_present": person is not None,
+        "requester_internal": person.internal if person is not None else None,
+        "requester_role_ids": (
+            tuple(person.role_ids) if person is not None and person.role_ids is not None else None
+        ),
+    }
 
 
 async def answering(

@@ -30,6 +30,7 @@ from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
@@ -72,7 +73,7 @@ from daimon.core.turn.session_skills import (
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
-from daimon.core.who_answers import Origin, answering_agent_changed
+from daimon.core.who_answers import Origin, starts_over
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -600,9 +601,16 @@ async def _prepare_with_runtime(
     )
     downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
+    source = (
+        await binding_origin(
+            binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+        )
+        if binding is not None
+        else None
+    )
     reused = binding is not None
     space_label = resolve_space_label(
-        binding.native_refs.get("space_binding") if binding is not None else None,
+        source.space if source is not None else None,
         request.space_binding,
     )
     request = replace(request, space_binding=space_label.value)
@@ -681,13 +689,11 @@ async def _prepare_with_runtime(
         env_sha256=env.sha256 if env is not None else "",
         space_binding=request.space_binding,
     )
-    answer_changed = binding is not None and answering_agent_changed(
-        binding.native_refs, current.agent.id
+    answer_changed = binding is not None and starts_over(
+        source.agent if source is not None else None, current.agent.id
     )
     answer_notice = (
-        binding is not None
-        and (recorded_answer := binding.native_refs.get("answers")) is not None
-        and recorded_answer != current.agent.id
+        source is not None and source.agent is not None and source.agent != current.agent.id
     )
     decision = (
         None
@@ -770,6 +776,8 @@ async def _prepare_with_runtime(
             ),
             reasons=decision.reasons,
             now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
             create=successor,
             now=request.now(),
             model_id=revision.model or "",
@@ -821,7 +829,13 @@ async def _prepare_with_runtime(
         backend = driver(runtime, revision, request.scope, binding)
     if reused:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
         )
         backend = driver(runtime, revision, request.scope, binding)
     if answer_notice:
@@ -912,7 +926,7 @@ async def _prepare_with_runtime(
             else binding.native_refs.get("daimon_chat_session_id")
         ),
         continuity=continuity,
-        space_binding=binding.native_refs.get("space_binding"),
+        space_binding=request.space_binding,
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
         _start_credential_renewal=runtime.start_credential_renewal,

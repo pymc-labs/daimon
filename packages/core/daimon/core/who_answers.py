@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -149,12 +148,3 @@ def may_carry(source: Origin | None, now: Origin) -> bool:
         )
         and not space_binding_changed(source.space, now.space)
     )
-
-
-def answering_agent_changed(native_refs: Mapping[str, str], now: str) -> bool:
-    """Reuse only when the binding proves who answered its previous turn.
-
-    Provider-native agent refs identify a runtime resource, not necessarily the
-    person-facing responder. An old binding without an answer record starts clean.
-    """
-    return starts_over(native_refs.get("answers"), now)

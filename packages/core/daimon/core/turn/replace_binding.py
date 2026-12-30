@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,6 +47,7 @@ from daimon.core.session_compat import (
 )
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
@@ -63,6 +65,7 @@ from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
 from mux.errors import BindingConflict, MuxError, ProviderError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.store import ERA_REF, SESSION_REF, StateStore
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -280,9 +283,12 @@ async def adopt_space_binding(
     space: str | None,
     *,
     now: datetime,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
 ) -> ProviderBinding:
     """Stamp an old provider binding in place, keeping its native session and work."""
-    if space is None or binding.native_refs.get("space_binding") is not None:
+    source = await binding_origin(binding, tenant_id=tenant_id, sessions=sessions)
+    if space is None or (source is not None and source.space is not None):
         return binding
     async with hold_slot(store, slot, now):
         current = await store.get_binding(slot)
@@ -583,6 +589,8 @@ async def replace_binding(
     model_id: str,
     agent_name: str,
     now_origin: Origin,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
     target_artifacts: Uploads | None = None,
     files_dir: str = CARRIED_FILES_DIR,
     clock: Callable[[], datetime] | None = None,
@@ -597,10 +605,7 @@ async def replace_binding(
     old session's output files are carried instead. The old binding's recorded
     origin decides whether any of its work may be read.
     """
-    source = Origin(
-        agent=old.binding.native_refs.get("answers"),
-        space=old.binding.native_refs.get("space_binding"),
-    )
+    source = await binding_origin(old.binding, tenant_id=tenant_id, sessions=sessions)
     clean_start = not may_carry(source, now_origin)
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:

@@ -1805,6 +1805,7 @@ async def bind_session_impl(
         ) -> tuple[Callable[[str], Awaitable[ContinuityOutcome]], str | None] | None:
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
+            from daimon.core.turn.binding_origin import binding_origin
             from daimon.core.turn.carry_over import (
                 carry_into_managed_agents,
                 carry_over_channel,
@@ -1826,11 +1827,12 @@ async def bind_session_impl(
             if predecessor is None:
                 return None
 
-            source = Origin(
-                agent=predecessor.native_refs.get("answers"),
-                space=predecessor.native_refs.get("space_binding"),
+            source = await binding_origin(
+                predecessor, tenant_id=tenant_id, sessions=deps.sessionmaker
             )
-            answer_changed = source.agent is not None and source.agent != current.agent.id
+            answer_changed = (
+                source is not None and source.agent is not None and source.agent != current.agent.id
+            )
             if not may_carry(source, Origin(agent=current.agent.id, space=space_binding)):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
@@ -1863,7 +1865,7 @@ async def bind_session_impl(
                 )
                 return carried.continuity
 
-            inherited_space = predecessor.native_refs.get("space_binding")
+            inherited_space = source.space if source is not None else None
             return seed, inherited_space
 
         # `SessionOps` is built here rather than at import time so that

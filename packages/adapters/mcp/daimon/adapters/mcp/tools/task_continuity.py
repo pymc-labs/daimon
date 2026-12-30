@@ -299,8 +299,13 @@ async def _hand_off_task_impl(  # pyright: ignore[reportUnusedFunction]
 
                 binding = await mux_state.source_binding_for_origin(session, origin=origin)
                 if binding is not None:
+                    from daimon.core.turn.binding_origin import binding_origin
+
                     source_found = True
-                    summary_space = binding.native_refs.get("space_binding")
+                    binding_source = await binding_origin(
+                        binding, tenant_id=auth.tenant_id, session=session
+                    )
+                    summary_space = binding_source.space if binding_source is not None else None
     if source_found and summary_space is None and platform == "discord":
         from daimon.core.access_policy import place_thread_id
         from daimon.core.call_place import CallPlace

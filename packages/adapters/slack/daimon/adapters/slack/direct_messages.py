@@ -883,7 +883,7 @@ async def _start_cold(
         channel_id=channel_id,
         role=role,
         role_ids=(),
-        event_role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         agent_name=agent,
         platform="slack",

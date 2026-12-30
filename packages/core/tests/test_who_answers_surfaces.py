@@ -395,6 +395,26 @@ def test_direct_admission_scan_catches_a_new_missing_role_argument(module: str, 
     assert missing == {f"synthetic.py:3:{name}"}
 
 
+def _unchecked_empty_role_arguments(source: str) -> list[int]:
+    return [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.keyword)
+        and node.arg == "event_role_ids"
+        and isinstance(node.value, ast.Tuple)
+        and not node.value.elts
+    ]
+
+
+def test_no_answer_reader_treats_an_unchecked_role_list_as_verified_empty() -> None:
+    for root in (ROOT / "packages/core/daimon/core", ROOT / "packages/adapters"):
+        for path in root.rglob("*.py"):
+            if "tests" in path.parts:
+                continue
+            assert not _unchecked_empty_role_arguments(path.read_text()), path
+    assert _unchecked_empty_role_arguments("def bad():\n    answer(event_role_ids=())\n")
+
+
 @pytest.mark.parametrize(
     "name,allowed", [("pick_agent", {"scope.py"}), ("resolve", {"dm_access.py"})]
 )
@@ -511,6 +531,35 @@ async def test_person_turn_admission_runs_the_space_agent_over_the_room_pin_from
         origin="chat",
     )
     assert unmirrored.agent.name == "space-agent", "live event roles work before membership sync"
+
+    from daimon.core.agent_details import GitHubDeploymentFacts
+    from daimon.core.here_card import load_here_card
+
+    async with db_session_factory() as session:
+        cards = [
+            await load_here_card(
+                session,
+                deps.anthropic,
+                tenant_id=tenant.id,
+                platform="discord",
+                channel_id=room,
+                thread_id=None,
+                default=deps.deployment_default,
+                github=GitHubDeploymentFacts(app_configured=False),
+                public_mcp_url=None,
+                is_admin=False,
+                caller_account_id=None,
+                requester_id=user_id,
+                event_role_ids=role_ids,
+                records=db_session_factory,
+            )
+            for user_id, role_ids in (
+                ("new-outside-user", (role,)),
+                ("staff-user", ("710000000000000002",)),
+            )
+        ]
+    assert [card.agent_name for card in cards] == ["space-agent", "room-agent"]
+    assert all(card.agent_name in card.text for card in cards if card.agent_name)
 
     async def fetched(tenant_id, workspace_id, user_id):
         assert (tenant_id, workspace_id) == (tenant.id, tenant.external_id)

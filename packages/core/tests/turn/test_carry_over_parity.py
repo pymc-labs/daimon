@@ -26,8 +26,9 @@ from daimon.core.turn import prepare as preparation
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import CarriedOver, carry_on_adoption
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
-from daimon.core.turn.replace_binding import HeldFiles, OldSession
+from daimon.core.turn.replace_binding import HeldFiles, OldSession, replace_binding
 from daimon.core.turn.runtimes import hosted_backend
+from daimon.core.who_answers import Origin
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ResourceRef
@@ -282,6 +283,52 @@ async def test_released_claude_pointer_uses_the_session_rows_responder(
     assert predecessor is not None
     assert predecessor.native_refs["answers"] == "agent-a"
     assert predecessor.native_refs["space_binding"] == "north"
+
+
+@pytest.mark.parametrize("target", sorted(HOSTS))
+async def test_live_shared_claude_binding_carries_to_each_host_for_its_recorded_responder(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    target: str,
+) -> None:
+    store = MemoryStateStore()
+    old = _old_binding(MA, 1, {"session": "old-session"})
+    await store.put_binding(old, expected_generation=0)
+    request = await _request(
+        monkeypatch,
+        store,
+        target=target,
+        rows=[_row(RELEASED_AT - timedelta(hours=1))],
+        sessions=db_session_factory,
+    )
+    source = await carry_over.replaced_session(request, store, old, None)
+    assert source.ref is not None, "the live pointer reads its session row"
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return old.model_copy(
+            update={
+                "provider": _provider(target),
+                "profile": target,
+                "native_refs": {"session": f"new{era}", "answers": "agent-a"},
+            }
+        )
+
+    replaced = await replace_binding(
+        store=store,
+        slot=SLOT,
+        scope=SCOPE,
+        old=source,
+        reasons=("provider",),
+        create=create,
+        now=RELEASED_AT,
+        model_id="model-1",
+        agent_name="Daimon",
+        now_origin=Origin(agent="agent-a", space=None),
+        sessions=db_session_factory,
+        tenant_id=request.tenant_id,
+    )
+    assert "What is the answer?" in replaced.continuity.user_prefix
+    assert not replaced.continuity.clean_start
 
 
 @pytest.mark.parametrize(("source", "target"), PAIRS)
@@ -699,7 +746,7 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
 ) -> None:
     """An old session of another provider or account is read by its own reader, so its
     conversation carries and it can be archived; a readable one is used as is."""
-    old = _old_binding("gemini.inline_reuse", 1, {"session": "old-session"})
+    old = _old_binding("gemini.inline_reuse", 1, {"session": "old-session", "answers": "agt"})
     read = OldSession(binding=old, ref=_ref(old), backend=_Backend())  # pyright: ignore[reportArgumentType]
     calls: list[str] = []
 
@@ -708,7 +755,15 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
         return read
 
     monkeypatch.setattr(carry_over, "_old_session", reader)
-    request = cast(ProviderPreparationRequest, SimpleNamespace())
+    request = cast(
+        ProviderPreparationRequest,
+        SimpleNamespace(
+            tenant_id=uuid.UUID(int=1),
+            deps=SimpleNamespace(sessionmaker=None),
+            admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+            space_binding=None,
+        ),
+    )
     store = MemoryStateStore()
     assert await carry_over.replaced_session(request, store, old, None) is read, "not read"
     own = OldSession(binding=old, ref=None, backend=None)

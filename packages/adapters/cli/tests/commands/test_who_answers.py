@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import fields
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from daimon.adapters.cli.commands.who_answers import inspect_answer
+import typer
+from daimon.adapters.cli.commands.who_answers import inspect_answer, who_answers_command
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.authz import Place
 from daimon.core.config import Settings
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.audience_facts import publish_facts
+from daimon.core.stores.discord_raw_facts import Channel, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.web_workspace_settings import save_settings
@@ -28,18 +34,109 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, lis
 pytestmark = pytest.mark.no_cli_local_seed
 
 
+def test_preview_accounts_for_every_turn_place_field() -> None:
+    # The command inspects a top-level room or DM, never an existing thread.
+    # authorize fills permissions from policy; the remaining flags describe threads.
+    assert {field.name for field in fields(Place)} == {
+        "channel_id",
+        "parent_channel_id",
+        "category_id",
+        "category_unresolved",
+        "own_dm",
+        "setup_thread",
+        "parent_unresolved",
+        "public_thread",
+        "permissions",
+    }
+
+
+def test_user_and_role_cannot_be_combined() -> None:
+    with pytest.raises(typer.BadParameter, match="--user cannot be combined with --role"):
+        who_answers_command(
+            None,
+            room="room",
+            dm=False,
+            web=False,
+            mcp=False,
+            user="person",
+            role=["role"],
+            all_roles=False,
+            tenant=None,
+            guild=None,
+        )  # pyright: ignore[reportArgumentType]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "roles", "user", "hold", "space_agent", "expected"),
+    ("kind", "roles", "user", "hold", "space_agent", "protection", "resolver", "expected"),
     [
-        ("room", ("123",), None, "off", False, 'Row 3: agent "agent-a" answers.'),
-        ("room", ("456",), None, "off", False, "Turn refused: invoker_not_allowed."),
-        ("room", (), "actual-person", "off", False, "Turn refused: invoker_not_allowed."),
-        ("room", (), "unknown-person", "on", False, 'Row 3: agent "agent-a" answers.'),
-        ("room", (), "unknown-person", "off", False, 'Row 3: agent "agent-a" answers.'),
-        ("room", (), "unknown-person", "on", True, "Turn refused: membership_unavailable."),
-        ("dm", (), "unknown-person", "on", False, "Turn refused: client_requester."),
-        ("dm", (), "unknown-person", "off", False, "Turn refused: invoker_not_allowed."),
+        ("room", ("123",), None, "off", False, None, False, 'Row 3: agent "agent-a" answers.'),
+        ("room", ("456",), None, "off", False, None, False, "Turn refused: invoker_not_allowed."),
+        (
+            "room",
+            (),
+            "actual-person",
+            "off",
+            False,
+            None,
+            False,
+            "Turn refused: invoker_not_allowed.",
+        ),
+        ("room", (), "unknown-person", "on", False, None, False, 'Row 3: agent "agent-a" answers.'),
+        (
+            "room",
+            (),
+            "unknown-person",
+            "off",
+            False,
+            None,
+            False,
+            'Row 3: agent "agent-a" answers.',
+        ),
+        (
+            "room",
+            (),
+            "unknown-person",
+            "on",
+            True,
+            None,
+            False,
+            "Turn refused: membership_unavailable.",
+        ),
+        ("dm", (), "unknown-person", "on", False, None, False, "Turn refused: client_requester."),
+        (
+            "dm",
+            (),
+            "unknown-person",
+            "off",
+            False,
+            None,
+            False,
+            "Turn refused: invoker_not_allowed.",
+        ),
+        ("room", ("123",), None, "off", False, "category", False, "Turn refused: writers_none."),
+        ("room", ("123",), None, "off", False, "unresolved", False, "Turn refused: writers_none."),
+        ("room", ("123",), None, "off", False, "room", False, "Turn refused: writers_none."),
+        (
+            "room",
+            (),
+            "unknown-person",
+            "off",
+            False,
+            None,
+            True,
+            "Turn refused: membership_unavailable.",
+        ),
+        (
+            "room",
+            ("456",),
+            "actual-person",
+            "on",
+            True,
+            None,
+            False,
+            'Row 1: agent "space-agent" answers.',
+        ),
     ],
 )
 async def test_preview_agrees_with_admission_turn_start_table(
@@ -52,6 +149,8 @@ async def test_preview_agrees_with_admission_turn_start_table(
     user,
     hold,
     space_agent,
+    protection,
+    resolver,
     expected,
 ) -> None:
     sessions = schema_sessionmaker
@@ -71,8 +170,14 @@ async def test_preview_agrees_with_admission_turn_start_table(
                 if space_agent
                 else {}
             ),
-            "invoker_role_ids": ("123",) if kind == "room" and user != "unknown-person" else (),
+            "invoker_role_ids": ("123",)
+            if kind == "room" and user != "unknown-person" and not space_agent
+            else (),
             "internal_role_ids": ("999",) if kind != "room" else (),
+            "protected_channel_ids": ("2004",) if protection == "room" else (),
+            "protected_category_ids": ("cat-1",)
+            if protection in {"category", "unresolved"}
+            else (),
         }
     )
     async with sessions.begin() as session:
@@ -111,11 +216,39 @@ async def test_preview_agrees_with_admission_turn_start_table(
                 set_by=None,
                 surface="cli",
             )
-    agent = ma_agent(tenant_id=tenant.id, name="agent-a")
+        if protection in {"category", "unresolved"}:
+            now = datetime.now(UTC)
+            generation = await publish_facts(
+                session,
+                tenant_id=tenant.id,
+                rooms={},
+                now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )
+            await replace_raw_facts(
+                session,
+                tenant_id=tenant.id,
+                facts=RawFacts(
+                    guild_id="1004",
+                    owner_id="owner",
+                    channels=(
+                        Channel(id="2004", type=0, parent_id="cat-1"),
+                        *((Channel(id="cat-1", type=4),) if protection == "category" else ()),
+                    ),
+                ),
+                generation=generation,
+                now=now,
+            )
+    agent = ma_agent(id="ag_preview_room", tenant_id=tenant.id, name="agent-a")
     environment = ma_environment(id="env_preview", name="default", tenant_id=tenant.id)
     router = MARouter()
-    router.add_agent_list(agent)
     router.add_agent(agent)
+    agents = [agent]
+    if space_agent:
+        space = ma_agent(id="ag_preview_space", tenant_id=tenant.id, name="space-agent")
+        router.add_agent(space)
+        agents.append(space)
+    router.add_agent_list(*agents)
     router.add_environment_list(environment)
     router.add_environment(environment)
     settings = Settings.model_validate(
@@ -126,11 +259,17 @@ async def test_preview_agrees_with_admission_turn_start_table(
     )
     room = "2004" if kind == "room" else None
     async with build_fake_anthropic(router.dispatch) as anthropic:
+
+        async def unknown_membership(*_args, **_kwargs) -> Membership:
+            return Membership()
+
+        membership_resolver = CachedMembershipResolver(unknown_membership) if resolver else None
         deps = plain_turn_deps(
             anthropic,
             sessions,
             deployment_default=DeploymentDefault(agent_name="agent-a", environment_name="default"),
             defaults_root=tmp_path,
+            membership_resolver=membership_resolver,
         )
         try:
             admitted = await admit(
@@ -148,12 +287,15 @@ async def test_preview_agrees_with_admission_turn_start_table(
                 event_role_ids=roles if user is None else None,
                 standing=StandingRequest(roles if user is None else None),
                 origin="chat",
+                category_id="cat-1" if protection == "category" else None,
+                category_unresolved=protection == "unresolved",
             )
         except AdmissionDenied as exc:
             admission_decision = f"Turn refused: {exc.reason}."
         else:
             admission_decision = (
-                f'Row {3 if kind == "room" else 4}: agent "{admitted.agent.name}" answers.'
+                f"Row {1 if admitted.config.agent_name_tier == 'space' else 3 if kind == 'room' else 4}: "
+                f'agent "{admitted.agent.name}" answers.'
             )
         preview = await inspect_answer(
             tenant_id=tenant.id,
@@ -165,6 +307,7 @@ async def test_preview_agrees_with_admission_turn_start_table(
             room=room,
             user=user,
             roles=roles,
+            membership_resolver=membership_resolver,
         )
     assert admission_decision == expected
     evidence = (

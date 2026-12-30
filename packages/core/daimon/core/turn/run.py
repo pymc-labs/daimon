@@ -1230,7 +1230,14 @@ async def _replace_dead_session_locked(
                         pending_reasons=("space_binding",),
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
-                clean_start = space_binding_changed(recorded_space, live_space)
+                adopted_origin = (
+                    Origin(agent=dead_row.ma_agent_id, space=recorded_space)
+                    if dead_row is not None and dead_row.ma_agent_id is not None
+                    else Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                )
+                clean_start = not may_carry(
+                    adopted_origin, Origin(agent=current.agent.id, space=live_space)
+                )
                 writable = snapshot is None or not snapshot.memory_read_only
                 if (
                     current.origin_seal_ids != admission.origin_seal_ids
@@ -1522,7 +1529,6 @@ async def _with_pending_carry_over(
                 if held is not None:
                     await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
                 kept = None
-                continuity = replace(continuity, clean_start=True)
             merged = continuity
             if kept is not None:
                 # A replaced session's skill notice gives way to its replacement's own.

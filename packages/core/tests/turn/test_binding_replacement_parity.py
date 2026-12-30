@@ -12,10 +12,14 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from daimon.core.session_compat import ReplaceSession, ReuseAsIs, UpdateInPlace
+from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.turn import prepare as preparation
+from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.carry_over import replaced_session
 from daimon.core.turn.replace_binding import (
     BINDING_FIELDS,
     BindingFacts,
@@ -26,6 +30,7 @@ from daimon.core.turn.replace_binding import (
     replace_binding,
 )
 from daimon.core.who_answers import Origin
+from daimon.testing.factories import make_tenant
 from mux.contracts.events import (
     AgentMessagePayload,
     ArtifactPart,
@@ -37,6 +42,7 @@ from mux.contracts.events import (
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import UnsupportedCapability
+from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
 from mux.state.store import ERA_REF
@@ -46,6 +52,58 @@ THREAD = ThreadRef(
     channel=ChannelRef(tenant_id="t", platform="slack", channel_id="c"), thread_id="x"
 )
 SLOT = Slot(thread=THREAD, account_id="a")
+
+
+@pytest.mark.parametrize("responder", ["agent-1", "agent-2", None])
+async def test_live_first_provider_binding_uses_its_session_row_before_any_file_read(
+    db_session_factory, responder: str | None
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await create_thread_session(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread",
+            account_id=UUID(int=1),
+            ma_session_id="old-session",
+            ma_agent_id=responder,
+        )
+    binding = ProviderBinding(
+        id="live-shared",
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="room"),
+            thread_id="thread",
+        ),
+        provider=MANAGED_AGENTS.provider,
+        profile=MANAGED_AGENTS.profile_id,
+        native_refs={"session": "old-session"},
+        generation=1,
+        config_revision=1,
+    )
+    source = await binding_origin(binding, tenant_id=tenant.id, sessions=db_session_factory)
+    assert (source.agent if source is not None else None) == responder
+    old = OldSession(
+        binding=binding,
+        ref=ResourceRef(
+            id="old-session",
+            kind="session",
+            provider=MANAGED_AGENTS.provider,
+            account_scope_id="scope-1",
+        ),
+        backend=_Backend(),  # pyright: ignore[reportArgumentType]
+    )
+    request = SimpleNamespace(
+        tenant_id=tenant.id,
+        deps=SimpleNamespace(sessionmaker=db_session_factory),
+        admission=SimpleNamespace(agent=SimpleNamespace(id="agent-1")),
+        space_binding=None,
+    )
+    selected = await replaced_session(request, MemoryStateStore(), binding, old)
+    if responder == "agent-1":
+        assert selected is old
+    else:
+        assert selected.ref is None and selected.backend is None
 
 
 def _registered_hosts() -> dict[str, object]:
@@ -84,6 +142,20 @@ def test_host_decides_and_replaces_through_the_core_helper(profile: str) -> None
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert {"binding_decision", "replace_binding"} <= called, module.__name__
+
+
+def test_each_host_records_one_changed_responder_notice() -> None:
+    modules = {inspect.getmodule(host) for host in HOSTS.values()}
+    for module in modules:
+        assert module is not None
+        calls = [
+            node
+            for node in ast.walk(ast.parse(inspect.getsource(module)))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "record_provider_answer_change"
+        ]
+        assert len(calls) == 1, module.__name__
 
 
 def test_every_host_uses_the_shared_space_label_rule() -> None:

@@ -27,8 +27,10 @@ from daimon.core.model_presets import model_choice_id
 from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ConfigTier, DeploymentDefault, ScopeContext
 from daimon.core.stores import scoped_config_read
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
+from daimon.core.who_answers import Person
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -136,6 +138,7 @@ async def load_roster(
     records: async_sessionmaker[AsyncSession] | None = None,
     requester_id: str | None = None,
     event_role_ids: tuple[str, ...] | None = None,
+    person: Person | None = None,
 ) -> Roster:
     """Build the tenant's roster, marking whichever agent answers for the caller.
 
@@ -153,10 +156,10 @@ async def load_roster(
     answering_name: str | None = None
     answering_tier: ConfigTier | None = None
     if channel_id is not None:
-        from daimon.core.stores.answering import person_for_request
+        if person is None and requester_id is not None:
+            from daimon.core.stores.answering import person_for_request
 
-        person = (
-            await person_for_request(
+            person = await person_for_request(
                 session,
                 tenant_id=tenant_id,
                 platform=platform,
@@ -164,9 +167,6 @@ async def load_roster(
                 user_id=requester_id,
                 event_role_ids=event_role_ids,
             )
-            if requester_id is not None
-            else None
-        )
         config = await scoped_config_read.resolve(
             session,
             context=ScopeContext(
@@ -174,13 +174,7 @@ async def load_roster(
                 channel_id=channel_id,
                 platform=platform,
                 thread_id=thread_id,
-                requester_present=person is not None,
-                requester_internal=person.internal if person is not None else None,
-                requester_role_ids=(
-                    tuple(person.role_ids)
-                    if person is not None and person.role_ids is not None
-                    else None
-                ),
+                **requester_fields(person),
             ),
             default=default,
         )

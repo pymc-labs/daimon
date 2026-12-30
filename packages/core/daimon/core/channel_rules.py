@@ -457,11 +457,11 @@ async def _channel_agent(
     tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
     row = next((row for row in channels if row.channel_id == channel_id), None)
     name = row.agent_name if row is not None and row.mode == "agent" else None
-    from daimon.core.stores.answering import answering as answer_for_place
+    from daimon.core.stores.answering import answering
     from daimon.core.who_answers import Answers
     from daimon.core.who_answers import Place as AnswerPlace
 
-    answer = await answer_for_place(
+    answer = await answering(
         session,
         tenant_id=tenant_id,
         place=AnswerPlace("room", platform, channel_id),
@@ -470,9 +470,9 @@ async def _channel_agent(
         workspace=tenant,
         deployment_agent=default.agent_name,
     )
-    answering = answer.agent_name if isinstance(answer, Answers) else None
+    answering_name = answer.agent_name if isinstance(answer, Answers) else None
     if name is None:
-        return _ChannelAgent(None, answering, "no_channel_agent")
+        return _ChannelAgent(None, answering_name, "no_channel_agent")
     agent = (
         known[name]
         if name in known
@@ -483,7 +483,7 @@ async def _channel_agent(
         )
     )
     if agent is None:
-        return _ChannelAgent(name, answering, "no_channel_agent")
+        return _ChannelAgent(name, answering_name, "no_channel_agent")
     refusal = await _own_agent_refusal(
         session,
         tenant_id=tenant_id,
@@ -494,7 +494,7 @@ async def _channel_agent(
         name=name,
         agent=agent,
     )
-    return _ChannelAgent(name, answering, refusal)
+    return _ChannelAgent(name, answering_name, refusal)
 
 
 async def _lookup_channel_agent(

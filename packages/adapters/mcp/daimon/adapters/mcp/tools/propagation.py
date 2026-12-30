@@ -481,7 +481,7 @@ async def _explain_agent_resolution_impl(
                 platform=auth.platform,
                 channel_id=channel_id,
                 user_id=auth.platform_user_id,
-                event_role_ids=auth.verified_role_ids if auth.is_chat_execution else None,
+                event_role_ids=auth.answer_role_ids,
             )
             if auth.platform is not None
             and auth.platform_user_id is not None

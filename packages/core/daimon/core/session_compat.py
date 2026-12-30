@@ -37,7 +37,7 @@ from daimon.core.session_snapshot import (
     token_scope_identity,
     token_scope_parts,
 )
-from daimon.core.who_answers import answering_agent_changed
+from daimon.core.who_answers import starts_over
 
 type ChangeReason = Literal[
     "agent_identity",
@@ -183,7 +183,7 @@ def identity_change_reasons(
     excluded = () if now is None else valid_unavailable_repo_urls(recorded, now=now)
     checks: tuple[tuple[bool, ChangeReason], ...] = (
         (
-            answering_agent_changed({"answers": recorded.ma_agent_id}, desired.ma_agent_id),
+            starts_over(recorded.ma_agent_id, desired.ma_agent_id),
             "agent_identity",
         ),
         (

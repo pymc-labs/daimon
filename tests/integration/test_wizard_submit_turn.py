@@ -364,23 +364,27 @@ async def test_submitting_a_form_resumes_the_threads_existing_session(
     assert (intent.channel_id, intent.thread_id) == (str(channel.parent_id), str(channel.id))
 
 
+@pytest.mark.parametrize("stored_record", [False, True])
 async def test_submit_with_empty_live_roles_uses_the_room_agent_over_old_role_evidence(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    stored_record: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The submitted turn uses the interaction's empty roles, not old member or resolver roles."""
+    """Live empty roles win with or without a mirrored member row."""
     tenant = await _seed_funded_tenant(db_session, workspace_id="800001020")
     row = await _seed_review_row(db_session_factory, tenant=tenant)
     channel = _make_channel(thread_id=5020, parent_id=4020)
     internal, guest = "900000000000000001", "900000000000000002"
     async with db_session_factory() as session, session.begin():
-        await upsert_member(
-            session,
-            tenant_id=tenant.id,
-            platform_user_id=_REQUESTER_ID,
-            is_admin=False,
-            role_ids=(internal, guest),
-            now=datetime.now(UTC),
-        )
+        if stored_record:
+            await upsert_member(
+                session,
+                tenant_id=tenant.id,
+                platform_user_id=_REQUESTER_ID,
+                is_admin=False,
+                role_ids=(internal, guest),
+                now=datetime.now(UTC),
+            )
         await set_access_policy(
             session,
             tenant_id=tenant.id,

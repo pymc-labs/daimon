@@ -457,7 +457,8 @@ async def test_pending_predecessor_uses_its_own_recorded_origin(
     )
     assert ("PRIVATE FRAMING" in handed.user_prefix) is carries
     assert bool(handed.system_blocks) is carries
-    assert handed.clean_start is not carries
+    # Refusing a predecessor's pending row does not change this turn's carry decision.
+    assert not handed.clean_start
     assert await _kept(db_session_factory, tenant.id, "predecessor") is None
 
 
@@ -494,6 +495,42 @@ async def test_rekeyed_responder_keeps_its_unsent_framing(
     assert handed.system_blocks == SYSTEM
     assert not handed.clean_start
     assert await _kept(db_session_factory, tenant.id, "predecessor") is None
+
+
+async def test_unstamped_predecessor_does_not_replace_this_turns_valid_carry(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="predecessor",
+            account_id=None,
+            agent_id=None,
+            space_binding=None,
+            user_prefix="OLD PRIVATE FRAMING",
+            system_blocks=SYSTEM,
+        )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=None,
+        origin="routine",
+        continuity=ContinuityOutcome(
+            state="replaced",
+            predecessor_session_id="predecessor",
+            user_prefix="VALID CARRY",
+            has_previous_session=True,
+        ),
+        sends=False,
+    )
+    assert "VALID CARRY" in handed.user_prefix
+    assert "OLD PRIVATE FRAMING" not in handed.user_prefix
+    assert handed.has_previous_session
+    assert not handed.clean_start
 
 
 async def test_a_sessions_own_unstamped_skill_notice_is_still_sent(

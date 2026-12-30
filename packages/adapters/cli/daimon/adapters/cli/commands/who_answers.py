@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -28,6 +29,9 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.dm_access import dm_agent_of, permits_dm
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.membership import MembershipResolver
+from daimon.core.membership_subject import resolve_subject_authority
+from daimon.core.permissions import any_writers_none
 from daimon.core.scope import (
     ChannelConfigRow,
     ChannelScopeRef,
@@ -37,7 +41,7 @@ from daimon.core.scope import (
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.answering import answering, person_for_request
 from daimon.core.stores.direct_messages import get_dm_agent_name
-from daimon.core.stores.discord_raw_facts import read_raw_facts
+from daimon.core.stores.discord_raw_facts import raw_facts_in, read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
 from daimon.core.stores.workspace_members import member_role_ids
@@ -65,6 +69,7 @@ async def inspect_answer(
     user: str | None,
     roles: tuple[str, ...],
     snapshot: AsyncSession | None = None,
+    membership_resolver: MembershipResolver | None = None,
 ) -> str:
     """One read-only lookup through the same answering and access decisions as a turn."""
     agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
@@ -138,7 +143,34 @@ async def inspect_answer(
             role_ids=tuple(person.role_ids or ()) if person else (),
             verified_membership=verified_membership,
         )
-        turn_place = build_turn_place(channel_id=room or "", thread_id=None)
+        if membership_resolver is not None and user is not None and verified_membership is None:
+            subject, _ = await resolve_subject_authority(
+                sessions,
+                membership_resolver,
+                tenant_id=tenant_id,
+                user_id=user,
+                session=session,
+            )
+            subject = replace(subject, is_admin=False, client=client)
+        category_id = None
+        category_unresolved = kind == "room" and any_writers_none(policy, categories_only=True)
+        if kind == "room" and room is not None:
+            raw = await raw_facts_in(session, tenant_id)
+            if raw is not None and raw.usable(datetime.now(UTC)):
+                channels = {row.id: row for row in raw.facts.channels}
+                room_row = channels.get(room)
+                if room_row is not None and room_row.parent_id is None:
+                    category_unresolved = False
+                elif room_row is not None and room_row.parent_id is not None:
+                    parent = channels.get(room_row.parent_id)
+                    category_id = parent.id if parent is not None and parent.type == 4 else None
+                    category_unresolved = parent is None or parent.type != 4
+        turn_place = build_turn_place(
+            channel_id=room or "",
+            thread_id=None,
+            category_id=category_id,
+            category_unresolved=category_unresolved,
+        )
         try:
             hold = turn_start_hold(
                 platform="discord",
@@ -155,6 +187,7 @@ async def inspect_answer(
                 platform="discord",
                 is_dm=kind == "dm",
                 verified_membership=verified_membership,
+                resolver_available=membership_resolver is not None,
             )
         except AdmissionDenied as exc:
             live_check = " A live check decides." if kind == "dm" and user is not None else ""
@@ -252,6 +285,8 @@ def who_answers_command(
         raise typer.BadParameter("Choose one of --room, --dm, --web or --mcp.")
     if all_roles and (user is not None or role):
         raise typer.BadParameter("--all-roles cannot be combined with --user or --role.")
+    if user is not None and role:
+        raise typer.BadParameter("--user cannot be combined with --role.")
     if not all_roles and user is None and not role:
         raise typer.BadParameter("Choose --user, --role or --all-roles.")
     console = Console(emoji=False, highlight=False, soft_wrap=True)

@@ -43,8 +43,10 @@ from daimon.core.permissions import (
 from daimon.core.routine_delivery import delivery_target, teams_channel_of
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
+from daimon.core.who_answers import Person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 BindingRefusal = Literal["agent_has_home", "agent_runs_elsewhere", "not_own_agent", "keeps_own"]
@@ -356,6 +358,7 @@ async def load_rule_viewer(
     thread_id: str | None = None,
     default: DeploymentDefault | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    person: Person | None = None,
 ) -> RuleViewer | None:
     """What a reader at `channel_id` (a thread's parent) sees; None sees everything.
 
@@ -386,6 +389,7 @@ async def load_rule_viewer(
             platform=platform,
             thread_id=thread_id,
             default=default or DeploymentDefault(),
+            person=person,
         ),
     )
 
@@ -398,6 +402,7 @@ async def load_location_responders(
     platform: str | None,
     thread_id: str | None,
     default: DeploymentDefault,
+    person: Person | None = None,
 ) -> frozenset[str]:
     """Effective channel and current thread responders, never the tenant roster.
 
@@ -416,6 +421,7 @@ async def load_location_responders(
                     channel_id=channel_id,
                     platform=platform,
                     thread_id=current_thread,
+                    **requester_fields(person),
                 ),
                 default=default,
             )
