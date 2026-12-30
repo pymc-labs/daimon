@@ -1067,11 +1067,10 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     spent_before: int,
     stopping: bool,
 ) -> None:
-    sessions, tenant, fernet, store, source = await _held(
+    sessions, tenant, fernet, _store, _source = await _held(
         db_nullpool_engine, "hold-sibling-lock", ("8", "9")
     )
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
-    monkeypatch.setattr(hold_data, "LOCK_RETRY_S", 0.0)
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         row = await session.scalar(select(LeadNamedHold).with_for_update())
@@ -1146,17 +1145,14 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         assert delivery["state"] == (
             "refused" if spent_before == 4 else "retry" if stopping else "sent"
         )
+        if stopping and spent_before == 0:
+            assert delivery["at"] == datetime.fromtimestamp(0, UTC).isoformat()
     assert sends == ([] if stopping else [claimed[0][1]])
     if spent_before == 4:
         assert [reason for _, _, _, reason in await issues(sessions, tenant.id)] == [
             "Private message did not arrive after five tries"
         ]
-    elif stopping:
-        reclaimed = await claim(
-            sessions, tenant.id, store.digest_of(source), "8", now, timedelta(hours=1)
-        )
-        assert reclaimed is not None and reclaimed.nonce == claimed[0][1]
-    else:
+    elif not stopping:
         assert await issues(sessions, tenant.id) == []
 
 
