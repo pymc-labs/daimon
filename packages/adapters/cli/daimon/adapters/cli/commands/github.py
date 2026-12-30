@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import getpass
+import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 import typer
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
+from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.config import load_settings
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, read_only_snapshot
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.errors import UserFacingError
 from daimon.core.github_app_auth import build_app_jwt
@@ -823,3 +828,114 @@ def people_unpair(
     user: Annotated[str | None, typer.Option("--user")] = None,
 ) -> None:
     _run_people_command(tenant, "unpair", account=account, platform=platform, user=user)
+
+
+def render_people_reports(
+    console: Console, reports: Sequence[dict[str, Any]], *, as_json: bool
+) -> None:
+    """Keep JSON intact at phone widths and names literal in text output."""
+    if as_json:
+        console.print(
+            json.dumps(reports, sort_keys=True), soft_wrap=True, highlight=False, markup=False
+        )
+        return
+    for report in reports:
+        console.print(f"{report['agent']} ({report['agent_id']})", markup=False)
+        for person in report["people"]:
+            ref = person["person_ref"]
+            if ref in report["not_checked_yet"]:
+                console.print(f"  {ref}: not checked yet", markup=False)
+            else:
+                console.print(
+                    f"  {ref}: today {person['today']}, "
+                    f"On {person['on']}; losses: {', '.join(person['losses']) or 'none'}",
+                    markup=False,
+                )
+        for field in (
+            "no_github_account",
+            "routines",
+            "agent_keys",
+            "workspace_workflow_run_as_accounts",
+            "workflow_run_as_scope",
+            "shared_threads_last_30_days",
+            "withheld_keys",
+            "private_repository_skills",
+            "private_repository_skills_not_checked",
+            "multiple_installations",
+            "github_reported_hour_limits",
+            "report_elapsed_seconds",
+            "load",
+        ):
+            console.print(f"  {field.replace('_', ' ')}: {report[field]}", markup=False)
+        if report["load"]["over_warm_capacity"] is True:
+            console.print(
+                "over what this installation can keep warm: reduce the people or repositories "
+                "that use it, then run the report again before turning On",
+                markup=False,
+            )
+        elif report["load"]["over_warm_capacity"] == "not measured":
+            console.print("warm capacity and rollout comparison: not measured", markup=False)
+
+
+async def _report_agents(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    key: str,
+    base_url: str,
+) -> list[BetaManagedAgentsAgent]:
+    """List provider and Daimon-owned agents; a keyless install reads its records."""
+    if not anthropic_key_configured(key):
+        return await list_agents_by_tenant(None, tenant_id=tenant_id, records=sessions)
+    async with AsyncAnthropic(api_key=key, base_url=base_url) as anthropic:
+        return await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+
+
+@people_app.command("report")
+def people_report(
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    agent: Annotated[str | None, typer.Option("--agent")] = None,
+    as_json: Annotated[bool, JSON_OPTION] = False,
+) -> None:
+    """Show each person's current and possible GitHub repository access."""
+    settings = load_settings()
+    console = Console(highlight=False)
+
+    async def _run() -> None:
+        engine = build_engine(
+            str(settings.database.url),
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
+        try:
+            sessions = build_session_factory(engine)
+            async with read_only_snapshot(sessions) as session:
+                await _people_admin(session, tenant)
+            agents = await _report_agents(
+                sessions,
+                tenant_id=tenant,
+                key=settings.anthropic.resolved_api_key(),
+                base_url=str(settings.anthropic.base_url),
+            )
+            selected = [item for item in agents if agent is None or item.name == agent]
+            if agent is not None and not selected:
+                raise ValueError("agent must be a current agent in this workspace")
+            keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
+            fernet = build_multifernet(keys) if keys else None
+            reports = [
+                await report_agent(
+                    sessions,
+                    settings,
+                    fernet,
+                    tenant,
+                    derive_agent_uuid(tenant_id=tenant, ma_agent_id=item.id),
+                    item.name,
+                    item.id,
+                )
+                for item in selected
+            ]
+            render_people_reports(console, reports, as_json=as_json)
+        finally:
+            await engine.dispose()
+
+    run_cli(_run(), console=console)

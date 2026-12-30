@@ -83,6 +83,7 @@ from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 from sqlalchemy import (
     ColumnElement,
     Integer,
+    String,
     and_,
     func,
     literal,
@@ -1950,3 +1951,55 @@ async def shared_thread_keys(
     if tenant_id is not None:
         stmt = stmt.where(slot.tenant_id == tenant_id)
     return list((await session.execute(stmt)).tuples())
+
+
+async def recent_shared_chat_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    since: datetime,
+    owners: set[str],
+) -> set[tuple[str, str, str]]:
+    """Recent shared chat rows for one answering agent."""
+    rows = await session.execute(
+        select(ThreadSession.platform, ThreadSession.channel_id, ThreadSession.thread_id).where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.ma_agent_id == agent_id,
+            ThreadSession.last_turn_at >= since,
+            (
+                ThreadSession.account_id.is_(None)
+                | ThreadSession.account_id.cast(String).in_(owners)
+            ),
+        )
+    )
+    return {
+        (platform, channel_id, thread_id)
+        for platform, channel_id, thread_id in rows.tuples()
+        if channel_id is not None
+    }
+
+
+async def recent_shared_bindings(
+    session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime
+) -> list[BindingContract]:
+    """Current shared provider bindings with a recent journaled session."""
+    rows = await session.scalars(
+        select(ProviderBinding.binding)
+        .join(
+            ProviderBindingSlot,
+            and_(
+                ProviderBindingSlot.binding_id == ProviderBinding.binding_id,
+                ProviderBindingSlot.generation == ProviderBinding.generation,
+            ),
+        )
+        .join(JournalSession, JournalSession.binding_id == ProviderBinding.binding_id)
+        .where(
+            ProviderBindingSlot.tenant_id == tenant_id,
+            ProviderBindingSlot.account_id.is_(None),
+            JournalSession.session_id == ProviderBinding.binding["native_refs"]["session"].astext,
+            JournalSession.last_appended_at >= since,
+        )
+    )
+    bindings = [BindingContract.model_validate(body) for body in rows]
+    return [binding for binding in bindings if not is_released(binding)]
