@@ -2,8 +2,8 @@
 copies, its temporary helpers and the agents made during it.
 
 They share one budget (`TURN_BUDGET_USD`). A helper's price is fixed before it starts, so
-one on a model with no known price never runs. Usage a provider had not reported when the
-helper's turn ended counts as `UNREPORTED_USD`: never free, and never why the others stop.
+one on a model with no known price never runs. Usage a provider has not reported yet stops
+nobody while the helper runs; once its turn ended it counts as `UNREPORTED_USD`, never free.
 """
 
 from __future__ import annotations
