@@ -33,6 +33,9 @@ class DaimonAction:
     #: A read whose result holds nothing from outside Daimon (no mail, web or chat text).
     #: Left False, a read's result is outside content, as any third-party read's is.
     trusted_output: bool = False
+    #: Only an admin may run it: the person the run acts as must be one now
+    #: (`daimon.core.admin_steps`).
+    admin_only: bool = False
 
 
 #: Every Daimon action, by name. Actions take no arguments: the run they belong to is all

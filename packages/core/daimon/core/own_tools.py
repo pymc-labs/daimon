@@ -15,6 +15,7 @@ from typing import Final, Literal
 
 __all__ = [
     "ACTION_STEP_TOOLS",
+    "ADMIN_STEP_TOOLS",
     "RETRY_HINT",
     "NEW_OWN_TOOLS",
     "PUBLISHED_PARTS",
@@ -78,6 +79,9 @@ RETRY_HINT: Final = "Try again."
 ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyType(
     {"read_window": "read", "artifact_db_query": "read", "artifact_db_write": "write"}
 )
+#: Those of `ACTION_STEP_TOOLS` only an admin may call: the run-as person must be one now
+#: (`daimon.core.admin_steps`). The tool and publish both read this one list.
+ADMIN_STEP_TOOLS: Final[frozenset[str]] = frozenset({"replace_away_statuses"})
 #: Tools that read a whole time range of a room at once, for `reads_room_windows` callers
 #: alone on either set. Not in `ROUTINE_RUN_TOOLS`: the older set's chats see those.
 ROOM_WINDOW_TOOLS: Final[frozenset[str]] = frozenset({"read_window"})
