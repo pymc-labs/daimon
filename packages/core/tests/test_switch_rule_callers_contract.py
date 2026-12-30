@@ -4,6 +4,8 @@ This syntax scan does not follow values at run time. Its limits are a rebound or
 shadowed builtin, a plain name whose value is not a class, a lookup by string
 (including getattr and a module dictionary), and a framework that evaluates an
 annotation.
+In type positions a dotted name is accepted only when the tracked word is its
+last part. Ellipsis is outside the grammar.
 """
 
 from __future__ import annotations
@@ -69,6 +71,11 @@ _CORE_RULES = {
         "raises",
         "writer checks the proposed profile and model before saving",
         writer_refusal=(CORE + "channel_backend.py", "check_backend"),
+    ),
+    ("channel_backend.py", "agent_native_choice"): ProviderRule(
+        "static",
+        "neither",
+        "saved agent preference selects the provider; switching that row changes the choice",
     ),
     ("channel_backend.py", "require_current_tariff"): ProviderRule(
         "writer",
@@ -963,6 +970,21 @@ _ADDED_RULES = {
     (CORE + "routine_provider.py", "routine_fire_provider"): ProviderRule(
         "static", "neither", "saved job's admitted provider at fire"
     ),
+    (CORE + "routine_provider.py", "routine_fire_resolution"): ProviderRule(
+        "static",
+        "neither",
+        "saved agent preference or place pin chooses the fire provider; a switch can change it",
+    ),
+    (CORE + "routine_provider.py", "place_resolution"): ProviderRule(
+        "static",
+        "neither",
+        "saved agent preference is the fallback provider for a place; a switch can change it",
+    ),
+    (CORE + "provider_routine.py", "routine_sandbox_profile"): ProviderRule(
+        "static",
+        "neither",
+        "saved revision profile feeds sandbox admission; a switch can change that profile",
+    ),
     (CORE + "continuity/timers.py", "timer_dispatch_scope"): ProviderRule(
         "unchanged",
         "neither",
@@ -1833,6 +1855,24 @@ def _source_lines(source: str) -> list[str]:
     return list(iter(reader, ""))
 
 
+def _has_future_annotations(tree: ast.Module) -> bool:
+    """Only a genuine leading future statement postpones annotations."""
+    body = tree.body
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    for node in body:
+        if not isinstance(node, ast.ImportFrom) or node.module != "__future__" or node.level:
+            break
+        if any(alias.name == "annotations" for alias in node.names):
+            return True
+    return False
+
+
 def _definition_name_position(
     source: str, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
 ) -> tuple[int, int]:
@@ -1851,9 +1891,32 @@ def _dotted_type_name(expression: ast.AST) -> bool:
     return isinstance(expression, ast.Attribute) and _dotted_type_name(expression.value)
 
 
+TYPE_GRAMMAR: dict[str, frozenset[type[ast.expr]]] = {
+    "name": frozenset({ast.Name, ast.Attribute}),
+    "except": frozenset({ast.Name, ast.Attribute, ast.Tuple}),
+    "isinstance": frozenset({ast.Name, ast.Attribute, ast.Tuple, ast.BinOp}),
+    "union-name": frozenset({ast.Name, ast.Attribute, ast.BinOp}),
+    "annotation": frozenset({ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.Constant}),
+    "annotation-argument": frozenset(
+        {ast.Name, ast.Attribute, ast.Subscript, ast.BinOp, ast.Constant, ast.List, ast.Tuple}
+    ),
+}
+
+
 def _type_leaves(expression: ast.AST, position: str) -> set[ast.Name | ast.Attribute] | None:
     """Parse one type position; None means the whole expression is outside its grammar."""
+    if type(expression) not in TYPE_GRAMMAR[position]:
+        return None
     if isinstance(expression, (ast.Name, ast.Attribute)) and _dotted_type_name(expression):
+        if any(
+            isinstance(part, ast.Name)
+            and part.id in REFUSAL_CLASSES
+            or isinstance(part, ast.Attribute)
+            and part.attr in REFUSAL_CLASSES
+            for part in ast.walk(expression)
+            if part is not expression
+        ):
+            return None
         return {expression} if _last_identifier(expression) in REFUSAL_CLASSES else set()
     if position in {"except", "isinstance"} and isinstance(expression, ast.Tuple):
         parts = [_type_leaves(part, "name") for part in expression.elts]
@@ -1882,7 +1945,10 @@ def _type_leaves(expression: ast.AST, position: str) -> set[ast.Name | ast.Attri
         and isinstance(expression, ast.BinOp)
         and isinstance(expression.op, ast.BitOr)
     ):
-        parts = [_type_leaves(expression.left, position), _type_leaves(expression.right, position)]
+        parts = [
+            _type_leaves(expression.left, "annotation"),
+            _type_leaves(expression.right, "annotation"),
+        ]
     elif (
         position in {"annotation", "annotation-argument"}
         and isinstance(expression, ast.Constant)
@@ -1956,12 +2022,8 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
         tree = ast.parse(source)
         parents, scopes = _tree_locations(path, tree, functions, definitions, candidates)
         type_references: set[ast.Name | ast.Attribute] = set()
-        has_future_annotations = any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "__future__"
-            and any(alias.name == "annotations" for alias in node.names)
-            for node in tree.body
-        )
+        invalid_type_references: set[ast.Name | ast.Attribute] = set()
+        has_future_annotations = _has_future_annotations(tree)
         for node in ast.walk(tree):
             annotation: ast.AST | None = None
             position = "annotation"
@@ -2007,22 +2069,24 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
                 valid_call = not (
                     position == "isinstance"
                     and isinstance(node, ast.Call)
-                    and (len(node.args) != 2 or bool(node.keywords))
+                    and (
+                        len(node.args) != 2
+                        or any(isinstance(arg, ast.Starred) for arg in node.args)
+                        or bool(node.keywords)
+                    )
                 )
                 node_line = _char_position(source_lines, node)[0]
                 if leaves is None or not valid_call:
-                    # The class-word scan records the form of every tracked NAME token.
-                    # A string-only annotation needs its own grammar violation.
-                    if not tracked_nodes:
-                        type_violations.append(
-                            FormUse(
-                                path,
-                                scopes[node],
-                                "refusal class",
-                                f"invalid {position} type grammar",
-                                node_line,
-                            )
+                    invalid_type_references.update(tracked_nodes)
+                    type_violations.append(
+                        FormUse(
+                            path,
+                            scopes[node],
+                            "refusal class",
+                            f"invalid {position} type grammar",
+                            node_line,
                         )
+                    )
                 else:
                     type_references.update(leaves)
                 if position == "annotation" and not has_future_annotations:
@@ -2035,6 +2099,7 @@ def _closed_scan(root: Path = ROOT, additions: dict[str, str] | None = None) -> 
                             node_line,
                         )
                     )
+        type_references.difference_update(invalid_type_references)
         trees.append((path, source, tree, parents, scopes, type_references))
 
     for key in SWITCH_EXPORTS:
@@ -3654,7 +3719,13 @@ def test_word_rule_rejects_in_memory_production_additions(
     ]
     with pytest.raises(AssertionError, match=fix):
         _assert_known_forms(
-            replace(scan, other_forms=focused, word_violations=only_this_word), _KNOWN_OTHER_FORMS
+            replace(
+                scan,
+                other_forms=focused,
+                word_violations=only_this_word,
+                type_violations=[],
+            ),
+            _KNOWN_OTHER_FORMS,
         )
 
 
@@ -3848,7 +3919,118 @@ def test_closed_type_grammar_accepts_each_shape(tmp_path: Path, source: str) -> 
 )
 def test_closed_type_grammar_rejects_other_shapes(tmp_path: Path, source: str) -> None:
     scan = _planted_scan(tmp_path, source)
-    with pytest.raises(AssertionError, match="use a direct form"):
+    with pytest.raises(AssertionError, match="use the closed type grammar"):
+        _assert_known_forms(scan, {})
+
+
+def test_type_grammar_checks_every_expression_kind() -> None:
+    """The scan's whitelist covers every expression kind in the running Python AST."""
+    examples: dict[type[ast.expr], str] = {
+        ast.Attribute: "errors.AdmissionDenied",
+        ast.Await: "await AdmissionDenied",
+        ast.BinOp: "AdmissionDenied | BackendUnsupported",
+        ast.BoolOp: "AdmissionDenied or Other",
+        ast.Call: "make(AdmissionDenied)",
+        ast.Compare: "AdmissionDenied == Other",
+        ast.Constant: "'AdmissionDenied'",
+        ast.Dict: "{AdmissionDenied: Other}",
+        ast.DictComp: "{AdmissionDenied: x for x in values}",
+        ast.FormattedValue: "f'{AdmissionDenied}'",
+        ast.GeneratorExp: "(AdmissionDenied for x in values)",
+        ast.IfExp: "AdmissionDenied if flag else Other",
+        ast.JoinedStr: "f'{AdmissionDenied}'",
+        ast.Lambda: "lambda: AdmissionDenied",
+        ast.List: "[AdmissionDenied]",
+        ast.ListComp: "[AdmissionDenied for x in values]",
+        ast.Name: "AdmissionDenied",
+        ast.NamedExpr: "(name := AdmissionDenied)",
+        ast.Set: "{AdmissionDenied}",
+        ast.SetComp: "{AdmissionDenied for x in values}",
+        ast.Slice: "values[AdmissionDenied:Other]",
+        ast.Starred: "(*AdmissionDenied,)",
+        ast.Subscript: "list[AdmissionDenied]",
+        ast.Tuple: "(AdmissionDenied,)",
+        ast.UnaryOp: "~AdmissionDenied",
+        ast.Yield: "(yield AdmissionDenied)",
+        ast.YieldFrom: "(yield from AdmissionDenied)",
+    }
+    discovered: set[type[ast.expr]] = set()
+    pending = [ast.expr]
+    while pending:
+        parent = pending.pop()
+        for child in parent.__subclasses__():
+            if child not in discovered:
+                discovered.add(child)
+                pending.append(child)
+    # Legacy constructors create Constant nodes and cannot occur as their own node kind.
+    legacy = {
+        kind
+        for kind in discovered
+        if kind.__name__ in {"Bytes", "Ellipsis", "NameConstant", "Num", "Str"}
+    }
+    assert discovered - legacy == examples.keys(), "add an example for the new ast.expr kind"
+    for kind in discovered - legacy:
+        tree = ast.parse("value = " + examples[kind])
+        expression = next(node for node in ast.walk(tree) if type(node) is kind)
+        for position, allowed in TYPE_GRAMMAR.items():
+            result = _type_leaves(expression, position)
+            assert (result is not None) == (kind in allowed), (kind.__name__, position)
+            if position in {"except", "isinstance"}:
+                wrapped = ast.Tuple(elts=[expression], ctx=ast.Load())
+                assert (_type_leaves(wrapped, position) is not None) == (
+                    _type_leaves(expression, "name") is not None
+                ), (kind.__name__, position, "tuple")
+            if position in {"annotation", "annotation-argument"}:
+                wrapped = ast.Subscript(
+                    value=ast.Name(id="list", ctx=ast.Load()), slice=expression, ctx=ast.Load()
+                )
+                assert (_type_leaves(wrapped, position) is not None) == (
+                    _type_leaves(expression, "annotation-argument") is not None
+                ), (kind.__name__, position, "subscript")
+            if position in {"isinstance", "union-name", "annotation", "annotation-argument"}:
+                wrapped_union = ast.BinOp(
+                    left=ast.Name(id="Other", ctx=ast.Load()), op=ast.BitOr(), right=expression
+                )
+                operand_position = (
+                    "union-name" if position in {"isinstance", "union-name"} else "annotation"
+                )
+                assert (_type_leaves(wrapped_union, position) is not None) == (
+                    _type_leaves(expression, operand_position) is not None
+                ), (kind.__name__, position, "union")
+        nested_test = ast.parse("isinstance(value, AdmissionDenied)", mode="eval").body
+        for position in TYPE_GRAMMAR:
+            assert _type_leaves(nested_test, position) is None
+            if position in {"except", "isinstance"}:
+                assert _type_leaves(ast.Tuple(elts=[nested_test], ctx=ast.Load()), position) is None
+            if position in {"annotation", "annotation-argument"}:
+                outer = ast.Subscript(
+                    value=ast.Name(id="list", ctx=ast.Load()), slice=nested_test, ctx=ast.Load()
+                )
+                assert _type_leaves(outer, position) is None
+            if position in {"isinstance", "union-name", "annotation", "annotation-argument"}:
+                outer_union = ast.BinOp(
+                    left=ast.Name(id="Other", ctx=ast.Load()), op=ast.BitOr(), right=nested_test
+                )
+                assert _type_leaves(outer_union, position) is None
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def f(x):\n    return isinstance(*x, AdmissionDenied)\n",
+        "def f(x):\n    return issubclass(*x, AdmissionDenied)\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied | [BackendUnsupported])\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied | (BackendUnsupported,))\n",
+        "def f(x):\n    return isinstance(x, AdmissionDenied.base)\n",
+        "from __future__ import annotations\ndef f(x: list[AdmissionDenied | ...]):\n    return x\n",
+        "from .__future__ import annotations\ndef f(x: AdmissionDenied):\n    return x\n",
+        "x = 1\nfrom __future__ import annotations\ndef f(x: AdmissionDenied):\n    return x\n",
+        "def f(x):\n    return isinstance(x, (AdmissionDenied, isinstance(x, BackendUnsupported)))\n",
+    ],
+)
+def test_type_position_nested_and_shape_regressions(tmp_path: Path, source: str) -> None:
+    scan = _planted_scan(tmp_path, source)
+    with pytest.raises(AssertionError, match="closed type grammar|add from __future__"):
         _assert_known_forms(scan, {})
 
 
@@ -4036,7 +4218,13 @@ def test_direct_builder_call_after_non_ascii_text_passes(tmp_path: Path) -> None
 )
 def test_new_indirect_forms_fail_closed(tmp_path: Path, source: str) -> None:
     scan = _planted_scan(tmp_path, source)
-    fix = "remove the alias" if source.startswith("from errors import") else "use a direct form"
+    fix = (
+        "remove the alias"
+        if source.startswith("from errors import")
+        else "use the closed type grammar"
+        if "isinstance(value, lookup" in source
+        else "use a direct form"
+    )
     with pytest.raises(AssertionError, match=fix):
         _assert_known_forms(scan, {})
 
