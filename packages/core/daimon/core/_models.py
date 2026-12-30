@@ -9369,8 +9369,9 @@ class AgentChatConversation(Base):
     admitted for: the caller on `platform`, in `channel_id`, on `surface`.
 
     `turn_id` and `message` are the current turn, kept so a runner that stopped with its
-    process can be resumed; `next_items` keeps each queued follow-up's offer key and
-    `next_turn_id` and `next_message` show their combined next turn. `session_id` is the
+    process can be resumed; `next_turn_id` identifies the waiting follow-up and
+    `next_message` holds its text. `processed_offers` holds definitive harness
+    receipts separately. `session_id` is the
     provider session its turns run in, whose journal holds its
     events. `cancel_requested` asks the runner, wherever it runs, to stop the turn.
     `runner_seen_at` is the runner's last sign of life. `cost_usd` is the current
@@ -9438,9 +9439,13 @@ class AgentChatConversation(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     archived_at: Mapped[datetime | None]
-    # Each queued message retains its own offer key across a runner restart.
+    # Kept for rolling deployment of workers that still know this column. New
+    # code never reads or writes it; the scalar next_* fields are the queue.
     next_items: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")
+    )
+    processed_offers: Mapped[dict[str, str]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
     )
 
 

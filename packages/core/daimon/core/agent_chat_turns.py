@@ -598,11 +598,9 @@ class AgentChats:
         runner = self._runners.get(row.id)
         person = row.external_user_id
         offer_key = turn_id if runner is not None else None
-        receipt_processed = False
         if runner is not None:
             reply = runner.reply
             await steering.offer(reply, person, message, turn_id)
-            receipt_processed = reply is not None and reply.processed_receipt(turn_id)
             await steering.resolve_unsettled(turn_id)
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
         role, role_ids, sender = _role_of(caller), caller.role_ids, _sender_of(caller)
@@ -611,12 +609,13 @@ class AgentChats:
                 # The old turn may have finished between the offer and this write.
                 # An offer key is still checked before it can start a new reply.
                 current = await conversations.get_locked(db, **key)
-                if current is not None and current.status != "running" and offer_key is not None:
+                if current is not None and offer_key is not None:
                     session_id = current.session_id
+                    processed_offers = current.processed_offers
                     taken, _ = await steering.partition_followups(
                         [turn_id],
                         lambda value: value,
-                        receipt_processed=lambda _: receipt_processed,
+                        receipt_processed=lambda _, proof=processed_offers: turn_id in proof,
                         resolve_unsettled=False,
                         recorded=lambda value, session_id=session_id: conversations.recorded_taken(
                             db, session_id, value
@@ -645,7 +644,7 @@ class AgentChats:
                         role_ids=role_ids,
                         sender=sender,
                         offer_key=offer_key,
-                        receipt_processed=receipt_processed,
+                        receipt_processed=False,
                     )
                     if queued is not None:
                         return queued
@@ -687,23 +686,39 @@ class AgentChats:
         try:
             while True:
                 runner.reply = steering.begin()
+
+                async def persist_processed(offer_key: str, text: str) -> None:
+                    async with self._deps.sessionmaker.begin() as db:
+                        await conversations.record_processed_offer(
+                            db, **key, key=offer_key, text=text
+                        )
+
+                runner.reply.persist_processed = persist_processed
                 error, state = await self._turn(row, admission, lifecycle, runner)
                 if runner.cancel.is_set():
                     error = None
                 cost = None if state is None else self._cost(state, row, runner.turn_id)
-                async with self._deps.sessionmaker() as db:
-                    pending_keys = await conversations.queued_offer_keys(db, **key)
-                for offer_key in pending_keys:
-                    await steering.resolve_unsettled(offer_key)
-                async with self._deps.sessionmaker.begin() as db:
-                    following = await conversations.finish_turn(
-                        db,
-                        **key,
-                        turn_id=runner.turn_id,
-                        error=error,
-                        cost_usd=cost,
-                        now=self._clock(),
-                    )
+                following: AgentChatConversationRow | None = None
+                # The reply is closed. Each retry resolves at least one of its
+                # finite offers, so every locked decision sees the current row.
+                attempts = 1 + runner.reply.offer_count
+                for attempt in range(attempts):
+                    try:
+                        async with self._deps.sessionmaker.begin() as db:
+                            following = await conversations.finish_turn(
+                                db,
+                                **key,
+                                turn_id=runner.turn_id,
+                                error=error,
+                                cost_usd=cost,
+                                now=self._clock(),
+                            )
+                        break
+                    except conversations.UnsettledOffers as pending:
+                        if attempt == attempts - 1:
+                            raise
+                        for offer_key in pending.keys:
+                            await steering.resolve_unsettled(offer_key)
                 admitted = await self._next(following)
                 if admitted is None:
                     return

@@ -146,27 +146,37 @@ class ThreadQueue[Key: Hashable, Message]:
         escaping error or cancellation leaves only later batches in pending.
         `steered` names each message's key, and finishes those a reply took.
         """
-        turns = initial if initial is not None else compose(await self._pop(key, steered))
+        recorded: list[Callable[[str], Awaitable[bool]]] = []
+        turns = initial if initial is not None else compose(await self._pop(key, steered, recorded))
         while turns:
             for turn in turns:
                 # Each author batch starts a new turn while ownership stays held.
                 self._start_turn(key)
                 await run(turn)
-            turns = compose(await self._pop(key, steered))
+                reply = (
+                    self.processing.reply_for(key)
+                    if isinstance(self.processing, HeldThreads)
+                    else None
+                )
+                if reply is not None and reply.recorded is not None:
+                    recorded.append(reply.recorded)
+            turns = compose(await self._pop(key, steered, recorded))
 
     async def _pop(
         self,
         key: Key,
         steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]] | None,
+        recorded: list[Callable[[str], Awaitable[bool]]],
     ) -> list[Message]:
         queued = self.pending.pop(key, [])
         if steered is None:
             return queued
         key_of, finish = steered
-        reply = self.processing.reply_for(key) if isinstance(self.processing, HeldThreads) else None
-        taken, waiting = await steering.partition_followups(
-            queued, key_of, recorded=None if reply is None else reply.recorded
-        )
+
+        async def was_recorded(message_key: str) -> bool:
+            return any([await check(message_key) for check in recorded])
+
+        taken, waiting = await steering.partition_followups(queued, key_of, recorded=was_recorded)
         if taken:
             await finish(taken)
         return waiting

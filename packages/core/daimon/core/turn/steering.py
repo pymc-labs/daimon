@@ -62,6 +62,7 @@ _REFUSED = frozenset(
 _TAKEN_BOUND = 10_000
 _taken: dict[str, None] = {}
 _unsettled: dict[str, Reply] = {}
+_resolving: dict[str, asyncio.Task[None]] = {}
 
 current: ContextVar[Reply | None] = ContextVar("steering_reply", default=None)
 
@@ -83,6 +84,7 @@ class Reply:
         self._confirmed: set[str] = set()
         self._confirmation_events: dict[str, asyncio.Event] = {}
         self.recorded: Callable[[str], Awaitable[bool]] | None = None
+        self.persist_processed: Callable[[str, str], Awaitable[None]] | None = None
 
     def confirm(self, key: str) -> None:
         """The running turn journaled the harness's proof that it took this input."""
@@ -109,6 +111,11 @@ class Reply:
             and task.exception() is None
             and task.result() == "processed"
         )
+
+    @property
+    def offer_count(self) -> int:
+        """The settled reply cannot accept more offers; bound the finish rechecks."""
+        return len(self._offers)
 
     def open(
         self,
@@ -177,7 +184,10 @@ class Reply:
             if self._closed:  # the reply ended while its files were read
                 return None
         self._posts[key] = text, media
-        return await _status(steer, key, text, media)
+        state = await _status(steer, key, text, media)
+        if state == "processed" and self.persist_processed is not None:
+            await self.persist_processed(key, text)
+        return state
 
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
@@ -244,9 +254,11 @@ class Reply:
             state = await _status(self._steer, key, *post)
         if state in ("queued", "unknown"):
             return
-        _unsettled.pop(key, None)
         if state == "processed":
+            if self.persist_processed is not None and (post := self._posts.get(key)) is not None:
+                await self.persist_processed(key, post[0])
             _hold(_taken, key, None)
+        _unsettled.pop(key, None)
 
 
 def _hold[V](held: dict[str, V], key: str, value: V) -> None:
@@ -334,10 +346,33 @@ async def took(key: str) -> bool:
 
 async def resolve_unsettled(key: str) -> None:
     """Finish any harness lookup before a durable queue takes its row lock."""
-    if (reply := _unsettled.pop(key, None)) is not None:
-        with contextlib.suppress(Exception):
+    if (reply := _unsettled.get(key)) is None:
+        return
+
+    async def resolve() -> None:
+        # With no definitive receipt or event at the bound, the next reply
+        # takes the uncertain message rather than losing it.
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
-        _unsettled.pop(key, None)
+        if _unsettled.get(key) is reply:
+            _unsettled.pop(key, None)
+
+    task = _resolving.get(key)
+    if task is None:
+        task = asyncio.create_task(resolve())
+        _resolving[key] = task
+
+        def forget(finished: asyncio.Task[None]) -> None:
+            if _resolving.get(key) is finished:
+                _resolving.pop(key, None)
+
+        task.add_done_callback(forget)
+    await asyncio.shield(task)
+
+
+def unsettled_keys(keys: Sequence[str]) -> tuple[str, ...]:
+    """The locked queue's keys that still need harness I/O outside its row lock."""
+    return tuple(key for key in keys if key in _unsettled)
 
 
 async def partition_followups[T](
@@ -360,7 +395,7 @@ async def partition_followups[T](
         key = key_of(message)
         if key is not None and (
             (receipt_processed is not None and receipt_processed(message))
-            or (await took(key) if resolve_unsettled else take_processed(key))
+            or (await took(key) if resolve_unsettled else False)
             or (recorded is not None and await recorded(key))
         ):
             taken.append(message)

@@ -73,6 +73,7 @@ class DmBurst[T]:
         self.unanswered: list[T] = [first]
         self.closed = False
         self.reply: steering.Reply | None = None
+        self._recorded: Callable[[str], Awaitable[bool]] | None = None
         self._text_of = text_of
         self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
@@ -159,6 +160,7 @@ class DmBurst[T]:
         react: React[T],
         answer_group: Callable[[list[T]], Awaitable[None]],
         finish: Callable[[list[T]], Awaitable[None]] | None = None,
+        recorded: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         """Answer every message, one turn per group, until nothing is left waiting.
 
@@ -167,6 +169,7 @@ class DmBurst[T]:
         `finish` is given the messages a running reply took (`offer`).
         """
         self.seconds = seconds
+        self._recorded = recorded
         if seconds > 0 and not (self._flush or self._stopped):
             await self.mark(self.unanswered[0], react)
         while batch := await self._take(seconds):
@@ -179,7 +182,8 @@ class DmBurst[T]:
                     taken, self.unanswered = await steering.partition_followups(
                         self.unanswered,
                         key_of,
-                        recorded=None if self.reply is None else self.reply.recorded,
+                        recorded=self._recorded
+                        or (None if self.reply is None else self.reply.recorded),
                     )
                     if taken and finish is not None:
                         await finish(taken)
@@ -196,7 +200,7 @@ class DmBurst[T]:
         taken, _ = await steering.partition_followups(
             waiting,
             self._key_of,
-            recorded=None if self.reply is None else self.reply.recorded,
+            recorded=self._recorded or (None if self.reply is None else self.reply.recorded),
         )
         # A stopped reply has not answered even the messages it took. Retry those
         # with its original group, while preserving each later arrival.

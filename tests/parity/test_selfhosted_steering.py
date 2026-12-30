@@ -90,6 +90,24 @@ def test_live_and_replayed_taken_inputs_use_one_journal_hook() -> None:
     assert not _calls(hook, "record")
 
 
+def test_teams_personal_chat_uses_the_thread_replies_recorded_proof() -> None:
+    tree = _tree(ADAPTERS / "teams/daimon/adapters/teams/app.py")
+    burst = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_answer_burst"
+    )
+    assert any(
+        keyword.arg == "recorded" for call in _calls(burst, "answer") for keyword in call.keywords
+    )
+    run = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_run_turns"
+    )
+    assert _calls(run, "reply_for")
+
+
 def _production_paths() -> list[tuple[Path, Path]]:
     paths = []
     for root in ("packages", "apps", "docker", "defaults", "scripts"):
@@ -110,15 +128,27 @@ def _offer_callers(paths: list[tuple[Path, Path]]) -> set[tuple[str, str, str]]:
             self.method = ""
             self.modules = {"steering"}
             self.functions: set[str] = set()
+            parts = Path(path).parts
+            package = list(parts[parts.index("daimon") : -1]) if "daimon" in parts else []
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
-                    if node.module == "daimon.core.turn":
+                    base = (
+                        ".".join(
+                            [
+                                *package[: len(package) - node.level + 1],
+                                *(node.module or "").split("."),
+                            ]
+                        ).rstrip(".")
+                        if node.level
+                        else node.module
+                    )
+                    if base == "daimon.core.turn":
                         self.modules.update(
                             alias.asname or alias.name
                             for alias in node.names
                             if alias.name == "steering"
                         )
-                    if node.module == "daimon.core.turn.steering":
+                    if base == "daimon.core.turn.steering":
                         self.functions.update(
                             alias.asname or alias.name
                             for alias in node.names
@@ -255,13 +285,20 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
             "from daimon.core.turn.steering import offer as send_offer",
             "send_offer(None, '', '', 'key')",
         ),
+        ("from .steering import offer as send_offer", "send_offer(None, '', '', 'key')"),
+        ("from . import steering as steer", "steer.offer(None, '', '', 'key')"),
     ],
 )
 @pytest.mark.parametrize("local_import", [False, True])
 def test_an_adapter_offer_cannot_escape_the_caller_scan(
     tmp_path: Path, import_line: str, call: str, local_import: bool
 ) -> None:
-    planted = tmp_path / "packages/adapters/planted.py"
+    relative = (
+        Path("packages/core/daimon/core/turn/planted.py")
+        if import_line.startswith("from .")
+        else Path("packages/adapters/planted.py")
+    )
+    planted = tmp_path / relative
     planted.parent.mkdir(parents=True)
     source = (
         f"async def send():\n    {import_line}\n    {call}\n"
@@ -270,9 +307,7 @@ def test_an_adapter_offer_cannot_escape_the_caller_scan(
     )
     planted.write_text(source)
     with pytest.raises(AssertionError):
-        _assert_offer_callers(
-            [*_production_paths(), (planted, Path("packages/adapters/planted.py"))]
-        )
+        _assert_offer_callers([*_production_paths(), (planted, relative)])
 
 
 @pytest.mark.parametrize(("source", "function"), ARRIVALS.items())

@@ -1203,7 +1203,7 @@ class SelfHostedTurnIO(HostedTurnIO):
             if key is not None:
                 # The receipt fallback and the harness's taken-input event are
                 # one person's message, whichever reaches the journal first.
-                return "selfhosted:message:steer:" + key
+                return "selfhosted:message:steer:" + (payload.input_id or key)
         return selfhosted_state.journal_source(event)
 
     def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
@@ -1287,7 +1287,9 @@ class SelfHostedTurnIO(HostedTurnIO):
                     # Preserve the harness's queued or processed receipt if this
                     # fallback journal write outlives the reply's fence.
                     try:
-                        await self._record_message(message, "steer:" + key)
+                        await self._record_message(
+                            message, "steer:" + steer_input_id(self._session, key)
+                        )
                     except ScopeViolation as error:
                         if error.reason != "turn does not hold its binding's lease":
                             raise

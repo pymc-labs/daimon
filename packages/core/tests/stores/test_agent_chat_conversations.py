@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from daimon.core._models import AgentChatConversation
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.turn import steering
 from daimon.testing.factories import make_account
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -112,11 +113,6 @@ async def test_a_queued_follow_up_from_before_keyed_rows_still_starts(
     )
     await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
     await conversations.queue_next(db_session, **key, turn_id="next", message="next", now=NOW)
-    await db_session.execute(
-        update(AgentChatConversation)
-        .where(AgentChatConversation.id == key["conversation_id"])
-        .values(next_items=[])
-    )
     following = await conversations.finish_turn(
         db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
     )
@@ -159,7 +155,7 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
         .values(next_message="keyed\n\nolder")
     )
     read = await conversations.get(db_session, **appended)
-    assert read is not None and [item.text for item in read.next_items] == ["keyed", "older"]
+    assert read is not None and read.next_message == "keyed\n\nolder"
     joined = await conversations.queue_next(
         db_session, **appended, turn_id="newer", message="newer", now=NOW
     )
@@ -182,11 +178,11 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
         .values(next_turn_id=None, next_message=None)
     )
     read = await conversations.get(db_session, **drained)
-    assert read is not None and read.next_items == []
+    assert read is not None and read.next_message is None
     cleared = await conversations.finish_turn(
         db_session, **drained, turn_id="first", error=None, cost_usd=None, now=NOW
     )
-    assert cleared is not None and cleared.status == "idle" and cleared.next_items == []
+    assert cleared is not None and cleared.status == "idle" and cleared.next_message is None
 
     processed = await running()
     queued = await conversations.queue_next(
@@ -199,7 +195,7 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
         now=NOW,
     )
     assert queued is not None and queued.next_message is None
-    assert [item.text for item in queued.next_items] == ["already answered"]
+    assert queued.processed_offers == {"keyed": "already answered"}
     await conversations.set_session(db_session, **processed, session_id="processed-session")
     assert (
         await conversations.queued_text_for_input(
@@ -211,7 +207,7 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
         == "already answered"
     )
     # A rolled-back worker finishes using only the scalar fields. On upgrade,
-    # the processed shadow must not become a second reply.
+    # the durable receipt remains, without a second waiting queue.
     await db_session.execute(
         update(AgentChatConversation)
         .where(AgentChatConversation.id == processed["conversation_id"])
@@ -224,7 +220,128 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
     upgraded = await conversations.finish_turn(
         db_session, **processed, turn_id="after-upgrade", error=None, cost_usd=None, now=NOW
     )
-    assert upgraded is not None and upgraded.status == "idle" and upgraded.next_items == []
+    assert upgraded is not None and upgraded.status == "idle" and upgraded.next_message is None
+
+
+async def test_old_drain_then_same_text_from_a_new_sender_keeps_the_new_identity(
+    db_session: AsyncSession,
+) -> None:
+    """An old worker clears the scalar queue and queues a new sender's message."""
+    from daimon.core.stores.agent_chat_conversations import Sender
+
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.queue_next(
+        db_session,
+        **key,
+        turn_id="old-offer",
+        message="continue",
+        offer_key="old-offer",
+        receipt_processed=True,
+        now=NOW,
+    )
+    for new_text in ("continue", "continue\n\nmore"):
+        await db_session.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(
+                next_turn_id="new-message",
+                next_message=new_text,
+                next_role="member",
+                next_role_ids=["r_member"],
+                next_sender=Sender(
+                    platform="discord", external_user_id="member1", surface="agent_chat"
+                ).model_dump(mode="json"),
+            )
+        )
+        following = await conversations.finish_turn(
+            db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+        )
+        assert following is not None
+        assert (following.turn_id, following.message) == ("new-message", new_text)
+        assert (following.role, following.role_ids) == ("member", ["r_member"])
+        assert following.sender is not None and following.sender.external_user_id == "member1"
+        # Reset the row to another old worker's drain and append in this same scenario.
+        await db_session.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(turn_id="first", message="first", next_turn_id=None, next_message=None)
+        )
+
+
+async def test_settlement_receipt_survives_restart_before_finish(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.queue_next(
+        db_session, **key, turn_id="offered", message="follow-up", offer_key="offered", now=NOW
+    )
+    reply = steering.begin()
+    assert steering.bind("person", "session") is reply
+    answers = iter(("queued", "processed"))
+
+    async def steer(_text: str, _key: str, _media: object) -> str:
+        return next(answers)
+
+    async def end() -> None:
+        return None
+
+    async def save(offer_key: str, text: str) -> None:
+        await conversations.record_processed_offer(db_session, **key, key=offer_key, text=text)
+
+    reply.persist_processed = save
+    reply.open("session", steer, end)
+    assert await steering.offer(reply, "person", "follow-up", "offered")
+    await steering.settle(reply)
+    queued = await conversations.get(db_session, **key)
+    assert queued is not None and queued.next_message is None
+    assert queued.processed_offers == {"offered": "follow-up"}
+    assert reply.confirmed("offered") is False
+    assert steering.take_processed("offered")
+    # A new worker has no reply object or in-memory receipt.
+    steering.current.set(None)
+    await db_session.flush()
+    db_session.expunge_all()
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.status == "idle"
+    assert following.next_message is None
 
 
 async def test_a_conversations_turn_costs_answer_from_any_start(db_session: AsyncSession) -> None:

@@ -301,6 +301,41 @@ async def test_an_offer_undecided_when_settling_ends_is_decided_before_the_next_
     assert not await steering.took("m1")
 
 
+async def test_unsettled_key_stays_visible_until_its_receipt_is_persisted(monkeypatch):
+    monkeypatch.setattr(steering, "_ASK_GAP_S", 0)
+    state = "queued"
+    saving, saved = asyncio.Event(), asyncio.Event()
+    receipts: list[str] = []
+
+    async def steer(_text: str, _key: str, _media: object) -> str:
+        return state
+
+    async def end() -> None:
+        return None
+
+    async def persist(key: str, _text: str) -> None:
+        saving.set()
+        await saved.wait()
+        receipts.append(key)
+
+    reply = steering.begin()
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", steer, end)
+    reply.persist_processed = persist
+    assert await steering.offer(reply, "ann", "follow-up", "m1")
+    await steering.settle(reply)
+    assert steering.unsettled_keys(("m1",)) == ("m1",)
+    state = "processed"
+    first = asyncio.create_task(steering.resolve_unsettled("m1"))
+    await saving.wait()
+    second = asyncio.create_task(steering.resolve_unsettled("m1"))
+    assert steering.unsettled_keys(("m1",)) == ("m1",)
+    saved.set()
+    await asyncio.gather(first, second)
+    assert receipts == ["m1"]
+    assert steering.unsettled_keys(("m1",)) == ()
+
+
 async def test_a_message_with_files_is_read_once_and_resent_as_first_posted():
     reads: list[str] = []
 

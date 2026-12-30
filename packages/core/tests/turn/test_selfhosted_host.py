@@ -2455,15 +2455,20 @@ async def test_an_older_harness_delivered_receipt_survives_the_released_fence(co
 
 
 @pytest.mark.parametrize("fallback_lost", [True, False])
-async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, fallback_lost):
+@pytest.mark.parametrize("offer_key", ["follow-up", "channel:123.45"])
+async def test_replay_records_a_taken_input_after_the_stream_is_lost(
+    composed, fallback_lost, offer_key
+):
     from daimon.core.turn import steering
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from mux.contracts.actions import UserMessage
     from mux.contracts.events import TextPart, UserMessagePayload
+    from mux.drivers.selfhosted import steer_input_id
 
     request, wire, _, _ = composed
     wire.capabilities = ["steer", "open_events"]
     prepared = await prepare_selfhosted(request)
+    input_id = steer_input_id(prepared.session_ref, offer_key)
     sent = await prepared.backend.events.send(
         SCOPE, prepared.session_ref, (UserMessage(content=(TextPart(text="first"),)),), key="first"
     )
@@ -2493,7 +2498,7 @@ async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, f
     class Persistence:
         async def record(self, session, event, *, source_key=None):
             nonlocal fallback
-            if event.id == "selfhosted:message:steer:follow-up" and fallback:
+            if event.id == "selfhosted:message:steer:" + input_id and fallback:
                 fallback = False  # The live stream and fallback write were lost.
                 raise ScopeViolation(session.id, "turn does not hold its binding's lease")
             recorded.setdefault(source_key, event)
@@ -2512,7 +2517,7 @@ async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, f
     reply = steering.begin()
     assert steering.bind("ann", prepared.session_ref.id, profile=PROFILE) is reply
     reply.open(prepared.session_ref.id, io._steer, io._end)
-    assert await steering.offer(reply, "ann", "also this", "follow-up")
+    assert await steering.offer(reply, "ann", "also this", offer_key)
     assert len([e for e in recorded.values() if e.type == "user.message"]) == (
         0 if fallback_lost else 1
     )
@@ -2525,8 +2530,8 @@ async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, f
     display = [event for event in replayed if event.type == "user.message"]
     assert len(display) == 1
     assert [part.text for part in display[0].content if part.type == "text"] == ["also this"]
-    assert await steering.took("follow-up")
-    assert not await steering.took("follow-up")
+    assert await steering.took(offer_key)
+    assert not await steering.took(offer_key)
 
 
 async def test_a_fresh_driver_and_host_replay_taken_input_without_offer_maps(composed):

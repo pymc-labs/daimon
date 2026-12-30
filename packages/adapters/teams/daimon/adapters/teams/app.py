@@ -1586,10 +1586,14 @@ class TeamsApp:
             burst.add(item)
         taken: set[int] = set()
         mark = self._burst_mark(tenant_id)
+        recorded: list[Callable[[str], Awaitable[bool]]] = []
 
         async def answer(group: list[TeamsInbound]) -> None:
             taken.update(map(id, group))
-            await self._run_turns(key, tenant_id, group, burst=True)
+            await self._run_turns(key, tenant_id, group, burst=True, recorded=recorded)
+
+        async def was_recorded(message_key: str) -> bool:
+            return any([await check(message_key) for check in recorded])
 
         async def steered(items: list[TeamsInbound]) -> None:
             taken.update(map(id, items))
@@ -1611,7 +1615,7 @@ class TeamsApp:
             seconds = await debounce_seconds(
                 self.runtime.sessionmaker, self.runtime.settings, tenant_id, "teams"
             )
-            await burst.answer(seconds, mark, answer, steered)
+            await burst.answer(seconds, mark, answer, steered, recorded=was_recorded)
         finally:
             left = await self._dm_bursts.end(key, burst)
             if left := [item for item in left if id(item) not in taken]:
@@ -1684,7 +1688,13 @@ class TeamsApp:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
     async def _run_turns(
-        self, key: str, tenant_id: uuid.UUID, queued: list[TeamsInbound], *, burst: bool = False
+        self,
+        key: str,
+        tenant_id: uuid.UUID,
+        queued: list[TeamsInbound],
+        *,
+        burst: bool = False,
+        recorded: list[Callable[[str], Awaitable[bool]]] | None = None,
     ) -> None:
         """One turn per author, composed of the messages its fence still held. Outside a
         `burst`, a personal chat's queued messages open one, which routes them first."""
@@ -1705,6 +1715,9 @@ class TeamsApp:
                 return
             turn = await route_to_setup(self.runtime.sessionmaker, _compose(kept), tenant_id)
             await self._run_turn_guarded(turn, tenant_id)
+            reply = self._processing.reply_for(key)
+            if recorded is not None and reply is not None and reply.recorded is not None:
+                recorded.append(reply.recorded)
             await self._dispatch_continuations(turn.thread_id, tenant_id, turn.service_url)
 
         def compose(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
