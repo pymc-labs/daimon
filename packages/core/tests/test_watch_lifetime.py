@@ -351,6 +351,15 @@ async def test_a_watch_whose_feature_cannot_be_read_is_retried_not_disabled(
             await watches.leased_poll(db, watch.id, claimed["lease"], now=datetime.now(UTC))
 
 
+async def _due(db) -> None:
+    """Make the queued work due on the clock of the process that claims it."""
+    from sqlalchemy import text
+
+    await db.execute(
+        text("UPDATE task_continuations SET available_at = :now"), {"now": datetime.now(UTC)}
+    )
+
+
 async def _fired_report(factory, binding):
     """Register a poll watch and let it fire: the watch and its pending report."""
     from daimon.core.stores.task_continuations import get_continuation
@@ -386,7 +395,8 @@ async def _fired_report(factory, binding):
                 payload="x" if version == 2 else None,
             )
     assert wake is not None, "the second read fires"
-    async with factory() as db:
+    async with factory.begin() as db:
+        await _due(db)
         row = await get_continuation(db, idempotency_key=wake)
     assert row is not None and row.reason == "watch_report"
     return watch, row
@@ -400,7 +410,6 @@ async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settl
     from daimon.core.stores.domain import FeatureTarget
     from daimon.core.stores.feature_values import set_feature_value
     from daimon.core.stores.task_continuations import get_continuation
-    from sqlalchemy import text
 
     factory, _, binding = permanent_watch
     watch, row = await _fired_report(factory, binding)
@@ -422,7 +431,7 @@ async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settl
     assert not ran, "nothing ran"
     assert await status() == ("pending", None, 0), "an unreadable feature leaves it to retry"
     async with factory.begin() as db:
-        await db.execute(text("UPDATE task_continuations SET available_at=now() WHERE true"))
+        await _due(db)
         await set_feature_value(
             db,
             tenant_id=watch.tenant_id,

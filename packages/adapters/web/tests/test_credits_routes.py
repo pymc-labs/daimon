@@ -153,11 +153,11 @@ async def _spend(
             agent_id=agent,
             channel_id=channel,
         )
-        if days_ago:
-            await session.execute(
-                text("update usage_events set occurred_at = :at where managed_session_id = :s"),
-                {"at": datetime.now(UTC) - timedelta(days=days_ago), "s": f"s-{tenant_id}-{n}"},
-            )
+        # On the app's clock, as what counts the spend is.
+        await session.execute(
+            text("update usage_events set occurred_at = :at where managed_session_id = :s"),
+            {"at": datetime.now(UTC) - timedelta(days=days_ago), "s": f"s-{tenant_id}-{n}"},
+        )
 
 
 class Rig:
