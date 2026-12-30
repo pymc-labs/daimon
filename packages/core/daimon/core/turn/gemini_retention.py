@@ -6,6 +6,7 @@ it, or stubbed (history dropped, `pruned` set) when one does, so that thread
 reads as lost and starts a new conversation.
 """
 
+import asyncio
 import os
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -31,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 Decision = Literal["keep", "stub", "delete"]
 BATCH = 200
 DELETE_BATCH = 500
+DELETE_DEADLINE_S = 30.0
 DeleteTransportFactory = Callable[[str], DeleteTransport]
 log = structlog.get_logger(__name__)
 
@@ -45,18 +47,23 @@ def _delete_key(owner: Owner) -> str | None:
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
     from daimon.core.turn.gemini_deployment import GeminiPlan
     from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
-    from daimon.core.turn.runtime_manifest import ManifestUnreadable, manifest_rows
+    from daimon.core.turn.runtime_manifest import (
+        ManifestUnreadable,
+        ProviderRuntimeConfigurationError,
+        manifest_rows,
+    )
     from mux.profiles import INLINE_REUSE
 
     tenant, account, project = owner
     try:
+        all_rows = manifest_rows()
         configured = [
             row
-            for row in manifest_rows()
+            for row in all_rows
             if row.get("tenant_id") == str(tenant) and row.get("profile") == INLINE_REUSE.profile_id
         ]
         plans = [GeminiPlan.model_validate(row) for row in configured]
-    except (ManifestUnreadable, ValidationError):
+    except (ManifestUnreadable, ProviderRuntimeConfigurationError, ValidationError):
         return None
     if plans:
         matching = [
@@ -66,12 +73,13 @@ def _delete_key(owner: Owner) -> str | None:
         if len(names) != 1:
             return None
         (name,) = names
-        # A key configured under two project names does not prove which project owns an id.
-        if any(row.api_key_env == name and row.project != project for row in plans):
-            return None
     elif project == DEFAULT_PROJECT:
         name = DEFAULT_KEY_ENV[INLINE_REUSE.provider]
     else:
+        return None
+    # A name assigned to another project anywhere in the current manifest cannot
+    # establish ownership, including when this owner uses the deployment default.
+    if any(row.get("api_key_env") == name and row.get("project") != project for row in all_rows):
         return None
     secret = os.environ.get(name)
     return secret if secret and secret.strip() else None
@@ -92,6 +100,7 @@ async def retry_pending_deletes(
     *,
     now: datetime,
     transport_factory: DeleteTransportFactory = _delete_transport,
+    delete_deadline_s: float = DELETE_DEADLINE_S,
 ) -> dict[str, int]:
     """Try one bounded due page. Called first, under the retention single-runner lock."""
     counts: Counter[str] = Counter()
@@ -105,7 +114,19 @@ async def retry_pending_deletes(
             counts["pending_waiting"] += 1
             continue
         if row.owner not in keys:
-            keys[row.owner] = _delete_key(row.owner)
+            try:
+                keys[row.owner] = _delete_key(row.owner)
+            except Exception as error:
+                log.warning(
+                    "provider.delete_key_unavailable",
+                    tenant_id=str(row.owner[0]),
+                    account_id=str(row.owner[1]),
+                    project=row.owner[2],
+                    kind=row.kind,
+                    provider_id=row.provider_id,
+                    error_class=type(error).__name__,
+                )
+                keys[row.owner] = None
         key = keys[row.owner]
         if key is None:
             await pending_store.defer(sessions, row, until=until)
@@ -127,20 +148,31 @@ async def retry_pending_deletes(
             counts["pending_waiting"] += 1
             continue
         try:
-            await transport.delete_interaction(row.provider_id)
+            await asyncio.wait_for(
+                transport.delete_interaction(row.provider_id), timeout=delete_deadline_s
+            )
         except ProviderError as error:
             if error.category != "not_found":
                 if error.category in ("auth", "permission"):
                     status = "401" if error.category == "auth" else "403"
+                    log.warning(
+                        "provider.delete_refused_row",
+                        tenant_id=str(row.owner[0]),
+                        account_id=str(row.owner[1]),
+                        project=row.owner[2],
+                        kind=row.kind,
+                        provider_id=row.provider_id,
+                        status=status,
+                    )
                     report_ops_event(
                         sessions,
                         OpsEvent(
                             "provider.delete_refused",
                             row.owner[0],
                             reason=status,
-                            account_id=row.owner[1],
-                            subject_key=f"{row.owner[2]}:{row.kind}:{row.provider_id}",
+                            subject_key=f"{row.owner[2]}:{row.kind}",
                         ),
+                        logged=False,
                     )
                 await pending_store.defer(sessions, row, until=until)
                 counts["pending_waiting"] += 1
@@ -334,6 +366,7 @@ async def prune_idle_records(
     now: datetime,
     window: timedelta,
     transport_factory: DeleteTransportFactory = _delete_transport,
+    delete_deadline_s: float = DELETE_DEADLINE_S,
 ) -> dict[str, int]:
     """One sweep over every account; counts by outcome. Another runner: nothing."""
     cutoff = now - window
@@ -342,7 +375,12 @@ async def prune_idle_records(
         if not mine:
             return {}
         counts.update(
-            await retry_pending_deletes(sessions, now=now, transport_factory=transport_factory)
+            await retry_pending_deletes(
+                sessions,
+                now=now,
+                transport_factory=transport_factory,
+                delete_deadline_s=delete_deadline_s,
+            )
         )
         holds: dict[Owner, frozenset[str]] = {}
         kept: Kept = {}

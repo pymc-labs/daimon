@@ -1026,9 +1026,11 @@ class SDKTransport:
         )
 
     async def delete_interaction(self, interaction_id: str) -> None:
+        if not interaction_id or interaction_id in (".", ".."):
+            raise ValueError("a stored run id is required")
         await provider_call(
             self._raw.delete(
-                f"/v1beta/interactions/{quote(interaction_id, safe='')}",
+                f"/{self._raw.api_version}/interactions/{quote(interaction_id, safe='')}",
                 cast_to=httpx.Response,
                 options={"headers": {"Api-Revision": API_REVISION}},
             )

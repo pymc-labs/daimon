@@ -4,8 +4,8 @@ Each sample makes a tiny run with a synthetic prompt and deletes its own id.
 Needs GEMINI_API_KEY and costs a few cents. Run:
 uv run python probes/manual/gemini_stored_run_delete.py
 
-Expected statuses were observed in three live samples on 2026-12-29; this
-script itself has not been run with a provider key.
+Last run on 2026-12-30 against a test project: three deletes returned 200,
+and all three reads afterwards returned 404.
 """
 
 import sys

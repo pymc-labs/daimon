@@ -29,12 +29,17 @@ async def test_sdk_deletes_only_the_named_stored_run() -> None:
         client = genai.Client(
             api_key="offline-fixture",
             http_options=HttpOptions(
-                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
+                api_version="v1",
+                httpx_async_client=http,
+                retry_options=HttpRetryOptions(attempts=1),
             ),
         )
+        for invalid in ("", ".", ".."):
+            with pytest.raises(ValueError, match="stored run id"):
+                await SDKTransport(client).delete_interaction(invalid)
         await SDKTransport(client).delete_interaction("run-one")
         await client.aio.aclose()
     assert len(sent) == 1
     assert sent[0].method == "DELETE"
-    assert sent[0].url.path == "/v1beta/interactions/run-one"
+    assert sent[0].url.path == "/v1/interactions/run-one"
     assert sent[0].headers["Api-Revision"] == "2026-05-20"

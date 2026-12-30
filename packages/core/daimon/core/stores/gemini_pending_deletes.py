@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from daimon.core._models import GeminiPendingDelete
-from sqlalchemy import delete, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Owner = tuple[UUID, UUID, str]
@@ -43,10 +43,10 @@ async def due(
             .where(GeminiPendingDelete.next_attempt_at <= now)
             .order_by(
                 GeminiPendingDelete.next_attempt_at,
+                case((GeminiPendingDelete.kind == "interaction", 0), else_=1),
                 GeminiPendingDelete.tenant_id,
                 GeminiPendingDelete.account_id,
                 GeminiPendingDelete.project,
-                GeminiPendingDelete.kind,
                 GeminiPendingDelete.provider_id,
             )
             .limit(limit)
