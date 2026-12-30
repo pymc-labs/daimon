@@ -24,7 +24,7 @@ from daimon.core.output_runtime import OutputRuntime
 from daimon.core.routine_provider import routine_thread_id
 from daimon.core.routine_sandbox import RoutineSandbox, builtins_allowed, provider_run_matches_pin
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import AgentBackendRevision, Role
 from daimon.core.stores.turn_origins import delete_scope_origins
 from daimon.core.turn.admission import Admission, admit, counterpart_pin
 from daimon.core.turn.ceiling import turn_deadline
@@ -37,6 +37,8 @@ from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from mux.contracts.config import DEFAULT_BACKEND, ResolvedBackend
+from mux.profiles import backend_profile
 
 if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
@@ -261,7 +263,7 @@ async def with_routine_sandbox(
         opted_in = opted_in and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
         )
-    require_routine_sandbox(revision.profile, opted_in=opted_in, refusal=refusal)
+    require_routine_sandbox(routine_sandbox_profile(revision), opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 
 
@@ -271,6 +273,11 @@ def require_routine_sandbox(
     """The provider routine's built-in tool admission, shared with switch preflight."""
     if not opted_in and shell_always_on(profile_id):
         raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
+
+
+def routine_sandbox_profile(revision: ResolvedBackend | AgentBackendRevision) -> str:
+    """The saved revision's profile, with that revision's provider default if unset."""
+    return revision.profile or backend_profile(revision.backend or DEFAULT_BACKEND)
 
 
 async def run_provider_routine(
