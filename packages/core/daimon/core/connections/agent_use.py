@@ -186,8 +186,9 @@ class AgentTurn:
     on. `common`: the next person goes on in the same session, so nobody's own account is used.
     `page` is who can open the page the question came from. `task` is the routine, watch or
     workflow that runs, whose owner is asked in private. `step` is the kind of run a workflow's
-    agent step works in. `agent_name` is what a signed call says besides the id, empty where the
-    turn's record does not have it."""
+    agent step works in, or an Action that reads company data, which only reads in any run.
+    `agent_name` is what a signed call says besides the id, empty where the turn's record does
+    not have it."""
 
     place: CallPlace
     agent_id: str
@@ -198,7 +199,7 @@ class AgentTurn:
     common: bool = False
     page: RoomKind | None = None
     task: tuple[TaskKind, str] | None = None
-    step: Literal["live", "test"] | None = None
+    step: Literal["live", "test", "action"] | None = None
     agent_name: str = field(default="", compare=False)
     dm_fire: bool | None = None
 
@@ -299,7 +300,7 @@ async def owner_turn(
     agent_id: str,
     *,
     task: tuple[TaskKind, str] | None = None,
-    step: Literal["live", "test"] | None = None,
+    step: Literal["live", "test", "action"] | None = None,
 ) -> AgentTurn:
     """A run nobody attends, for its owner or the person it runs as, or a turn a person's own
     coding tool began, where no card can reach them. The caller has proven whose it is."""

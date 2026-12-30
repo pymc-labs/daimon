@@ -66,6 +66,10 @@ def _with_data(settings: Settings) -> Settings:
     return settings.model_copy(update={"mcp": declared.mcp, "mcp_identity": declared.mcp_identity})
 
 
+#: The same read in an Action, called with the workflow's own agent.
+_READ: dict[str, Any] = {"kind": "action", "tool": "records/get_item", "next": "f"}
+
+
 def _agent(**fields: Any) -> dict[str, Any]:
     step = {"kind": "agent", "agent": "reader", "instructions": "x", "at": _ROOM, "next": "f"}
     return {k: v for k, v in (step | fields).items() if v is not None}
@@ -86,7 +90,7 @@ async def _world(
         platform=platform,
         home=home,
         workspace_id=_GUILD,
-        spec_fields=fields,
+        spec_fields={"defaults": {"agent": "reader"}, **fields},
     )
     tenant = await get_tenant(db, world.tenant_id)
     assert tenant is not None, "the workflow's workspace exists"
@@ -147,8 +151,9 @@ def _codes(result: Validation) -> list[str]:
         _agent(tools=["records/move_item"], writes={"records/move_item": "allow"}),
         _agent(tools=["records/move_item"], writes="allow", writes_to=[_SCOPE]),
         _agent(tools=["records/move_item"], other_tools="ask"),
+        _READ,
     ],
-    ids=["reads", "scoped", "no place", "allowed", "allowed by name", "limited", "asks"],
+    ids=["reads", "scoped", "no place", "allowed", "allowed by name", "limited", "asks", "action"],
 )
 async def test_a_step_may_name_the_data_tools_it_may_use(
     db_session: AsyncSession, step: dict[str, Any]
@@ -191,9 +196,14 @@ _CHANGE = {"tools": ["records/move_item"], "writes_to": [_SCOPE]}
             id="needs a person",
         ),
         pytest.param(
-            {"kind": "action", "tool": "records/get_item", "next": "f"},
-            "Only an agent step can use Get item, which works on company data",
-            id="action",
+            {**_READ, "tool": "records/move_item"},
+            "Move item changes company data, so only an agent step can use it",
+            id="action that writes",
+        ),
+        pytest.param(
+            {**_READ, "tool": "records/pay"},
+            "A workflow can't use Pay: it needs a person or is turned off here",
+            id="action that needs a person",
         ),
     ],
 )
@@ -206,7 +216,7 @@ async def test_publishing_refuses_a_data_tool_that_could_not_run(
         await service.publish(env, world.workflow_id, "")
 
 
-@pytest.mark.parametrize("each", [False, True], ids=["step", "for each"])
+@pytest.mark.parametrize("made", ["agent", "for each", "action"])
 @pytest.mark.parametrize(
     ("seen_by", "tools", "warned"),
     [
@@ -218,10 +228,12 @@ async def test_publishing_refuses_a_data_tool_that_could_not_run(
     ],
 )
 async def test_publishing_warns_once_who_sees_company_data_and_who_uses_your_access(
-    db_session: AsyncSession, seen_by: str, tools: list[str], warned: bool, each: bool
+    db_session: AsyncSession, seen_by: str, tools: list[str], warned: bool, made: str
 ) -> None:
     step = _agent(tools=tools)
-    if each:
+    if made == "action":
+        step = _READ if tools else {"kind": "finish"}
+    if made == "for each":
         do = {k: v for k, v in step.items() if k != "next"}
         step = {"kind": "for_each", "items": "${{ [1] }}", "do": do, "next": "f"}
     world, env = await _world(db_session, step)
@@ -246,6 +258,16 @@ async def test_publishing_warns_once_who_sees_company_data_and_who_uses_your_acc
     assert len(uses) == (seen_by == "given access"), f"{seen_by}: {shown}"
 
 
+async def test_an_action_reads_company_data_with_the_workflows_own_agent(
+    db_session: AsyncSession,
+) -> None:
+    """A version keeps the tools and rules of the agents it names, and each read is checked by
+    them, so the workspace's default agent does not do."""
+    world, env = await _world(db_session, _READ, defaults=None)
+    errors = [p.message for p in (await _validated(env, world)).errors]
+    assert errors == ["Set defaults.agent, the agent that Get item is used with"], "it says why"
+
+
 async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:
     poll = {
         "id": "p",
@@ -261,8 +283,9 @@ async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:
     assert _codes(await _validated(env, world)) == [message], "a poll has no room to work in"
 
 
-async def test_data_tools_work_only_on_discord(db_session: AsyncSession) -> None:
-    step = _agent(tools=["records/get_item"], at="C111")
+@pytest.mark.parametrize("made", ["agent", "action"])
+async def test_data_tools_work_only_on_discord(db_session: AsyncSession, made: str) -> None:
+    step = _READ if made == "action" else _agent(tools=["records/get_item"], at="C111")
     world, env = await _world(db_session, step, platform="slack")
     found = _codes(await _validated(env, world))
     assert f"{_GET}, which workflows can't use in this chat app" in found, f"it says why: {found}"
@@ -297,16 +320,21 @@ async def test_a_step_on_another_provider_publishes_with_data_tools(
     await service.publish(replace(env, agents=agents), world.workflow_id, "")
 
 
-async def test_data_tools_refuse_a_self_hosted_step(db_session: AsyncSession) -> None:
-    step = _agent(tools=["records/get_item"], at="home")
+@pytest.mark.parametrize("made", ["agent", "action"])
+async def test_data_tools_refuse_a_self_hosted_step(db_session: AsyncSession, made: str) -> None:
+    step = _READ if made == "action" else _agent(tools=["records/get_item"], at="home")
     world, env = await _world(db_session, step, home=_ROOM)
     await _runs_on(db_session, world, "selfhosted", "selfhosted.loop")
     with pytest.raises(service.Invalid, match="company data, which self-hosted agents can't"):
         await service.publish(env, world.workflow_id, "")
 
 
-async def test_an_agent_rule_that_asks_rules_out_a_data_tool(db_session: AsyncSession) -> None:
-    world, env = await _world(db_session, _agent(tools=["records/get_item"]))
+@pytest.mark.parametrize("made", ["agent", "action"])
+async def test_an_agent_rule_that_asks_rules_out_a_data_tool(
+    db_session: AsyncSession, made: str
+) -> None:
+    step = _READ if made == "action" else _agent(tools=["records/get_item"])
+    world, env = await _world(db_session, step)
     env.settings.tool_safety = env.settings.tool_safety.model_copy(update={"agent_rules": True})
     conn = await _connect(env)
     assert conn is not None, "the workspace has the data server"
