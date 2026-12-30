@@ -3,26 +3,49 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from typing import Literal
 
+import httpx
 from anthropic import AsyncAnthropic
-from daimon.adapters.cli.commands.agents import _backend_check_identity
+from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
+from daimon.adapters.cli.commands.agents import _backend_check_identity, agents_backend_change
+from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
+from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.authz import Subject
-from daimon.core.backend_check import CheckContext, CheckIdentity, CheckItem, check_backend
+from daimon.core.backend_check import (
+    CheckContext,
+    CheckIdentity,
+    CheckItem,
+    check_backend,
+    read_backend_inventory,
+)
 from daimon.core.channel_backend import (
     AgentBackendService,
     BackendActor,
     BackendAgent,
     load_backend_agent,
+    revision_selection,
 )
+from daimon.core.config import Settings
+from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_switch_rules import (
+    provider_dm_binding_enabled,
+    wake_profile_supported,
+    watch_report_supported,
+)
 from daimon.core.routine_provider import routine_fire_provider
 from daimon.core.routine_sandbox import pinned_opt_in, provider_pin_matches_provider
 from daimon.core.rule_views import is_routine_parent_unknown
-from daimon.core.stores import mux_state
+from daimon.core.scope import DeploymentDefault
+from daimon.core.signed_server_access import list_refusal
+from daimon.core.stores import mux_state, watches
+from daimon.core.stores.agent_backends import revision_view
+from daimon.core.stores.agent_rekey import open_agent_work
 from daimon.core.stores.domain import (
     AgentBackendRevision,
     AgentSandboxPin,
@@ -34,11 +57,14 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import (
+    agent_may_hold_private_job,
     claim_due_fireable,
     complete_claim,
     create_routine,
     lock_unfinished_claim,
+    private_job_save_allowed,
 )
+from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.testing.factories import (
     make_account,
@@ -46,13 +72,18 @@ from daimon.testing.factories import (
     make_routine,
     make_tenant,
 )
-from daimon.testing.ma_models import ma_agent
+from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from rich.console import Console
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from ..harness import build_cli_runtime
 
 
 @dataclass(frozen=True)
@@ -61,20 +92,41 @@ class SavedState:
     saved_backend: str | None
     target: str
     pin_tier: Literal["agent", "routine"] | None = None
-    job_route: Literal["follow", "kept", "refused"] | None = None
+    job_route: Literal["follow", "kept", "refused", "dm", "private"] | None = None
+    wake_reason: Literal["timer", "job_finished"] | None = None
+    watch: bool = False
+
+
+def _agent_router(actual: BetaManagedAgentsAgent, environment: BetaEnvironment) -> MARouter:
+    router = MARouter()
+    router.add(
+        "GET",
+        rf"/v1/agents/{actual.id}",
+        lambda *_: httpx.Response(200, json=actual.model_dump(mode="json")),
+    )
+    router.add(
+        "GET",
+        rf"/v1/environments/{environment.id}",
+        lambda *_: httpx.Response(200, json=environment.model_dump(mode="json")),
+    )
+    router.add("GET", r"/v1/agents", lambda *_: list_response([actual.model_dump(mode="json")]))
+    router.add(
+        "GET", r"/v1/environments", lambda *_: list_response([environment.model_dump(mode="json")])
+    )
+    return router
 
 
 async def _check_then_write(
     sessions: async_sessionmaker[AsyncSession],
     tenant: TenantRow,
     agent: BackendAgent,
-    actor: BackendActor,
     service: AgentBackendService,
     *,
     source_id: str,
     name: str,
     target: str,
     current: AgentBackendRevision | None,
+    settings: Settings,
 ) -> tuple[list[CheckItem], AgentBackendRevision, AgentBackendRevision]:
     expected = current.local if current else 0
     async with sessions() as session:
@@ -88,18 +140,41 @@ async def _check_then_write(
                 ),
                 current=current,
                 planned=proposed,
+                settings=settings,
             ),
             tenant_id=tenant.id,
             target=target,
         )
-    saved = await service.set_backend(agent, target, expected, actor)
-    assert saved.model_dump(exclude={"created_at"}) == proposed.model_dump(exclude={"created_at"})
+    actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
+    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
+    router = _agent_router(actual, environment)
+    async with build_fake_anthropic(router.dispatch) as client:
+        runtime = replace(
+            build_cli_runtime(sessions, anthropic=client, settings=settings),
+            deployment_default=DeploymentDefault(agent_name=name, environment_name="Workspace"),
+        )
+        await agents_backend_change(
+            rt=runtime,
+            console=Console(file=StringIO()),
+            name=name,
+            backend=target,
+            yes=True,
+            as_json=False,
+            selector=TenantSelector(tenant_id=str(tenant.id)),
+        )
+    saved = await service.current(agent)
+    assert saved is not None
+    async with sessions() as session:
+        persisted = await service.current(agent)
+        repeated = await service.plan_revision(session, agent, target, saved.local, "set")
+    assert persisted == saved
+    assert repeated == saved, "a re-run of the same target must leave its revision unchanged"
     return items, proposed, saved
 
 
 async def test_switch_check_agrees_with_product_on_generated_saved_states(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_nullpool_engine: AsyncEngine,
     provider_keys: None,
 ) -> None:
     """The writer, fire resolver and sandbox pin decide what the check may claim."""
@@ -114,8 +189,21 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("routine pin kept", None, "openai", "routine", "kept"),
         SavedState("refused destination with pin", None, "openai", "routine", "refused"),
         SavedState("refused destination without pin", None, "openai", None, "refused"),
+        SavedState("DM binding", None, "openai", None, "dm"),
+        SavedState("saved private job", None, "openai", None, "private"),
+        SavedState("timer wake in kept thread", None, "openai", None, "kept", "timer"),
+        SavedState("watch at target", None, "openai", None, None, None, True),
     )
     mismatches: list[str] = []
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://postgres:postgres@localhost/test"},
+            "anthropic": {"api_key": "offline-owned"},
+            "cli": {"local_user": "operator"},
+            "turn": {"path": "mux", "channel_backends": True, "agent_backends": True},
+        }
+    )
     for state in states:
         tenant = await make_tenant(db_session)
         account = await make_account(db_session, tenant=tenant)
@@ -128,7 +216,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             configuration_digest="saved-state",
         )
         actor = BackendActor(tenant.id, account.id, Subject(is_admin=True))
-        service = AgentBackendService(db_session_factory, enabled=True)
+        await db_session.commit()
+        service = AgentBackendService(sessions, enabled=True)
         current = (
             await service.set_backend(agent, state.saved_backend, 0, actor)
             if state.saved_backend is not None
@@ -137,22 +226,37 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         routine = None
         before_matches = None
         if state.job_route is not None:
-            if state.job_route == "kept":
+            if state.job_route in ("kept", "dm", "private"):
                 principal = await make_platform_principal(
-                    db_session, tenant=tenant, platform=tenant.platform, external_id="owner"
+                    db_session, tenant=tenant, platform=tenant.platform, external_id="1001"
                 )
             routine = await create_routine(
                 db_session,
                 tenant_id=tenant.id,
-                created_by_user_id="owner",
+                created_by_user_id="1001",
                 agent_id=source_id,
                 agent_name=name,
                 cron_expr="0 9 * * *",
                 timezone_="UTC",
                 trigger_message="report",
-                destination_kind="thread" if state.job_route != "follow" else None,
-                destination_id="thread" if state.job_route != "follow" else None,
+                destination_kind=(
+                    "thread"
+                    if state.job_route in ("kept", "refused")
+                    else "dm"
+                    if state.job_route in ("dm", "private")
+                    else None
+                ),
+                destination_id=(
+                    "thread"
+                    if state.job_route in ("kept", "refused")
+                    else "1001"
+                    if state.job_route in ("dm", "private")
+                    else None
+                ),
                 channel_id=None if state.job_route == "refused" else "room",
+                private=state.job_route == "private",
+                source_channel_id="room" if state.job_route == "private" else None,
+                source_provenance_known=True if state.job_route == "private" else None,
             )
             if state.job_route == "kept":
                 await mux_state.put_binding(
@@ -206,20 +310,116 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     chosen_pin = stored_pin(chosen)
                     assert chosen_pin is not None
                     before_matches = provider_pin_matches_provider(chosen_pin, before_provider)
+        if state.wake_reason is not None:
+            await record_continuation(
+                db_session,
+                tenant_id=tenant.id,
+                platform=tenant.platform,
+                parent_channel_id="room",
+                thread_id="thread" if state.job_route == "kept" else "ch:room",
+                requester_account_id=account.id,
+                requester_external_user_id="owner",
+                target_ma_agent_id=source_id,
+                target_name=name,
+                reason=state.wake_reason,
+                available_at=datetime.now(UTC) + timedelta(hours=1),
+                idempotency_key=uuid.uuid4(),
+            )
+        if state.watch:
+            watch_owner = await make_platform_principal(
+                db_session, tenant=tenant, platform=tenant.platform, external_id="1001"
+            )
+            await create_thread_session(
+                db_session,
+                tenant_id=tenant.id,
+                platform=tenant.platform,
+                channel_id="room",
+                thread_id="thread",
+                account_id=watch_owner.account_id,
+                ma_session_id=f"watch-session-{tenant.id}",
+                ma_agent_id=source_id,
+            )
+            binding = ContinuationRequest(
+                tenant_id=tenant.id,
+                platform=tenant.platform,
+                parent_channel_id="room",
+                thread_id="thread",
+                requester_account_id=watch_owner.account_id,
+                requester_external_user_id="1001",
+                target_ma_agent_id=source_id,
+                target_name=name,
+                requested_work=None,
+                reason="watch_fired",
+                idempotency_key=uuid.uuid4(),
+            )
+            await watches.register_callback_watch(
+                db_session,
+                binding,
+                instructions="Report",
+                lifetime=timedelta(days=1),
+                now=datetime.now(UTC),
+            )
+        await db_session.commit()
         items, _proposed, saved = await _check_then_write(
-            db_session_factory,
+            sessions,
             tenant,
             agent,
-            actor,
             service,
             source_id=source_id,
             name=name,
             target=state.target,
             current=current,
+            settings=settings,
         )
         target = next(item for item in items if item.section == "target")
         if target.verdict != "listed":
             mismatches.append(f"{state.label}: target {target.verdict}, writer saved {saved.local}")
+        before_backend = current.backend if current is not None else DEFAULT_BACKEND
+        storage = [item for item in items if item.section == "storage"]
+        storage_changed = saved.backend != before_backend
+        expected_storage = ["changes"] if storage_changed else []
+        if [item.verdict for item in storage] != expected_storage:
+            mismatches.append(
+                f"{state.label}: storage {[(item.verdict, item.reason) for item in storage]}, "
+                f"committed {before_backend} -> {saved.backend}"
+            )
+        async with sessions() as session:
+            creation_allowed = await agent_may_hold_private_job(
+                session, tenant_id=tenant.id, agent_id=source_id, agent_name=name
+            )
+        creation = next(item for item in items if item.section == "private_job_creation")
+        if (creation.verdict == "breaks") != (not creation_allowed):
+            mismatches.append(
+                f"{state.label}: private-job kind {creation.verdict}, live {creation_allowed}"
+            )
+        selection = revision_selection(saved)
+        assert selection is not None
+        if state.wake_reason is not None:
+            live_supported = wake_profile_supported(selection.profile, state.wake_reason)
+            kind = "timer-wake" if state.wake_reason == "timer" else "long-job-wake"
+            shown = next(
+                item for item in items if item.section == "pending_wakes" and item.kind == kind
+            )
+            if (shown.verdict == "breaks") != (not live_supported):
+                mismatches.append(f"{state.label}: {kind} {shown.verdict}, live {live_supported}")
+        if state.watch:
+            live_supported = watch_report_supported(selection.profile)
+            shown = next(
+                item for item in items if item.section == "watches" and item.kind == "watch"
+            )
+            if (shown.verdict == "breaks") != (not live_supported):
+                mismatches.append(f"{state.label}: watch {shown.verdict}, live {live_supported}")
+        if state.job_route in ("dm", "private"):
+            live_supported = provider_dm_binding_enabled(
+                saved.backend, settings, profile=selection.profile
+            )
+            shown = next(
+                item for item in items if item.section == "jobs" and item.kind == "dm-signing"
+            )
+            if (shown.verdict == "breaks") != (not live_supported):
+                mismatches.append(
+                    f"{state.label}: DM binding {shown.verdict}, live {live_supported}"
+                )
         if routine is not None:
             job = next(
                 item for item in items if item.section == "jobs" and item.ref == str(routine.id)
@@ -227,6 +427,25 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             refused = is_routine_parent_unknown(routine_subject(routine))
             if refused and (job.verdict != "listed" or "parent_unknown" not in job.reason):
                 mismatches.append(f"{state.label}: refused job {job}")
+            elif not refused:
+                async with sessions() as session:
+                    subject = routine_subject(routine)
+                    after_provider = await routine_fire_provider(
+                        session, subject, platform=tenant.platform, home=subject.home_channel_id
+                    )
+                    private_allowed = (
+                        await private_job_save_allowed(session, routine)
+                        if routine.private
+                        else True
+                    )
+                if f"after {after_provider}" not in job.reason:
+                    mismatches.append(
+                        f"{state.label}: job provider row {job.reason}, live {after_provider}"
+                    )
+                if (job.verdict == "breaks") != (not private_allowed):
+                    mismatches.append(
+                        f"{state.label}: saved private job {job.verdict}, live {private_allowed}"
+                    )
             if state.pin_tier is not None:
                 shown = next(
                     item
@@ -238,7 +457,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 if refused:
                     expected_word = "listed"
                 else:
-                    async with db_session_factory() as session:
+                    async with sessions() as session:
                         subject = routine_subject(routine)
                         after_provider = await routine_fire_provider(
                             session, subject, platform=tenant.platform, home=subject.home_channel_id
@@ -265,8 +484,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         name=name,
         configuration_digest="claim-states",
     )
-    actor = BackendActor(tenant.id, account.id, Subject(is_admin=True))
-    service = AgentBackendService(db_session_factory, enabled=True)
+    await db_session.commit()
+    service = AgentBackendService(sessions, enabled=True)
     current: AgentBackendRevision | None = None
     finished_so_far = 0
     now = datetime.now(UTC)
@@ -299,18 +518,28 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 opened = await claim_due_fireable(db_session, now=now, limit=1)
                 assert [claim.id for claim in opened] == [open_row.id]
                 open_row = opened[0]
-                assert await lock_unfinished_claim(db_session, open_row) is not None
+            await db_session.commit()
             items, _proposed, current = await _check_then_write(
-                db_session_factory,
+                sessions,
                 tenant,
                 agent,
-                actor,
                 service,
                 source_id=source_id,
                 name=name,
                 target="openai",
                 current=current,
+                settings=settings,
             )
+            async with sessions() as session:
+                shared_work = await open_agent_work(
+                    session, tenant_id=tenant.id, agent_id=source_id
+                )
+                live_open = (
+                    await lock_unfinished_claim(session, open_row) is not None
+                    if open_row is not None
+                    else False
+                )
+            assert shared_work == 0, "routine claims are checked by the routine store"
             claim_rows = [item for item in items if item.section == "claimed_work"]
             shown_open = (
                 any(
@@ -319,15 +548,14 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 if open_row is not None
                 else any(item.verdict == "breaks" for item in claim_rows)
             )
-            if shown_open != has_open_claim or any(
-                item.verdict == "unknown" for item in claim_rows
-            ):
+            if shown_open != live_open or any(item.verdict == "unknown" for item in claim_rows):
                 mismatches.append(
                     f"{finished_count} finished, open {has_open_claim}: "
                     f"claimed rows {[(item.verdict, item.ref) for item in claim_rows]}"
                 )
             if open_row is not None:
                 await complete_claim(db_session, open_row)
+                await db_session.commit()
 
     # Two callers can share a thread but hold different per-caller slots.
     for shared_slot, lease_channel in ((False, "room"), (True, "room"), (True, "elsewhere")):
@@ -341,8 +569,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             name="Alice Agent",
             configuration_digest="lease-states",
         )
-        actor = BackendActor(tenant.id, alice.id, Subject(is_admin=True))
-        service = AgentBackendService(db_session_factory, enabled=True)
+        service = AgentBackendService(sessions, enabled=True)
         thread = ThreadRef(
             channel=ChannelRef(
                 tenant_id=str(tenant.id), platform=tenant.platform, channel_id="room"
@@ -381,22 +608,27 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             clock=mux_state.database_clock,
             ttl=timedelta(minutes=5),
         )
+        await db_session.commit()
         items, _proposed, _saved = await _check_then_write(
-            db_session_factory,
+            sessions,
             tenant,
             agent,
-            actor,
             service,
             source_id=source_id,
             name=agent.name,
             target="openai",
             current=None,
+            settings=settings,
         )
-        product_lease = await mux_state.current_lease(db_session, slot, lock=False)
-        assert isinstance(product_lease, tuple)
         alice_slot = Slot(thread=thread, account_id=None if shared_slot else str(alice.id))
-        alice_lease = await mux_state.current_lease(db_session, alice_slot, lock=False)
+        async with sessions() as session:
+            product_lease = await mux_state.current_lease(session, slot, lock=False)
+            alice_lease = await mux_state.current_lease(session, alice_slot, lock=False)
+            shared_work = await open_agent_work(session, tenant_id=tenant.id, agent_id=source_id)
+        assert isinstance(product_lease, tuple)
         live_blocked = isinstance(alice_lease, tuple)
+        if live_blocked and shared_work == 0:
+            mismatches.append(f"lease shared={shared_slot}: product open work missed held slot")
         shown_blocked = any(
             item.verdict == "breaks" and item.kind == "claimed_work"
             for item in items
@@ -409,17 +641,169 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 f"caller's slot blocks {live_blocked}"
             )
 
+    # A closed signed address is an exact refusal. An open inventory row says
+    # nothing about whether a particular turn can use the address.
+    tenant = await make_tenant(db_session, platform="discord")
+    await db_session.commit()
+    actual = ma_agent(
+        tenant_id=tenant.id,
+        name="Research",
+        id="agent-signed",
+        mcp_servers=[
+            {
+                "type": "url",
+                "name": f"my-{server}",
+                "url": f"https://daimon.example.com/mcp-identity/{server}",
+            }
+            for server in ("closed", "open")
+        ],
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": f"my-{server}",
+                "configs": [],
+                "default_config": {
+                    "enabled": True,
+                    "permission_policy": {"type": "always_allow"},
+                },
+            }
+            for server in ("closed", "open")
+        ],
+    )
+    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
+    signed_settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://postgres:postgres@localhost/test"},
+            "anthropic": {"api_key": "offline-owned"},
+            "cli": {"local_user": "operator"},
+            "turn": {"path": "mux", "channel_backends": True, "agent_backends": True},
+            "mcp": {"public_url": "https://daimon.example.com/mcp"},
+            "features": {"mcp_connector_relay": "on"},
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": server,
+                        "url": f"https://{server}.example.com/mcp",
+                        "auth": "signed",
+                        "issuer": "daimon",
+                        "audience": server,
+                        "workspaces": [f"{tenant.platform}:{tenant.external_id}"],
+                        "agents": ["Someone Else"] if server == "closed" else ["Research"],
+                    }
+                    for server in ("closed", "open")
+                ]
+            },
+        }
+    )
+    async with build_fake_anthropic(_agent_router(actual, environment).dispatch) as client:
+        runtime = replace(
+            build_cli_runtime(sessions, anthropic=client, settings=signed_settings),
+            deployment_default=DeploymentDefault(
+                agent_name="Research", environment_name="Workspace"
+            ),
+        )
+        agent = await load_backend_agent(
+            client,
+            sessions,
+            tenant_id=tenant.id,
+            agent_name="Research",
+            actual_agent=actual,
+        )
+        service = AgentBackendService(sessions, enabled=True)
+        async with sessions() as session:
+            proposed = await service.plan_revision(session, agent, "openai", 0, "set")
+            async with revision_view(session, proposed):
+                pairs = await signed_pairs_for_agent(runtime, tenant, actual, session=session)
+            assert any(pair.closed is not None for pair in pairs)
+            shown = await check_backend(
+                session,
+                CheckContext(
+                    platform=tenant.platform,
+                    identity=CheckIdentity.of(
+                        tenant.id,
+                        routing_name="Research",
+                        agent_id=actual.id,
+                        names=("Research",),
+                    ),
+                    planned=proposed,
+                    settings=signed_settings,
+                    signed_pairs=tuple(pairs),
+                ),
+                tenant_id=tenant.id,
+                target="openai",
+            )
+        assert any(item.section == "signed_servers" and item.verdict == "breaks" for item in shown)
+        await agents_backend_change(
+            rt=runtime,
+            console=Console(file=StringIO()),
+            name="Research",
+            backend="openai",
+            yes=True,
+            as_json=False,
+            selector=TenantSelector(tenant_id=str(tenant.id)),
+        )
+        for item in (item for item in shown if item.section == "signed_servers"):
+            if item.verdict != "breaks":
+                continue
+            server = next(
+                server
+                for server in signed_settings.mcp_identity.ordinary_servers
+                if server.name == item.ref
+            )
+
+            async def is_seeded() -> bool:
+                return False
+
+            live_refusal = await list_refusal(
+                server,
+                workspace=f"{tenant.platform}:{tenant.external_id}",
+                agent_name=actual.name,
+                agent_id=agent.agent_id,
+                is_seeded=is_seeded,
+                must_be_named=True,
+            )
+            if live_refusal is None:
+                mismatches.append(f"signed server {item.ref}: check closed, relay allowed")
+    signed_saved = await service.current(agent)
+    assert signed_saved is not None
+    async with sessions() as session:
+        await session.execute(text("SET LOCAL search_path TO pg_catalog"))
+        unread = await read_backend_inventory(
+            session,
+            CheckContext(
+                platform=tenant.platform,
+                identity=CheckIdentity.of(
+                    tenant.id, routing_name="Research", agent_id=actual.id, names=("Research",)
+                ),
+                current=signed_saved,
+                planned=signed_saved,
+            ),
+            tenant_id=tenant.id,
+            target="openai",
+        )
+    assert not unread.complete
+    assert any(
+        item.verdict == "unknown" and "Could not read" in item.reason for item in unread.rows
+    )
+    assert not mismatches, "\n".join(mismatches)
+
+
+async def test_partial_agent_record_keeps_live_identity(
+    db_session: AsyncSession, db_nullpool_engine: AsyncEngine, provider_keys: None
+) -> None:
     # A partial SDK record can still identify the real agent even when it cannot
     # supply a complete source specification for a preview.
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     actual = ma_agent(tenant_id=tenant.id, name="Research", id="agent-source-less")
     actual.metadata["daimon_name"] = "Research"
     actual = actual.model_copy(update={"created_at": None})
+    await db_session.commit()
     async with AsyncAnthropic(api_key="offline") as client:
         loaded = await load_backend_agent(
             client,
-            db_session_factory,
+            sessions,
             tenant_id=tenant.id,
             agent_name="Research",
             actual_agent=actual,
@@ -436,9 +820,10 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         ma_session_id=f"session-{tenant.id}",
         ma_agent_id=actual.id,
     )
-    service = AgentBackendService(db_session_factory, enabled=True)
+    await db_session.commit()
+    service = AgentBackendService(sessions, enabled=True)
     actor = BackendActor(tenant.id, account.id, Subject(is_admin=True))
-    async with db_session_factory() as session:
+    async with sessions() as session:
         proposed = await service.plan_revision(session, loaded, "openai", 0, "set")
         items = await check_backend(
             session,
@@ -447,13 +832,17 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             target="openai",
         )
     await service.set_backend(loaded, "openai", 0, actor)
-    from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
+    from daimon.core.stores.thread_sessions import get_thread_session_at
 
-    product_sessions, incomplete = await list_recent_live_sessions_for_agent(
-        db_session, tenant_id=tenant.id, agent_ids={actual.id}
-    )
-    assert not incomplete and len(product_sessions) == 1
+    async with sessions() as session:
+        product_session = await get_thread_session_at(
+            session,
+            tenant_id=tenant.id,
+            platform=tenant.platform,
+            thread_id="source-less-thread",
+            account_id=account.id,
+            at=datetime.now(UTC),
+        )
+    assert product_session is not None and product_session.ma_agent_id == actual.id
     shown_count = next(item for item in items if item.kind == "conversation_count")
-    if "1 live conversations" not in shown_count.reason:
-        mismatches.append(f"source-less agent: check {shown_count.reason}, live count 1")
-    assert not mismatches, "\n".join(mismatches)
+    assert "1 live conversations" in shown_count.reason
