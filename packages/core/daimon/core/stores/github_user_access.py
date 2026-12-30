@@ -23,6 +23,11 @@ Level = Literal["none", "read", "write"]
 Visibility = Literal["public", "private", "internal"]
 
 
+def is_public(visibility: Visibility) -> bool:
+    """Only GitHub's public visibility grants read access without a person."""
+    return visibility == "public"
+
+
 @dataclass(frozen=True)
 class Answer:
     account_id: uuid.UUID

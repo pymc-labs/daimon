@@ -16,6 +16,7 @@ import structlog
 from daimon.adapters.discord.card import CardView, card_rows, notice_card
 from daimon.adapters.discord.embed import escape_markdown
 from daimon.adapters.discord.post_transport import discord_retry_after
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.config import DoorServer, card_reading
 from daimon.core.db_transient import is_database_io_failure
@@ -580,6 +581,9 @@ def _stored_notice(
     )
     if status == "expired" and row.answered_at is not None:
         return Notice("Expired", approval_refusal_message("expired"))
+    if status == "expired" and row.evidence.source.private:
+        # One person, and they never answered: say so as the other direct-message cards do.
+        return Notice("Not answered in time.", notices[status].detail)
     return notices[status]
 
 
@@ -1117,9 +1121,9 @@ class RoomWriteApprovals:
             or (guild, thread) != proofs.press_route(waiter.row.evidence.source)
             or message != waiter.message
         ):
-            await interaction.response.send_message(view=notice_card(_ENDED), ephemeral=True)
+            await tell_presser(interaction, _ENDED, done=True)
         elif user != waiter.row.platform_user_id:
-            await interaction.response.send_message(view=notice_card(_NOT_YOURS), ephemeral=True)
+            await tell_presser(interaction, _NOT_YOURS)
         else:
             if not waiter.receive.done():
                 waiter.receive.set_result(

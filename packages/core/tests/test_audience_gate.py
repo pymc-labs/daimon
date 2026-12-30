@@ -979,9 +979,9 @@ RAW_AUDIENCE_READS: dict[str, tuple[int, str]] = {
         "that lands during it: `_place_room` settles the facts in its own session, then takes "
         "a new snapshot.",
     ),
-    "packages/adapters/discord/daimon/adapters/discord/away_reaction.py::AwayReactionCog._react": (
+    "packages/core/daimon/core/stores/away.py::away_in_room": (
         1,
-        "Only whether to add the away emoji, on every message: unknown facts add none, and "
+        "Only whether a room is told who is away, on every message: unknown facts tell none, and "
         "nothing is refused or held.",
     ),
     "packages/core/daimon/core/turn/output.py::audience_output_check.check": (

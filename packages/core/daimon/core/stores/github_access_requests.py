@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -22,10 +23,10 @@ from daimon.core._models import (
 from daimon.core.config import Settings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.stores.github_lock_order import acquire_github_locks
-from daimon.core.stores.task_continuations import record_continuation
+from daimon.core.stores.task_continuations import cancel_wake_row, record_continuation
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 RequestStatus = Literal["open", "waiting_github", "ready", "cancelled", "declined", "expired"]
@@ -207,9 +208,7 @@ async def request_access(
     ):
         # Only one live card is allowed per thread. Supersede the old decision
         # so the new card cannot inherit its write access or approve its repo.
-        row.status = "cancelled"
-        row.updated_at = current
-        await session.flush()
+        await _cancel(session, row, now=current)
         row = None
     if row is None:
         if not is_admin and waits_for is None:
@@ -289,6 +288,30 @@ async def list_asker_requests(
         .order_by(GitHubAccessRequest.created_at.desc())
     )
     return [AccessRequest.model_validate(row) for row in rows]
+
+
+async def list_thread_requests(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> list[tuple[AccessRequest, str | None]]:
+    """Every request made in one conversation, newest first, with its asker's card."""
+    rows = await session.execute(
+        select(GitHubAccessRequest, GitHubAccessRequestDelivery.message_id)
+        .outerjoin(
+            GitHubAccessRequestDelivery,
+            and_(
+                GitHubAccessRequestDelivery.request_id == GitHubAccessRequest.id,
+                GitHubAccessRequestDelivery.recipient_account_id
+                == GitHubAccessRequest.requester_account_id,
+            ),
+        )
+        .where(
+            GitHubAccessRequest.tenant_id == tenant_id,
+            GitHubAccessRequest.platform == platform,
+            GitHubAccessRequest.thread_id == thread_id,
+        )
+        .order_by(GitHubAccessRequest.created_at.desc())
+    )
+    return [(AccessRequest.model_validate(row), message_id) for row, message_id in rows]
 
 
 async def tenants_with_open_requests(session: AsyncSession) -> list[uuid.UUID]:
@@ -389,6 +412,19 @@ async def list_waiting(
     return [AccessRequest.model_validate(row) for row in rows]
 
 
+def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
+    """The work queued while a request stays open: its agent has the repo, and the asker still
+    has to link GitHub."""
+    return uuid.uuid5(request_id, "agent-grant")
+
+
+async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
+    """End a request, with any work queued for it that has not started."""
+    row.status = "cancelled"
+    row.updated_at = now
+    await cancel_wake_row(session, tenant_id=row.tenant_id, idempotency_key=grant_wake_key(row.id))
+
+
 async def cancel_request(
     session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, account_id: uuid.UUID
 ) -> bool:
@@ -405,8 +441,7 @@ async def cancel_request(
         or row.status not in (*_ACTIVE, "declined")
     ):
         return False
-    row.status = "cancelled"
-    row.updated_at = datetime.now(UTC)
+    await _cancel(session, row, now=datetime.now(UTC))
     return True
 
 
@@ -498,8 +533,7 @@ async def retire_open_request(
     row = locked.requests[0] if locked.requests else None
     if row is None:
         return False
-    row.status = "cancelled"
-    row.updated_at = current
+    await _cancel(session, row, now=current)
     return True
 
 
@@ -587,8 +621,10 @@ async def claim_due_expiry_group(
     *,
     platform: Literal["discord", "slack"],
     now: datetime,
+    skip: Collection[uuid.UUID] = (),
 ) -> list[AccessRequest]:
-    """Lock expired requests in one thread for one final status line."""
+    """Lock expired requests in one thread for one final status line; `skip` names requests
+    this poll could not tell."""
     due = await session.execute(
         select(
             GitHubAccessRequest.tenant_id,
@@ -599,6 +635,7 @@ async def claim_due_expiry_group(
             GitHubAccessRequest.expires_at <= now,
             GitHubAccessRequest.expiry_notice_sent_at.is_(None),
             GitHubAccessRequest.status.in_((*_ACTIVE, "expired")),
+            GitHubAccessRequest.id.not_in(skip),
             # An archived workspace is told nothing; its rows wait for it to come back.
             GitHubAccessRequest.tenant_id.in_(live_tenant_ids()),
         )

@@ -33,8 +33,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Self
 
 import structlog
-from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
+from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.core.config import Settings
 from daimon.core.document_versions import (
     CLAIM_STALE_AFTER,
@@ -153,18 +153,18 @@ class VersionButton(
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
         # Deferred first: reading the bytes never loses the press to the 3-second window.
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await acknowledge(interaction)
         try:
             await hand_back(interaction, uuid.UUID(self.tenant_id), uuid.UUID(self.row_id))
         except Exception as err:  # dynamic-item dispatch swallows anything raised here
             log.exception("discord.document_versions.press_failed", err_type=type(err).__name__)
-            await interaction.followup.send(view=notice_card(_FAILED), ephemeral=True)
+            await tell_presser(interaction, _FAILED)
 
 
 async def hand_back(
     interaction: discord.Interaction[Any], tenant_id: uuid.UUID, row_id: uuid.UUID
 ) -> None:
-    """Send the presser, and only them, the version the button names.
+    """Send the presser the version the button names: in a server only they get it.
 
     Anyone who sees the message could open its file before; they still can. The version
     must belong to this server and this conversation.
@@ -179,11 +179,14 @@ async def hand_back(
         async with runtime.sessionmaker() as session:
             found = await store.stored_version(session, tenant_id=tenant_id, row_id=row_id)
     if found is None or found.channel_id != str(interaction.channel_id) or found.content is None:
-        await interaction.followup.send(view=notice_card(GONE), ephemeral=True)
+        await tell_presser(interaction, GONE)
         return
-    await interaction.followup.send(
-        file=discord.File(io.BytesIO(found.content), filename=found.filename), ephemeral=True
-    )
+    file = discord.File(io.BytesIO(found.content), filename=found.filename)
+    if pressed_in_dm(interaction) is not None:
+        # A file the person asked for, in a conversation of their own: an ordinary message.
+        await interaction.followup.send(file=file)
+    else:
+        await interaction.followup.send(file=file, ephemeral=True)
 
 
 @dataclass(frozen=True)

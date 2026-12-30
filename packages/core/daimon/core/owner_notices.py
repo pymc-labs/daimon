@@ -55,7 +55,9 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_recording import record_auxiliary_usage
+from daimon.core.workspace_leave import server_name as discord_server_name
 from mux.contracts.ids import Provider
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -90,6 +92,9 @@ class OwnerNotice:
     """The agent's own words; None sends the card."""
 
 
+#: A Discord server's name from its id, as `workspace_leave.server_name` reads it.
+ServerName = Callable[[SecretStr, str], Awaitable[str | None]]
+
 #: One platform's DM to the owner of a routine or a job: None once sent, else why it was not.
 OwnerDm = Callable[[RoutineFacts, OwnerNotice], Awaitable[str | None]]
 
@@ -115,10 +120,12 @@ def build_owner_notifier(
     anthropic: AsyncAnthropic,
     discord_dm: OwnerDm | None,
     membership: MembershipResolver | None = None,
+    server_name: ServerName = discord_server_name,
 ) -> OwnerNotifier:
     """The scheduler's `notify_owner`, for routines on every chat platform.
 
-    `membership` reads a Discord owner's roles for the agent's DM grant."""
+    `membership` reads a Discord owner's roles for the agent's DM grant; `server_name` names
+    the Discord server in the notice (left out when it cannot be read)."""
 
     async def notify(row: RoutineRow, reason: str, channel_told: bool) -> None:
         owner = row.created_by_user_id
@@ -131,8 +138,13 @@ def build_owner_notifier(
         write = reason in _WRITTEN and await _owner_admitted(
             sm, row, owner, membership=membership if chat == "discord" else None, guild_id=guild_id
         )
+        server = (
+            await _discord_server(settings, server_name, guild_id) if chat == "discord" else None
+        )
         try:
-            notice = await _compose(sm, settings, anthropic, row, reason, channel_told, chat, write)
+            notice = await _compose(
+                sm, settings, anthropic, row, reason, channel_told, chat, write, server
+            )
         except Exception as exc:  # boundary: no facts, nothing was sent
             return _failed(sm, row, chat, exc)
         if chat == "discord" and discord_dm is not None and reason not in _HELD:
@@ -210,6 +222,13 @@ async def _owner_admitted(
     )
 
 
+async def _discord_server(settings: Settings, server_name: ServerName, guild_id: str) -> str | None:
+    """The server's name for a notice; None when the bot's token or Discord does not give it."""
+    if settings.discord is None:
+        return None
+    return await server_name(settings.discord.bot_token, guild_id)
+
+
 async def _compose(
     sm: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -219,6 +238,7 @@ async def _compose(
     channel_told: bool,
     platform: ChatPlatform,
     write: bool,
+    server: str | None,
 ) -> OwnerNotice:
     links = await routine_links(sm, settings, row, platform)
     async with sm() as session:  # `row` is as claimed, from before this run failed
@@ -232,6 +252,7 @@ async def _compose(
         now=datetime.now(UTC),
         link=links.routine(row.id) if links is not None else None,
         error=failed.last_error if failed is not None else None,
+        server=server,
     )
     title, body = owner_notice_card(facts)
     text: str | None = None
@@ -241,6 +262,8 @@ async def _compose(
                 text = await _agent_text(sm, settings, anthropic, row, facts, platform)
         except Exception as exc:  # boundary: any failure to write sends the card
             log.info("routine.owner_notice_unwritten", error_class=type(exc).__name__)
+    if text is not None and server is not None and server.casefold() not in text.casefold():
+        text = None  # the card says which server; the agent's words may not
     return OwnerNotice(title, body, text)
 
 

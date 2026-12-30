@@ -42,6 +42,7 @@ from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_tenant
 from daimon.testing.turn_fakes import data_retention_refusal
 from mux.contracts.completions import CompletionUsage
+from pydantic import SecretStr
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -69,17 +70,30 @@ async def _routine(
     return row
 
 
+def _readout(prompt: str) -> str:
+    """What an agent writes: it names the server when the facts it was given do."""
+    return (
+        "Your weekly readout in Acme failed." if "Acme" in prompt else "Your weekly readout failed."
+    )
+
+
 class _World:
     """The notifier's calls out, recorded: the agent call, metering, DMs and issues."""
 
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, *, write_fails: bool = False, blank: bool = False
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        write_fails: bool = False,
+        blank: bool = False,
+        written: str | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.metered: list[str] = []
         self.sent: list[OwnerNotice] = []
         self.events: list[OpsEvent] = []
         self.send_fails = False
+        self.guilds: list[str] = []
 
         async def complete(*_args: Any, **kwargs: Any) -> AuxiliaryCompletion:
             self.calls.append(kwargs)
@@ -87,7 +101,7 @@ class _World:
                 raise RuntimeError("provider down")
             # A blank answer is a refused one (`auxiliary_complete`), its usage still spent.
             return AuxiliaryCompletion(
-                "" if blank else "Your weekly readout failed.",
+                "" if blank else written or _readout(kwargs["prompt"]),
                 CompletionUsage(input_tokens=10, output_tokens=5),
                 blank,
                 "anthropic",
@@ -122,8 +136,13 @@ class _World:
             raise httpx.ConnectError("down")
         return None
 
+    async def server_name(self, _token: SecretStr, guild_id: str) -> str | None:
+        self.guilds.append(guild_id)
+        return "Acme"
+
     def settings(self, row: RoutineRow) -> Settings:
         settings = SimpleNamespace(
+            discord=SimpleNamespace(bot_token=SecretStr("token")),
             direct_message_policies={row.tenant_id: DirectMessagePolicy(mode="members")},
             billing=SimpleNamespace(markup=Decimal("1.0")),
             channel_openai_project=None,
@@ -132,7 +151,11 @@ class _World:
 
     def notifier(self, sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> Any:
         return build_owner_notifier(
-            sm=sm, settings=self.settings(row), anthropic=cast(Any, None), discord_dm=self.dm
+            sm=sm,
+            settings=self.settings(row),
+            anthropic=cast(Any, None),
+            discord_dm=self.dm,
+            server_name=self.server_name,
         )
 
 
@@ -178,14 +201,16 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
         call = world.calls[0]
         assert call["system"] == "You are Analyst." and "tools" not in call, "its own, no tools"
         assert "Weekly readout" in call["prompt"], "from the facts"
+        assert "Acme" in call["prompt"], "the server is among the facts"
     metered = case in ("agent", "send_fails", "answers_blank")
     assert world.metered == (["owner_notice"] if metered else []), "a blank answer is paid"
     [notice] = world.sent
     assert (notice.text is not None) == (case in ("agent", "send_fails")), "the card otherwise"
     assert notice.title == {
-        "cut_by_update": 'Your routine "Weekly readout" did not finish',
-        "reported_problem": 'Your routine "Weekly readout" could not finish its task',
-    }.get(case, 'Your routine "Weekly readout" failed')
+        "cut_by_update": 'Your routine "Weekly readout" in Acme did not finish',
+        "reported_problem": 'Your routine "Weekly readout" in Acme could not finish its task',
+    }.get(case, 'Your routine "Weekly readout" in Acme failed')
+    assert world.guilds == ["discord-1"], "the server is named from the routine's own server"
     codes = [(e.code, e.reason) for e in world.events]
     if written is None:
         assert codes == [("routine.owner_notice_failed", "ConnectError")]
@@ -193,6 +218,21 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
         assert codes == [], "a told owner is a log line, not an issue"
     assert "routine.owner_notified" not in CATALOG, "no catalog code for a sent notice"
     assert "routine.owner_notice_failed" in CATALOG, "a notice that failed stays an issue"
+
+
+async def test_agent_words_that_leave_out_the_server_are_replaced_by_the_card(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner may be in several servers: words that never say which one send the card."""
+    row = await _routine(db_session, "discord")
+    world = _World(monkeypatch, written="Your weekly readout failed.")
+
+    await world.notifier(db_session_factory, row)(row, TerminationReason.UPSTREAM, True)
+
+    [notice] = world.sent
+    assert notice.text is None and "Acme" in notice.title, "the card names the server"
 
 
 async def test_the_owners_card_names_a_model_the_account_may_not_use(
@@ -452,6 +492,7 @@ async def test_where_dms_are_closed_the_owner_is_not_told_and_the_reason_is_logg
     notify = world.notifier(db_session_factory, row)
     if policy == "disabled":
         settings = SimpleNamespace(
+            discord=None,
             direct_message_policies={row.tenant_id: DirectMessagePolicy(mode="disabled")},
             billing=SimpleNamespace(markup=Decimal("1.0")),
             channel_openai_project=None,

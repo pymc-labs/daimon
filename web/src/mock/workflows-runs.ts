@@ -325,7 +325,7 @@ function finish(c: Ctx, id: string, n: Node, at: number) {
 
 // ---------- runs ----------
 
-const TRIGGER_TEXT: Record<TriggerKind, string> = { manual: "Run by", schedule: "Schedule", webhook: "Webhook delivery", event: "Event", call: "Called by", mention: "Mentioned by", poll: "Poll" }
+const TRIGGER_TEXT: Record<TriggerKind, string> = { manual: "Run by", schedule: "Schedule", webhook: "Webhook delivery", event: "Event", call: "Called by", mention: "Mentioned by", message: "Message", poll: "Poll" }
 
 /** Starts a run at `at`; a fork reuses the parent's finished upstream steps and starts at `from`. */
 export function start(run: Run, at: number, fork?: { parent: Run; from: string }) {

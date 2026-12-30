@@ -157,6 +157,42 @@ async def test_submitting_non_empty_text_attaches_it_to_the_voters_row(
     assert kwargs.get("ephemeral") is True, "the confirmation reply must be ephemeral"
 
 
+async def test_in_a_dm_the_thanks_replaces_the_button_that_opened_the_form(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.discord.card import card_rows, card_view
+    from daimon.core.discord_card import component_text
+
+    from .shared_fakes import posted
+
+    async with db_session_factory() as session, session.begin():
+        tenant = await make_tenant(session, workspace_id="guild-dm-thanks")
+        account = await make_account(session, tenant=tenant)
+    feedback_id = await _seed_vote(
+        db_session_factory, tenant_id=tenant.id, account_id=account.id, message_id="msg-dm"
+    )
+    modal = _modal(
+        runtime=_runtime(sessionmaker=db_session_factory), feedback_id=feedback_id, text="too long"
+    )
+    ask = card_view("Tell us more?", controls=card_rows([discord.ui.Button(label="Tell us more")]))
+    interaction = _interaction(user_id=_VOTER_ID)
+    interaction.guild_id, interaction.message = None, posted(view=ask)
+    interaction.response.defer = AsyncMock(
+        side_effect=lambda *a, **k: interaction.response.is_done.configure_mock(return_value=True)
+    )
+    interaction.response.is_done = MagicMock(return_value=False)
+    interaction.original_response = AsyncMock(return_value=interaction.message)
+    interaction.edit_original_response = AsyncMock()
+
+    await modal.on_submit(interaction)
+
+    interaction.response.defer.assert_awaited_once_with()
+    interaction.followup.send.assert_not_awaited()
+    view = interaction.edit_original_response.await_args.kwargs["view"]
+    assert component_text(view.to_components()) == ["Tell us more?", "Thanks for the feedback."]
+    assert not [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+
+
 async def test_submitting_from_a_different_user_writes_nothing(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

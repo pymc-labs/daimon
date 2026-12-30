@@ -68,6 +68,7 @@ from daimon.adapters.slack.card_recovery import (
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.tables import render_slack_tables
+from daimon.core.access_policy import real_thread_id
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
@@ -393,7 +394,7 @@ async def recover_slack_card_intents(
                     lookup = await find_turn_card_by_key(
                         client,
                         channel=intent.channel_id,
-                        thread_ts=intent.thread_id,
+                        thread_ts=real_thread_id(intent.thread_id),
                         cancel_key=intent.id.hex,
                         intent_created_at=intent.created_at,
                         sleep=sleep,
@@ -794,7 +795,10 @@ async def _retire_orphan_row(
         card = CardRead.WORKING
     elif sweep.has_time():
         card = await read_turn_card(
-            client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
+            client,
+            channel=channel_id,
+            thread_ts=real_thread_id(row.thread_id),
+            message_ts=message_id,
         )
     else:
         card = CardRead.UNREADABLE
@@ -822,7 +826,7 @@ async def _retire_orphan_row(
                     row,
                     client,
                     channel_id,
-                    row.thread_id,
+                    real_thread_id(row.thread_id),
                     message_id,
                     decision.text,
                     sweep,
@@ -875,7 +879,7 @@ async def _put_answer_on_card(
     row: ThreadSessionRow,
     client: AsyncWebClient,
     channel: str,
-    thread_ts: str,
+    thread_ts: str | None,
     card_ts: str,
     text: str,
     sweep: _Sweep,

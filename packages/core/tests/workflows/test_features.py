@@ -24,6 +24,7 @@ def test_workflow_features_defaults() -> None:
         webhooks=True,
         code=True,
         mentions=True,
+        messages=False,  # Discord's alone
         polls=True,
         scoped_writes=True,
         run_budget_usd=Decimal(5),

@@ -41,8 +41,11 @@ def _mock_interaction(*, user_id: int) -> MagicMock:
     interaction = MagicMock()
     interaction.user.id = user_id
     interaction.response.send_message = AsyncMock()
+    interaction.response.is_done = MagicMock(return_value=False)
     interaction.response.edit_message = AsyncMock()
-    interaction.response.defer = AsyncMock()
+    interaction.response.defer = AsyncMock(
+        side_effect=lambda *a, **k: interaction.response.is_done.configure_mock(return_value=True)
+    )
     return interaction
 
 

@@ -1186,7 +1186,9 @@ async def confirm(
         or invitation.expires_at <= datetime.now(UTC)
     ):
         return False
-    account = await session.get(Account, invitation.requester_account_id, with_for_update=True)
+    account = await session.get(
+        Account, invitation.requester_account_id, with_for_update={"key_share": True}
+    )
     if not await _may_hold_link(
         session,
         account,

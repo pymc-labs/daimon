@@ -1,23 +1,30 @@
-"""PrivacyPanelView + build_privacy_main_container + Policy/Export/Delete/Done buttons.
+"""PrivacyPanelView and ExportView: who stores what, a summary of it, and Delete.
 
-Main panel: no accent. Two lines on who stores what; the detail is the policy's.
-Clicking Delete… transitions to the CascadePreviewView (red).
+Main panel: no accent. Two lines on who stores what; the detail is the policy's. In a direct
+message its title names the server, and a dropdown changes to another one.
+Clicking Delete… turns the message into the CascadePreviewView.
 """
 
 from __future__ import annotations
 
-import uuid
+from collections.abc import Callable, Coroutine, Sequence
+from functools import partial
+from typing import Any
 
 from daimon.adapters.discord import layout
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.card import card_rows
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.privacy_panel import read
+from daimon.adapters.discord.privacy_panel.state import HeldAccount, PrivacyPanel
+from daimon.adapters.discord.privacy_panel.view import PrivacyCard
 from daimon.core.privacy import (
     DELETE_PAUSED,
     PRIVACY_TITLE,
     RECEIVER_PREVIEW_FAILED,
     PrivacyReadFailed,
+    PurgePreview,
     deletion_scope,
+    held_lines,
     legal_links,
     privacy_lines,
     privacy_read,
@@ -25,14 +32,9 @@ from daimon.core.privacy import (
 
 import discord
 
-
-def _export_placeholder_message(bot_display_name: str) -> str:
-    return (
-        "📤 **Export** is not yet implemented.\n\n"
-        f"When ready, this will produce a JSON dump of every {bot_display_name}-side row "
-        "tied to your identity and either attach it here or DM you a 7-day "
-        "signed URL."
-    )
+_ROWS = 25
+"""How many rows Discord fits in one dropdown."""
+_LABEL_CHARS = 100
 
 
 def build_privacy_main_container(
@@ -40,6 +42,7 @@ def build_privacy_main_container(
     bot_display_name: str = "daimon",
     providers: tuple[str, ...] = (),
     monitored: bool = False,
+    where: str = "",
 ) -> discord.ui.Container[discord.ui.LayoutView]:
     """Main panel V2 container — no accent: the title and who stores what.
 
@@ -47,7 +50,7 @@ def build_privacy_main_container(
     no I/O, no ActionRows. The view shell appends hairline + ActionRow.
     """
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        layout.header(PRIVACY_TITLE),
+        layout.header(f"{PRIVACY_TITLE} in {where}" if where else PRIVACY_TITLE),
         discord.ui.TextDisplay(
             "\n\n".join(privacy_lines(bot_display_name, providers, monitored=monitored))
         ),
@@ -55,147 +58,164 @@ def build_privacy_main_container(
     return container
 
 
-class PrivacyPanelView(discord.ui.LayoutView):
-    #: The bot's way-in gate lets this through in a server the allowed list refuses.
-    answers_when_refused = True
+def build_export_container(
+    preview: PurgePreview, *, bot_display_name: str = "daimon", where: str = ""
+) -> discord.ui.Container[discord.ui.LayoutView]:
+    """The summary of what is stored, as on Slack and Teams, one kind a line."""
+    held = "\n".join(f"- {line}" for line in held_lines(preview, bold="**"))
+    return discord.ui.Container(
+        layout.header("📤 Privacy export (summary)", subtext=f"in {where}" if where else None),
+        discord.ui.TextDisplay(
+            f"{bot_display_name} holds:\n{held}"
+            if held
+            else f"{bot_display_name} holds nothing listed here."
+        ),
+    )
 
-    def __init__(
-        self,
-        *,
-        runtime: DiscordRuntime,
-        tenant_id: uuid.UUID,
-        account_id: uuid.UUID,
-        allowed_user_id: int,
-        user_name: str,
-        monitored: bool = False,
-        providers: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__(timeout=600)
-        self.runtime = runtime
-        self.tenant_id = tenant_id
-        self.providers = providers
-        self.account_id = account_id
-        self.allowed_user_id = allowed_user_id
-        self.user_name = user_name
-        self.monitored = monitored
-        self._bot_display_name = (
-            runtime.settings.discord.bot_display_name
-            if runtime.settings.discord is not None
-            else "daimon"
-        )
 
-        # Programmatic buttons — decorator pattern does not work on LayoutView subclasses
-        legal = legal_links(runtime.settings)
-        policy_btn: discord.ui.Button[PrivacyPanelView] = discord.ui.Button(
-            label="📄 Policy",
-            style=discord.ButtonStyle.link,
-            url=legal.privacy,
-        )
-        export_btn: discord.ui.Button[PrivacyPanelView] = discord.ui.Button(
-            label="📤 Export",
-            style=discord.ButtonStyle.secondary,
-        )
-        export_btn.callback = self._on_export  # type: ignore[method-assign]
+def _button(
+    label: str,
+    callback: Callable[[discord.Interaction], Coroutine[Any, Any, None]],
+    style: discord.ButtonStyle,
+) -> discord.ui.Button[Any]:
+    button = discord.ui.Button[Any](label=label, style=style)
+    button.callback = callback  # type: ignore[method-assign]
+    return button
 
-        done_btn: discord.ui.Button[PrivacyPanelView] = discord.ui.Button(
-            label="✓ Done",
-            style=discord.ButtonStyle.secondary,
-        )
-        done_btn.callback = self._on_done  # type: ignore[method-assign]
 
-        buttons = [policy_btn, export_btn]
+def _row_label(account: HeldAccount) -> str:
+    names = ", ".join(account.servers)
+    if len(names) <= _LABEL_CHARS:
+        return names
+    return f"{account.servers[0]} and {len(account.servers) - 1} more"
+
+
+def _server_pickers(
+    accounts: Sequence[HeldAccount], chosen: HeldAccount
+) -> list[discord.ui.Select[Any]]:
+    """The dropdown of servers; past 25 the rest go in more of them."""
+    if len(accounts) < 2:
+        return []
+    return [
+        discord.ui.Select[Any](
+            placeholder="More servers",
+            options=[
+                discord.SelectOption(
+                    label=_row_label(account),
+                    value=str(account.account_id),
+                    default=account.account_id == chosen.account_id,
+                )
+                for account in accounts[start : start + _ROWS]
+            ],
+        )
+        for start in range(0, len(accounts), _ROWS)
+    ]
+
+
+class PrivacyPanelView(PrivacyCard):
+    def __init__(self, panel: PrivacyPanel) -> None:
+        super().__init__(panel)
+        settings = panel.runtime.settings
+        legal = legal_links(settings)
+        controls: list[discord.ui.Item[Any]] = []
+        for picker in _server_pickers(panel.accounts, panel.chosen):
+            picker.callback = partial(self._on_pick, picker)  # type: ignore[method-assign]
+            controls.append(picker)
+        controls.append(discord.ui.Button(label="📄 Policy", url=legal.privacy))
         if legal.terms is not None:
-            terms_btn: discord.ui.Button[PrivacyPanelView] = discord.ui.Button(
-                label="📜 Terms", style=discord.ButtonStyle.link, url=legal.terms
-            )
-            buttons.insert(1, terms_btn)
-        if runtime.settings.privacy.delete_enabled:
-            delete_btn: discord.ui.Button[PrivacyPanelView] = discord.ui.Button(
-                label="🗑 Delete…",
-                style=discord.ButtonStyle.danger,
-            )
-            delete_btn.callback = self._on_delete  # type: ignore[method-assign]
-            buttons.append(delete_btn)
-        buttons.append(done_btn)
-        action_row: discord.ui.ActionRow[PrivacyPanelView] = discord.ui.ActionRow(*buttons)
+            controls.append(discord.ui.Button(label="📜 Terms", url=legal.terms))
+        secondary = discord.ButtonStyle.secondary
+        controls.append(_button("📤 Export", self._on_export, secondary))
+        if settings.privacy.delete_enabled:
+            controls.append(_button("🗑 Delete…", self._on_delete, discord.ButtonStyle.danger))
+        controls.append(_button("✓ Done", self._on_done, secondary))
+
         container = build_privacy_main_container(
-            bot_display_name=self._bot_display_name,
-            providers=providers,
-            monitored=self.monitored,
+            bot_display_name=panel.bot_name,
+            providers=panel.providers,
+            monitored=panel.monitored,
+            where=panel.chosen.where(),
         )
         container.add_item(layout.hairline())
-        container.add_item(action_row)
+        for row in card_rows(controls):
+            container.add_item(row)
         self.add_item(container)
 
+    async def _on_pick(
+        self, picker: discord.ui.Select[Any], interaction: discord.Interaction
+    ) -> None:
+        await interaction.response.defer()
+        picked = next(a for a in self.panel.accounts if str(a.account_id) == picker.values[0])
+        try:
+            with privacy_read():
+                panel = await read.choose_account(self.panel, picked)
+        except PrivacyReadFailed as error:
+            await self._say_failed(interaction, error)
+            return
+        await self.turn_into(interaction, PrivacyPanelView(panel))
+
     async def _on_export(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_message(
-            view=notice_card(_export_placeholder_message(self._bot_display_name)),
-            ephemeral=True,
-        )
+        await interaction.response.defer()
+        try:
+            with privacy_read():
+                preview = await read.load_purge_preview(
+                    session_factory=self.panel.runtime.sessionmaker,
+                    account_id=self.panel.chosen.account_id,
+                )
+        except PrivacyReadFailed as error:
+            await self._say_failed(interaction, error)
+            return
+        await self.turn_into(interaction, ExportView(self.panel, preview))
 
     async def _on_delete(self, interaction: discord.Interaction) -> None:
-        if not self.runtime.settings.privacy.delete_enabled:
-            await interaction.response.send_message(view=notice_card(DELETE_PAUSED), ephemeral=True)
+        panel = self.panel
+        if not panel.runtime.settings.privacy.delete_enabled:
+            await self.tell(interaction, DELETE_PAUSED)
             return
         # Lazy import to avoid circular: panel.py <-> cascade.py
         from daimon.adapters.discord.privacy_panel.cascade import CascadePreviewView
-        from daimon.adapters.discord.privacy_panel.read import load_purge_preview
 
         await interaction.response.defer()
         try:
             with privacy_read():
-                preview = await load_purge_preview(
-                    session_factory=self.runtime.sessionmaker,
-                    account_id=self.account_id,
+                preview = await read.load_purge_preview(
+                    session_factory=panel.runtime.sessionmaker,
+                    account_id=panel.chosen.account_id,
                 )
             with privacy_read(RECEIVER_PREVIEW_FAILED):
                 scope = await deletion_scope(
-                    self.runtime.sessionmaker,
-                    account_id=self.account_id,
-                    doors=self.runtime.settings.mcp_identity.doors,
-                    display_name=self._bot_display_name,
-                    providers=self.providers,
+                    panel.runtime.sessionmaker,
+                    account_id=panel.chosen.account_id,
+                    doors=panel.runtime.settings.mcp_identity.doors,
+                    display_name=panel.bot_name,
+                    providers=panel.providers,
                 )
         except PrivacyReadFailed as error:
-            await interaction.followup.send(
-                view=notice_card(render_error(error, request_id=generate_request_id())),
-                ephemeral=True,
-            )
+            await self._say_failed(interaction, error)
             return
-        cascade_view = CascadePreviewView(
-            runtime=self.runtime,
-            tenant_id=self.tenant_id,
-            account_id=self.account_id,
-            allowed_user_id=self.allowed_user_id,
-            user_name=self.user_name,
-            preview=preview,
-            scope=scope,
-            monitored=self.monitored,
-            providers=self.providers,
-        )
-        await interaction.edit_original_response(
-            view=cascade_view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await self.turn_into(interaction, CascadePreviewView(panel, preview=preview, scope=scope))
 
     async def _on_done(self, interaction: discord.Interaction) -> None:
-        # Controls-less re-render (view=None empties a V2 message).
-        await interaction.response.edit_message(
-            view=layout.static_view(
-                build_privacy_main_container(
-                    bot_display_name=self._bot_display_name,
-                    providers=self.providers,
-                    monitored=self.monitored,
-                )
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await interaction.response.defer()
+        await interaction.delete_original_response()
+        self.stop()
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
-        if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(
-                view=notice_card("Only the command invoker can use these buttons."),
-                ephemeral=True,
-            )
-            return False
-        return True
+    async def _say_failed(self, interaction: discord.Interaction, error: PrivacyReadFailed) -> None:
+        await self.tell(interaction, render_error(error, request_id=generate_request_id()))
+
+
+class ExportView(PrivacyCard):
+    """What is stored, in the panel's place, with a way back to it."""
+
+    def __init__(self, panel: PrivacyPanel, preview: PurgePreview) -> None:
+        super().__init__(panel)
+        container = build_export_container(
+            preview, bot_display_name=panel.bot_name, where=panel.chosen.where()
+        )
+        container.add_item(layout.hairline())
+        back = _button("◀ Back", self._on_back, discord.ButtonStyle.secondary)
+        container.add_item(discord.ui.ActionRow(back))
+        self.add_item(container)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        await self.turn_into(interaction, PrivacyPanelView(self.panel))

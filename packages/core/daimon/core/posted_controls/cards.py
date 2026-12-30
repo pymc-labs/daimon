@@ -42,6 +42,7 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.env_file import env_shadow_phrase
 from daimon.core.github_repo_auth import normalize_owner_repo
+from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.domain import CredentialRequestRow
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -64,6 +65,7 @@ __all__ = [
     "card_for_request",
     "card_text",
     "classify_card_state",
+    "dm_card",
     "expired_message",
 ]
 
@@ -117,6 +119,8 @@ RefusalReason = Literal[
 #: `requested` footer, with the two placeholders each renderer fills from
 #: `requester_platform_user_id` and `expires_at_unix`.
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
+#: The same in the requester's own direct message, where nobody else could press.
+DIRECT_FOOTER_TEMPLATE: Final[str] = "Expires {expires}."
 #: The footer of a card that asks which way to connect a server.
 CHOICE_FOOTER_TEMPLATE: Final[str] = "Only {requester} can answer this. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
@@ -231,6 +235,25 @@ class PostedCard(BaseModel):
         if self.footer is not None and self.state not in ("requested", "received"):
             raise ValueError(f"state={self.state!r} has no footer")
         return self
+
+
+def dm_card(card: PostedCard, server: str | None) -> PostedCard:
+    """`card` as its requester's own direct message shows it: it names the server it is from,
+    since they may be in several, and does not say who may press, since nobody else is there."""
+    if card.state == "requested" and "{requester}" in (card.footer or ""):
+        card = card.model_copy(update={"footer": DIRECT_FOOTER_TEMPLATE})
+    if server is None:
+        return card
+    facts, buttons = card.facts, card.buttons
+    if card.kind in connect_card.CONNECT_KINDS:
+        facts = tuple(connect_card.in_server(fact, server) for fact in facts)
+        buttons = tuple(
+            button.model_copy(update={"label": connect_card.in_server(button.label, server)})
+            for button in buttons
+        )
+    return card.model_copy(
+        update={"facts": (fact_lines(("Server", server)), *facts), "buttons": buttons}
+    )
 
 
 def card_text(card: PostedCard) -> str:

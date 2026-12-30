@@ -21,10 +21,7 @@ message also cannot carry `content`, `embed`, `embeds`, `stickers`, or
 `poll` -- which is why the screen's head text is rendered as a `TextDisplay`
 component instead of message content.
 
-Reuses `_credential_button.py`'s exact require/resolve/permission-check
-order (itself borrowed from `_send.py`'s `_send_message_impl`) rather than
-re-implementing any of it, so posting a wizard carries the same
-channel-visibility discipline as every other message this adapter sends.
+Where it may go is `_card_place`'s to say.
 
 The invariant that makes cross-process re-rendering possible: the process
 that redraws a later step runs elsewhere (the bot, on a tap) and cannot read
@@ -44,23 +41,13 @@ from dataclasses import dataclass
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord._card_place import card_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
-    _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_channel,  # pyright: ignore[reportPrivateUsage]
-    _require_guild_id,  # pyright: ignore[reportPrivateUsage]
-    _resolve_channel,  # pyright: ignore[reportPrivateUsage]
-    _resolve_member,  # pyright: ignore[reportPrivateUsage]
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._send import (
     _build_files_from_handles,  # pyright: ignore[reportPrivateUsage]
-)
-from daimon.adapters.mcp.tools.discord._visibility import (
-    _check_send_permission,  # pyright: ignore[reportPrivateUsage]
-    _check_thread_view,  # pyright: ignore[reportPrivateUsage]
-    _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
-    _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.wizard.render import Screen, ScreenButton, to_screen
 from daimon.core.wizard.spec import WizardSpec
@@ -68,6 +55,9 @@ from daimon.core.wizard.state import WizardState, build_custom_id
 from fastmcp.exceptions import ToolError
 
 logger = logging.getLogger(__name__)
+
+#: `tests/parity/test_wizard_dm_gap.py` records why.
+NO_FORM_IN_DM = "Forms don't work in a direct message. Ask your questions in your reply instead."
 
 _BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
     "primary": discord.ButtonStyle.primary,
@@ -181,8 +171,6 @@ async def _post_wizard_impl(  # pyright: ignore[reportUnusedFunction]
     address is captured now, before any tap, since a later render cannot
     reach this process's file store.
     """
-    user_id = _require_discord_identity(auth)
-    guild_id = _require_guild_id(auth)
     bot_token = _require_bot_token(runtime)
 
     handles = [step.image_handle for step in spec.steps if step.image_handle is not None]
@@ -199,23 +187,14 @@ async def _post_wizard_impl(  # pyright: ignore[reportUnusedFunction]
     view = build_wizard_view(rendered_screen, files=files_by_handle)
 
     async with rest_client(bot_token) as c:
-        _, member = await _resolve_member(c, guild_id, user_id)
-        raw_channel = await _resolve_channel(c, channel_id)
-        channel = _require_guild_channel(raw_channel, guild_id)
-        if isinstance(channel, discord.Thread):
-            # Thread.permissions_for needs the parent in the guild cache;
-            # the per-call REST client starts with an empty one.
-            await _ensure_thread_parent_cached(channel)
-            await _check_thread_view(c, channel, member, user_id)
-        _check_send_permission(channel, member)
-        await _require_discord_channel_writable(runtime, auth, channel)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise ToolError("channel does not support sending messages")
+        place = await card_place(c, runtime, auth, channel_id=channel_id)
+        if place.own_dm:
+            raise ToolError(NO_FORM_IN_DM)
         # The head text carries the agent-authored prompt and question
         # verbatim (only user-typed answers go through the summary's escape
         # pass), so an injected `@everyone` in a form would ping the channel.
         # Nothing in a form legitimately needs to mention anyone.
-        sent = await channel.send(
+        sent = await place.send(
             view=view, files=files, allowed_mentions=discord.AllowedMentions.none()
         )
 

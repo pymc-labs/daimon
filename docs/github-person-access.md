@@ -14,14 +14,13 @@ removed on GitHub stops reaching new requests within about an hour, never
 immediately.
 
 When the switch is On, the key file Daimon gives an agent leaves out saved
-keys that hold a GitHub token.
-A conversation that began before the switch was turned On can still hold its
-earlier file. Keep the switch Off until old conversations are ended.
+keys that hold a GitHub token. A conversation that began before the switch was
+turned On can still hold its earlier file. Keep the switch Off until old
+conversations are ended.
 
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
-
 ### What a person sees
 
 When Daimon cannot identify a person's GitHub account, it asks them to link it.
@@ -31,3 +30,34 @@ link another account. If the agent needs a repository added, Daimon asks an
 admin. A workspace read limit is shown to the person with a direction to ask
 an admin to change the limit. The request continues after an admin adds a
 repository, then Daimon checks the person's access again.
+
+## For operators
+
+Run the access report to see what Personal GitHub access would change for an agent:
+
+```bash
+daimon github people report --tenant <workspace-id> --agent <agent-name>
+```
+
+Add `--json` for structured output. The report lists each person's current access,
+what On would give, and repositories whose access would drop. People whose GitHub
+answers are incomplete appear as **not checked yet**, separate from losses. It
+also lists paired people, routine owners, agent key makers, workspace workflow
+run-as accounts, shared threads, withheld key names, non-public repository skills,
+installation limits, and the answers needed to keep access warm. For agents with
+multiple GitHub installations, On counts write access only. The report first
+refreshes GitHub answers within the shared budget, then reads without database writes.
+
+An unknown installation limit appears as `null` in JSON or `None` in the text
+report. An unknown skill source appears as not checked yet.
+
+The 13,500-answer warm limit and half the GitHub-reported hourly limit for cold
+answers are arithmetic ceilings. Cold-fill time and fetched answers appear only
+after a fill with cold fetches completes during the report. Otherwise, they say
+**not measured**. The report counts conditional refreshes separately from cold
+fetches. Measured warm capacity and its rollout comparison also say
+**not measured**.
+
+The detector covers standard GitHub key names and recognizable GitHub token
+values. A token hidden inside another encoding is not detected. Report only
+keeps current key delivery; run the report to see which keys On would withhold.

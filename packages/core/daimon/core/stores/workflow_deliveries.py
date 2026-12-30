@@ -15,10 +15,12 @@ from daimon.core._models import WorkflowDelivery, WorkflowStep
 from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 DeliveryKind = Literal["finish", "post", "ask", "reminder", "ask_update", "notice"]
+#: NOTIFY here wakes every chat bot's poller (`daimon.core.delivery.run_poller`).
+POSTS_CHANNEL = "workflow_posts"
 SettledStatus = Literal["sent", "skipped", "refused", "failed"]
 
 
@@ -74,6 +76,8 @@ async def queue_delivery(
     )
     session.add(orm)
     await session.flush()
+    if status == "pending":
+        await session.execute(select(func.pg_notify(POSTS_CHANNEL, "")))
     return orm.id
 
 

@@ -60,9 +60,9 @@ def _limits(module: ModuleType) -> dict[str, str]:
 def test_every_poster_files_by_the_one_rule_and_puts_their_lines_in_its_words() -> None:
     for module in (discord_posts, slack_posts, teams_posts):
         assert _calls(module, "prepare_files"), f"{module.__name__} splits files by the rule"
-        lined = [
-            c for c in _calls(module, "post_text") if any(k.arg == "lines" for k in c.keywords)
-        ]
+        # Discord's `post_words` hands the lines on to `post_text` with the DM's server.
+        words = _calls(module, "post_text") + _calls(module, "post_words")
+        lined = [c for c in words if any(k.arg == "lines" for k in c.keywords)]
         assert lined, f"{module.__name__} puts the files' lines in the post's words"
 
 
