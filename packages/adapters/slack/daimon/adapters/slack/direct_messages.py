@@ -42,6 +42,7 @@ from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.private_chats import PRIVATE_REASONS, dispatch_private_continuations
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
+    COLD_DM_START_LOST,
     DM_AGENT_REFUSED,
     ColdDmNotices,
     DirectMessageAccessRevoked,
@@ -58,6 +59,7 @@ from daimon.core.direct_messages import (
     sealed_channel_ids,
     start_cold_dm,
     start_dm,
+    winning_cold_dm,
 )
 from daimon.core.dm_access import (
     decide_dm,
@@ -553,7 +555,13 @@ async def _answer_burst(
             )
             return
         if conversation is None:
-            return  # no pick, or it ended meanwhile: what is left is asked to send again
+            if isinstance(route, DmStart):
+                await runtime.dm_bursts.end(key, burst)
+                log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
+                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                    channel=channel_id, **notice_fields(COLD_DM_START_LOST)
+                )
+            return  # a pick that ended already told the person
     else:
         groups = await lookup_dm_groups(
             runtime.sessionmaker,
@@ -967,10 +975,13 @@ async def _start_cold(
     )
     if started is not None:
         return started
-    async with runtime.sessionmaker() as session:
-        return await get_conversation(
-            session, platform="slack", route_key=route_key, external_user_id=user_id
-        )
+    return await winning_cold_dm(
+        runtime.sessionmaker,
+        tenant_id=tenant_id,
+        platform="slack",
+        route_key=route_key,
+        external_user_id=user_id,
+    )
 
 
 async def _refuse_cold(

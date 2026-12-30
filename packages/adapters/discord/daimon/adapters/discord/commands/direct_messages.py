@@ -79,6 +79,7 @@ from daimon.core.continuity.continuation import ResponderChanged, continuation_a
 from daimon.core.continuity.messages import render_fresh_start
 from daimon.core.continuity.wakes import is_transient_denial
 from daimon.core.direct_messages import (
+    COLD_DM_START_LOST,
     ColdDmNotices,
     DirectMessageAccessRevoked,
     DirectMessageClaimLost,
@@ -97,6 +98,7 @@ from daimon.core.direct_messages import (
     start_cold_dm,
     start_dm,
     tenant_ready,
+    winning_cold_dm,
 )
 from daimon.core.dm_access import (
     DmAgent,
@@ -203,7 +205,7 @@ _REFUSED_NOTICE = (
 )
 """Names no server and gives no reason: the person may not be in that server any more."""
 _BUSY_NOTICE = "I'm still answering your last message.\n\nTry again once it's done, or press Stop."
-_DROPPED_NOTICE = "Your message wasn't answered. Send it again."
+_DROPPED_NOTICE = COLD_DM_START_LOST
 _UNANSWERED_NOTICE = "No agent chosen, so your message wasn't answered. Send it again to choose."
 _CHANGE_AGAIN = "Press Change to choose again."
 _TRY_CHANGE = "Press Change to try again."
@@ -253,6 +255,7 @@ class _PendingSelection:
     picker: AgentPicker | None = None
     consumed: bool = False
     started_scope_id: str | None = None
+    started_identity: tuple[str, str] | None = None
     refusal: str | None = None
     told: bool = False
     """Whether the question itself says that nothing was answered."""
@@ -663,6 +666,16 @@ class DirectMessageCog(commands.Cog):
             if tried is not None:
                 tried.append(tenant.id)
             started = await self._start(message, tenant, admission, expected_scope_id=None)
+            if started is None:
+                started = await winning_cold_dm(
+                    self.bot.runtime.sessionmaker,
+                    tenant_id=tenant.id,
+                    platform="discord",
+                    route_key=str(message.channel.id),
+                    external_user_id=str(message.author.id),
+                )
+                if started is None:
+                    await self._tell_dropped(message, reason="start_lost", tenant_id=tenant.id)
             # With one server there is nothing to tell apart, so its answer comes alone.
             if started is not None and by_choice:
                 await self._show_if_several(message, started, at=datetime.now(UTC))
@@ -714,6 +727,19 @@ class DirectMessageCog(commands.Cog):
                 expected_scope_id=None,
                 remember_pick=found.remember,
             )
+            if started is None:
+                started = await winning_cold_dm(
+                    self.bot.runtime.sessionmaker,
+                    tenant_id=tenant.id,
+                    platform="discord",
+                    route_key=str(message.channel.id),
+                    external_user_id=str(message.author.id),
+                )
+                if started is None:
+                    self._suppress(message, "selection_superseded")
+                else:
+                    _, name, server = await self._who(started)
+                    pending.started_identity = (name, server)
             if started is not None:
                 pending.started_scope_id = started.scope_id
 
@@ -762,7 +788,8 @@ class DirectMessageCog(commands.Cog):
         assert pending.picker is not None and pending.picker.message is not None
         try:
             if pending.started_scope_id is not None:
-                await self._show(pending.picker.message, identity_card(row.name, row.server))
+                name, server = pending.started_identity or (row.name, row.server)
+                await self._show(pending.picker.message, identity_card(name, server))
             else:
                 pending.told = await self._show(
                     pending.picker.message, notice_card(pending.drop_notice)
