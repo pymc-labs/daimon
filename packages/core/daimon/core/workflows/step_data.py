@@ -109,10 +109,12 @@ async def running_step(
     db: AsyncSession, settings: Settings, credential: SessionCredential
 ) -> RunningStep | None:
     """None when the credential names no step running now, under an active grant for an agent
-    step, or its workflow is paused or gone (`bound_step`)."""
+    step, its person is suspended, or its workflow is paused or gone (`bound_step`)."""
     if credential.workflow_execution is None:
         return None
     tenant_id, (run_id, execution_id) = credential.tenant_id, credential.workflow_execution
+    if await who_of(db, tenant_id, credential.account_id) is None:  # Suspended since it began.
+        return None
     if credential.action_step:
         return await _running_action(db, settings, credential, run_id, execution_id)
     expires_at = await workflow_execution_expiry(db, tenant_id, run_id, execution_id)
@@ -166,8 +168,6 @@ async def _running_action(
     work, attempt_id = found
     node = work.node
     if not isinstance(node, ActionNode) or not reads_company_data(node, work.catalog):
-        return None
-    if await who_of(db, tenant_id, credential.account_id) is None:  # Suspended since it began.
         return None
     author, author_id = await _author(db, tenant_id, work.run, bound.workflow)
     ends = credential.expires_at

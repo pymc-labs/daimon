@@ -5,3 +5,4 @@
   the person who published it must be allowed to read the data in the place where the run
   works, their agent must be allowed to use the tool, and each read is recorded. An Action only
   reads. A change to company data still needs an Agent step, and polls can't use company data.
+  Either kind of step loses company data as soon as its person is suspended.

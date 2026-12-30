@@ -26,16 +26,14 @@ from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
 from daimon.core.stores import agent_tool_rules, connections, workflow_runs, workflows
-from daimon.core.stores.accounts import get_account
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.web_people import update_person
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.action_step import ActionStepExecutor, ToolFailed
 from daimon.core.workflows.tool_client import McpToolClient
 from daimon.testing.asgi import asgi_lifespan
-from daimon.testing.factories import make_ledger_entry, make_web_person
+from daimon.testing.factories import make_ledger_entry
 from daimon_door import ObserverCaller
 from sqlalchemy import text as sql
 
@@ -56,6 +54,7 @@ from .test_workflow_step_data import (
     _guest_reads_room,
     _left_space,
     _operator_denies,
+    _person_suspended,
     _step_ends,
 )
 
@@ -270,15 +269,6 @@ async def _run_cancelled(flow: Flow) -> None:
         world.sessions, world.deps.settings, run_id=flow.run_id,
         account_id=world.admission.account_id, now=datetime.now(UTC),
     ), "the run stops"  # fmt: skip
-
-
-async def _person_suspended(flow: Flow) -> None:
-    async with flow.world.sessions.begin() as db:
-        tenant = await get_tenant(db, flow.world.room.tenant_id)
-        account = await get_account(db, flow.world.admission.account_id)
-        assert tenant is not None and account is not None, "the person has an account"
-        person = await make_web_person(db, tenant=tenant, account=account)
-        await update_person(db, person_id=person.id, status="suspended")
 
 
 async def _person_left(flow: Flow) -> None:
