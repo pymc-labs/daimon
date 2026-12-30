@@ -23,6 +23,7 @@ from daimon.core.memory_view import (
     ChannelAgent,
     get_own_personal_memory_store,
     held_place,
+    memory_views_gone,
     parse_memory_args,
     personal_memory_reply,
 )
@@ -41,8 +42,7 @@ from discord.ext import commands
 log = structlog.get_logger()
 BotInteraction = Interaction[commands.Bot]
 
-_DISCORD_LIMIT = 1900  # headroom under the 2000-char message cap (split.py convention)
-_EMPTY = "No memory to show here."
+VIEWS_GONE = memory_views_gone("/memory")
 
 
 def _get_runtime(interaction: BotInteraction) -> DiscordRuntime:
@@ -131,24 +131,25 @@ class MemoryCog(commands.Cog):
         super().__init__()
         self.bot: commands.Bot = bot
 
-    memory = app_commands.Group(name="memory", description=DESCRIPTIONS["memory"])
-
-    @memory.command(name="forget-mine", description="Clear all your notes with this agent")
-    @app_commands.describe(code="Confirmation code from the first request")
+    @app_commands.command(name="memory", description=DESCRIPTIONS["memory"])
+    @app_commands.describe(path="Use forget-mine to clear all your notes with this agent")
     @require_registered_guild
-    async def forget_mine(self, interaction: BotInteraction, code: str | None = None) -> None:
+    async def memory(self, interaction: BotInteraction, path: str | None = None) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         rid = generate_request_id()
         try:
             runtime = _get_runtime(interaction)
             assert interaction.guild_id is not None, "guild_only ensures guild context"
+            request = parse_memory_args(path)
+            if request.kind == "invalid":
+                await interaction.followup.send(view=notice_card(VIEWS_GONE), ephemeral=True)
+                return
             agent = await _resolve_agent(runtime, interaction)
             if agent is None:
                 await interaction.followup.send(
                     view=notice_card("No agent is available here."), ephemeral=True
                 )
                 return
-            request = parse_memory_args("forget-mine" + (f" {code}" if code else ""))
             reply = await personal_memory_reply(
                 await get_own_personal_memory_store(runtime.sessionmaker, runtime.anthropic, agent),
                 agent_name=agent.agent_name,

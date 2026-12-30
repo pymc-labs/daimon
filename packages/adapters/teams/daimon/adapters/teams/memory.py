@@ -4,23 +4,30 @@ from __future__ import annotations
 
 import anthropic
 import structlog
+from daimon.adapters.teams.card_actions import clip
 from daimon.adapters.teams.commands import CommandContext
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import DaimonError
 from daimon.core.memory_view import (
     get_own_personal_memory_store,
+    memory_views_gone,
     parse_memory_args,
     personal_memory_reply,
     resolve_channel_agent,
 )
 from daimon.core.turn_hold import RequesterOrg
-from microsoft_teams.cards import AdaptiveCard, TextBlock
+from microsoft_teams.cards import AdaptiveCard, CardElement, TextBlock
 
 log = structlog.get_logger()
+VIEWS_GONE = memory_views_gone("memory")
 
 
-def _card(text: str) -> AdaptiveCard:
-    return AdaptiveCard(body=[TextBlock(text=text, wrap=True)], fallback_text=text)
+def _card(title: str, *, hint: str | None = None) -> AdaptiveCard:
+    title = clip(title, 300)
+    body: list[CardElement] = [TextBlock(text=title, wrap=True)]
+    if hint is not None:
+        body.append(TextBlock(text=clip(hint, 1000), wrap=True))
+    return AdaptiveCard(body=body, fallback_text=title)
 
 
 async def show_memory(context: CommandContext) -> None:
@@ -28,7 +35,7 @@ async def show_memory(context: CommandContext) -> None:
     asked = context.asked_in or context.inbound
     try:
         if request.kind == "invalid":
-            message = "Send `memory forget-mine` to clear all your notes with this agent."
+            message = VIEWS_GONE
         else:
             agent = await resolve_channel_agent(
                 context.runtime.sessionmaker,
@@ -54,7 +61,8 @@ async def show_memory(context: CommandContext) -> None:
                     command="memory",
                     held=agent.hold is not None,
                 )
-                message = "\n\n".join(x for x in (reply.title, reply.hint) if x)
+                await context.send_card(_card(reply.title, hint=reply.hint))
+                return
     except (DaimonError, anthropic.APIError) as exc:
         log.warning("teams.memory.failed", exc_info=exc, causes=backend_refusal_causes(exc))
         message = (

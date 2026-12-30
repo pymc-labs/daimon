@@ -214,10 +214,12 @@ def parse_memory_args(text: str | None) -> MemoryRequest:
 
 
 def is_strict_memory_args(text: str) -> bool:
-    """Recognize only `forget-mine` and a six-character confirmation code."""
+    """Recognize erasure and old view forms so Teams can explain their removal."""
     text = text.strip()
-    if not text or text.startswith("/"):
+    if not text:
         return False
+    if text.lower() == "mine" or text.lower().startswith("mine /") or text.startswith("/"):
+        return True
     request = parse_memory_args(text)
     if request.kind == "forget_ask":
         return True
@@ -225,6 +227,14 @@ def is_strict_memory_args(text: str) -> bool:
         arg = request.arg or ""
         return len(arg) == 6 and all(c in "0123456789abcdefABCDEF" for c in arg)
     return False
+
+
+def memory_views_gone(command: str) -> str:
+    """The shared reply for a retired memory view command."""
+    return (
+        "Memory views are gone. Use "
+        f"`{command} forget-mine` to clear all your notes with this agent."
+    )
 
 
 def forget_code(store_id: str, records: list[MemoryRecord]) -> str:

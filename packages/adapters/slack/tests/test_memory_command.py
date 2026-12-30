@@ -120,6 +120,7 @@ async def test_only_forget_mine_returns_no_stored_paths_or_content(
 
     for argument in ("", "mine", "/team.md", "mine /style.md"):
         text = await say("U1", argument)
+        assert "Memory views are gone." in text and "forget-mine" in text
         assert "/team.md" not in text and "shared secret" not in text
         assert "/style.md" not in text and "private secret" not in text
     asked = await say("U1", "forget-mine")

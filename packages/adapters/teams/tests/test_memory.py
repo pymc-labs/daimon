@@ -143,12 +143,20 @@ async def test_memory_only_forgets_the_senders_notes_without_showing_them(
     )
     assert prepared.hint is not None
     code = prepared.hint.split()[-1]
-    invalid, preview, done = await _replies(
+    invalid, old_mine, old_path, preview, done = await _replies(
         db_session_factory,
         teams_api_fake,
         anthropic,
-        ["memory", "memory forget-mine", f"memory forget-mine {code}"],
+        [
+            "memory",
+            "memory mine",
+            "memory /team.md",
+            "memory forget-mine",
+            f"memory forget-mine {code}",
+        ],
     )
+    for answer in (invalid, old_mine, old_path):
+        assert "Memory views are gone." in answer and "forget-mine" in answer
     for answer in (invalid, preview):
         assert "/team.md" not in answer and "shared secret" not in answer
         assert "/style.md" not in answer and "private secret" not in answer

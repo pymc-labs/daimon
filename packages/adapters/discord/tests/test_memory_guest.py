@@ -53,7 +53,6 @@ def test_a_guest_with_a_spaces_role_in_a_room_and_in_a_thread_has_no_command_or_
     }
     audience = decide(facts, Call(("turn", "discord", "channel"), "guest", place))
     assert audience.spaces == (), "the guest cannot inherit the Space's member access"
-    commands = MemoryCog(MagicMock()).memory.commands
-    assert [command.name for command in commands] == ["forget-mine"]
+    assert MemoryCog(MagicMock()).memory.name == "memory"
     assert parse_memory_args(None).kind == "invalid"
     assert parse_memory_args("/room-agent-secret.md").kind == "invalid"

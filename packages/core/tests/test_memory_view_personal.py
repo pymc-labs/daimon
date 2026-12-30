@@ -38,9 +38,9 @@ def test_parse_memory_args(text: str | None, expected: MemoryRequest) -> None:
 @pytest.mark.parametrize(
     ("text", "strict"),
     [
-        ("/notes/a.md", False),
-        ("mine", False),
-        ("mine /a.md", False),
+        ("/notes/a.md", True),
+        ("mine", True),
+        ("mine /a.md", True),
         ("mine is the best agent", False),
         ("forget-mine", True),
         ("forget-mine abc123", True),

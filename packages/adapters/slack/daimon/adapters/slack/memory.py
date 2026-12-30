@@ -16,6 +16,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.memory_view import (
     get_own_personal_memory_store,
+    memory_views_gone,
     parse_memory_args,
     personal_memory_reply,
     resolve_channel_agent,
@@ -25,6 +26,7 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
 log = structlog.get_logger()
+VIEWS_GONE = memory_views_gone("/memory")
 
 
 async def _requester_org(client: AsyncWebClient, *, team_id: str, user_id: str) -> RequesterOrg:
@@ -62,7 +64,7 @@ async def handle_memory_command(
         return
     try:
         if request.kind == "invalid":
-            message = "Use `/memory forget-mine` to clear all your notes with this agent."
+            message = VIEWS_GONE
         else:
             agent = await resolve_channel_agent(
                 runtime.sessionmaker,

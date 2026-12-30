@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
-from daimon.adapters.discord.commands.memory import MemoryCog
+from daimon.adapters.discord.commands.memory import VIEWS_GONE, MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.discord_card import component_text
@@ -109,7 +109,7 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     cog = MemoryCog(MagicMock())
     interaction = _interaction(runtime)
     interaction.user.id = user_id
-    await cog.forget_mine.callback(cog, interaction, code=path)
+    await cog.memory.callback(cog, interaction, path=path)
     sent = interaction.followup.send.call_args
     assert sent.kwargs.get("ephemeral") is True
     # The erasure result is a card and never contains stored content.
@@ -120,8 +120,13 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     )
 
 
-async def test_only_forget_mine_is_registered() -> None:
-    assert [command.name for command in MemoryCog.memory.commands] == ["forget-mine"]
+async def test_only_forgetting_is_available_and_old_forms_explain_the_change(
+    db_session, db_session_factory
+) -> None:
+    assert MemoryCog.memory.name == "memory"
+    runtime = await _setup(db_session, db_session_factory, seed={"/team.md": "shared secret"})
+    for path in (None, "mine", "/team.md", "mine /team.md"):
+        assert await _say(runtime, user_id=777, path=path) == VIEWS_GONE
 
 
 async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_them(
@@ -139,13 +144,13 @@ async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_the
     theirs = await _seed_personal(
         db_session, runtime, user_id=888, files={"/other.md": "someone else"}
     )
-    asked = await _say(runtime, user_id=777, path=None)
+    asked = await _say(runtime, user_id=777, path="forget-mine")
     assert "/style.md" not in asked and "private secret" not in asked
     assert "/team.md" not in asked and "shared secret" not in asked
     found = re.search(r"forget-mine ([0-9a-f]{6})", asked)
     assert found is not None
     assert await _paths(runtime, mine) == ["/style.md"]
-    done = await _say(runtime, user_id=777, path=found.group(1))
+    done = await _say(runtime, user_id=777, path=f"forget-mine {found.group(1)}")
     assert "/style.md" not in done and "private secret" not in done
     assert await _paths(runtime, mine) == []
     assert await _paths(runtime, theirs) == ["/other.md"]
