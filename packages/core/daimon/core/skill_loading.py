@@ -136,7 +136,7 @@ def session_identity(
         if admission.features is not None:
             for key in identity.values:
                 current = admission.features.features.get(key)
-                if current is not None and current.tier == "deployment" and current.locked:
+                if current is not None and current.locked_tier == "deployment":
                     values[key] = current.value
         identity = replace(identity, values=values, carries_platform=recorded.carries_platform)
     if not identity.dynamic_skills and DYNAMIC not in identity.values.values():

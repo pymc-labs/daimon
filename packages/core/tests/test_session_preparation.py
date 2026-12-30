@@ -47,7 +47,7 @@ from daimon.core.config import McpIdentitySettings, McpSettings
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.features.deployment import deployment_value, env_features
 from daimon.core.features.registry import FEATURES
-from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.resolver import ResolvedFeature, TierValue, resolve_feature
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
@@ -5604,9 +5604,26 @@ _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel"
 
 
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
-@pytest.mark.parametrize("snapshot_state", ["saved", "null", "malformed"])
 @pytest.mark.parametrize(
-    "pointers_removed", [True, False], ids=["deleted-pointers", "retained-pointers"]
+    ("snapshot_state", "pointers_removed", "unrelated_replacement"),
+    [
+        ("saved", True, False),
+        ("saved", False, False),
+        ("saved", False, True),
+        ("null", True, False),
+        ("null", False, False),
+        ("malformed", True, False),
+        ("malformed", False, False),
+    ],
+    ids=[
+        "saved-deleted-pointers",
+        "saved-lock-only",
+        "saved-unrelated-replacement",
+        "null-deleted-pointers",
+        "null-retained-pointers",
+        "malformed-deleted-pointers",
+        "malformed-retained-pointers",
+    ],
 )
 async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     db_session: AsyncSession,
@@ -5616,6 +5633,7 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     kind: str,
     snapshot_state: str,
     pointers_removed: bool,
+    unrelated_replacement: bool,
 ) -> None:
     from daimon.testing.turn_fakes import RecordingLifecycle
 
@@ -5656,13 +5674,11 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
     for key in _NO_MEMORY:
         value = deployment_value(None, FEATURES[key])
         assert value is not None and value.value == "off" and value.locked
-        locked[key] = ResolvedFeature(key, value.value, value.tier, value.locked)
+        locked[key] = resolve_feature(FEATURES[key], [value])
     locked_admission = replace(
         admission,
         features=FeatureSnapshot(admission.features.place, 1, locked),
-        budget_channel_id=(
-            "channel-b" if not pointers_removed and snapshot_state == "saved" else "channel-a"
-        ),
+        budget_channel_id="channel-b" if unrelated_replacement else "channel-a",
     )
     if pointers_removed:
         async with db_session_factory.begin() as session:
@@ -5676,22 +5692,41 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
             )
 
     before_creates = len(transport.paths("POST", "/v1/memory_stores"))
+    transfers: list[str] = []
+
+    async def transfer(*, old_session_id: str, **_kwargs: Any) -> PreparedReplacement:
+        transfers.append(old_session_id)
+        return _prepared_replacement(user_prefix="Earlier chat.")
+
     if snapshot_state == "malformed":
         from pydantic import ValidationError
 
         with pytest.raises(ValidationError, match="effective_config"):
-            await _prepare(deps, locked_admission, tenant=tenant, account=account)
+            await _prepare(
+                deps, locked_admission, tenant=tenant, account=account, transfer=transfer
+            )
+        assert transfers == []
         assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
         assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == (
             [] if pointers_removed else [_mounted_stores(transport, first)[0].memory_store_id]
         )
         return
 
-    second = await _prepare(deps, locked_admission, tenant=tenant, account=account)
+    second = await _prepare(
+        deps, locked_admission, tenant=tenant, account=account, transfer=transfer
+    )
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "the stored conversation is replaced"
-    if not pointers_removed and snapshot_state == "saved":
+    if unrelated_replacement:
         assert "budget_channel" in second.continuity.applied
+    else:
+        assert "budget_channel" not in second.continuity.applied
+    if snapshot_state == "saved" and not pointers_removed and not unrelated_replacement:
+        reason = "personal_memory_store" if kind == "personal" else "memory_store"
+        assert reason in second.continuity.applied, "the lock alone leaves the old store"
+    assert transfers == []
+    assert second.continuity.transfer_kind is None
+    assert second.continuity.user_prefix == ""
     assert _mounted_stores(transport, second) == []
 
     async def reseed() -> str:
@@ -5707,6 +5742,7 @@ async def test_locked_memory_switch_wins_over_a_chat_conversations_record(
         reseed_user_message=reseed,
         recovery_lifecycle=lambda _: RecordingLifecycle(),
     )
+    assert _mounted_stores(transport, second) == []
     assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
     assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == (
         [] if pointers_removed else [_mounted_stores(transport, first)[0].memory_store_id]
@@ -5746,12 +5782,53 @@ async def test_a_switch_without_a_deployment_lock_keeps_its_recorded_value(
 
     current = _with_features(admission, **_NO_MEMORY, platform_skills="off")
     resolved = dict(current.features.features)
-    resolved["platform_skills"] = ResolvedFeature("platform_skills", "off", tier, locked)
+    resolved["platform_skills"] = resolve_feature(
+        FEATURES["platform_skills"], [TierValue(tier, "off", locked)]
+    )
     current = replace(current, features=FeatureSnapshot(current.features.place, 1, resolved))
     second = await _prepare(deps, current, tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id == first.ma_session_id and second.reused
     assert second.continuity == ContinuityOutcome()
+    assert transport.creates == 1
+
+
+async def test_an_unlocked_deployment_ceiling_and_workspace_lock_keep_recorded_memory(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _with_features(
+        _admission(account=account), **(_NO_MEMORY | {"memory_shared": "on"})
+    )
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    assert len(_mounted_stores(transport, first)) == 1
+
+    ceiling = resolve_feature(
+        FEATURES["memory_shared"],
+        [TierValue("deployment", "off"), TierValue("workspace", "on", locked=True)],
+    )
+    assert (ceiling.value, ceiling.tier, ceiling.locked_tier) == (
+        "off",
+        "deployment",
+        "workspace",
+    )
+    current = dict(admission.features.features)
+    current["memory_shared"] = ceiling
+    second = await _prepare(
+        deps,
+        replace(admission, features=FeatureSnapshot(admission.features.place, 1, current)),
+        tenant=tenant,
+        account=account,
+    )
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id == first.ma_session_id and second.reused
+    assert _mounted_stores(transport, second) == _mounted_stores(transport, first)
     assert transport.creates == 1
 
 
@@ -5790,9 +5867,7 @@ async def test_a_locked_nonmemory_switch_replaces_a_chat_with_its_place_kept(
     deployment = deployment_value(None, FEATURES["platform_skills"])
     assert deployment is not None and deployment.value == locked_value and deployment.locked
     current = dict(first_admission.features.features)
-    current["platform_skills"] = ResolvedFeature(
-        "platform_skills", deployment.value, deployment.tier, deployment.locked
-    )
+    current["platform_skills"] = resolve_feature(FEATURES["platform_skills"], [deployment])
     locked_admission = replace(
         first_admission,
         features=FeatureSnapshot(first_admission.features.place, 1, current),

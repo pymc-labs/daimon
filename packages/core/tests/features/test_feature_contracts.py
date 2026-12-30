@@ -300,6 +300,82 @@ def test_a_lock_is_final_below() -> None:
     assert (got.value, got.tier, got.locked) == ("off", "channel", True)
 
 
+@pytest.mark.parametrize(
+    ("settings", "chosen", "locked_by"),
+    [
+        ([], "default", None),
+        ([TierValue("deployment", "on", True)], "deployment", "deployment"),
+        (
+            [TierValue("deployment", "off", True), TierValue("workspace", "on")],
+            "deployment",
+            "deployment",
+        ),
+        (
+            [TierValue("deployment", "off"), TierValue("workspace", "on", True)],
+            "deployment",
+            "workspace",
+        ),
+        (
+            [TierValue("deployment", "off"), TierValue("workspace", "off", True)],
+            "deployment",
+            "workspace",
+        ),
+        (
+            [TierValue("deployment", "on"), TierValue("workspace", "off", True)],
+            "workspace",
+            "workspace",
+        ),
+        (
+            [
+                TierValue("deployment", "on"),
+                TierValue("workspace", "on"),
+                TierValue("agent", "off", True),
+            ],
+            "agent",
+            "agent",
+        ),
+        (
+            [
+                TierValue("deployment", "on"),
+                TierValue("workspace", "off"),
+                TierValue("agent", "on", True),
+            ],
+            "workspace",
+            "agent",
+        ),
+        (
+            [TierValue("deployment", "on"), TierValue("workspace", "on")],
+            "workspace",
+            None,
+        ),
+    ],
+)
+def test_resolved_feature_records_the_tier_that_locked_it(
+    settings: list[TierValue], chosen: str, locked_by: str | None
+) -> None:
+    got = resolve_feature(FEATURES["memory_shared"], settings)
+    assert got.tier == chosen
+    assert got.locked is (locked_by is not None)
+    assert got.locked_tier == locked_by
+
+
+@pytest.mark.parametrize(
+    ("chosen", "locked_by"),
+    [(chosen, locked_by) for index, chosen in enumerate(TIERS) for locked_by in TIERS[index:]],
+)
+def test_ceiling_records_every_value_and_lock_tier_pair(chosen: Tier, locked_by: Tier) -> None:
+    settings = [TierValue(chosen, "off", locked=chosen == locked_by)]
+    if locked_by != chosen:
+        settings.append(TierValue(locked_by, "on", locked=True))
+    got = resolve_feature(FEATURES["memory_shared"], settings)
+    assert (got.value, got.tier, got.locked, got.locked_tier) == (
+        "off",
+        chosen,
+        True,
+        locked_by,
+    )
+
+
 def test_stricter_and_minimum_combine_by_effect() -> None:
     guard = replace(FEATURES["cost_footer"], effect="guardrail", values={"a": "A", "b": "B"})
     picks = [TierValue("workspace", "b"), TierValue("channel", "a")]

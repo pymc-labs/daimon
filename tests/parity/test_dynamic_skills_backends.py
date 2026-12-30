@@ -128,7 +128,8 @@ def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
     agent = ma_agent(id="a", mcp_servers=[_SERVER])
     for backend in _backends():
         for value in ("on", DYNAMIC, "off"):
-            chosen = SessionIdentity.of(_found("channel_skills", backend, value))
+            features = _found("channel_skills", backend, value)
+            chosen = SessionIdentity.of(features)
             if backend in NATIVE:
                 pin = SkillRef(id="skill_x", version="1")
                 kept, _, _ = switched_skills(
@@ -143,6 +144,7 @@ def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
                 Admission,
                 SimpleNamespace(
                     identity=chosen,
+                    features=features,
                     shared_owner=None,
                     account_id=_ACCOUNT,
                     agent=agent,
@@ -273,8 +275,10 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
         left: tuple[BetaManagedAgentsCustomSkill, ...] = (),
     ) -> tuple[object, ...]:
         """Attached, loadable, the agent's own; with `left`, what it is told it left out."""
+        features = _found(key, backend, value)
         admission = SimpleNamespace(
-            identity=SessionIdentity.of(_found(key, backend, value)),
+            identity=SessionIdentity.of(features),
+            features=features,
             recorded_identity=recorded,
             shared_owner=None,
             account_id=_ACCOUNT,

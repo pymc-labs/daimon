@@ -118,7 +118,7 @@ def without_long_term_memory(snapshot: FeatureSnapshot) -> FeatureSnapshot:
     from daimon.core.features.resolver import ResolvedFeature
 
     forced = {
-        key: ResolvedFeature(key, "off", "agent", locked=True)
+        key: ResolvedFeature(key, "off", "agent", locked=True, locked_tier="agent")
         for key in RELAY_AGENT_OFF_FEATURES
         if key in snapshot.features
     }
