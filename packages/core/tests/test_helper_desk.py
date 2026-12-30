@@ -14,6 +14,7 @@ from daimon.core.helpers import (
     MAX_RUNNING,
     _Desk,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.output_runtime import SessionOutput
 from daimon.core.stores import helper_asks, helper_folder
 from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
@@ -501,18 +502,22 @@ async def test_without_a_folder_nothing_is_added(db_committing_engine: AsyncEngi
 
 
 class _Flaky:
-    """A sessionmaker whose transactions fail while `down` is set: the database going away."""
+    """A sessionmaker that fails while `down` is set: the database going away."""
 
     def __init__(self, sm: async_sessionmaker[AsyncSession]) -> None:
         self.sm, self.down, self.failed = sm, False, 0
 
-    def __call__(self) -> Any:
-        return self.sm()
-
-    def begin(self) -> Any:
+    def _reach(self) -> None:
         if self.down:
             self.failed += 1
             raise ConnectionError("the database went away")
+
+    def __call__(self) -> Any:
+        self._reach()
+        return self.sm()
+
+    def begin(self) -> Any:
+        self._reach()
         return self.sm.begin()
 
 
@@ -604,14 +609,65 @@ async def test_a_file_that_cannot_be_saved_is_named_not_dropped(
             now=datetime.now(UTC),
         )
 
+    class GoneOnceRead(SessionOutputs):
+        async def read_output(self, output_id: str) -> bytes:
+            flaky.down = True
+            return await super().read_output(output_id)
+
     blocked = await desk._collect(  # pyright: ignore[reportPrivateUsage]
         ask, SessionOutputs({"notes.md": b"a file where a folder is", "ok.txt": b"fine"})
     )
-    flaky.down = True
-    failed = await desk._collect(ask, SessionOutputs({"late.txt": b"later"}))  # pyright: ignore[reportPrivateUsage]
+    failed = await desk._collect(ask, GoneOnceRead({"late.txt": b"later"}))  # pyright: ignore[reportPrivateUsage]
 
     assert blocked == "\n\nNot added to the folder: notes.md."
     assert failed == "\n\nNot added to the folder: late.txt."
+
+
+async def test_files_that_cannot_be_looked_up_are_said_not_raised(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm, folder=True)
+    desk, flaky = _flaky_desk(sm, origin, None, folder=True)
+    ask = await _running(sm, origin, await _ask(sm, origin, "m", agent="ag_a"))
+
+    flaky.down = True
+    note = await desk._collect(ask, SessionOutputs({"a.txt": b"x"}))  # pyright: ignore[reportPrivateUsage]
+
+    assert note == "\n\nThe folder could not take all its files."
+
+
+async def test_a_reply_is_handed_back_though_its_files_never_come(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(helpers, "COLLECT_S", 0.0)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm, folder=True)
+
+    class NeverListed(SessionOutputs):
+        async def list_outputs(self) -> tuple[SessionOutput, ...]:
+            await asyncio.Event().wait()
+            return ()
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        desk.outputs[ask.id] = NeverListed({"a.txt": b"x"})
+        return "done", "Its reply."
+
+    asked = await _ask(sm, origin, "m")
+    desk = _desk(sm, origin, runner, folder=True)
+    serving = asyncio.create_task(desk.serve())
+    try:
+        await _until(sm, origin, {"m": "done"})
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await desk.stop()
+    async with sm() as session:
+        [ask] = await helper_asks.list_asks(
+            session, tenant_id=origin.tenant_id, origin_id=origin.id
+        )
+    assert ask.id == asked.id
+    assert ask.reply == "The folder could not take all its files.\n\nIts reply."
 
 
 async def test_a_helper_stopped_while_its_files_come_says_the_folder_took_no_more(

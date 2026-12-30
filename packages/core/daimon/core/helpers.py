@@ -181,6 +181,8 @@ POLL_S = 1.0
 IDLE_POLL_S = 3.0
 #: How long a stopped helper gets to end its turn before it is cancelled.
 STOP_GRACE_S = 15.0
+#: Longest wait for the files a helper saved, well within `HELPER_MARGIN_S`: its reply waits.
+COLLECT_S = 60.0
 #: Turns that serve helpers: a person's own messages. A helper's, a routine's or a
 #: relay's turn asks none.
 SERVING_ORIGINS: frozenset[TurnContext] = frozenset({"chat", "handoff"})
@@ -794,11 +796,7 @@ class _Desk:
         too_many = False
         cut_off: str | None = None
         used: set[str] = set()
-        async with self.deps.sessionmaker() as session:
-            # Content the helper already put in the folder itself is not added again.
-            held = await folder_store.list_hashes_by(
-                session, origin_id=self.origin.id, ask_id=ask.id
-            )
+        held: set[str] = set()
 
         async def post(file: DeliverableFile) -> None:
             nonlocal cut_off
@@ -840,17 +838,23 @@ class _Desk:
                 too_many = True
 
         try:
-            await sweep_outputs(
-                outputs,
-                post=post,
-                on_skip=skip,
-                max_bytes=file_uploads.MAX_UPLOAD_BYTES,
-                tenant_id=ask.tenant_id,
-                platform=self.request.platform,
-            )
+            async with asyncio.timeout(COLLECT_S):
+                async with self.deps.sessionmaker() as session:
+                    # Content the helper already put in the folder itself is not added again.
+                    held = await folder_store.list_hashes_by(
+                        session, origin_id=self.origin.id, ask_id=ask.id
+                    )
+                await sweep_outputs(
+                    outputs,
+                    post=post,
+                    on_skip=skip,
+                    max_bytes=file_uploads.MAX_UPLOAD_BYTES,
+                    tenant_id=ask.tenant_id,
+                    platform=self.request.platform,
+                )
         except OutputPostingUnavailable:
             pass
-        # Never lose the reply over its files.
+        # Never lose the reply over its files, nor hold it for them.
         except Exception as error:
             log.warning("helpers.collect_failed", err_type=type(error).__name__)
             cut_off = ""

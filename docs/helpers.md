@@ -108,7 +108,7 @@ Limits keep a turn bounded:
 - A helper cut short by a limit says which one, and hands over what it had written and
   saved.
 - Copies and subagents that Claude or a self-hosted model runs inside the reply are billed
-  as part of it, outside that budget.
+  as part of it, outside that budget. Those a helper runs count as its own cost.
 - An agent whose environment has a limited network can open the folder only if that network
   allows Daimon's address. Without it, a helper on Claude still gets the files it is shown,
   and what it saves comes back.
