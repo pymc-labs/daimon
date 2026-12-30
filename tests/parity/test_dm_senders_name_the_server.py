@@ -54,7 +54,7 @@ COVERED = {
     f"{D}/workflow_cards.py::card_sender.send": "dm_card(",
     f"{D}/workflow_delivery.py::make_discord_workflow_poster.place": "post_words(",
     f"{M}/tools/secret_shares.py::share_secret_with_impl.send": "server=",
-    f"{M}/tools/github_request_delivery.py::deliver_personal_denial_card": "dm_card_parts(",
+    f"{M}/tools/github_request_delivery.py::deliver_personal_denial_card.post_or_edit": "dm_card_parts(",
     f"{M}/tools/github_request_delivery.py::deliver_private_request_card": "dm_card_parts(",
     f"{M}/tools/discord/_app_install_button.py::_post_app_install_button_impl": 'fact_lines(("Server"',
     f"{M}/tools/discord/_credential_button.py::_post_credential_button_impl": "place.shown(card)",

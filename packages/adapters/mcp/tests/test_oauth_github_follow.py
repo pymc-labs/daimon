@@ -49,6 +49,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 
+from packages.core.tests.test_github_lock_recording import LockEvent, SqlRecorder, _locks
+
 # The harness is defined next to the route tests.
 from .test_oauth_github_permissions import WRITE_INSTALLATION, _Editor, _editor, _Org, _settings
 
@@ -215,7 +217,14 @@ async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
         hidden, page = await editor.page()
         assert 'name="follow_org" value="77"' in page, "the whole org is offered"
 
-        saved = await editor.save(hidden, **_FOLLOW)
+        engine = editor.sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        with SqlRecorder(engine) as recorder:
+            saved = await editor.save(hidden, **_FOLLOW)
+        assert _locks(recorder.events)[:2] == [
+            LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait"),
+            LockEvent(f"tenants:{editor.tenant_id}", "NO KEY UPDATE", "wait"),
+        ]
 
         assert saved.status_code == 200, saved.text
         assert await editor.grants() == {101: "write"}

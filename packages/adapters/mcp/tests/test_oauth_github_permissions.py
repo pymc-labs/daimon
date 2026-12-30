@@ -51,9 +51,11 @@ from daimon.testing.factories import (
     set_github_installation_snapshot,
 )
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
+
+from packages.core.tests.test_github_lock_recording import LockEvent, SqlRecorder, _locks
 
 WRITE_INSTALLATION = {
     "metadata": "read",
@@ -854,6 +856,25 @@ async def test_editor_save_with_a_new_lower_repo_answers_changed(
         assert added
         assert response.status_code == 409, (response.status_code, response.text[:300])
         assert "The agent's repos changed. Reload and try again." in html.unescape(response.text)
+
+
+@pytest.mark.asyncio
+async def test_agent_editor_save_records_outer_then_workspace_lock(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        hidden, _page = await editor.page()
+        engine = editor.sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        with SqlRecorder(engine) as recorder:
+            saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200
+        assert _locks(recorder.events)[:2] == [
+            LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait"),
+            LockEvent(f"tenants:{editor.tenant_id}", "SHARE", "wait"),
+        ]
 
 
 @pytest.mark.asyncio

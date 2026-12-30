@@ -1,4 +1,10 @@
-"""Record real GitHub entry-point locks at PostgreSQL's SQL boundary."""
+"""Record real GitHub entry-point locks at PostgreSQL's SQL boundary.
+
+Bulk request-row statements whose SQL does not name IDs are omitted from the pair
+comparison. The two-session request/retirement and reconciliation/approval tests
+cover those waits. Agent rename and conversion bulk updates are main's named
+exceptions; delete cascades are not recorded here.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +21,7 @@ from daimon.core._models import Account, Base
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores import github_access, github_app_installations, github_connect
 from daimon.core.stores.github_access_requests import (
     cancel_request,
     claim_due_expiry_group,
@@ -70,7 +76,14 @@ def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...
         if table is None:
             return ()
         row_id = values.get("id") or values.get("id_1") or values.get("tenant_id_1")
-        results = [LockEvent(f"{table_name}:{row_id or '*'}", "UPDATE", "write")]
+        strength = (
+            "INSERT"
+            if sql.startswith("INSERT INTO")
+            else "UPDATE"
+            if sql.startswith("DELETE FROM")
+            else "NO KEY UPDATE"
+        )
+        results = [LockEvent(f"{table_name}:{row_id or '*'}", strength, "write")]
         if sql.startswith("INSERT INTO") or " SET tenant_id " in sql or " SET account_id " in sql:
             for key in table.foreign_keys:
                 parent = key.column
@@ -142,6 +155,8 @@ def _locks(events: list[LockEvent]) -> list[LockEvent]:
 
 
 def _conflict(left: str, right: str) -> bool:
+    if left == "INSERT" or right == "INSERT":
+        return False
     if left == "exclusive" or right == "exclusive":
         return True
     if left == "UPDATE" or right == "UPDATE":
@@ -154,7 +169,9 @@ def _conflict(left: str, right: str) -> bool:
 def _inverted(left: list[LockEvent], right: list[LockEvent]) -> bool:
     def named(events: list[LockEvent]) -> list[LockEvent]:
         return [
-            item for item in events if not item.resource.endswith(":*") and item.effect == "wait"
+            item
+            for item in events
+            if not item.resource.endswith(":*") and item.effect in ("wait", "write")
         ]
 
     a, b = named(left), named(right)
@@ -334,7 +351,7 @@ async def test_real_request_approval_removal_and_retirement_record_their_locks(
     ), "request insertion's tenant foreign key is a key-share lock"
     assert any(event.effect == "skip" for event in traces["granted_dm"])
     for left_name, right_name in combinations(traces, 2):
-        left, right = _locks(traces[left_name]), _locks(traces[right_name])
+        left, right = traces[left_name], traces[right_name]
         both_inside = any(event.resource == outer for event in left) and any(
             event.resource == outer for event in right
         )
@@ -523,3 +540,48 @@ async def test_real_settings_write_records_a_strong_workspace_lock(
     assert not any(
         item.resource.startswith("github-tenant-grants:") for item in _locks(recorder.events)
     )
+
+
+@pytest.mark.asyncio
+async def test_server_wide_invitation_save_records_the_strong_first_workspace_ask(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
+        session.add(admin)
+        await session.flush()
+        token = await github_connect.mint_invitation(
+            session, tenant_id=tenant.id, requester_account_id=admin.id
+        )
+        await github_connect.create_flow(
+            session,
+            invitation_hash=github_connect.digest(token),
+            state="state",
+            cookie="cookie",
+            encrypted_verifier=b"encrypted",
+        )
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        async with committing_sessionmaker.begin() as session:
+            await session.execute(text("SET LOCAL lock_timeout = '2s'"))
+            assert await github_connect.confirm(
+                session,
+                state="state",
+                cookie="cookie",
+                github_user_id=17,
+                repos=[
+                    github_connect.RepoConfirmation(
+                        repo_id=7005,
+                        owner_id=55,
+                        installation_id=77,
+                        full_name="sample/repo",
+                        max_access="write",
+                    )
+                ],
+            )
+    assert _locks(recorder.events)[:2] == [
+        LockEvent(f"github-tenant-grants:{tenant.id}", "exclusive", "wait"),
+        LockEvent(f"tenants:{tenant.id}", "SHARE", "wait"),
+    ]
