@@ -3969,49 +3969,145 @@ def test_type_grammar_checks_every_expression_kind() -> None:
         if kind.__name__ in {"Bytes", "Ellipsis", "NameConstant", "Num", "Str"}
     }
     assert discovered - legacy == examples.keys(), "add an example for the new ast.expr kind"
+
+    # Every recursive slot in _type_leaves, plus the dotted-name value slot.
+    child_slots = {
+        "name": {"Attribute.value": "name"},
+        "except": {"Attribute.value": "name", "Tuple.elts": "name"},
+        "isinstance": {
+            "Attribute.value": "name",
+            "Tuple.elts": "name",
+            "BinOp.left": "union-name",
+            "BinOp.right": "union-name",
+        },
+        "union-name": {
+            "Attribute.value": "name",
+            "BinOp.left": "union-name",
+            "BinOp.right": "union-name",
+        },
+        "annotation": {
+            "Attribute.value": "name",
+            "Subscript.value": "name",
+            "Subscript.slice": "annotation-argument",
+            "BinOp.left": "annotation",
+            "BinOp.right": "annotation",
+        },
+        "annotation-argument": {
+            "Attribute.value": "name",
+            "Subscript.value": "name",
+            "Subscript.slice": "annotation-argument",
+            "List.elts": "annotation",
+            "Tuple.elts": "annotation-argument",
+            "BinOp.left": "annotation",
+            "BinOp.right": "annotation",
+        },
+    }
+    assert child_slots.keys() == TYPE_GRAMMAR.keys()
+    grammar_tree = ast.parse(Path(__file__).read_text())
+    grammar_function = next(
+        node
+        for node in grammar_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_type_leaves"
+    )
+    recursive_calls = [
+        node
+        for node in ast.walk(grammar_function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_type_leaves"
+    ]
+    asserted_slots = {
+        (slot, child_position)
+        for slots in child_slots.values()
+        for slot, child_position in slots.items()
+        if slot != "Attribute.value"
+    }
+    assert len(recursive_calls) == len(asserted_slots), "record every recursive grammar slot"
+    dotted_function = next(
+        node
+        for node in grammar_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_dotted_type_name"
+    )
+    dotted_calls = [
+        node
+        for node in ast.walk(dotted_function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_dotted_type_name"
+    ]
+    assert len(dotted_calls) == len(
+        {slot for slots in child_slots.values() for slot in slots if slot == "Attribute.value"}
+    ), "record every dotted-name child slot"
+
+    def name(value: str) -> ast.Name:
+        return ast.Name(id=value, ctx=ast.Load())
+
+    def wrapped(slot: str, child: ast.expr) -> ast.expr:
+        if slot == "Attribute.value":
+            return ast.Attribute(value=child, attr="AdmissionDenied", ctx=ast.Load())
+        if slot == "Subscript.value":
+            return ast.Subscript(value=child, slice=name("AdmissionDenied"), ctx=ast.Load())
+        if slot == "Subscript.slice":
+            return ast.Subscript(value=name("list"), slice=child, ctx=ast.Load())
+        if slot == "List.elts":
+            return ast.List(elts=[child], ctx=ast.Load())
+        if slot == "Tuple.elts":
+            return ast.Tuple(elts=[child], ctx=ast.Load())
+        if slot == "BinOp.left":
+            return ast.BinOp(left=child, op=ast.BitOr(), right=name("Other"))
+        if slot == "BinOp.right":
+            return ast.BinOp(left=name("Other"), op=ast.BitOr(), right=child)
+        raise AssertionError(f"record the wrapper for {slot}")
+
     for kind in discovered - legacy:
         tree = ast.parse("value = " + examples[kind])
         expression = next(node for node in ast.walk(tree) if type(node) is kind)
+        neutral_tree = ast.parse(
+            "value = "
+            + examples[kind]
+            .replace("AdmissionDenied", "Other")
+            .replace("BackendUnsupported", "Other")
+        )
+        neutral = next(node for node in ast.walk(neutral_tree) if type(node) is kind)
         for position, allowed in TYPE_GRAMMAR.items():
             result = _type_leaves(expression, position)
             assert (result is not None) == (kind in allowed), (kind.__name__, position)
-            if position in {"except", "isinstance"}:
-                wrapped = ast.Tuple(elts=[expression], ctx=ast.Load())
-                assert (_type_leaves(wrapped, position) is not None) == (
-                    _type_leaves(expression, "name") is not None
-                ), (kind.__name__, position, "tuple")
-            if position in {"annotation", "annotation-argument"}:
-                wrapped = ast.Subscript(
-                    value=ast.Name(id="list", ctx=ast.Load()), slice=expression, ctx=ast.Load()
-                )
-                assert (_type_leaves(wrapped, position) is not None) == (
-                    _type_leaves(expression, "annotation-argument") is not None
-                ), (kind.__name__, position, "subscript")
-            if position in {"isinstance", "union-name", "annotation", "annotation-argument"}:
-                wrapped_union = ast.BinOp(
-                    left=ast.Name(id="Other", ctx=ast.Load()), op=ast.BitOr(), right=expression
-                )
-                operand_position = (
-                    "union-name" if position in {"isinstance", "union-name"} else "annotation"
-                )
-                assert (_type_leaves(wrapped_union, position) is not None) == (
-                    _type_leaves(expression, operand_position) is not None
-                ), (kind.__name__, position, "union")
-        nested_test = ast.parse("isinstance(value, AdmissionDenied)", mode="eval").body
+            for slot, child_position in child_slots[position].items():
+                # An attribute of a tracked class is intentionally outside the grammar.
+                child = neutral if slot == "Attribute.value" else expression
+                assert (_type_leaves(wrapped(slot, child), position) is not None) == (
+                    _type_leaves(child, child_position) is not None
+                ), (kind.__name__, position, slot)
+
+    union_positions = {
+        position for position, allowed in TYPE_GRAMMAR.items() if ast.BinOp in allowed
+    }
+    for operator_kind in ast.operator.__subclasses__():
+        for position in union_positions:
+            union = ast.BinOp(left=name("AdmissionDenied"), op=operator_kind(), right=name("Other"))
+            assert (_type_leaves(union, position) is not None) == (operator_kind is ast.BitOr), (
+                operator_kind.__name__,
+                position,
+            )
+
+    for value, annotation_only in (
+        (None, True),
+        ("AdmissionDenied", True),
+        (1, False),
+        (True, False),
+        (b"AdmissionDenied", False),
+        (Ellipsis, False),
+    ):
         for position in TYPE_GRAMMAR:
-            assert _type_leaves(nested_test, position) is None
-            if position in {"except", "isinstance"}:
-                assert _type_leaves(ast.Tuple(elts=[nested_test], ctx=ast.Load()), position) is None
-            if position in {"annotation", "annotation-argument"}:
-                outer = ast.Subscript(
-                    value=ast.Name(id="list", ctx=ast.Load()), slice=nested_test, ctx=ast.Load()
-                )
-                assert _type_leaves(outer, position) is None
-            if position in {"isinstance", "union-name", "annotation", "annotation-argument"}:
-                outer_union = ast.BinOp(
-                    left=ast.Name(id="Other", ctx=ast.Load()), op=ast.BitOr(), right=nested_test
-                )
-                assert _type_leaves(outer_union, position) is None
+            assert (_type_leaves(ast.Constant(value=value), position) is not None) == (
+                annotation_only and position in {"annotation", "annotation-argument"}
+            ), (value, position)
+
+    nested_test = ast.parse("isinstance(value, AdmissionDenied)", mode="eval").body
+    for position, slots in child_slots.items():
+        assert _type_leaves(nested_test, position) is None
+        for slot in slots:
+            assert _type_leaves(wrapped(slot, nested_test), position) is None, (position, slot)
 
 
 @pytest.mark.parametrize(
