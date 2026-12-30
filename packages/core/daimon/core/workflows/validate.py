@@ -779,9 +779,10 @@ def _check_action(
             report.error("unknown_tool", message, node_id)
         elif catalog is not None and agent is not None and agent not in catalog.agents:
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
-    elif node.tool in data_tools(catalog):
-        message = f"Only an agent step can use {tool_label(node.tool)}, which works on company data"
-        report.error("data_tool", message, node_id)
+    elif agent is None and node.tool in data_tools(catalog):
+        # The version keeps a named agent's tools, which each read is checked by.
+        message = f"Set the workflow's default agent, which {tool_label(node.tool)} is used with"
+        report.error("no_agent", message, node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
@@ -1132,30 +1133,34 @@ def _check_agent(
 def _check_data_tools(
     spec: Spec, catalog: Catalog | None, platform: str | None, report: _Report
 ) -> None:
-    """A company data tool an agent step names, held to what its runs may do with it: read it
-    on Discord, and change data only as publishing the step approves (`writes: allow`, or
-    `writes_to`). The step lists it, so the publisher says yes to the connection."""
+    """A company data tool a step names, held to what its runs may do with it: read it on
+    Discord, and in an agent step change data only as publishing approves (`writes: allow`, or
+    `writes_to`). The step names it, so the publisher says yes to the connection."""
     known = data_tools(catalog)
     for node_id, outer in spec.nodes.items():
         node = outer.do if isinstance(outer, ForEachNode) else outer
-        if not isinstance(node, AgentNode):
+        if not isinstance(node, AgentNode | ActionNode):
             continue
         scoped = {s.tool for s in node.writes_to or []}
-        other = other_tools_of(spec, node)
         agent = agent_of(spec, node) or ""
         for tool in named_tools(node):
             if (use := known.get(tool)) is None:
                 continue
             label = tool_label(tool)
-            approved, problem = preapproved(node, tool), None
-            asked = other != "refuse" and unset_rule(node.writes, tool)
+            approved = asked = False
+            if isinstance(node, AgentNode):
+                approved = preapproved(node, tool)
+                asked = other_tools_of(spec, node) != "refuse" and unset_rule(node.writes, tool)
+            problem = None
             rule = (catalog.rules if catalog else {}).get(agent, {}).get(tool)
             if platform not in (None, "discord"):
                 problem = f"{label} uses company data, which workflows can't use in this chat app"
-            elif not isinstance(node.tools, list):
+            elif isinstance(node, AgentNode) and not isinstance(node.tools, list):
                 problem = f"{label} uses company data, so list each tool this step may use"
             elif use == "unusable":
                 problem = f"A workflow can't use {label}: it needs a person or is turned off here"
+            elif use == "write" and isinstance(node, ActionNode):
+                problem = f"{label} changes company data, so only an agent step can use it"
             elif use == "write" and not (approved or tool in scoped or asked):
                 problem = f"{label} changes company data, so allow it for this step"
             elif rule == "deny" or (rule == "ask" and not approved):

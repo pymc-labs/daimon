@@ -635,7 +635,7 @@ async def _access_warnings(
     using = [
         k
         for k, n in steps.items()
-        if isinstance(n, AgentNode) and not known.isdisjoint(named_tools(n))
+        if isinstance(n, AgentNode | ActionNode) and not known.isdisjoint(named_tools(n))
     ]
     if using and shared:
         message = "Everyone who can open this workflow can see the company data this step reads"

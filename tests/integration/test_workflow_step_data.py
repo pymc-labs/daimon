@@ -118,6 +118,8 @@ class Flow:
     run_id: UUID | None = None
     #: How the step's own turn ends, whatever it did; None as it really ended.
     ends: engine.Outcome | None = None
+    #: The agent and environment a step works as.
+    targets: runs.Targets | None = None
 
     async def step_status(self, key: str = "a") -> str:
         async with self.world.sessions() as db:
@@ -216,6 +218,7 @@ async def _flow(
     agent: str = AGENT,
     older_name: str | None = None,
     home: str | None = None,
+    defaults: dict[str, Any] | None = None,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -240,7 +243,7 @@ async def _flow(
         "name": "Weekly",
         "start": "a",
         "nodes": nodes or {"a": _step(**step), "end": {"kind": "finish"}},
-    }
+    } | ({"defaults": defaults} if defaults else {})
     tools = {"reader": [f"{older_name or 'tools'}/{name}" for name in known]}
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
@@ -321,7 +324,10 @@ async def _flow(
         return made.ends or outcome
 
     made = Flow(
-        world, flow.id, WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1")
+        world,
+        flow.id,
+        WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1"),
+        targets=turn.targets,
     )
     return made
 
