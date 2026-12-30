@@ -17,6 +17,7 @@ from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.own_tools import ADMIN_STEP_TOOLS, RETRY_HINT
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.workflows.access import who_of
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -60,10 +61,13 @@ async def may_run_admin_step(
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
 ) -> AdminStepAnswer:
-    """Whether the account is a Daimon admin of the workspace now. An account with no chat
-    user, or of another workspace, is refused; a platform that cannot answer is unknown."""
+    """Whether the account is a Daimon admin of the workspace now. An account that is
+    suspended, has no chat user or is of another workspace is refused; a platform that cannot
+    answer is unknown."""
     async with sessionmaker() as session:
         account = await get_account_with_tenant(session, account_id=account_id)
+        if await who_of(session, tenant_id, account_id) is None:  # Suspended.
+            return "refused"
     if account is None or account.tenant_id != tenant_id or account.platform_user_id is None:
         return "refused"
     authority = await attested_authority(

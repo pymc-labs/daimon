@@ -6,9 +6,11 @@ import uuid
 
 import pytest
 from daimon.core.admin_steps import admin_only_step, may_run_admin_step
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.daimon_admins import change_grant
+from daimon.core.stores.web_people import update_person
 from daimon.testing.admin_facts import MEMBER, OWNER, DiscordTeam, make_discord_team
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_tenant, make_web_person
 from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.workflows import make_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -85,4 +87,12 @@ async def test_an_admin_is_allowed_a_member_refused_and_a_platform_that_cannot_a
         team.discord.down = True
         assert await answer(team.owner.account_id) == "unknown", (
             "an admin whom the platform cannot vouch for is not told apart from a refusal"
+        )
+        team.discord.down = False
+        async with committing_sessionmaker.begin() as session:
+            account = await get_account(session, team.owner.account_id)
+            person = await make_web_person(session, tenant=team.tenant, account=account)
+            await update_person(session, person_id=person.id, status="suspended")
+        assert await answer(team.owner.account_id) == "refused", (
+            "nor is one suspended in Daimon, whatever the platform still says"
         )
