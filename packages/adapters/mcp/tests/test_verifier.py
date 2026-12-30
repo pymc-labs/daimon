@@ -12,10 +12,13 @@ jti-revocation tests:
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import uuid
+from pathlib import Path
 
+import httpx
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.verifier import (
@@ -57,6 +60,7 @@ from daimon.testing.factories import (
     make_platform_principal,
     make_tenant,
 )
+from daimon.testing.shared_helpers import door_settings
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -67,6 +71,93 @@ from .test_owner_coding_key import coding_key_surface
 
 SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+
+
+def test_server_routes_classify_contained_bearers(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr(SECRET.decode()), public_url=HttpUrl("https://x/mcp")
+            )
+        }
+    )
+    app = create_mcp_app(settings=settings, sessionmaker=sessionmaker)
+    routes = {route.path for route in app.routes}
+    disposition = {
+        "/mcp": "covered: tool calls and listings",
+        "/mcp/connectors/{server_key}": "covered: connector calls and listings",
+        "/bundles": "refused: a contained claim cannot upload a bundle",
+        "/mcp-identity/{name}": "refused: its relay claim is absent from contained mints",
+        "/eval-mcp/{item}/{server}": "refused: it reads a separate item token",
+        "/coding-keys/claim": "form code, not a bearer credential",
+        "/uploads/{token}": "path token",
+        "/helper-files/{token}/{name}": "path token",
+        "/skill-files/{token}": "path token",
+        "/avatars/{token}/{sha12}.png": "path token",
+        "/web/daimon-face.png": "public asset",
+        "/web": "public assets",
+        "/healthz": "public health",
+        "/readyz": "public health",
+    }
+    assert routes == disposition.keys(), "classify each new route before it accepts a bearer"
+
+
+def test_every_server_route_declaration_classifies_its_credential() -> None:
+    source = Path(__file__).parents[1] / "daimon/adapters/mcp/server.py"
+    tree = ast.parse(source.read_text())
+    declared = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_route"
+            or isinstance(node.func, ast.Name)
+            and node.func.id == "Route"
+        ):
+            path = node.args[0]
+            declared.append(path.value if isinstance(path, ast.Constant) else ast.unparse(path))
+    bearer = {
+        "/bundles": "refuses contained claims before upload",
+        "/billing/checkout": "refuses execution-bound credentials",
+        "RELAY_ROUTE": "requires a relay claim absent from contained mints",
+        "RELAY_ROUTE + '/'": "requires a relay claim absent from contained mints",
+        "prefix + CONNECTOR_ROUTE": "connector call and listing policy entrance",
+        "EVAL_MCP_ROUTE": "requires a separate item token",
+        "GITHUB_ROUTER_ROUTE": "requires a separate router token",
+    }
+    other = {
+        "/web/daimon-face.png",
+        "/uploads/{token}",
+        "/helper-files/{token}/{name}",
+        "/skill-files/{token}",
+        "/coding-keys/claim",
+        "/healthz",
+        "/readyz",
+        "/avatars/{token}/{sha12}.png",
+        "/webhooks/stripe",
+        "/billing/success",
+        "/billing/cancel",
+        "/oauth/slack/install",
+        "/oauth/slack/callback",
+        "/oauth/slack/connect",
+        "/oauth/mcp/start",
+        "/oauth/mcp/callback",
+        "/oauth/microsoft/start",
+        "/oauth/microsoft/callback",
+        "/oauth/github/connect/{token}",
+        "/oauth/github/callback",
+        "/oauth/github/setup",
+        "/oauth/github/confirm",
+        "/oauth/github/link/platform-callback",
+        "/oauth/github/link/{token}",
+        "/webhooks/github",
+        "/slack/file/{token}",
+    }
+    assert len(declared) == len(bearer) + len(other)
+    assert set(declared) == bearer.keys() | other
 
 
 async def test_contained_claim_requires_its_rows_exact_grant(
@@ -228,6 +319,11 @@ async def test_contained_credential_reaches_real_tool_listing(
         app, token=token, method="tools/call", params={"name": "list_routines", "arguments": {}}
     )
     assert refused["result"]["isError"] is True  # type: ignore[index]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://x"
+    ) as client:
+        bundle = await client.put("/bundles", headers={"Authorization": f"Bearer {token}"})
+    assert bundle.status_code == 403
 
 
 async def test_provider_dm_credential_is_refused_off_and_accepted_on(
