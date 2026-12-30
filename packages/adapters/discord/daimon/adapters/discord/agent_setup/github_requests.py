@@ -9,9 +9,10 @@ from typing import Any
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
-from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin
+from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.adapters.discord.press import tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.agent_reach import load_target_facts
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
@@ -29,6 +30,7 @@ from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
+    AccessRequest,
     cancel_request,
     dismiss_delivery,
     get_delivery,
@@ -40,6 +42,7 @@ from daimon.core.stores.github_installation_coverage import installation_covers_
 from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.tenants import get_tenant
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import discord
 
@@ -112,6 +115,45 @@ async def update_requester_card(
         return
 
 
+async def connected_names(session: AsyncSession, request: AccessRequest) -> list[str]:
+    """The repos of a request that are connected to its server now."""
+    connected: dict[str, str] = {}
+    for repo in await list_authorized_repos(session, tenant_id=request.tenant_id):
+        if repo.status != "active":
+            continue
+        installation = await get_app_installation(session, installation_id=repo.installation_id)
+        if installation_covers_repo(installation, repo.repo_full_name):
+            connected[repo.repo_full_name.casefold()] = repo.repo_full_name
+    return [connected[n.casefold()] for n in request.repo_names if n.casefold() in connected]
+
+
+async def agent_refusal(runtime: DiscordRuntime, request: AccessRequest) -> str | None:
+    """Why even an admin may not give this request's agent a repo now; None when they may."""
+    live_agent = await find_agent_by_derived_uuid(
+        runtime.anthropic,
+        tenant_id=request.tenant_id,
+        agent_id=request.agent_id,
+        records=runtime.sessionmaker,
+    )
+    if live_agent is None or live_agent.id != request.ma_agent_id:
+        return "This agent is unavailable."
+    facts = TargetFacts(
+        is_daimon_managed=live_agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true",
+        is_reachable_in_tenant=False,
+    )
+    if decide_operation("github_grant", is_admin=True, target=facts) != "allow":
+        return "You cannot change this agent's GitHub repos."
+    return None
+
+
+async def _unavailable(interaction: discord.Interaction) -> None:
+    text = "This request is unavailable."
+    if interaction.guild_id is None:
+        await tell_presser(interaction, text)
+    else:
+        await interaction.response.send_message(view=notice_card(text), ephemeral=True)
+
+
 async def handle_request_card(interaction: discord.Interaction, runtime: DiscordRuntime) -> bool:
     data = interaction.data or {}
     custom_id = str(data.get("custom_id") or "")
@@ -127,16 +169,12 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         "cancel",
         "link",
     }:
-        await interaction.response.send_message(
-            view=notice_card("This request is unavailable."), ephemeral=True
-        )
+        await _unavailable(interaction)
         return True
     try:
         request_id = uuid.UUID(parts[1])
     except ValueError:
-        await interaction.response.send_message(
-            view=notice_card("This request is unavailable."), ephemeral=True
-        )
+        await _unavailable(interaction)
         return True
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
@@ -165,11 +203,10 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         request is None
         or tenant is None
         or interaction.message is None
-        or str(interaction.channel_id) != request.thread_id
+        or str(interaction.channel_id)
+        != (real_thread_id(request.thread_id) or request.parent_channel_id)
     ):
-        await interaction.response.send_message(
-            view=notice_card("This request is unavailable."), ephemeral=True
-        )
+        await _unavailable(interaction)
         return True
     action = parts[2]
     shared_action = action == "review" or len(parts) == 4
@@ -199,15 +236,11 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             or (str(interaction.message.id) if action == "review" else parts[3])
             != request.admin_card_message_id
         ):
-            await interaction.response.send_message(
-                view=notice_card("This request is unavailable."), ephemeral=True
-            )
+            await _unavailable(interaction)
             return True
         guild = interaction.client.get_guild(int(tenant.external_id))
         if guild is None:
-            await interaction.response.send_message(
-                view=notice_card("This request is unavailable."), ephemeral=True
-            )
+            await _unavailable(interaction)
             return True
         # Review opens a private response; a decision updates its existing
         # private review card so its buttons cannot be clicked again.
@@ -245,22 +278,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 await reply("This request is unavailable.")
                 return True
             async with runtime.sessionmaker() as session:
-                connected: dict[str, str] = {}
-                for repo in await list_authorized_repos(session, tenant_id=request.tenant_id):
-                    if repo.status != "active":
-                        continue
-                    installation = await get_app_installation(
-                        session, installation_id=repo.installation_id
-                    )
-                    if installation_covers_repo(installation, repo.repo_full_name):
-                        connected[repo.repo_full_name.casefold()] = repo.repo_full_name
-            connected_names = [
-                connected[name.casefold()]
-                for name in request.repo_names
-                if name.casefold() in connected
-            ]
-            other_count = len(request.repo_names) - len(connected_names)
-            repo_lines = [f"Repo: {name}" for name in connected_names]
+                connected = await connected_names(session, request)
+            other_count = len(request.repo_names) - len(connected)
+            repo_lines = [f"Repo: {name}" for name in connected]
             if other_count:
                 repo_lines.append(f"{other_count} other repo(s) not connected yet")
             # Persistent ids: the bot's listener answers these, not this view.
@@ -288,12 +308,15 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         or delivery.dismissed_at is not None
         or delivery.message_id != str(interaction.message.id)
     ):
-        await interaction.response.send_message(
-            view=notice_card("This request is unavailable."), ephemeral=True
-        )
+        await _unavailable(interaction)
         return True
     if principal is None:
         await reply("This request is unavailable.")
+        return True
+    if request.thread_id.startswith(DM_SCOPE_PREFIX):
+        from daimon.adapters.discord.dm_github_requests import press_in_dm
+
+        await press_in_dm(interaction, runtime, request, tenant, principal.account_id, action)
         return True
     if action == "link":
         if principal.account_id != request.requester_account_id:
@@ -320,7 +343,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             runtime.settings,
             tenant_id=request.tenant_id,
             platform="discord",
-            workspace_id=str(interaction.guild_id),
+            workspace_id=tenant.external_id,
             agent_name=request.agent_name,
             agent_id=request.ma_agent_id,
         )
@@ -375,36 +398,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     if action in {"approve", "connect", "decline"} and is_person_wait(request):
         await refusal(ValueError(PERSON_WAIT_ERROR))
         return True
-    live_agent = await find_agent_by_derived_uuid(
-        runtime.anthropic,
-        tenant_id=request.tenant_id,
-        agent_id=request.agent_id,
-        records=runtime.sessionmaker,
-    )
-    if live_agent is None or live_agent.id != request.ma_agent_id:
-        await reply("This agent is unavailable.")
-        return True
-    managed = live_agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
-    async with runtime.sessionmaker() as session:
-        facts = (
-            TargetFacts(is_daimon_managed=managed, is_reachable_in_tenant=False)
-            if is_admin
-            else await load_target_facts(
-                session,
-                "github_grant",
-                tenant_id=request.tenant_id,
-                platform="discord",
-                agent_names=(request.agent_name, live_agent.name),
-                ma_agent_id=str(live_agent.id),
-                default=runtime.deployment_default,
-                caller=admin_caller(member),
-                is_daimon_managed=managed,
-                caller_platform_user_id=str(member.id),
-            )
-        )
-    can_manage = decide_operation("github_grant", is_admin=is_admin, target=facts) == "allow"
-    if not can_manage or (action == "connect" and not is_admin):
-        await reply("You cannot change this agent's GitHub repos.")
+    unusable = await agent_refusal(runtime, request)
+    if unusable is not None:
+        await reply(unusable)
         return True
     if action == "decline":
         try:
@@ -484,7 +480,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         runtime.settings,
         tenant_id=request.tenant_id,
         platform="discord",
-        workspace_id=str(interaction.guild_id),
+        workspace_id=tenant.external_id,
         agent_name=request.agent_name,
         agent_id=request.ma_agent_id,
     )

@@ -294,7 +294,9 @@ async def test_delegate_github_connect_button_refuses_at_adapter(
     )
     click = interaction(db_session_factory)
     click.channel_id = 789
-    click.response.defer = AsyncMock()
+    click.response.defer = AsyncMock(
+        side_effect=lambda *a, **k: click.response.is_done.configure_mock(return_value=True)
+    )
     click.guild.fetch_member = AsyncMock(return_value=click.user)
     assert await is_guild_admin(click, action=DelegatedAction.AGENT_SETTINGS)
     # The delegate asked for the card, so only the requester's manager check stands

@@ -92,7 +92,7 @@ async def find_turn_card_by_key(
     client: AsyncWebClient,
     *,
     channel: str,
-    thread_ts: str,
+    thread_ts: str | None,
     cancel_key: str,
     intent_created_at: dt.datetime,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -100,6 +100,8 @@ async def find_turn_card_by_key(
     time_window: tuple[dt.datetime, dt.datetime] | None = None,
 ) -> CardLookup:
     """Find a card by its Cancel value in a bounded search interval.
+
+    Without a thread, as in a private chat, the channel's own messages are searched.
 
     ``NOT_FOUND`` is returned only after Slack reports the bounded interval
     complete. API errors, malformed pages, and broken cursor chains return
@@ -148,17 +150,19 @@ async def find_turn_card_by_key(
         try:
             kwargs: dict[str, Any] = {
                 "channel": channel,
-                "ts": thread_ts,
                 "oldest": oldest,
                 "latest": latest,
                 "limit": _PAGE_LIMIT,
             }
             if cursor is not None:
                 kwargs["cursor"] = cursor
+            page = (
+                client.conversations_history(**kwargs)  # pyright: ignore[reportUnknownMemberType]
+                if thread_ts is None
+                else client.conversations_replies(ts=thread_ts, **kwargs)  # pyright: ignore[reportUnknownMemberType]
+            )
             async with asyncio.timeout(_PAGE_TIMEOUT_SECONDS):
-                response = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
-                    **kwargs
-                )
+                response = await page
         except TimeoutError:
             return CardLookup(CardLookupStatus.INDETERMINATE, reason="api_timeout")
         except SlackApiError as error:
@@ -259,7 +263,7 @@ def retry_after_of(error: BaseException) -> float | None:
 
 
 async def read_turn_card(
-    client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
+    client: AsyncWebClient, *, channel: str, thread_ts: str | None, message_ts: str
 ) -> CardRead:
     """Read the one message a turn marker names: working, finished, gone, unreadable or unknown.
 
@@ -274,7 +278,7 @@ async def read_turn_card(
         async with asyncio.timeout(_CARD_READ_TIMEOUT_SECONDS):
             response = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
                 channel=channel,
-                ts=thread_ts,
+                ts=thread_ts or message_ts,
                 oldest=message_ts,
                 latest=message_ts,
                 inclusive=True,

@@ -1140,7 +1140,7 @@ async def test_lifecycle_change_sends_one_owner_notice(runtime_watch, transition
     elif transition == "access_revoked":
         assert "paused: owner access was revoked" in message
     elif transition.startswith("Watch paused:"):
-        assert transition in message
+        assert f"paused: {transition.removeprefix('Watch paused: ')}" in message
     else:
         assert "expired" in message
     async with runtime.session_factory() as db:

@@ -171,8 +171,17 @@ async def test_dm_report_goes_only_to_the_owner_with_mentions_off(dm_store):
     assert sent == 1
     ports["open_dm"].assert_awaited_once_with(710000099, 555)
     kwargs = dm.send.await_args.kwargs
-    assert kwargs["content"] == "Two new rows. <@999>"
+    assert kwargs["content"] == '-# Watch "Tell me about new rows."\n\nTwo new rows. <@999>'
     assert kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+
+
+async def test_a_dm_report_opens_by_naming_the_watch_and_its_server(dm_store):
+    ports, dm = _ports(text="Two new rows.")
+    ports["server_of"] = lambda guild_id: "Acme" if guild_id == "710000099" else None
+    await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert dm.send.await_args.kwargs["content"] == (
+        '-# Watch "Tell me about new rows." in Acme\n\nTwo new rows.'
+    )
 
 
 @pytest.mark.parametrize("made_in", ["dm:scope", "4242"])

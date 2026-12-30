@@ -20,9 +20,39 @@ from daimon.core.away import (
     AwayWindow,
     kind_at,
 )
+from daimon.core.stores.audience_facts import read_channel_facts
 from sqlalchemy import and_, delete, exists, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def away_in_room(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    parent_id: str | None,
+    public_thread: bool,
+    user_ids: Collection[str],
+    now: datetime,
+) -> dict[str, AwayKind]:
+    """Who of `user_ids` is away or limited, as this room may be told: nobody unless the room
+    is known to be internal. A thread names its channel as `parent_id`."""
+    found = await away_at(
+        session, tenant_id=tenant_id, platform=platform, user_ids=user_ids, now=now
+    )
+    if not found:
+        return {}
+    room = await read_channel_facts(
+        session,
+        tenant_id=tenant_id,
+        channel_id=channel_id,
+        now=now,
+        parent_id=parent_id,
+        public_thread=public_thread,
+    )
+    return found if room.known and not room.contained else {}
 
 
 async def away_at(

@@ -4,13 +4,14 @@ Run by the bot's delivery poller next to the routine poster. The channel (or thr
 a channel too) must be in the workflow's own, live server, and the speaker (the run-as
 person, or the owner for a notice) must be able to post there themselves; a DM goes to
 the person core named. The rules every workflow post passes come from
-`daimon.core.workflows.delivery`. A notice is a notice card; a result is markdown, with
-only the people it tags pinged; its files go on its last message while they fit the upload
-limit together, the rest after it (`prepare_files`). An ask carries its buttons on its last message,
-opens its thread when asked to, and records where it landed; a reminder replies there and
-an update edits the ask, its buttons gone. A titled post finds its thread by record, then by
-exact name among the channel's active and archived threads (unarchived), else opens one; an
-origin message not in a thread gets the thread on it.
+`daimon.core.workflows.delivery`. A notice is a card with a button to its run; a result is
+markdown, with only the people it tags pinged; its files go on its last message while they
+fit the upload limit together, the rest after it (`prepare_files`). An ask carries its
+buttons on its last message, opens its thread when asked to, and records where it landed; a
+reminder replies there and an update edits the ask, its buttons gone, and deletes the
+reminders. A reaction goes on the message its run started from. A titled post finds its
+thread by record, then by exact name among the channel's active and archived threads
+(unarchived), else opens one; an origin message not in a thread gets the thread on it.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import cast
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.discord.output_delivery import (
     DEFAULT_MAX_BYTES_PER_FILE,
     discord_file,
@@ -36,7 +37,7 @@ from daimon.adapters.discord.routine_delivery import (
     channel_placement,
     creator_may_post,
 )
-from daimon.adapters.discord.workflow_asks import ask_view
+from daimon.adapters.discord.workflow_asks import MAX_CHARS, ask_view, post_words, settled_words
 from daimon.core.config import Settings
 from daimon.core.delivery import (
     CREATOR_ACCESS_UNAVAILABLE,
@@ -58,14 +59,13 @@ from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import asks
 from daimon.core.workflows.delivery import (
-    NOTICE_TITLE,
     PostFiles,
     WorkflowPost,
     clear_post,
     files_after_post,
     load_files,
+    place_refusal,
     post_refusal,
-    post_text,
     prepare_files,
     reach_limits,
     titled_thread,
@@ -81,8 +81,16 @@ __all__ = ["make_discord_workflow_poster"]
 
 log = structlog.get_logger(__name__)
 
-_DISCORD_MAX_CHARS = 2000
 _Placed = discord.TextChannel | discord.Thread | discord.DMChannel
+#: Every kind of server channel that holds messages.
+_REACTS_IN = (
+    discord.TextChannel,
+    discord.VoiceChannel,
+    discord.StageChannel,
+    discord.Thread,
+)
+#: Discord's answer for an emoji it has not, or one this bot cannot use.
+_UNKNOWN_EMOJI = 10014
 
 
 def _skipped(note: str) -> DeliveryOutcome:
@@ -164,6 +172,17 @@ def _placed(sent: discord.Message, opened: bool) -> dict[str, str | bool | None]
         "link": sent.jump_url,
         "opened": opened,
     }
+
+
+def bot_cannot_react(channel: discord.abc.GuildChannel | discord.Thread) -> list[str]:
+    """What the bot may not do in `channel`, of any kind, that a reaction needs."""
+    perms = channel.permissions_for(channel.guild.me)
+    needs = {
+        "view the channel": perms.view_channel,
+        "read message history": perms.read_message_history,
+        "add reactions": perms.add_reactions,
+    }
+    return [what for what, ok in needs.items() if not ok]
 
 
 def make_discord_workflow_poster(
@@ -251,6 +270,53 @@ def make_discord_workflow_poster(
             mentioned=mentioned,
         )
 
+    async def react(post: WorkflowPost) -> DeliveryOutcome:
+        """The post's emoji on the message its run started from. Nothing is written, so only
+        the room's audience holds it, not who may post there."""
+        async with sessionmaker() as session:
+            tenant = await get_tenant(session, post.row.tenant_id)
+        try:
+            channel = await fetch_channel(int(post.channel_id))
+        except discord.HTTPException as err:
+            return _skipped(_unreachable("channel", err))
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if not isinstance(channel, _REACTS_IN):
+            return _skipped(_unplaceable("holds_no_messages", channel))
+        if tenant is None or str(channel.guild.id) != tenant.external_id:
+            return _skipped(_unplaceable("other_server", channel))
+        if lacking := bot_cannot_react(channel):
+            log.warning("workflow.discord_bot_missing_permissions", lacks=lacking)
+            return _skipped("bot_missing_permissions")
+        assert post.gate is not None, "a reaction is not a DM"
+        refused = await place_refusal(
+            post.gate,
+            post.policy,
+            place_id=post.channel_id,
+            parent_channel_id=str(thread.parent_id) if thread else None,
+            posts=False,
+        )
+        if refused is not None:
+            return _skipped(refused)
+        message = channel.get_partial_message(int(post.message_id or 0))
+        try:
+            await message.add_reaction(str(post.row.payload.get("text")))
+        except discord.HTTPException as err:
+            if _bot_denied(err):
+                return _skipped("bot_missing_permissions")
+            if err.code == _UNKNOWN_EMOJI:
+                return _skipped("unknown_emoji")
+            return _skipped(_unreachable("message", err))
+        return DeliveryOutcome(
+            status="delivered",
+            placed={
+                "channel": str(thread.parent_id if thread else channel.id),
+                "thread": str(thread.id) if thread else None,
+                "message": str(message.id),
+                "link": message.jump_url,
+                "opened": False,
+            },
+        )
+
     async def cleared(row: DeliveryRow) -> WorkflowPost | str:
         return await clear_post(
             sessionmaker,
@@ -328,16 +394,22 @@ def make_discord_workflow_poster(
         )
         ask = channel.get_partial_message(int(post.message_id or 0))
         if post.row.kind == "ask_update":
-            await ask.edit(content=text[:_DISCORD_MAX_CHARS], view=None)
-        elif post.thread_id:
-            await channel.send(
-                content=text[:_DISCORD_MAX_CHARS], allowed_mentions=discord.AllowedMentions.none()
-            )
-        else:
-            await ask.reply(
-                content=text[:_DISCORD_MAX_CHARS], allowed_mentions=discord.AllowedMentions.none()
-            )
-        return DeliveryOutcome(status="delivered")
+            none = discord.AllowedMentions.none()
+            await ask.edit(content=settled_words(text), view=None, allowed_mentions=none)
+            await unremind(post)
+            return DeliveryOutcome(status="delivered")
+        send = channel.send if post.thread_id else ask.reply
+        sent = await send(content=text[:MAX_CHARS], allowed_mentions=discord.AllowedMentions.none())
+        return DeliveryOutcome(status="delivered", placed=_placed(sent, False))
+
+    async def unremind(post: WorkflowPost) -> None:
+        """Delete the reminders of a settled question. One that stays does no harm."""
+        for message_id in asks.reminders_of(post.row.payload):
+            try:
+                channel = await fetch_channel(int(post.thread_id or post.channel_id))
+                await cast("discord.Thread", channel).get_partial_message(int(message_id)).delete()
+            except discord.HTTPException as err:
+                log.info("workflow.discord_reminder_left", **failure_fields(err))
 
     async def upload_room(post: WorkflowPost) -> int:
         """The upload limit where the post goes: a DM's default, else its server's."""
@@ -352,6 +424,8 @@ def make_discord_workflow_poster(
         post = await cleared(row)
         if isinstance(post, str):
             return _skipped(post)
+        if post.reaction:
+            return await react(post)
         files = PostFiles()
         if job_payload(row).files:
             try:
@@ -363,7 +437,7 @@ def make_discord_workflow_poster(
             post, files.attach, client=output_client, sessions=sessionmaker
         )
         lines = [*files.lines, *unsent]
-        rendered = await post_text(sessionmaker, post, "discord", lines=lines)
+        rendered = await post_words(sessionmaker, client, row, link=post.link, lines=lines)
         if (refused := await checked(post, rendered.user_ids)) is not None:
             return _skipped(refused)
         try:
@@ -384,14 +458,19 @@ def make_discord_workflow_poster(
             everyone=False, roles=False, users=[discord.Object(int(u)) for u in rendered.user_ids]
         )
         if post.notice:
+            controls = (
+                []
+                if post.link is None
+                else card_rows([discord.ui.Button(label="Open run", url=post.link)])
+            )
             await channel.send(
-                view=notice_card(rendered.text, title=NOTICE_TITLE),
+                view=card_view(rendered.text, title=post.heading, controls=controls),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return DeliveryOutcome(status="delivered")
         ask = asks.ask_of(row.payload) if row.kind == "ask" else None
         voice = channel if ask is not None else await speaker(post, cast("_Placed", channel))
-        chunks = split_fenced(rendered.text, _DISCORD_MAX_CHARS, word_boundary=True)
+        chunks = split_fenced(rendered.text, MAX_CHARS, word_boundary=True)
         first: discord.Message | None = None
         for index, chunk in enumerate(chunks):
             if index and (refused := await checked(post, rendered.user_ids)) is not None:

@@ -329,8 +329,12 @@ class _ModelPicker(discord.ui.View):
         )
 
     async def on_timeout(self) -> None:
+        """Expired: in a direct message the picker the person opened goes away."""
         with contextlib.suppress(discord.HTTPException):
-            await self._latest.edit_original_response(view=None)
+            if self._latest.guild_id is None:
+                await self._latest.delete_original_response()
+            else:
+                await self._latest.edit_original_response(view=None)
 
 
 class ModelCog(commands.Cog):

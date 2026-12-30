@@ -246,8 +246,7 @@ def make_teams_poster(
             chat = await teams.open_chat(member)
             delivery = job.delivery_id or uuid.uuid4()
             for chunk in split_fenced(
-                render_fallback_dm(job, reason, await routine_agent_name(sessionmaker, job))
-                + unsupported_files_note(payload_for(job)),
+                render_fallback_dm(job, reason) + unsupported_files_note(payload_for(job)),
                 TEAMS_LIMIT,
                 word_boundary=True,
             ):

@@ -279,6 +279,7 @@ async def test_post_app_install_link_posts_link_button_with_no_custom_id(
     assert len(buttons) == 1, "exactly one button must be posted"
     button = buttons[0]
     assert button["style"] == discord.ButtonStyle.link.value, "button must use the link style"
+    assert button["label"] == "Install GitHub App", "a button says what it does"
     assert button["url"] == "https://github.com/apps/acme-daimon/installations/new", (
         "button url must be the built install URL"
     )

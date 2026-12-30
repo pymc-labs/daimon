@@ -3,8 +3,9 @@
 The card carries its answer boxes inline (a reject's reason, the answer, a form's fields)
 and `wfa` Action.Execute buttons (`daimon.core.workflows.answers`). `claim_inbound` is
 what the message dispatch runs before admitting a turn: a reply in a channel thread an
-ask opened is checked as its answer. Teams' channel access is the outer boundary; core
-checks the person against the ask.
+ask opened is checked as its answer. An answer that settles the ask replaces the pressed
+card at once, in the words of its queued update. Teams' channel access is the outer
+boundary; core checks the person against the ask.
 """
 
 from __future__ import annotations
@@ -19,16 +20,18 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 import structlog
 from daimon.adapters.teams.attachments import FetchRefused, fetch_bytes
-from daimon.adapters.teams.card import notice_card
-from daimon.adapters.teams.card_actions import card_actor, submitted_fields, toast
+from daimon.adapters.teams.card import TEAMS_LIMIT, notice_card
+from daimon.adapters.teams.card_actions import card_actor, replace_card, submitted_fields, toast
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import SEND_TIMEOUT_S, TEAMS_SEND_ERRORS, TeamsSender
 from daimon.core.delivery import PLATFORM_LIMITS
 from daimon.core.media.vision import sniff_image_media_type
+from daimon.core.message_split import split_fenced
 from daimon.core.teams_graph import is_graph_url, is_sharepoint_host
 from daimon.core.workflows import answers, waits
 from daimon.core.workflows.answers import Attachment
 from daimon.core.workflows.asks import Box
+from daimon.core.workflows.delivery import post_text
 from microsoft_teams.cards import (
     ActionSet,
     AdaptiveCard,
@@ -47,12 +50,11 @@ if TYPE_CHECKING:
     from microsoft_teams.apps import ActivityContext
     from pydantic import JsonValue
 
-__all__ = ["VERB", "AskActions", "ask_card", "claim_inbound"]
+__all__ = ["VERB", "AskActions", "ask_card", "claim_inbound", "settled_card"]
 
 log = structlog.get_logger(__name__)
 VERB: Final = answers.ASK_ACTION
 LIMITS: Final = PLATFORM_LIMITS["teams"]
-_FAILED = "That didn't work. Try again."
 #: A markdown heading line, which a card's TextBlock shows as typed.
 _HEADING: Final = re.compile(r"#{1,6} +(.+)")
 
@@ -116,6 +118,12 @@ def ask_card(text: str, ask: dict[str, Any]) -> AdaptiveCard:
     return AdaptiveCard(body=body, fallback_text=text)
 
 
+def settled_card(text: str) -> AdaptiveCard:
+    """What an ask's card reads once it is over: its words and how it ended, no buttons."""
+    words = split_fenced(text, TEAMS_LIMIT, word_boundary=True)[-1]
+    return AdaptiveCard(body=_words(words), fallback_text=words)
+
+
 class AskActions:
     """Answers presses on ask cards."""
 
@@ -126,13 +134,14 @@ class AskActions:
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
     ) -> AdaptiveCardInvokeResponse:
         try:
-            return toast(await self._press(ctx.activity))
+            said = await self._press(ctx.activity)
+            return toast(said) if isinstance(said, str) else replace_card(said)
         except Exception as err:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("workflow_ask.press_failed", err_type=type(err).__name__)
-            return toast(_FAILED)
+            return toast(answers.NOT_SAVED)
 
-    async def _press(self, activity: AdaptiveCardInvokeActivity) -> str:
+    async def _press(self, activity: AdaptiveCardInvokeActivity) -> str | AdaptiveCard:
         runtime = self._runtime
         fields = submitted_fields(activity.value.action.data)
         parsed = answers.parse_action(str(fields.get("custom_id") or ""))
@@ -165,7 +174,9 @@ class AskActions:
             values=sent,
             comment=reason,
         )
-        return claimed.text or "Your answer is in."
+        if claimed.update is None:
+            return claimed.text or answers.NOT_SAVED
+        return settled_card((await post_text(runtime.sessionmaker, claimed.update, "teams")).text)
 
 
 def _files(

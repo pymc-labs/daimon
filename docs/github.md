@@ -44,7 +44,7 @@ URL on to the web app.
 Ask an agent to connect GitHub, or run `/github connect` in Discord or Slack. A
 server admin, or an owner of that agent, gets a private link bound to that
 agent. An owner is not made an admin and can connect repos only to their own
-agent. Members can request setup, and their request is recorded for an admin.
+agent. Members can request setup; only a request from a channel reaches an admin.
 
 On the connect page, the person signs in to GitHub and picks repositories. None is
 preselected. The page lists repositories the App installation covers and the

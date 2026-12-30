@@ -18,8 +18,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import httpx
 import pytest
-from daimon.adapters.discord.bot import GLOBAL_CAP_NOTICE, DaimonBot
-from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.commands.direct_messages import (
+    _FULL_NOTICE,  # pyright: ignore[reportPrivateUsage]
+    DirectMessageCog,
+)
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
@@ -570,8 +573,11 @@ async def test_discord_refuses_a_departed_member_before_running_a_dm(
     message.channel.send = AsyncMock()
     await DirectMessageCog(bot).on_message(message)
     assert not created
-    # Revoked membership is a silent private-route denial.
-    message.channel.send.assert_not_awaited()
+    # The person is told, without a reason or the server's name.
+    message.channel.send.assert_awaited_once()
+    assert _card(message.channel.send.await_args.kwargs).startswith(
+        "This agent can't answer your DMs right now."
+    )
 
 
 @pytest.fixture
@@ -668,7 +674,7 @@ async def test_discord_dm_waits_for_a_global_slot_and_releases_on_success_and_er
             await asyncio.gather(first, second)
     assert replies == ["reply", "reply"]
     assert not any(
-        "view" in call.kwargs and _card(call.kwargs) == GLOBAL_CAP_NOTICE
+        "view" in call.kwargs and _card(call.kwargs) == _FULL_NOTICE
         for call in channel.send.await_args_list
     )
     assert bot.turn_queue.in_flight() == 0
@@ -774,7 +780,7 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     progress.id = 100
     progress.edit = AsyncMock(return_value=progress)
     posting = asyncio.Event()
-    unsent = "Your message wasn't sent. Please send it again."
+    unsent = "Your message wasn't answered. Send it again."
 
     async def show_progress(**kwargs):
         if _card(kwargs) == unsent:
@@ -949,7 +955,7 @@ async def test_discord_drain_notifies_a_private_answer_before_its_first_card(
         await asyncio.wait_for(bot._drain_and_close(), timeout=2)
         assert task.cancelled()
         assert [_card(call.kwargs) for call in channel.send.await_args_list[1:]] == [
-            "Your message wasn't sent. Please send it again."
+            "Your message wasn't answered. Send it again."
         ]
         assert not sent
     finally:

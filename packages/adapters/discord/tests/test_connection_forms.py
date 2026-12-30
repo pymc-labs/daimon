@@ -15,11 +15,13 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.card import card_view
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.connection_cards import ConnectionCardControl, retire_lapsed_sign_ins
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
+from daimon.adapters.discord.press import LINE_ID
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.adapters.discord.workflow_cards import card_sender
@@ -41,6 +43,7 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import PostedCard, card_for_request
 from daimon.core.scope import DeploymentDefault
@@ -63,6 +66,7 @@ from daimon.testing.connect_contract import (
     PrivateRooms,
     Told,
     Who,
+    asked,
     private_rooms,
 )
 from daimon.testing.connection_server import (
@@ -88,6 +92,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
+from .shared_fakes import posted
 
 _GUILD_ID = 111
 _AGENT = "agent_01Helper"
@@ -124,6 +129,8 @@ class Scene:
     server: ConnectionServer
     tenant_id: uuid.UUID
     accounts: dict[int, uuid.UUID]
+    guilds: list[SimpleNamespace] = field(default_factory=list[SimpleNamespace])
+    """The servers the bot can name."""
 
     def interaction(
         self, user_id: int, *, form: bool = False, private: int | None = None
@@ -134,25 +141,31 @@ class Scene:
         if private is None:
             user.guild_permissions = _member(user_id).guild_permissions
         interaction = MagicMock()
-        interaction.client.runtime = self.runtime
+        interaction.client.runtime, interaction.client.guilds = self.runtime, self.guilds
         interaction.guild_id, interaction.guild.owner_id = _GUILD_ID, 1
         interaction.user = user
         kinds = discord.InteractionType
         interaction.type = kinds.modal_submit if form else kinds.component
-        interaction.message = None if form else SimpleNamespace(id=444)
+        interaction.message = None if form else posted(view=card_view("The card"), id=444)
         interaction.channel_id = 333
         interaction.channel = MagicMock(spec=discord.Thread)
         interaction.channel.parent_id = 222
         if private is not None:
             interaction.guild_id = interaction.guild = None
+            # A form sent from the card's button still carries the card it came from.
+            interaction.message = posted(view=card_view("The card"), id=444)
+            interaction.original_response = AsyncMock(return_value=interaction.message)
             interaction.channel_id = private
             interaction.channel = MagicMock(spec=discord.DMChannel)
+        interaction.response.is_done = MagicMock(return_value=False)
         for sends in (
             interaction.response.defer,
             interaction.response.send_modal,
             interaction.response.send_message,
             interaction.followup.send,
             interaction.delete_original_response,
+            interaction.response.edit_message,
+            interaction.edit_original_response,
         ):
             sends.side_effect = AsyncMock()
         card = interaction.client.get_partial_messageable.return_value.get_partial_message
@@ -306,7 +319,11 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
         billing_config=None,
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
-        turn_deps=replace(deps_for(None, None), fernet=fernet),
+        turn_deps=replace(
+            deps_for(None, None),
+            fernet=fernet,
+            membership_resolver=CachedMembershipResolver(_membership),
+        ),
         connections=deps,
     )
     return Scene(runtime, deps, server, tenant.id, accounts)
@@ -324,7 +341,25 @@ def _private(interaction: MagicMock) -> str:
         *interaction.followup.send.call_args_list,
     ]
     assert all(call.kwargs["ephemeral"] is True for call in sent)
-    return _shown(sent)
+    if interaction.guild_id is None:
+        # In a private chat the pressed message is the card itself: it is never deleted.
+        interaction.delete_original_response.assert_not_called()
+    return "\n".join([_shown(sent), *_lines(interaction)]).strip()
+
+
+def _lines(interaction: MagicMock) -> list[str]:
+    """The line a private chat's pressed message took, where a server gets a notice."""
+    edits = [
+        *interaction.response.edit_message.call_args_list,
+        *interaction.edit_original_response.call_args_list,
+    ]
+    return [
+        item.content
+        for call in edits
+        if isinstance(call.kwargs.get("view"), discord.ui.LayoutView)
+        for item in call.kwargs["view"].walk_children()
+        if isinstance(item, discord.ui.TextDisplay) and item.id == LINE_ID
+    ]
 
 
 @dataclass
@@ -411,8 +446,9 @@ class _Chat:
 
     async def run_card(self, card: PostedCard, *presses: Press) -> Pressed:
         dm, scene = AsyncMock(), self.scene
-        open_dm = AsyncMock(return_value=dm)
-        assert await card_sender(scene.runtime.sessionmaker, open_dm)(
+        acme = SimpleNamespace(id=_GUILD_ID, name="Acme")
+        open_dm, client = AsyncMock(return_value=dm), MagicMock(guilds=[acme])
+        assert await card_sender(scene.runtime.sessionmaker, open_dm, client=client)(
             scene.tenant_id, str(MEMBER), card
         )
         open_dm.assert_awaited_once_with(_GUILD_ID, MEMBER)
@@ -424,20 +460,25 @@ class _Chat:
                 continue
             who, label = press
             click = scene.interaction(ADMIN if who == "admin" else MEMBER, private=901)
-            guild = SimpleNamespace(owner_id=1, get_member=_member)
-            click.client.get_guild = {_GUILD_ID: guild}.get
+            click.client.guilds = client.guilds
             click.edit_original_response = AsyncMock()
             pressed = ConnectionCardControl(_button(view, label))
             await pressed.callback(click)
             told.append(_private(click))
             if edited := click.edit_original_response.await_args:
                 after = edited.kwargs["view"]
+        for drawn in (view, after):
+            assert "Server: Acme" in _drawn(drawn).words, "it names its server, also once answered"
         return Pressed(_drawn(view), tuple(told), _drawn(after))
 
 
 def _member(user_id: int) -> SimpleNamespace:
     allowed = SimpleNamespace(administrator=user_id == ADMIN, manage_guild=False)
     return SimpleNamespace(id=user_id, guild_permissions=allowed)
+
+
+async def _membership(_tenant: uuid.UUID, _guild: str, user: str) -> Membership:
+    return Membership(is_member=True, is_admin=user == str(ADMIN))
 
 
 def _button(view: discord.ui.LayoutView, label: str) -> discord.ui.Button[Any]:
@@ -514,6 +555,18 @@ class _Private(_Chat):
 @pytest.mark.parametrize("rule", (*CONTRACT, *PRIVATE_CONTRACT), ids=lambda rule: rule.__name__)
 async def test_a_private_chat_does_what_a_channel_does_and_goes_on(scene: Scene, rule: Any) -> None:
     await rule(await _Private.of(scene))
+
+
+async def test_a_private_chat_says_which_server_everyone_is_in(scene: Scene) -> None:
+    scene.guilds.append(SimpleNamespace(id=_GUILD_ID, name="Acme"))
+    scene.server.wants = "key"
+    row = await asked(await _Private.of(scene), "member", room=False)
+    pressed = await scene.press(MEMBER, row, "everyone")
+    form = pressed.response.send_modal.call_args.args[0]
+    notes = [i.content for i in form.walk_children() if isinstance(i, discord.ui.TextDisplay)]
+    assert notes == ["-# Everyone in Acme will use this key too."]
+    card = _public_card(await scene.enter(MEMBER, row, modal=form)).splitlines()
+    assert {"-# Server: Acme", "-# Everyone in Acme can use it."} <= set(card)
 
 
 async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene: Scene) -> None:

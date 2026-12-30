@@ -113,7 +113,7 @@ function exprsOf(n: Node): string[] {
   }
   const d = finishDeliver(n) ?? n
   add([n.inputs, n.args, n.show, n.attach, n.set, n.items, n.until, n.event?.match, n.poll?.args, n.state, n.cases?.map((c) => c.when)])
-  add([d.to, d.thread, d.also, d.mention, d.message])
+  add([d.to, d.thread, d.also, d.mention, d.message, d.react])
   if (typeof n.output === "string") add(n.output)
   if (n.form) add(Object.values(n.form).map((f) => f.default))
   if (n.do) out.push(...exprsOf(n.do))

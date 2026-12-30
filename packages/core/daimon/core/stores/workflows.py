@@ -158,6 +158,11 @@ async def create_workflow(
     return WorkflowRow.model_validate(orm)
 
 
+async def tenant_of(session: AsyncSession, workflow_id: uuid.UUID) -> uuid.UUID | None:
+    """A workflow's workspace, for a press in a private message that names none."""
+    return await session.scalar(select(Workflow.tenant_id).where(Workflow.id == workflow_id))
+
+
 async def get_workflow(
     session: AsyncSession, *, tenant_id: uuid.UUID, workflow_id: uuid.UUID, lock: bool = False
 ) -> WorkflowRow | None:

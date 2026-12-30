@@ -111,6 +111,7 @@ _TRIGGER_WORDS: Final[dict[str, str]] = {
     "event": "when another workflow finishes",
     "call": "from another workflow",
     "mention": "when someone tags Daimon",
+    "message": "when someone posts a message",
     "poll": "when something changes in a tool",
 }
 _GRANT_WORDS: Final[dict[str, str]] = {
@@ -243,6 +244,21 @@ def decides(custom_id: str, *, comment: str | None = "") -> bool:
 def parse_form_id(custom_id: str) -> tuple[uuid.UUID, bool] | None:
     match = _FORM.fullmatch(custom_id)
     return None if match is None else (uuid.UUID(match["id"]), match["mode"] == "t")
+
+
+async def tenant_of(sm: Sessions, custom_id: str) -> uuid.UUID | None:
+    """The workspace of the card or run form pressed, for a press in a private message, which
+    names none."""
+    card, form = parse_custom_id(custom_id), parse_form_id(custom_id)
+    async with sm() as session:
+        if card is None:
+            return None if form is None else await workflows_store.tenant_of(session, form[0])
+        target, action, _ = card
+        if action in ("approve", "decline"):
+            return await publish_requests.tenant_of(session, target)
+        if action == "cancel":
+            return await runs_store.tenant_of(session, target)
+        return await workflows_store.tenant_of(session, target)
 
 
 def _id(target: uuid.UUID | str, action: CardAction, arg: str | None = None) -> str:
@@ -421,22 +437,23 @@ def outcome_card(
     web: TenantLinks | None,
     *,
     requester: bool = False,
+    own: bool = False,
     stop: CardButton | None = None,
 ) -> PostedCard:
     """A decided or replaced request, on each request card and in a private message to the
-    `requester`, who alone reads what to do after a decline. `stop` ends that message."""
+    `requester`, who alone reads what to do after a decline. The person who decided it reads
+    their `own` card, which does not name them to themselves. `stop` ends that message."""
+    by = "" if own else f" by {decider}"
     name = request.spec.get("name") or "Workflow"
     buttons = (*_open("Open in web", _page(web, request.workflow_id)), *([stop] if stop else []))
     if request.status == "replaced":
         return _card(f"🔁 {name}: a newer request replaced this one", (), buttons)
     if request.status == "approved":
-        return _card(
-            f"✅ {name}: version {request.version} is live", (f"Approved by {decider}.",), buttons
-        )
+        return _card(f"✅ {name}: version {request.version} is live", (f"Approved{by}.",), buttons)
     said = (f"“{request.comment}”",) if request.comment else ()
     ask = "an admin" if decider == views.CLI_OPERATOR else decider
     then = (f"Ask {ask} what to change, then publish again.",) if requester else ()
-    return _card(f"🚫 {name}: not published", (f"Declined by {decider}.", *said, *then), buttons)
+    return _card(f"🚫 {name}: not published", (f"Declined{by}.", *said, *then), buttons)
 
 
 def _shown(value: object) -> str:
@@ -753,7 +770,7 @@ async def press(
     box (`decline_form`) unless the press carries what was typed in it (`comment`)."""
     parsed = parse_custom_id(custom_id)
     if parsed is not None and parsed[1] == "decline" and comment is None:
-        return await _decline_box(sm, presser.tenant_id, parsed[0], links)
+        return await _decline_box(sm, presser.tenant_id, parsed[0], links, place)
     env = await env_of(sm, settings, presser, client=client)
     if parsed is None or env is None:
         return Pressed(say=UNAVAILABLE)
@@ -772,7 +789,7 @@ async def press(
                 approve=action == "approve",
                 comment=comment if action == "decline" else None,
             )
-            return Pressed(card=await _outcome(sm, row, links))
+            return Pressed(card=await _outcome(sm, row, links, own=_own_here(row, place)))
         workflow = await service.get(env, target)
         web = await links(presser.tenant_id, presser.channel_id, presser.thread_id)
         if action in ("pause", "resume"):
@@ -801,7 +818,7 @@ async def press(
 
 
 async def _decline_box(
-    sm: Sessions, tenant_id: uuid.UUID, request_id: uuid.UUID, links: WebAt
+    sm: Sessions, tenant_id: uuid.UUID, request_id: uuid.UUID, links: WebAt, place: ChatPlace
 ) -> Pressed:
     """Decline's comment box, opened first: it must show within the platform's few seconds,
     so it reads only that the request is still pending. Who may decide is read on submit."""
@@ -812,7 +829,8 @@ async def _decline_box(
     if request is None:
         return Pressed(say="This request is gone.")
     if request.status != "pending":
-        return Pressed(card=await _outcome(sm, request, links))
+        own = _own_here(request, place)
+        return Pressed(card=await _outcome(sm, request, links, own=own))
     return Pressed(form=decline_form(request_id))
 
 
@@ -995,10 +1013,12 @@ async def post_request(
     request_id: uuid.UUID,
     web: TenantLinks | None,
     post: Callable[[PostedCard], Awaitable[ChatPlace]],
+    *,
+    direct: bool,
 ) -> None:
-    """Put a pending request's card where someone who may decide it asked for it in chat, so
-    their own press decides it, never text the agent read. The outcome follower edits it
-    like the others."""
+    """Put a pending request's card where someone who may decide it asked for it in chat
+    (`direct`: their DM), so their own press decides it, never text the agent read. The
+    outcome follower edits it like the others."""
     async with env.sm() as session:
         request, _ = await service.request_of(session, env, request_id)
         (requester,) = await views.names_of(
@@ -1006,7 +1026,8 @@ async def post_request(
         )
     place = await post(request_card(request, requester, web))
     async with env.sm.begin() as session:
-        await publish_requests.add_cards(session, request.id, [place.ref()])
+        to = {"to": str(env.who.account_id)} if direct else {}
+        await publish_requests.add_cards(session, request.id, [place.ref() | to])
 
 
 async def _outcome(
@@ -1015,6 +1036,7 @@ async def _outcome(
     links: WebAt,
     *,
     requester: bool = False,
+    own: bool = False,
     stop: CardButton | None = None,
 ) -> PostedCard:
     async with sm() as session:
@@ -1022,7 +1044,7 @@ async def _outcome(
             session, request.tenant_id, [request.decided_by_account_id]
         )
     web = await links(request.tenant_id, None, None)
-    return outcome_card(request, decider, web, requester=requester, stop=stop)
+    return outcome_card(request, decider, web, requester=requester, own=own, stop=stop)
 
 
 async def follow_requests(
@@ -1091,10 +1113,20 @@ async def _send_request(
             # Boundary: a chat API call; the request still waits in the web inbox.
             log.warning("workflow.request_card_failed", error=type(err).__name__)
             continue
-        places += [place.ref()] if place else []
+        places += [place.ref() | {"to": str(person.account_id)}] if place else []
     async with sm.begin() as session:
         await publish_requests.add_cards(session, request.id, places)
     return len(places)
+
+
+def _own(request: PublishRequestRow, ref: Mapping[str, Any]) -> bool:
+    """Whether the card at `ref` is in the DM of the person who decided the request."""
+    decider = request.decided_by_account_id
+    return decider is not None and ref.get("to") == str(decider)
+
+
+def _own_here(request: PublishRequestRow, place: ChatPlace) -> bool:
+    return any(_own(request, ref) and ChatPlace.of(ref) == place for ref in request.cards or [])
 
 
 async def _tell_outcome(
@@ -1129,7 +1161,8 @@ async def _tell_outcome(
             log.warning("workflow.request_answer_failed", error=type(err).__name__)
     for ref in request.cards or []:
         try:
-            await edit(request.tenant_id, ChatPlace.of(ref), card)
+            shown = await _outcome(sm, request, links, own=True) if _own(request, ref) else card
+            await edit(request.tenant_id, ChatPlace.of(ref), shown)
         except Exception as err:
             # Boundary: a chat API call; a card left behind still refuses a second press.
             log.warning("workflow.request_outcome_failed", error=type(err).__name__)

@@ -14,6 +14,7 @@ import discord
 import pytest
 from daimon.adapters.discord.checks import resolve_tenant_for_interaction
 from daimon.adapters.discord.privacy_panel import modal as modal_module
+from daimon.adapters.discord.privacy_panel.cascade import CascadePreviewView
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.privacy_panel.read import resolve_privacy_account
 from daimon.core.config import DoorServer
@@ -31,12 +32,22 @@ from daimon.core.purge import (
 )
 from daimon.core.stores import accounts, erasure_work
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from discord.ext import commands
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .conftest import GUILD_ID, TENANT_ID, USER_ID, _make_runtime
+from .conftest import (
+    GUILD_ID,
+    TENANT_ID,
+    USER_ID,
+    _assert_said,
+    _buttons,
+    _draws,
+    _make_panel,
+    _make_press,
+    _make_preview,
+    _text,
+)
 
 
 def _assert_notice_sent(send: Any, text: str) -> None:
@@ -52,40 +63,26 @@ _ACCOUNT_ID = uuid.UUID(int=301)
 def _make_modal(
     *, user_name: str = "user-1", account_id: uuid.UUID = _ACCOUNT_ID
 ) -> DeleteConfirmModal:
+    panel = _make_panel(account_id=account_id, user_name=user_name)
     return DeleteConfirmModal(
-        runtime=_make_runtime(),
-        tenant_id=TENANT_ID,
-        allowed_user_id=USER_ID,
-        account_id=account_id,
-        user_name=user_name,
+        panel, card=CascadePreviewView(panel, preview=_make_preview(), scope=("What goes.",))
     )
 
 
 async def test_paused_modal_does_not_purge(monkeypatch: pytest.MonkeyPatch) -> None:
     modal = _make_modal()
-    modal.runtime.settings.privacy.delete_enabled = False
+    modal.panel.runtime.settings.privacy.delete_enabled = False
     purge = AsyncMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
-    _assert_notice_sent(
-        interaction.response.send_message,
+    _assert_said(
+        interaction,
+        modal.card,
         "Deleting your account is paused during the event.\n\n"
         "Ask the team running Daimon if you need it deleted now.",
     )
     purge.assert_not_awaited()
-
-
-def _make_interaction_with_response() -> MagicMock:
-    interaction = MagicMock()
-    interaction.client = MagicMock(spec=commands.Bot)
-    interaction.user.id = USER_ID
-    interaction.guild_id = GUILD_ID
-    interaction.response.send_message = AsyncMock()
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock()
-    interaction.edit_original_response = AsyncMock()
-    return interaction
 
 
 def _set_typed(modal: DeleteConfirmModal, value: str) -> None:
@@ -157,16 +154,17 @@ async def test_on_submit_with_mismatched_username_does_not_call_purge(
     _set_typed(modal, typed_value)
     purge_mock = AsyncMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     assert purge_mock.await_count == 0, (
         f"purge_account MUST NOT be called when typed value {typed_value!r} != user_name 'carlos'"
     )
-    interaction.response.send_message.assert_awaited_once()
-    assert interaction.response.send_message.call_args.kwargs.get("ephemeral") is True, (
-        "Mismatch error message must be ephemeral"
+    _assert_said(
+        interaction,
+        modal.card,
+        "That isn't your username, so nothing was deleted.\n\n"
+        "To try again, press confirm and type `carlos`.",
     )
-    interaction.response.defer.assert_not_awaited()
 
 
 async def test_on_submit_with_matching_username_calls_purge_account_with_anthropic_client(
@@ -177,21 +175,21 @@ async def test_on_submit_with_matching_username_calls_purge_account_with_anthrop
     _set_typed(modal, "carlos")
     purge_mock = AsyncMock(return_value=_make_purge_result(accounts=1))
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     purge_mock.assert_awaited_once()
     kwargs = purge_mock.call_args.kwargs
-    assert kwargs["sm"] is modal.runtime.sessionmaker, (
+    assert kwargs["sm"] is modal.panel.runtime.sessionmaker, (
         "purge_account must be called with the runtime's sessionmaker"
     )
-    assert kwargs["account_id"] == modal.account_id, (
+    assert kwargs["account_id"] == modal.panel.chosen.account_id, (
         "purge_account must be called with the modal's account_id "
-        f"({modal.account_id}); got {kwargs['account_id']}"
+        f"({modal.panel.chosen.account_id}); got {kwargs['account_id']}"
     )
     assert "anthropic" in kwargs, (
         "purge_account must be called with the 'anthropic' kwarg so upstream deletion runs"
     )
-    assert kwargs["anthropic"] is modal.runtime.anthropic, (
+    assert kwargs["anthropic"] is modal.panel.runtime.anthropic, (
         "purge_account must receive the runtime's AsyncAnthropic client"
     )
 
@@ -204,7 +202,7 @@ async def test_on_submit_matching_username_with_leading_trailing_whitespace_stil
     _set_typed(modal, "  carlos  ")
     purge_mock = AsyncMock(return_value=_make_purge_result(accounts=1))
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     purge_mock.assert_awaited_once()
 
@@ -223,10 +221,10 @@ async def test_confirmed_delete_records_work_and_edits_private_receipt(
         )
     modal = _make_modal(user_name="user-1", account_id=account.id)
     modal.name_in = SimpleNamespace(value="user-1")
-    modal.runtime.sessionmaker = sm
-    modal.runtime.anthropic = None
-    modal.runtime.settings.discord = None
-    modal.runtime.settings.mcp_identity.doors = (
+    modal.panel.runtime.sessionmaker = sm
+    modal.panel.runtime.anthropic = None
+    modal.panel.runtime.settings.discord = None
+    modal.panel.runtime.settings.mcp_identity.doors = (
         DoorServer.model_validate(
             {
                 "name": "records",
@@ -238,8 +236,8 @@ async def test_confirmed_delete_records_work_and_edits_private_receipt(
             }
         ),
     )
-    interaction = _make_interaction_with_response()
-    interaction.client.runtime = modal.runtime
+    interaction = _make_press(modal.card)
+    interaction.client.runtime = modal.panel.runtime
     trace = []
 
     async def defer():
@@ -268,8 +266,9 @@ async def test_confirmed_delete_records_work_and_edits_private_receipt(
         assert [
             row.workspace for row in await erasure_work.for_account(session, account_id=account.id)
         ] == [f"discord:{GUILD_ID}"]
-    (edit,) = interaction.edit_original_response.call_args_list
-    rendered = "\n".join(component_text(edit.kwargs["view"].to_components()))
+    waiting, receipt = _draws(interaction)
+    assert _text(waiting) == "Deleting your data. This can take a minute."
+    rendered = _text(receipt)
     assert (
         rendered.count(
             "Requests to delete your account records on connected servers were saved. "
@@ -289,13 +288,13 @@ async def test_stale_modal_never_purges_another_account(
 ) -> None:
     modal = _make_modal(user_name="user-1")
     modal.name_in = SimpleNamespace(value="user-1")
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     tenant = AsyncMock(return_value=None if stale == "tenant" else TENANT_ID)
     account = AsyncMock(
         return_value={
             "missing": None,
             "account": uuid.UUID(int=302),
-        }.get(stale, modal.account_id)
+        }.get(stale, modal.panel.chosen.account_id)
     )
     purge = AsyncMock(
         side_effect=StalePurgeConfirmation(
@@ -325,22 +324,22 @@ async def test_stale_modal_never_purges_another_account(
         account.assert_not_awaited()
         _assert_notice_sent(interaction.response.send_message, expected)
     else:
-        sent = interaction.followup.send.await_args.kwargs
-        assert sent["ephemeral"] is True
-        assert component_text(sent["view"].to_components())[0].startswith(expected)
+        end = _draws(interaction)[-1]
+        assert _text(end).startswith(expected)
+        assert _buttons(end) == [], "the preview is about an account that is no longer theirs"
+        interaction.followup.send.assert_not_awaited()
     if stale == "relink":
         (call,) = purge.await_args_list
-        assert call.kwargs["account_id"] == modal.account_id
+        assert call.kwargs["account_id"] == modal.panel.chosen.account_id
         assert call.kwargs["confirmation"] == ChatConfirmation(TENANT_ID, "discord", str(USER_ID))
     else:
         purge.assert_not_awaited()
-    interaction.edit_original_response.assert_not_awaited()
 
 
-async def test_on_submit_purge_failure_sends_ephemeral_followup_and_no_completion_log(
+async def test_on_submit_purge_failure_answers_on_the_preview_and_no_completion_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Error branch after defer: ephemeral followup, no edit, no completed log."""
+    """Error branch after defer: a line under the preview, no completed log."""
     modal = _make_modal(user_name="carlos")
     _set_typed(modal, "carlos")
     monkeypatch.setattr(
@@ -349,13 +348,12 @@ async def test_on_submit_purge_failure_sends_ephemeral_followup_and_no_completio
     )
     log_mock = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.log", log_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
-    interaction.followup.send.assert_awaited_once()
-    assert interaction.followup.send.call_args.kwargs.get("ephemeral") is True, (
-        "Post-defer error message must be an ephemeral followup"
-    )
-    interaction.edit_original_response.assert_not_awaited()
+    end = _draws(interaction)[-1]
+    assert "Something went wrong on our side." in _text(end)
+    assert "Deleting your data." not in _text(end) and end is modal.card, "and can try again"
+    interaction.followup.send.assert_not_awaited()
     info_calls = [
         c
         for c in log_mock.info.call_args_list
@@ -374,9 +372,8 @@ async def test_on_submit_success_edits_message_into_controls_less_post_delete_vi
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(return_value=_make_purge_result(accounts=1, platform_principals=1)),
     )
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
-    interaction.edit_original_response.assert_awaited_once()
     edit_kwargs = interaction.edit_original_response.call_args.kwargs
     view = edit_kwargs.get("view")
     assert isinstance(view, discord.ui.LayoutView), (
@@ -399,7 +396,7 @@ async def test_on_submit_success_view_says_what_is_still_deleted(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(return_value=_make_purge_result(accounts=1, conversations_left=True)),
     )
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     edit_kwargs = interaction.edit_original_response.call_args.kwargs
     view = edit_kwargs["view"]
@@ -430,7 +427,7 @@ async def test_on_submit_logs_purge_completion_with_counts_and_without_pii(
     )
     log_mock = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.log", log_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     # Find the .info('privacy.delete.completed', ...) call among log_mock's calls.
     info_calls = [
@@ -463,7 +460,7 @@ async def test_on_submit_logs_purge_completion_with_counts_and_without_pii(
             f"D-AUDIT-02 violation: log kwargs MUST NOT contain {forbidden_key!r}; "
             f"got {log_kwargs!r}"
         )
-    assert log_kwargs["account_id"] == str(modal.account_id), (
+    assert log_kwargs["account_id"] == str(modal.panel.chosen.account_id), (
         "log account_id must be the str(uuid) of the deleted account"
     )
     assert log_kwargs["principals"] == 1, "log principals = cli_principals + platform_principals"
@@ -480,7 +477,7 @@ async def test_on_submit_mismatch_does_not_emit_completion_log(
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", AsyncMock())
     log_mock = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.log", log_mock)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     info_calls = [
         c
@@ -548,16 +545,22 @@ _OUTCOME_UNKNOWN = (
             )
         ),
         *(
-            pytest.param("principal", error, None, True, id=f"principal-{type(error).__name__}")
+            pytest.param(
+                "principal",
+                error,
+                _GENERIC_READ_FAILURE,
+                True,
+                id=f"principal-{type(error).__name__}",
+            )
             for error in (
                 RuntimeError("programming fault"),
                 MultipleResultsFound("programming fault"),
                 ExceptionGroup(
                     "mixed", [ConnectionRefusedError("private detail"), RuntimeError("bug")]
                 ),
-                asyncio.CancelledError(),
             )
         ),
+        pytest.param("principal", asyncio.CancelledError(), None, True, id="principal-cancelled"),
         pytest.param(
             "purge",
             ConnectionRefusedError("private database detail"),
@@ -567,13 +570,14 @@ _OUTCOME_UNKNOWN = (
         ),
     ],
 )
-async def test_delete_failure_uses_private_followup(
+async def test_delete_failure_is_said_on_the_message(
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
     error: BaseException,
     message: str | None,
     propagates: bool,
 ) -> None:
+    propagates_purge = propagates and phase == "purge"
     modal = _make_modal(user_name="user-1")
     modal.name_in = SimpleNamespace(value="user-1")
     monkeypatch.setattr(modal_module, "generate_request_id", lambda: "example-123456")
@@ -586,7 +590,7 @@ async def test_delete_failure_uses_private_followup(
     monkeypatch.setattr(modal_module, "purge_account", purge)
     log = MagicMock()
     monkeypatch.setattr(modal_module, "log", log)
-    interaction = _make_interaction_with_response()
+    interaction = _make_press(modal.card)
     if propagates:
         with pytest.raises(type(error)) as caught:
             await modal.on_submit(interaction)
@@ -604,9 +608,12 @@ async def test_delete_failure_uses_private_followup(
         purge.assert_awaited_once()
     else:
         purge.assert_not_awaited()
+    interaction.followup.send.assert_not_awaited()
     if message is None:
-        interaction.followup.send.assert_not_awaited()
+        assert _draws(interaction) == []
+    elif isinstance(error, (AccountPurgeUncertain, StalePurgeConfirmation)) or propagates_purge:
+        end = _draws(interaction)[-1]
+        assert (_text(end), _buttons(end)) == (f"{message}\n\n-# Ref 123456", [])
     else:
-        _assert_notice_sent(interaction.followup.send, f"{message}\n\n-# Ref 123456")
-    interaction.edit_original_response.assert_not_awaited()
+        _assert_said(interaction, modal.card, f"{message}\n\n-# Ref 123456")
     assert all(call.args[0] != "privacy.delete.completed" for call in log.info.call_args_list)

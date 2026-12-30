@@ -77,7 +77,7 @@ from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.connection_server import run_asks
-from daimon.testing.factories import make_account
+from daimon.testing.factories import make_account, make_dm_conversation
 from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.shared_helpers import door_settings
 from fastmcp import Client
@@ -294,6 +294,10 @@ async def _scene(
     await turns.feature("connections", "on")
     async with committing_sessionmaker.begin() as session:
         kim = await make_account(session, tenant=turns.tenant)
+        await make_dm_conversation(
+            session, tenant=turns.tenant, account_id=turns.ana.id, external_user_id="u-ana",
+            scope_id=DM, route_key="D1", source_channel_id=None,
+        )  # fmt: skip
         await store.create_connection(
             session, tenant_id=turns.tenant.id, key="tracker", name="Tracker", sign_in="none",
             url="https://tracker.example.com/mcp", signed_server=None, added_by=kim.id,

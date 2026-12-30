@@ -70,7 +70,11 @@ async def test_a_pinned_target_is_refused_before_the_form_is_consumed(
         used_at=None,
     )
     interaction = SimpleNamespace(
-        user=SimpleNamespace(id=0), followup=SimpleNamespace(send=AsyncMock())
+        user=SimpleNamespace(id=0),
+        guild_id=None,
+        message=None,
+        response=SimpleNamespace(is_done=lambda: True),
+        followup=SimpleNamespace(send=AsyncMock()),
     )
 
     target = await resolve_credential_target(
@@ -147,6 +151,7 @@ async def test_an_admin_form_for_a_private_channels_agent_works_only_from_inside
         channel_id=channel,
         channel=SimpleNamespace(),
         message=None,
+        response=SimpleNamespace(is_done=lambda: True),
         followup=SimpleNamespace(send=AsyncMock()),
     )
     from daimon.adapters.discord.credential_origin import refuse_if_pinned_elsewhere

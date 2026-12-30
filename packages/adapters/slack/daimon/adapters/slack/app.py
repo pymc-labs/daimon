@@ -108,6 +108,7 @@ from daimon.adapters.slack.direct_messages import (
     handle_dm_agent_pick,
     handle_dm_command,
     is_direct_message_event,
+    tell_lapsed_reminders,
 )
 from daimon.adapters.slack.errors import (
     TURN_ERRORS,
@@ -263,7 +264,7 @@ from daimon.adapters.slack.workflow_cards import (
     web_at,
 )
 from daimon.adapters.slack.workflow_delivery import make_slack_workflow_poster
-from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.agent_identity import (
     AgentIdentity,
     identity_enabled_for,
@@ -286,9 +287,10 @@ from daimon.core.continuity.messages import (
     render_preparation_failed,
     render_responder_changed_without_handoff,
 )
-from daimon.core.continuity.wakes import WakeThread, run_wake_poller
+from daimon.core.continuity.wakes import WakeThread, run_wake_poller, skip_thread_wakes
 from daimon.core.credential_requests import SLACK_ACTION_ID as SLACK_CREDENTIAL_ACTION_ID
 from daimon.core.defaults.provisioning import teardown_slack_install
+from daimon.core.dm_access import CHAT_OVER, private_chat_over
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.features.registry import limit_int
 from daimon.core.features.snapshot import FeaturePlace, place_feature
@@ -983,19 +985,12 @@ class SlackApp:
                         return False
             if notice.origin_parent_channel_id is None:
                 return True  # Old invitations have no private origin; never open a DM.
-            if notice.origin_thread_id is not None:
-                await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-                    channel=notice.origin_parent_channel_id,
-                    user=notice.requester_platform_user_id,
-                    thread_ts=notice.origin_thread_id,
-                    **notice_fields(notice.text, neutral=True),
-                )
-            else:
-                await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
-                    channel=notice.origin_parent_channel_id,
-                    user=notice.requester_platform_user_id,
-                    **notice_fields(notice.text, neutral=True),
-                )
+            await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
+                channel=notice.origin_parent_channel_id,
+                user=notice.requester_platform_user_id,
+                thread_ts=real_thread_id(notice.origin_thread_id),
+                **notice_fields(notice.text, neutral=True),
+            )
             return True
         except aiohttp.ClientError:
             return False
@@ -1013,7 +1008,7 @@ class SlackApp:
                 return False
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                 channel=request.parent_channel_id,
-                thread_ts=request.thread_id,
+                thread_ts=real_thread_id(request.thread_id),
                 **notice_fields("Stopped waiting for GitHub access. Ask again any time."),
             )
             return True
@@ -3712,6 +3707,7 @@ class SlackApp:
         standing = decide_requester_org(requester)
         role = Role.ADMIN if standing.is_admin else Role.USER
         in_dm = thread_id.startswith(DM_SCOPE_PREFIX)
+        thread_ts = real_thread_id(thread_id)  # none in a private chat
         follow_admission = await admit(
             self.runtime.turn_deps,
             tenant_id=tenant_id,
@@ -3771,8 +3767,7 @@ class SlackApp:
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=channel,
-                        # A direct message's conversation id is not a Slack thread.
-                        thread_ts=None if in_dm else thread_id,
+                        thread_ts=thread_ts,
                         **notice,
                     )
             else:
@@ -3833,7 +3828,7 @@ class SlackApp:
             render_tables=follow_admission.shown("table_rendering", "slack"),
             client=web_client,
             channel=channel,
-            thread_ts=thread_id,
+            thread_ts=thread_ts,
             cancel=follow_cancel,
             author_id=row.requester_external_user_id,
             requester_is_admin=follow_admission.is_admin,
@@ -3937,7 +3932,7 @@ class SlackApp:
                 render_tables=follow_admission.shown("table_rendering", "slack"),
                 client=web_client,
                 channel=channel,
-                thread_ts=thread_id,
+                thread_ts=thread_ts,
                 cancel=cancel,
                 author_id=row.requester_external_user_id,
                 requester_is_admin=follow_admission.is_admin,
@@ -4051,7 +4046,7 @@ class SlackApp:
                         account_id=follow_admission.account_id,
                         admission=follow_admission,
                         channel=channel,
-                        thread_ts=thread_id,
+                        thread_ts=thread_ts,
                         identity=follow_identity,
                         record_post=follow_lifecycle.record_post,
                     ),
@@ -4060,7 +4055,7 @@ class SlackApp:
                         lambda: self._provider_actions.hook(
                             web_client,
                             channel=channel,
-                            thread_ts=thread_id,
+                            thread_ts=thread_ts,
                             identity=follow_identity,
                             record_post=follow_lifecycle.record_post,
                         ),
@@ -4127,6 +4122,30 @@ class SlackApp:
             await go_on_in_private(
                 self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
             )
+            async with self.runtime.sessionmaker() as session:
+                over = await private_chat_over(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=account_id,
+                    platform="slack",
+                    scope_id=thread_id,
+                )
+            if over is not None:
+                skipped = await skip_thread_wakes(
+                    self.runtime.sessionmaker,
+                    thread=WakeThread(
+                        tenant_id=tenant_id,
+                        platform="slack",
+                        parent_channel_id=channel,
+                        thread_id=thread_id,
+                        requester_account_id=account_id,
+                    ),
+                    reason="thread_unavailable",
+                    now=datetime.now(UTC),
+                )
+                if over == CHAT_OVER:
+                    await tell_lapsed_reminders(web_client, skipped)
+                return
         async with self.runtime.sessionmaker() as _live_session:
             live_row = await get_live_thread_session(
                 _live_session,

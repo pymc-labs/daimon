@@ -199,6 +199,7 @@ async def require_channel_writable(
     origin: Place | None = None,
     policy: TenantAccessPolicy | None = None,
     agent: AgentRef | None = None,
+    own_dm: bool = False,
 ) -> None:
     """Raise ToolError when the tenant policy forbids this post (`authorize(POST)`).
 
@@ -212,6 +213,8 @@ async def require_channel_writable(
     turn, which a rule exempts -- the agent may post only into the channels its
     rule names and threads under them, so its context never reaches another
     channel. The requester's own 1:1 DM with daimon is allowed: only they see it.
+    A Discord DM's id does not say what it is, so its caller passes ``own_dm`` once it
+    has proven that the one person in it is the requester.
 
     A channel kept to its own agents takes posts only from them, and they post
     nowhere else, not even into the requester's DM. ``origin`` is the calling
@@ -222,7 +225,7 @@ async def require_channel_writable(
         channel_id=channel_id,
         parent_channel_id=parent_channel_id,
         category_id=category_id,
-        own_dm=_is_requesters_own_dm(channel_id),
+        own_dm=own_dm or _is_requesters_own_dm(channel_id),
     )
     subject = mcp_subject(auth)
     if await caller_reach_latched(runtime, auth):

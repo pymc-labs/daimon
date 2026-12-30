@@ -12,6 +12,7 @@ import discord
 import pytest
 from daimon.adapters.discord import budget_notice
 from daimon.adapters.discord.budget_notice import send_member_notice, send_watch_notice
+from daimon.adapters.discord.card import notice_card
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.discord_card import component_text
 from daimon.core.stores.watches import REFUSED, UNCLEAR, NoticeAttempt, SentNotice
@@ -92,19 +93,33 @@ async def test_watch_notice_sends_with_a_stable_nonce_and_reports_the_message() 
     assert result == SentNotice("900", "901")
     assert send.await_args is not None
     assert send.await_args.kwargs["nonce"] == "n" * 25
+    card = "\n".join(component_text(send.await_args.kwargs["view"].to_components()))
+    assert card == "Watch expired.", "a card, so it never reads as the agent's words"
     assert send.await_args.kwargs["allowed_mentions"].everyone is False
 
 
 @pytest.mark.parametrize(
-    "author,content,resent",
-    [(7, "Watch expired.", False), (8, "Watch expired.", True), (7, "other", True)],
+    "author,sent_as,text,resent",
+    [
+        (7, "card", "Watch expired.", False),
+        (7, "plain", "Watch expired.", False),
+        (8, "card", "Watch expired.", True),
+        (7, "card", "other", True),
+        (7, "plain", "other", True),
+    ],
 )
 async def test_resumed_watch_notice_reuses_the_bot_message_it_finds(
-    author: int, content: str, resent: bool
+    author: int, sent_as: str, text: str, resent: bool
 ) -> None:
+    """The notice is a card now; one an earlier version sent as plain text is still found."""
     tenant_id = uuid.uuid4()
+    card = sent_as == "card"
     earlier = SimpleNamespace(
-        id=555, channel=SimpleNamespace(id=900), author=SimpleNamespace(id=author), content=content
+        id=555,
+        channel=SimpleNamespace(id=900),
+        author=SimpleNamespace(id=author),
+        content="" if card else text,
+        components=notice_card(text).to_components() if card else [],
     )
     new = SimpleNamespace(id=901, channel=SimpleNamespace(id=900))
     send = AsyncMock(return_value=new)
