@@ -566,12 +566,16 @@ async def test_a_notice_that_hangs_is_skipped_once_and_the_next_still_goes(
     notify = world.notifier(db_session_factory, first)
     await notify(first, TerminationReason.UPSTREAM, False)
     await notify(second, TerminationReason.UPSTREAM, False)
+    normal_send_timeout = owner_notices._SEND_TIMEOUT_S
     monkeypatch.setattr(owner_notices, "_SEND_TIMEOUT_S", 0.05)
     hung = [True, False]
 
     async def send(row: RoutineRow, notice: OwnerNotice) -> str | None:
         if hung.pop(0):
-            await asyncio.sleep(5)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                monkeypatch.setattr(owner_notices, "_SEND_TIMEOUT_S", normal_send_timeout)
         return await world.dm(row, notice)
 
     with structlog.testing.capture_logs() as logs:
