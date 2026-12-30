@@ -77,6 +77,8 @@ class Stream(httpx.AsyncByteStream):
                 "turn": {**root, "status": "completed"},
             },
         ):
+            if self.wire.running and event["type"].endswith("completed"):
+                break
             event["session_id"] = self.wire.session_id
             yield ("data: " + json.dumps(event) + "\n\n").encode()
         await asyncio.Event().wait()
@@ -124,6 +126,8 @@ class Wire:
         self.upload_size = 0
         # What the agent saved in the session's workspace, by artifact id.
         self.artifacts: dict[str, bytes] = {}
+        # New turns go on until cancelled, one output token past `usage` at each reading.
+        self.running = False
         # What each new turn reports it used; None while the provider has not said.
         self.usage: dict | None = {
             "input_tokens": 100,
@@ -147,9 +151,14 @@ class Wire:
             },
             "environment": {"type": "openai_hosted", "id": "native-environment"},
             "metadata": {"mux_tenant": str(TENANT)},
-            "status": "idle",
+            "status": self.status,
             "created_at": 0,
         }
+
+    @property
+    def status(self) -> str:
+        going = self.turns and self.turns[-1]["status"] == "in_progress"
+        return "in_progress" if going else "idle"
 
     def file(self, req: httpx.Request, path: str) -> httpx.Response:
         if req.method == "POST":
@@ -253,6 +262,7 @@ class Wire:
             body = json.loads(req.content)
             if body["events"][0]["type"] == "agent.session.input.cancel":
                 self.cancelled = True
+                self.turns[-1]["status"] = "cancelled"
             else:
                 root = f"turn-{len(self.turns) + 1}"
                 text = body["events"][0]["input"][0]["content"][0]["text"]
@@ -262,7 +272,7 @@ class Wire:
                         "session_id": self.session_id,
                         "agent_id": "native-agent",
                         "subagent_id": None,
-                        "status": "completed",
+                        "status": "in_progress" if self.running else "completed",
                         "created_at": 0,
                         "usage": self.usage,
                     }
@@ -300,9 +310,13 @@ class Wire:
                 },
             )
         if "/turns/" in path:
+            status = "completed"
+            if self.running:
+                turn, status = self.turns[-1], self.turns[-1]["status"]
+                used = turn["usage"]
+                turn["usage"] = {**used, "output_tokens": used["output_tokens"] + 1}
             return httpx.Response(
-                200,
-                json={**self.turns[-1], "status": "cancelled" if self.cancelled else "completed"},
+                200, json={**self.turns[-1], "status": "cancelled" if self.cancelled else status}
             )
         return httpx.Response(200, json=self.session())
 

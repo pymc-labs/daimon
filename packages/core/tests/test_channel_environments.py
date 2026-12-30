@@ -30,6 +30,7 @@ from daimon.core.channel_environments import (
     list_environment_names,
     parse_environment_option,
     plan_environment_picker,
+    sandbox_reaches,
     save_scope_environment,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
@@ -55,6 +56,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_environment
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.resources import EnvironmentSpec
+from mux.profiles import LOOP, MANAGED_AGENTS, PERSISTENT_WORKSPACE, Profile
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -324,6 +326,46 @@ def test_has_unrestricted_network_refuses_any_limited_environment(
     """A sealed self-hosted reply runs on its host's whole network, which an allowed-host
     list never confirmed."""
     assert has_unrestricted_network(ma_environment(config=config)) is expected
+
+
+@pytest.mark.parametrize(
+    ("config", "profile", "expected"),
+    [
+        (EMPTY_CLOUD_CONFIG, MANAGED_AGENTS, True),
+        (_limited("daimon.example"), MANAGED_AGENTS, True),
+        (_limited("*.example"), MANAGED_AGENTS, True),
+        (_limited("other.example"), MANAGED_AGENTS, False),
+        (_limited(mcp_servers=True), MANAGED_AGENTS, True),
+        (_limited(), MANAGED_AGENTS, False),
+        (EMPTY_CLOUD_CONFIG, PERSISTENT_WORKSPACE, True),
+        (_limited("daimon.example"), PERSISTENT_WORKSPACE, True),
+        (_limited("other.example"), PERSISTENT_WORKSPACE, False),
+        (_limited(), LOOP, True),
+    ],
+    ids=[
+        "claude-open",
+        "claude-allowed-host",
+        "claude-wildcard",
+        "claude-another-host",
+        "claude-its-own-server",
+        "claude-its-server-not-allowed",
+        "openai-open",
+        "openai-allowed-host",
+        "openai-another-host",
+        "self-hosted-has-its-hosts",
+    ],
+)
+def test_a_sandbox_reaches_what_its_environment_and_its_servers_allow(
+    config: BetaCloudConfig, profile: Profile, expected: bool
+) -> None:
+    reaches = sandbox_reaches(
+        ma_environment(config=config),
+        "https://daimon.example/helper-folder",
+        tenant_id=uuid.uuid4(),
+        profile=profile.profile_id,
+        servers=["https://daimon.example/mcp"],
+    )
+    assert reaches is expected, "the environment decides, with the agent's servers on Claude"
 
 
 async def test_sealed_network_warning_flags_only_a_channels_own_open_pick(

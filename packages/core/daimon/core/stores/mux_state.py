@@ -1153,6 +1153,20 @@ async def not_final_outbox_for_profiles(
     return [settlement for _, settlement in ordered[:limit]]
 
 
+async def usage_is_final(session: AsyncSession, *, binding_id: str) -> bool:
+    """Whether the newest revision of every usage observed under a binding is final: none of
+    it is still to be read from the provider."""
+    newest = (
+        select(AccountingOutbox.row["observation"]["final"].astext.label("final"))
+        .where(AccountingOutbox.binding_id == binding_id)
+        .distinct(AccountingOutbox.observation_id)
+        .order_by(AccountingOutbox.observation_id, AccountingOutbox.revision.desc())
+        .subquery()
+    )
+    open_ = select(newest.c.final).where(newest.c.final.is_distinct_from("true")).exists()
+    return not await session.scalar(select(open_))
+
+
 async def _settlements(
     session: AsyncSession,
     profiles: Collection[str],

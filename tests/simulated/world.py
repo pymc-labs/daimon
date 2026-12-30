@@ -38,6 +38,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.thread_model_flow import thread_pick_result
 from daimon.core.thread_model_switch import pick_thread, pick_value, thread_pick_for
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.helper_sessions import HELPER_SESSIONS
 from daimon.core.turn.openai_late_usage import LATE_USAGE
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.testing.db import is_sqlalchemy_exit_task
@@ -197,23 +198,26 @@ async def pick_model(
 
 @contextmanager
 def _compressed_waits() -> Iterator[None]:
-    """Output settling, late usage re-reads and OpenAI's skill upload backoff at 1/100 speed:
+    """Output settling, late usage re-reads, ending helpers' sessions and OpenAI's skill upload backoff at 1/100 speed:
     the same waits, in milliseconds."""
     saved = output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S  # pyright: ignore[reportPrivateUsage]
-    late = LATE_USAGE._delays  # pyright: ignore[reportPrivateUsage]
+    later = LATE_USAGE, HELPER_SESSIONS
+    late = [each._delays for each in later]  # pyright: ignore[reportPrivateUsage]
     skill = openai_skills._RETRY_DELAYS_S  # pyright: ignore[reportPrivateUsage]
     openai_skills._RETRY_DELAYS_S = tuple(d / 100 for d in skill)  # pyright: ignore[reportPrivateUsage]
     output_delivery._POLL_DELAYS_S = tuple(d / 100 for d in saved[0])  # pyright: ignore[reportPrivateUsage]
     output_delivery._MIN_SETTLE_S = saved[1] / 100  # pyright: ignore[reportPrivateUsage]
-    LATE_USAGE._delays = tuple(d / 100 for d in late)  # pyright: ignore[reportPrivateUsage]
+    for each, delays in zip(later, late, strict=True):
+        each._delays = tuple(d / 100 for d in delays)  # pyright: ignore[reportPrivateUsage]
     try:
         yield
     finally:
         output_delivery._POLL_DELAYS_S, output_delivery._MIN_SETTLE_S = saved  # pyright: ignore[reportPrivateUsage]
         openai_skills._RETRY_DELAYS_S = skill  # pyright: ignore[reportPrivateUsage]
-        LATE_USAGE._delays = late  # pyright: ignore[reportPrivateUsage]
-        for task in LATE_USAGE._tasks.values():  # pyright: ignore[reportPrivateUsage]
-            task.cancel()
+        for each, delays in zip(later, late, strict=True):
+            each._delays = delays  # pyright: ignore[reportPrivateUsage]
+            for task in each._tasks.values():  # pyright: ignore[reportPrivateUsage]
+                task.cancel()
 
 
 def _describe(task: asyncio.Task[Any]) -> str:

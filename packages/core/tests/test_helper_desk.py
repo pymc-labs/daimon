@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
+from daimon.core.helper_folder import FOLDER_FULL
 from daimon.core.helpers import (
     MAX_REPLY_CHARS,
     MAX_RUNNING,
@@ -335,7 +336,7 @@ async def test_files_that_cannot_be_added_are_named_and_the_rest_still_come(
 
     monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 1)
     note = await desk._collect(ask, SessionOutputs({"more.txt": b"too many"}))  # pyright: ignore[reportPrivateUsage]
-    assert note == "\n\nThe folder could not take all its files: it is full."
+    assert note == f"\n\nThe folder could not take all its files. {FOLDER_FULL}"
 
     async with sm() as session:
         paths = [f.path for f in await helper_folder.list_files(session, origin_id=origin.id)]
@@ -506,7 +507,7 @@ async def test_a_helper_stopped_while_its_files_come_says_the_folder_took_no_mor
 
     note = await desk._collect(ask, SessionOutputs({"a.txt": b"x"}))  # pyright: ignore[reportPrivateUsage]
 
-    assert note == "\n\nThe folder could not take all its files.", "not 'it is full'"
+    assert note == "\n\nThe folder could not take all its files.", "not that there is no room"
 
 
 async def test_files_past_what_a_reply_can_take_are_said_in_words_not_as_a_blank_name(

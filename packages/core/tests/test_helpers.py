@@ -4,11 +4,14 @@ import contextlib
 import shlex
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
+import anthropic
+import httpx
 import pytest
-from daimon.core.errors import UserFacingError
+from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.helpers import (
     _in_thread,  # pyright: ignore[reportPrivateUsage]
     helper_message,
@@ -20,8 +23,10 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import matching_turn
 from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow, UploadedFile
 from daimon.core.turn.admission import Admission
+from daimon.core.turn.ceiling import ceiling_error, helper_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.provider_actions import (
     NativeActionResponse,
     ProviderActionContext,
@@ -32,6 +37,22 @@ from daimon.core.turn_origin import current_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 2, tzinfo=UTC)
+
+#: Documented: the 400 a workspace over its own usage limit answers.
+OUT_OF_BUDGET = anthropic.BadRequestError(
+    "limit",
+    response=httpx.Response(
+        400,
+        request=httpx.Request("POST", "https://api.anthropic.com/v1/sessions"),
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "You have reached your specified workspace API usage limits.",
+            }
+        },
+    ),
+    body=None,
+)
 
 
 def _origin(*, helper_of: uuid.UUID | None) -> TurnOriginRow:
@@ -69,12 +90,30 @@ def test_each_helper_keeps_its_own_conversation_per_thread() -> None:
         (AdmissionDenied(reason="cap_exceeded"), "argon can't run for this person: the person"),
         (AdmissionDenied(reason="backend_unsupported"), "its model provider can't run it here"),
         (UserFacingError("Sign in to GitHub first."), "argon can't run: Sign in to GitHub"),
+        (AdmissionDenied(reason="provider_daily_cap_reached"), "today's budget for its model is"),
+        (ceiling_error(), "argon ran out of time before it finished."),
+        (
+            TurnError(kind="upstream", message="boom", cause=SpendLimitPassed(Decimal(50))),
+            "argon was stopped: it passed the $0.50 spending limit for one reply.",
+        ),
+        (
+            TurnError(kind="upstream", message="boom", cause=OUT_OF_BUDGET),
+            "argon stopped before it finished. Daimon has reached its usage limit.",
+        ),
         (RuntimeError("boom"), "argon stopped with an error before it answered."),
     ],
 )
 def test_a_refused_helper_tells_the_asking_agent_why(error: Exception, words: str) -> None:
     assert words in refusal_words(error, "argon")
     assert "boom" not in refusal_words(error, "argon"), "internal errors stay in the logs"
+
+
+def test_helpers_run_out_of_time_before_the_turn_that_asked_does() -> None:
+    long, short = NOW + timedelta(minutes=45), NOW + timedelta(minutes=5)
+    assert helper_deadline(long, now=NOW) == long - timedelta(minutes=3)
+    assert helper_deadline(short, now=NOW) == short - timedelta(minutes=1), "a fifth of it"
+    past = NOW - timedelta(minutes=1)
+    assert helper_deadline(past, now=NOW) == past, "a turn out of time gives none back"
 
 
 async def test_only_a_persons_own_turns_serve_helpers() -> None:

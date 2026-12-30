@@ -33,7 +33,7 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores.domain import BackendAgent
 from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier, spend_hearer
 from daimon.core.turn.hosted_codec import OPENAI
 from daimon.core.turn.openai_environment import EnvironmentPort
 from daimon.core.turn.openai_host import HOST, OpenAIHostRuntime, driver
@@ -601,8 +601,12 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
         return infrastructure_usd
 
     guard = None
-    if spend_limit is not None and not native_cap and price is not None:
-        guard = SpendGuard(limit_cents=spend_limit, price=price, notify=spend_cap_notifier(request))
+    host_limit = None if native_cap else spend_limit
+    hear = spend_hearer(request)
+    if price is not None and (host_limit is not None or hear is not None):
+        guard = SpendGuard(
+            limit_cents=host_limit, price=price, notify=spend_cap_notifier(request), hear=hear
+        )
     # A shared thread on a channel's own deployment has no caller to mint for; an
     # agent's own copy mints each asker's credential, which hides personal sign-ins.
     shared = (

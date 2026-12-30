@@ -18,7 +18,7 @@ import structlog
 from daimon.core.temporary_helpers import HelperRefused, narrowed_target
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier, spend_hearer
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -963,6 +963,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             notify=spend_cap_notifier(request),
             provider="selfhosted",
             infrastructure_usd=setup.infrastructure_usd,
+            hear=spend_hearer(request),
         ),
         session_plan=plan,
         agents=agents,

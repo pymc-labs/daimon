@@ -1450,6 +1450,7 @@ class TurnOriginRow(BaseModel):
     self_helpers: bool = False
     helper_key: str | None = None
     helper_folder_token: str | None = Field(default=None, repr=False)
+    helper_folder_blocked: bool = False
     own_dm_reach: bool = False
     reach_read: bool = False
     public_thread: bool = False

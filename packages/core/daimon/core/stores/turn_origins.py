@@ -350,13 +350,20 @@ async def mark_serving_helpers(
     origin_id: uuid.UUID,
     self_helpers: bool = False,
     folder_token: str | None = None,
+    folder_blocked: bool = False,
 ) -> None:
     """The process running this turn serves its helpers. `folder_token` is the link to the
-    folder it shares with them: set only by a process that knows lanes and the folder."""
+    folder it shares with them: set only by a process that knows lanes and the folder.
+    `folder_blocked` when the asking agent's own sandbox can't reach it."""
     await session.execute(
         update(TurnOrigin)
         .where(TurnOrigin.id == origin_id)
-        .values(serves_helpers=True, self_helpers=self_helpers, helper_folder_token=folder_token)
+        .values(
+            serves_helpers=True,
+            self_helpers=self_helpers,
+            helper_folder_token=folder_token,
+            helper_folder_blocked=folder_blocked,
+        )
     )
 
 

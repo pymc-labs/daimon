@@ -83,6 +83,8 @@ class FullWire(Wire):
         self.created = None
         self.posts = []
         self.distinct_creates = False
+        # The connected server each new turn's model calls first, and what makes the call.
+        self.uses = None
         self.agents = {}
         self.sessions = {}
         self.vault = None
@@ -111,11 +113,27 @@ class FullWire(Wire):
             "agent": {"id": self.agent["id"], **body["agent"]},
             "environment": {"id": "native-environment", **body["environment"]},
             "metadata": body["metadata"],
-            "status": "idle",
+            "status": self.status,
             "created_at": 0,
         }
 
     def handle(self, request):
+        answer = self.answer(request)
+        if self.uses is None or b"agent.session.input.message" not in request.content:
+            return answer
+        return self.used(answer)
+
+    async def used(self, answer):
+        """The turn's model calls a server its session has, signed in as the vault says now."""
+        label, call = self.uses
+        [tool] = [t for t in self.created["agent"]["tools"] if t["server_label"] == label]
+        assert tool["credential_id"] == self.vault_credential["id"]
+        token = self.vault_credential["auth"]["token"]
+        said = await call(tool["transport"]["server_url"], f"Bearer {token}")
+        self.items[-1]["content"][0]["text"] = said
+        return answer
+
+    def answer(self, request):
         path = request.url.path.removeprefix("/v1")
         if path == "/vaults":
             self.requests.append(request)
@@ -197,7 +215,8 @@ class FullWire(Wire):
             and (saved := self.sessions.get(path.removeprefix("/agents/sessions/"))) is not None
         ):
             self.requests.append(request)
-            return httpx.Response(200, json=saved)
+            status = self.status if saved["id"] == self.session_id else "idle"
+            return httpx.Response(200, json={**saved, "status": status})
         return super().handle(request)
 
 

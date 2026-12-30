@@ -16,6 +16,7 @@ import uuid
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -31,7 +32,14 @@ from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.helper_folder import clean_path, file_url, folder_commands, one_file
+from daimon.core.helper_folder import (
+    FOLDER_FULL,
+    FOLDER_FULL_BLOCKED,
+    clean_path,
+    file_url,
+    folder_commands,
+    one_file,
+)
 from daimon.core.helpers import MAX_REPLY_CHARS
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
@@ -91,18 +99,20 @@ class FolderCommands(BaseModel):
     pull: str
     push: str
     push_file: str
+    delete_file: str
 
 
 class HelperList(BaseModel):
     helpers: list[HelperAgent]
     asks: list[HelperAskLine] = []
     folder: FolderCommands | None = None
+    folder_note: str | None = None
 
 
 class HelperFile(BaseModel):
     path: str
     size: int
-    url: str
+    url: str | None = None
     id: str | None = None
 
 
@@ -113,6 +123,7 @@ class HelperAnswer(BaseModel):
     reply: str | None = None
     files: list[HelperFile] = []
     more_files: int = 0
+    folder_note: str | None = None
 
 
 class HelperAnswers(BaseModel):
@@ -131,6 +142,28 @@ def _folder_base(runtime: McpRuntime, origin: TurnOriginRow) -> str | None:
     if origin.helper_folder_token is None or app_root is None:
         return None
     return f"{app_root}/helper-folder/{origin.helper_folder_token}"
+
+
+def _blocked_note(runtime: McpRuntime, origin: TurnOriginRow) -> str | None:
+    """What an agent whose own sandbox can't reach the folder is told instead of its commands."""
+    if not origin.helper_folder_blocked or _folder_base(runtime, origin) is None:
+        return None
+    host = urlsplit(runtime.settings.mcp.app_root_url or "").hostname
+    return (
+        "Your sandbox can't open the shared folder: its environment doesn't allow Daimon's "
+        f"address ({host}). So don't put files in it or download from it. Write what a helper "
+        "needs in `message`, and ask for what you must read in its reply. What a helper saves "
+        "comes back in `files`: name its path in `files` to show it to another helper. An admin "
+        f"can change this by allowing {host} in the environment."
+    )
+
+
+def _without_links(answer: HelperAnswer, note: str | None) -> HelperAnswer:
+    """The answer for an agent that can't open the folder: its files are named, not linked."""
+    if note is None or not answer.files:
+        return answer
+    files = [file.model_copy(update={"url": None}) for file in answer.files]
+    return answer.model_copy(update={"files": files, "folder_note": note})
 
 
 def _answer(
@@ -298,8 +331,12 @@ async def _wait(
                     if base is not None
                     else None
                 )
+                note = _blocked_note(runtime, origin)
                 return [
-                    _answer(ask, runtime.settings.mcp.app_root_url, base=base, folder=folder)
+                    _without_links(
+                        _answer(ask, runtime.settings.mcp.app_root_url, base=base, folder=folder),
+                        note,
+                    )
                     for ask in asks
                 ]
         await asyncio.sleep(_POLL_S)
@@ -317,11 +354,13 @@ async def _list_helpers_impl(
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     async with runtime.session_factory() as session:
         states = await helper_asks.list_states(session, origin_id=origin.id)
-    base = _folder_base(runtime, origin)
+    base, note = _folder_base(runtime, origin), _blocked_note(runtime, origin)
+    commands = None if base is None or note is not None else folder_commands(base)
     return HelperList(
         helpers=await askable_agents(runtime, auth, origin),
         asks=[_line(state) for state in states],
-        folder=None if base is None else FolderCommands(**folder_commands(base)._asdict()),
+        folder=None if commands is None else FolderCommands(**commands._asdict()),
+        folder_note=note,
     )
 
 
@@ -363,7 +402,8 @@ async def _shown_files(
                 now=datetime.now(UTC),
             )
         except helper_folder.FolderFullError as exc:
-            raise ToolError("The folder is full: it holds at most 200 MB and 1,000 files.") from exc
+            full = FOLDER_FULL_BLOCKED if origin.helper_folder_blocked else FOLDER_FULL
+            raise ToolError(full) from exc
         if report.blocked:
             raise ToolError(f"{path} can't go in the folder: a folder of that name is in the way.")
         shown.append(UploadedFile(id=path, name=path, size=len(upload.content)))

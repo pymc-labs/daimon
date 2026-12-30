@@ -122,7 +122,10 @@ def test_a_copy_is_told_it_shares_no_files() -> None:
     )
     copy = helper_message("lead", ask, "https://daimon.example", copy=True)
     assert "You are a copy of lead" in copy and "files move only by link" in copy
-    assert "copy of" not in helper_message("lead", ask, "https://daimon.example")
+    temporary = helper_message("lead", ask, "https://daimon.example")
+    assert "copy of" not in temporary
+    assert "need something from lead to go on, end your reply with the question" in temporary
+    assert "end your reply" not in copy, "an ask of the previous release's is not asked again"
 
 
 def test_a_copys_turn_uses_its_own_key() -> None:

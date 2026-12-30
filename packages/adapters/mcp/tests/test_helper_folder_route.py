@@ -71,8 +71,8 @@ def _app(sessionmaker: async_sessionmaker[AsyncSession]) -> Starlette:
     route = build_helper_folder_route(sessionmaker)
     return Starlette(
         routes=[
-            Route("/helper-folder/{token}", route, methods=["GET", "PUT"]),
-            Route("/helper-folder/{token}/{path:path}", route, methods=["GET", "PUT"]),
+            Route("/helper-folder/{token}", route, methods=["GET", "PUT", "DELETE"]),
+            Route("/helper-folder/{token}/{path:path}", route, methods=["GET", "PUT", "DELETE"]),
         ]
     )
 
@@ -218,7 +218,8 @@ async def test_what_the_folder_may_not_take_is_refused_in_plain_words_and_saves_
     assert notes.text == (
         "Saved 1 file.\nLeft out ln (it is a link), ../up.txt (its path is not allowed).\n"
     )
-    assert crowded.status_code == 413 and "nothing was saved" in crowded.text
+    assert crowded.status_code == 413 and crowded.text.startswith("Nothing was saved")
+    assert "delete_file" in crowded.text, "it says how to make room"
     assert garbage.status_code == 400 and "Nothing was saved." in garbage.text
     assert escape.status_code == 400 and huge.status_code == 413
     async with committing_sessionmaker() as session:
@@ -246,7 +247,7 @@ async def test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl(
     while not server.started:
         await asyncio.sleep(0)  # sleep-ok: yields until the local server is listening
     base = f"http://127.0.0.1:{port}/helper-folder/{TOKEN}"
-    pull, push, push_file = folder_commands(base)
+    pull, push, push_file, delete_file = folder_commands(base)
     (tmp_path / "shared" / "sub").mkdir(parents=True)
     (tmp_path / "shared" / "hello.txt").write_text("hi")
     (tmp_path / "shared" / "sub" / "deep.txt").write_text("deep")
@@ -276,6 +277,9 @@ async def test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl(
         other = tmp_path / "other"
         other.mkdir()
         await sh(pull, other)
+        deleted = await sh(delete_file.replace("<path>", "hello.txt"), other)
+        again = await sh(delete_file.replace("<path>", "hello.txt"), other)
+        old_copy = await sh(push, other)
     finally:
         server.should_exit = True
         await serving
@@ -284,3 +288,7 @@ async def test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl(
     assert refused == "A file may be at most 24 MB.\n", "a refused upload shows its words"
     assert (other / "shared" / "sub" / "deep.txt").read_text() == "deep"
     assert (other / "shared" / "dir" / "one.txt").read_text() == "one"
+    assert deleted == "Deleted hello.txt.\n" and again == "There is no hello.txt in the folder.\n"
+    assert old_copy == ("Nothing new to save.\nLeft out, because it was deleted: hello.txt.\n"), (
+        "the copy pulled before it was deleted does not bring it back"
+    )

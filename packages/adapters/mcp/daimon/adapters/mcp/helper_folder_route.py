@@ -19,8 +19,7 @@ from typing import IO
 import structlog
 from daimon.adapters.mcp.uploads import capped_body
 from daimon.core.helper_folder import (
-    MAX_FOLDER_BYTES,
-    MAX_FOLDER_FILES,
+    FOLDER_FULL,
     MAX_UNPACKED_BYTES,
     BadArchiveError,
     LeftOut,
@@ -38,10 +37,7 @@ from starlette.responses import PlainTextResponse, Response, StreamingResponse
 log = structlog.get_logger(__name__)
 
 _NOT_FOUND = "unknown or expired link\n"
-_FULL = (
-    f"The folder holds at most {MAX_FOLDER_BYTES // 1_000_000} MB and {MAX_FOLDER_FILES:,} "
-    "files, so nothing was saved.\n"
-)
+_FULL = f"Nothing was saved. {FOLDER_FULL}\n"
 _HEADERS = {
     "Cache-Control": "private, no-store",
     "Content-Security-Policy": "sandbox",
@@ -65,6 +61,8 @@ def _report_lines(report: helper_folder.WriteReport, left_out: list[LeftOut]) ->
     notes: list[str] = []
     if report.kept_newer:
         notes.append(f"Kept the newer version of {_say(report.kept_newer)}.")
+    if report.stay_deleted:
+        notes.append(f"Left out, because it was deleted: {_say(report.stay_deleted)}.")
     if report.blocked:
         notes.append(f"A file and a folder can't share a name: {_say(report.blocked)}.")
     if left_out:
@@ -115,7 +113,7 @@ def _add(tar: tarfile.TarFile, path: str, content: bytes, mtime: datetime) -> No
 def build_helper_folder_route(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> Callable[[Request], Awaitable[Response]]:
-    """Build `GET|PUT /helper-folder/{token}[/{path}]`."""
+    """Build `GET|PUT /helper-folder/{token}[/{path}]`, and `DELETE` for one file."""
 
     async def pull(access: helper_folder.FolderAccess) -> Response:
         spool = tempfile.TemporaryFile()  # noqa: SIM115  # streamed, then closed, below
@@ -205,6 +203,19 @@ def build_helper_folder_route(
             )
         return PlainTextResponse(f"Saved {path}.\n", status_code=201)
 
+    async def delete_file(access: helper_folder.FolderAccess, path: str) -> Response:
+        try:
+            async with session_factory.begin() as session:
+                deleted = await helper_folder.delete_file(
+                    session, access=access, path=path, now=datetime.now(UTC)
+                )
+        except helper_folder.LinkEndedError:
+            return PlainTextResponse(_NOT_FOUND, status_code=404)
+        # Gone either way, so a second delete is no error.
+        return PlainTextResponse(
+            f"Deleted {path}.\n" if deleted else f"There is no {path} in the folder.\n"
+        )
+
     async def helper_folder_route(request: Request) -> Response:
         token = request.path_params["token"]
         raw = request.path_params.get("path", "")
@@ -213,12 +224,16 @@ def build_helper_folder_route(
         if access is None:
             return PlainTextResponse(_NOT_FOUND, status_code=404)
         if not raw:
+            if request.method == "DELETE":
+                return PlainTextResponse("Name the one file to delete.\n", status_code=400)
             return await (pull(access) if request.method == "GET" else push(request, access))
         path = clean_path(raw)
         if path is None:
             return PlainTextResponse("That is not a path in the folder.\n", status_code=400)
         if request.method == "GET":
             return await get_file(access, path)
+        if request.method == "DELETE":
+            return await delete_file(access, path)
         return await put_file(request, access, path)
 
     return helper_folder_route

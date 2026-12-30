@@ -154,6 +154,66 @@ async def test_a_path_that_comes_twice_is_one_file_and_its_last_version_wins(
     assert await _content(db_session, access) == {"a.txt": b"one", "b.txt": b"b"}
 
 
+async def test_a_deleted_file_stays_deleted_until_a_new_version_comes(
+    db_session: AsyncSession,
+) -> None:
+    origin = await _origin(db_session)
+    access = FolderAccess(origin.id, origin.tenant_id)
+    await _write(db_session, access, ("a.txt", b"one"), ("b.txt", b"b"))
+    await _write(db_session, access, ("a.txt", b"two"))
+
+    assert await helper_folder.delete_file(db_session, access=access, path="a.txt", now=NOW)
+    again = await helper_folder.delete_file(db_session, access=access, path="a.txt", now=NOW)
+    assert not again, "a file that is not there is no error"
+    assert await _content(db_session, access) == {"b.txt": b"b"}
+    assert await helper_folder.read_file(db_session, origin_id=origin.id, path="a.txt") is None
+    assert [
+        row.path for row in await helper_folder.list_files(db_session, origin_id=origin.id)
+    ] == ["b.txt"]
+
+    for old in (b"one", b"two"):
+        report = await _write(db_session, access, ("a.txt", old), ("b.txt", b"b"), keep_newer=True)
+        assert report == helper_folder.WriteReport(stay_deleted=["a.txt"]), old
+    assert await _content(db_session, access) == {"b.txt": b"b"}
+
+    edited = await _write(db_session, access, ("a.txt", b"three"), keep_newer=True)
+    assert edited.saved == ["a.txt"], "a changed file is a new one"
+    await helper_folder.delete_file(db_session, access=access, path="a.txt", now=NOW)
+    sent = await _write(db_session, access, ("a.txt", b"three"))
+    assert sent.saved == ["a.txt"], "sent on its own, the same file is wanted back"
+    assert await _content(db_session, access) == {"a.txt": b"three", "b.txt": b"b"}
+
+
+async def test_a_deleted_file_leaves_its_room_and_its_name(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(helper_folder, "MAX_FOLDER_BYTES", 10)
+    monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 1)
+    origin = await _origin(db_session)
+    access = FolderAccess(origin.id, origin.tenant_id)
+    await _write(db_session, access, ("a", b"1234567890"))
+    await helper_folder.delete_file(db_session, access=access, path="a", now=NOW)
+
+    report = await _write(db_session, access, ("a/b", b"0987654321"))
+
+    assert report.saved == ["a/b"], "neither its bytes, its place nor its name counts any more"
+
+
+async def test_a_stopped_helper_deletes_nothing(db_session: AsyncSession) -> None:
+    origin = await _origin(db_session)
+    ask = await _helper_ask(db_session, origin)
+    await _write(db_session, FolderAccess(origin.id, origin.tenant_id), ("a", b"x"))
+    await helper_asks.stop_open_asks(db_session, origin_id=origin.id, now=NOW)
+
+    with pytest.raises(LinkEndedError):
+        await helper_folder.delete_file(
+            db_session,
+            access=FolderAccess(origin.id, origin.tenant_id, ask.id),
+            path="a",
+            now=NOW,
+        )
+
+
 async def test_every_version_says_whose_it_is(db_session: AsyncSession) -> None:
     origin = await _origin(db_session)
     ask = await _helper_ask(db_session, origin)

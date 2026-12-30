@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,6 +22,8 @@ from typing import Any, cast
 import httpx
 import pytest
 from anthropic.types.beta import (
+    BetaCloudConfig,
+    BetaLimitedNetwork,
     BetaManagedAgentsAgent,
     BetaManagedAgentsAgentReference,
     BetaManagedAgentsMultiagent,
@@ -37,6 +40,7 @@ from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.helper_folder import one_file
 from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ScopeContext, TenantScopeRef
@@ -45,6 +49,7 @@ from daimon.core.stores import (
     agent_tool_rules,
     connections,
     helper_asks,
+    helper_folder,
     scoped_config_write,
     selfhosted_catalog,
     tenant_ledger,
@@ -59,24 +64,43 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.temporary_helpers import SANDBOX_TOOLS
 from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn import host_spend_cap
 from daimon.core.turn.admission import admit
-from daimon.core.turn.outcomes import HelperLine, TurnObservation, drain_outcomes
+from daimon.core.turn.helper_sessions import HELPER_SESSIONS
+from daimon.core.turn.outcomes import (
+    HelperLine,
+    SideCost,
+    TurnObservation,
+    current_outcome,
+    drain_outcomes,
+)
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.eventually import eventually
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_connections import FakeServer
+from daimon.testing.shared_connections import tool as listed_tool
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG, ma_model_usage
 from mux.testing.fake_model_server import say
 from sqlalchemy import text
 
 from packages.adapters.mcp.tests.harness import auth_identity
 
-from .selfhosted_e2e import CHANNEL, OTHER_MODEL, PERSON, PLATFORM, THREAD, replying
+from .selfhosted_e2e import (
+    ASK,
+    CHANNEL,
+    OTHER_MODEL,
+    PERSON,
+    PLATFORM,
+    PROMPT,
+    THREAD,
+    replying,
+)
 from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
 from .test_selfhosted_moves import moves as moves
 from .test_temporary_helpers import BACKENDS, DAIMON, GEMINI, NOTES, SANDBOX, Team, _sent
@@ -99,6 +123,16 @@ def _spent(output_tokens: int) -> dict[str, Any]:
         "is_error": False,
         "model_request_start_id": "evt_start",
         "model_usage": ma_model_usage(output_tokens=output_tokens).model_dump(mode="json"),
+        "processed_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _said(words: str) -> dict[str, Any]:
+    """Claude's event for something a turn says before it is over."""
+    return {
+        "type": "agent.message",
+        "id": "evt_said",
+        "content": [{"type": "text", "text": words}],
         "processed_at": datetime.now(UTC).isoformat(),
     }
 
@@ -194,6 +228,11 @@ class Turn:
         )
         return found.answers
 
+    async def list(self) -> Any:
+        return await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+            self.runtime, self.auth, origin_context_id=str(self.origin.id)
+        )
+
     async def stop(self, ask: Any) -> Any:
         return await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
             self.runtime, self.auth, origin_context_id=str(self.origin.id), ask_id=ask.ask_id
@@ -235,7 +274,12 @@ def _host(team: Team) -> None:
 
 @asynccontextmanager
 async def _asking(
-    team: Team, *, role: Role = Role.ADMIN, hosted: bool = True, confirm: Any = None
+    team: Team,
+    *,
+    role: Role = Role.ADMIN,
+    hosted: bool = True,
+    confirm: Any = None,
+    deadline: datetime | None = None,
 ) -> AsyncIterator[Turn]:
     moves, e2e = team.moves, team.moves.e2e
     if hosted:
@@ -276,7 +320,7 @@ async def _asking(
                 e2e.deps,
                 admission,
                 origin="chat",
-                deadline=None,
+                deadline=deadline,
                 confirm_write=confirm,
                 provider_action=None,
             ):
@@ -547,6 +591,67 @@ async def test_a_helper_asked_again_goes_on_even_after_it_was_stopped(team: Team
     assert "WAIT" in claude.prompts[0] and "Go on" in claude.prompts[1]
 
 
+@pytest.fixture
+def ended_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ending a helper's session is tried once, not again as time passes."""
+    monkeypatch.setattr(HELPER_SESSIONS, "_delays", (0.0,))
+
+
+async def test_a_temporary_helpers_claude_session_ends_with_the_turn_and_a_saved_ones_stays(
+    team: Team, ended_once: None
+) -> None:
+    async with _asking(team) as turn:
+        await _hire(team, "agent_reviewer", "Reviewer", made=LONG_AGO)
+        assert (await turn.ask("new")).status == "done"
+        assert (await turn.ask("Reviewer")).status == "done"
+        assert await _open(team) == {"sess_1", "sess_2"}, "both may still be asked again"
+    await HELPER_SESSIONS.wait()
+    assert await _open(team) == {"sess_2"}, "only a saved agent goes on in a later turn"
+    assert team.moves.claude.sessions["sess_2"]["archived_at"] is None
+
+
+async def _open(team: Team) -> set[str]:
+    """The Claude sessions neither archived nor out of use."""
+    async with team.moves.e2e.sessionmaker() as db:
+        rows = await db.execute(
+            text("SELECT ma_session_id FROM thread_sessions WHERE status='live'")
+        )
+        live = {row[0] for row in rows}
+    sessions = team.moves.claude.sessions
+    return {key for key in live if sessions[key]["archived_at"] is None}
+
+
+@pytest.mark.parametrize("told", [True, False], ids=["usage-told", "usage-not-told"])
+async def test_a_temporary_helpers_openai_session_goes_once_its_usage_is_final(
+    team: Team, ended_once: None, told: bool
+) -> None:
+    openai = team.moves.openai
+    if not told:
+        openai.usage = None
+    async with _asking(team) as turn:
+        assert (await turn.ask("new", model="Astra")).status == "done"
+        assert not openai.deleted, "it may still be asked again"
+    await HELPER_SESSIONS.wait()
+    assert openai.deleted == told, "what it cost can only be read from the session"
+
+
+async def test_a_helpers_session_that_cannot_be_ended_never_troubles_the_turn(
+    team: Team, ended_once: None
+) -> None:
+    team.moves.claude.router.routes.insert(
+        0,
+        (
+            "POST",
+            re.compile(r"/v1/sessions/[^/]+/archive"),
+            lambda *_: httpx.Response(400, json={"type": "error", "error": {"type": "api_error"}}),
+        ),
+    )
+    async with _asking(team) as turn:
+        assert (await turn.ask("new")).status == "done"
+    await HELPER_SESSIONS.wait()
+    assert await _open(team) == {"sess_1"}
+
+
 @pytest.mark.parametrize(
     ("role", "model", "why"),
     [
@@ -729,7 +834,8 @@ async def test_a_helper_that_leads_copies_of_itself_is_held_by_claudes_own_limit
 
         again = await works(turn, first.ask_id, 920, ended="budget_reached")
         assert limits()[0] == "900", "the $7 it had cost and the $2 left"
-        assert (again.status, again.reply) == ("failed", BUDGET_SPENT)
+        written = "What it had written so far, unfinished:\nFrom Claude"
+        assert (again.status, again.reply) == ("failed", f"{BUDGET_SPENT}\n\n{written}")
         refused = await turn.ask("new")
         assert (refused.status, refused.reply) == ("failed", BUDGET_SPENT)
 
@@ -747,11 +853,12 @@ async def test_an_agent_made_this_turn_that_leads_itself_has_claudes_own_limit_t
     assert "budget" not in saved, "a saved agent spends as it does when it answers"
 
 
-async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team) -> None:
-    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(18_600_000)]})
-    assert team.moves.openai.usage is not None
-    team.moves.openai.usage["output_tokens"] = 10_000  # $0.40, on top of the $9.30 spent
-    await _credit(team, 20)  # the team can pay for both
+@asynccontextmanager
+async def _nearly_spent(team: Team) -> AsyncIterator[tuple[Turn, Any, Script]]:
+    """A turn whose helpers cost $9.70 so far, one of them, on Claude, that waits, and
+    Claude's script."""
+    script = Script(team.moves.claude, {"WAIT": [], "SPEND": [_spent(19_400_000)]})
+    await _credit(team, 20)  # the team can pay for more
 
     async def working() -> bool:
         return len(script.waiting) == 1
@@ -763,11 +870,287 @@ async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(team: Team
         assert (await turn.wait(spent))[0].status == "done"
         waiting = await turn.ask("new", "WAIT", wait=False)
         assert await eventually(working)
+        yield turn, waiting, script
+
+
+async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
+    assert team.moves.openai.usage is not None
+    team.moves.openai.usage["output_tokens"] = 5_000  # $0.20
+    async with _nearly_spent(team) as (turn, waiting, _):
         for _ in range(2):  # the second passes the limit, and keeps its reply
             answer = await turn.ask("new", model="Astra")
             assert (answer.status, answer.reply) == ("done", "answer turn-1")
         [stopped] = await turn.wait(waiting)
         assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_a_cost_openai_tells_while_a_helper_runs_stops_it_and_the_others(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
+    openai = team.moves.openai
+    openai.running, openai.usage["output_tokens"] = True, 10_000  # $0.40, and it goes on
+    async with _nearly_spent(team) as (turn, waiting, _):
+        running = await turn.ask("new", model="Astra", wait=False)
+        for stopped in await turn.wait(waiting, running):
+            assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+        assert openai.cancelled, "a helper past the limit must not go on at its provider"
+
+
+async def test_a_cost_gemini_has_not_told_yet_stops_nobody_until_it_is_known(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
+    gemini = team.gemini
+    gemini.running, gemini.output_tokens = True, 110_000  # $0.41
+
+    async def working() -> bool:
+        return gemini.turns == 1
+
+    async def both() -> bool:
+        return len(script.waiting) == 2
+
+    async with _nearly_spent(team) as (turn, waiting, script):
+        unknown = await turn.ask("new", model=":".join(GEMINI), wait=False)
+        assert await eventually(working)
+        meanwhile = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(both), "a cost not known yet must not keep others from starting"
+        gemini.finish()
+        [answer] = await turn.wait(unknown)
+        assert (answer.status, answer.reply) == ("done", "answer"), "it had finished"
+        for stopped in await turn.wait(waiting, meanwhile):
+            assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_what_a_helpers_own_copies_cost_counts_too(team: Team) -> None:
+    script = Script(team.moves.claude, {"WAIT": [], "WRITE": _held_call("daimon-mcp", GATED)})
+
+    async def working() -> bool:
+        return len(script.waiting) == 1
+
+    async def approve(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        helper = current_outcome.get()
+        assert helper is not None
+        helper.side_costs["its copy"] = SideCost(Decimal(11))
+        return "approved"
+
+    async with _asking(team, confirm=approve) as turn:
+        waiting = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(working)
+        leading = await turn.ask("new", "WRITE", tools=["daimon-mcp"], wait=False)
+        [stopped, _] = await turn.wait(waiting, leading)
+        assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_a_helper_out_of_time_ends_before_the_turn_and_hands_over_what_it_wrote(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What it cost was never told, so it counts $1 on top of the $9.70 spent before it."""
+    held = [_said("Half done."), *_held_call("daimon-mcp", GATED)]
+    script = Script(team.moves.claude, {"SPEND": [_spent(19_400_000)], "LONG": held})
+    await _credit(team, 20)
+    asked = asyncio.Event()
+
+    async def nobody_there(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.set()
+        return await asyncio.Future()
+
+    async def working() -> bool:
+        return len(script.waiting) == 1
+
+    deadline = datetime.now(UTC) + timedelta(seconds=50)
+    async with _asking(team, confirm=nobody_there, deadline=deadline) as turn:
+        spent = await turn.ask("new", "SPEND", wait=False)
+        assert await eventually(working)
+        script.finish(next(iter(script.waiting)))
+        assert (await turn.wait(spent))[0].status == "done"
+        long = await turn.ask("new", "LONG", tools=["daimon-mcp"], wait=False)
+        await asked.wait()
+        # 41 of its 50 seconds pass: the last fifth is kept for the turn's own answer.
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 41)
+        [late] = await turn.wait(long)
+        another = await turn.ask("new")
+        assert (late.status, late.reply) == (
+            "failed",
+            "Helper ran out of time before it finished.\n\n"
+            "What it had written so far, unfinished:\nHalf done.",
+        )
+        assert (another.status, another.reply) == ("failed", BUDGET_SPENT)
+
+
+def _lose_once(claude: ClaudeWire) -> list[str]:
+    """Claude loses the session that the first answer to a tool call is sent to."""
+    lost: list[str] = []
+
+    def lose(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if lost or json.loads(call.content)["events"][0]["type"] == "user.message":
+            raise NotHandled
+        lost.append(match[1])
+        error = {"type": "not_found_error", "message": "session not found"}
+        return httpx.Response(404, json={"type": "error", "error": error})
+
+    claude.router.routes.insert(0, ("POST", re.compile(r"/v1/sessions/([^/]+)/events"), lose))
+    return lost
+
+
+@pytest.mark.parametrize(
+    ("each", "other"),
+    [(9_800_000, ("done", "From Claude")), (10_400_000, ("stopped", BUDGET_SPENT))],
+    ids=["within-the-limit", "past-it-together"],
+)
+async def test_a_helper_whose_session_is_replaced_partway_pays_for_both(
+    team: Team, each: int, other: tuple[str, str]
+) -> None:
+    """Claude loses its session while the person approves its write, so it starts over."""
+    claude = team.moves.claude
+    writes = [_spent(each), *_held_call("daimon-mcp", GATED)]
+    script = Script(claude, {"WAIT": [], "WRITE": writes})
+    lost = _lose_once(claude)
+
+    async def working() -> bool:
+        return bool(script.waiting)
+
+    await _credit(team, 20)
+
+    async def approve(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        return "approved"
+
+    async with _asking(team, confirm=approve) as turn:
+        waiting = await turn.ask("new", "WAIT", wait=False)
+        assert await eventually(working)
+        answer = await turn.ask("new", "WRITE", tools=["daimon-mcp"])
+        assert lost == ["sess_2"] and "sess_3" in claude.sessions, "it must have been replaced"
+        assert (answer.status, answer.reply) == ("done", "From Claude")
+        for session in list(script.waiting):
+            if other[0] == "done":
+                script.finish(session)
+        [waited] = await turn.wait(waiting)
+        assert (waited.status, waited.reply) == other
+
+
+def _limited(team: Team, *hosts: str, servers: bool) -> None:
+    """The agent's Claude environment lets its sandbox reach only these hosts."""
+    claude = team.moves.claude
+    claude.environment.config = BetaCloudConfig(
+        type="cloud",
+        networking=BetaLimitedNetwork(
+            type="limited",
+            allowed_hosts=list(hosts),
+            allow_mcp_servers=servers,
+            allow_package_managers=False,
+        ),
+        packages=EMPTY_CLOUD_CONFIG.packages,
+    )
+    changed = MARouter()
+    changed.add_environment(claude.environment)
+    changed.add_environment_list(claude.environment)
+    claude.router.routes[:0] = changed.routes
+
+
+async def _share(turn: Turn, path: str, content: bytes) -> None:
+    """The asking agent puts a file in the folder."""
+    async with turn.team.moves.e2e.sessionmaker.begin() as db:
+        await helper_folder.write_files(
+            db,
+            access=helper_folder.FolderAccess(turn.origin.id, turn.origin.tenant_id),
+            files=one_file(path, content),
+            keep_newer=False,
+            now=datetime.now(UTC),
+        )
+
+
+def _mounts(claude: ClaudeWire) -> list[tuple[str, str, bytes]]:
+    """Each file mounted into a session: which one, the path the helper finds it at, its upload."""
+    calls = [
+        (match[1], json.loads(call.content)["mount_path"])
+        for call in claude.calls
+        if (match := re.fullmatch(r"/v1/sessions/([^/]+)/resources", call.url.path))
+    ]
+    return [
+        (session, f"/mnt/session/uploads{path}", content)
+        for (session, path), content in zip(calls, claude.mounted, strict=True)
+    ]
+
+
+async def test_a_helper_whose_network_keeps_it_from_the_folder_gets_its_files_mounted(
+    team: Team,
+) -> None:
+    claude = team.moves.claude
+    _limited(team, servers=True)
+    async with _asking(team) as turn:
+        await _share(turn, "data/my totals.csv", b"\xff\x00binary")
+        await _share(turn, "notes.txt", b"more")
+        first = await turn.ask("new", files=["data/my totals.csv"])
+        again = await turn.ask(first.ask_id, "Go on", files=["notes.txt"])
+        assert (first.status, again.status) == ("done", "done")
+        mounts = _mounts(claude)
+        with_server = await turn.ask("new", tools=["daimon-mcp"], files=["notes.txt"])
+        assert with_server.status == "done"
+        listed = await turn.list()
+
+    (one, path, data), (two, second, more) = mounts
+    assert one == two == "sess_1", "asked again, it goes on in its session"
+    assert path.endswith("/data/my_totals.csv") and second.endswith("/notes.txt")
+    assert b"\xff\x00binary" in data and b"more" in more, "the files' own bytes"
+    asked, asked_again, reaching = claude.prompts
+    assert path in asked and second in asked_again and path not in asked_again
+    for prompt in (asked, asked_again):
+        assert "helper-folder" not in prompt, "a command that would fail there"
+        assert "/mnt/session/outputs" in prompt, "how its own files come back"
+    assert "helper-folder" in reaching, "Daimon's server is a host it may reach"
+    assert _mounts(claude) == mounts, "so it pulls the folder itself"
+    assert listed.folder is not None, "and so does the agent that asked"
+    async with team.moves.e2e.sessionmaker() as db:
+        due = await db.scalar(text("SELECT count(*) FROM pending_file_deletes"))
+    assert due == 2, "every upload is deleted later"
+
+
+async def test_a_replaced_session_gets_its_files_again_and_a_blocked_agent_is_told(
+    team: Team,
+) -> None:
+    claude = team.moves.claude
+    _limited(team, servers=False)
+    Script(claude, {"WRITE": _held_call("daimon-mcp", GATED)})
+    lost = _lose_once(claude)
+
+    async def approve(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        return "approved"
+
+    async with _asking(team, confirm=approve) as turn:
+        await _share(turn, "notes.txt", b"more")
+        answer = await turn.ask("new", "WRITE", tools=["daimon-mcp"], files=["notes.txt"])
+        listed = await turn.list()
+
+    assert lost == ["sess_1"] and answer.status == "done", "it must have been replaced"
+    first, second = _mounts(claude)
+    assert (first[0], second[0]) == ("sess_1", "sess_2"), "a new session has none of the mounts"
+    assert second[1] in claude.prompts[-1]
+    assert listed.folder is None and "allowing daimon" in (listed.folder_note or "")
+
+
+async def test_a_file_that_cannot_be_mounted_is_named_and_the_helper_still_runs(
+    team: Team,
+) -> None:
+    claude = team.moves.claude
+    _limited(team, servers=True)
+    refused = {"type": "error", "error": {"type": "invalid_request_error", "message": "No"}}
+    claude.router.routes.insert(
+        0,
+        (
+            "POST",
+            re.compile(r"/v1/sessions/[^/]+/resources"),
+            lambda *_: httpx.Response(400, json=refused),
+        ),
+    )
+    async with _asking(team) as turn:
+        await _share(turn, "notes.txt", b"more")
+        assert (await turn.ask("new", files=["notes.txt"])).status == "done"
+    [prompt] = claude.prompts
+    assert "could not be given to you, so say so in your reply: notes.txt." in prompt
 
 
 def _off(session: dict[str, Any]) -> set[str]:
@@ -997,8 +1380,10 @@ async def test_a_tool_its_maker_must_ask_before_using_is_not_passed_on_where_the
     assert (_servers(made), _off(made)) == left
 
 
-async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> None:
-    """The team's agent is one saved at `at`, listing its provider's own `tools`."""
+async def _saved_at(
+    team: Team, at: Choice, tools: tuple[str, ...] | None, *servers: MCPConnection
+) -> None:
+    """The team's agent is one saved at `at`, listing its provider's own `tools` and `servers`."""
     e2e, model = team.moves.e2e, at[1]
     provider = cast(Provider, at[0])
     record = await SelfHostedAgents(e2e.sessionmaker).create(
@@ -1006,12 +1391,15 @@ async def _saved_at(team: Team, at: Choice, tools: tuple[str, ...] | None) -> No
         AgentSpec(
             name="Saved",
             model=ModelRef(provider=provider, id=model),
-            mcp_servers=(MCPConnection(name="daimon-mcp", url=DAIMON),),
+            mcp_servers=(MCPConnection(name="daimon-mcp", url=DAIMON), *servers),
             tools=None
             if tools is None
-            else tuple(
-                ToolSpec(name=t, kind="mcp_toolset" if t == "daimon-mcp" else "builtin")
-                for t in tools
+            else (
+                *(
+                    ToolSpec(name=t, kind="mcp_toolset" if t == "daimon-mcp" else "builtin")
+                    for t in tools
+                ),
+                *(ToolSpec(name=s.name, kind="mcp_toolset") for s in servers),
             ),
         ),
         key="saved",
@@ -1370,3 +1758,63 @@ async def test_an_agent_of_daimons_given_more_during_the_turn_is_refused_what_it
     else:
         assert answer.status == "failed" and "turned on for it" in answer.reply, answer.reply
         assert refused in answer.reply.partition(" was turned on")[0]
+
+
+@pytest.fixture
+async def notes(monkeypatch: pytest.MonkeyPatch) -> FakeServer:
+    """The server at `NOTES`, which the team's agent lists."""
+    server = FakeServer([listed_tool("read_note", reads=True, title="string")])
+    host, send = httpx.URL(NOTES).host, httpx.AsyncHTTPTransport.handle_async_request
+    loop = asyncio.get_running_loop()
+    resolve = loop.getaddrinfo
+
+    async def found(name: str, port: int, **options: Any) -> list[Any]:
+        if name != host:
+            return await resolve(name, port, **options)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    async def edge(transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        if request.headers["host"] != host:
+            return await send(transport, request)
+        await request.aread()
+        return await server(request)
+
+    monkeypatch.setattr(loop, "getaddrinfo", found)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", edge)
+    return server
+
+
+async def _read_note(url: str, authorization: str) -> str:
+    """As a provider's model calls a tool of a server its session has."""
+    call = {"name": "read_note", "arguments": {"title": "Plan"}}
+    async with httpx.AsyncClient() as client:
+        answer = await client.post(
+            url,
+            headers={"Authorization": authorization},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call},
+        )
+    return answer.text
+
+
+@pytest.mark.parametrize("to", [OPENAI, GEMINI, A], ids=lambda to: to[0])
+async def test_a_temporary_helper_calls_a_connected_server_it_was_given_through_daimon(
+    team: Team, notes: FakeServer, to: Choice
+) -> None:
+    """The self-hosted one is given it by the team's own agent there."""
+    e2e = team.moves.e2e
+    if to == A:
+        await _saved_at(team, A, ("bash",), MCPConnection(name="notes", url=NOTES))
+        read = {"call_id": "c1", "name": "notes__read_note", "arguments": {"title": "Plan"}}
+        e2e.pi.script([PROMPT, ASK, {"tool": read}, *replying("found it")[2:]])
+        e2e.gateway.script([say("Reading")])
+    team.moves.openai.uses = team.gemini.uses = ("notes", _read_note)
+
+    async with _asking(team) as turn:
+        answer = await turn.ask("new", model=to[1], tools=["notes", "daimon-mcp"])
+
+    assert answer.status == "done", answer.reply
+    assert notes.calls == [("read_note", {"title": "Plan"})], "the call must reach the server once"
+    assert notes.keys == {None}, "the server must not be shown Daimon's own credential"
+    assert "found it" in answer.reply, "the helper must be given what the server answered"
+    sent = "".join(_sent(call) for wire in team.wires()[1:] for call in wire)
+    assert NOTES not in sent, "only Daimon must know where the server is"

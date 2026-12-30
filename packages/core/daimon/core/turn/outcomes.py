@@ -183,6 +183,9 @@ class TurnObservation:
     side_costs: dict[str, SideCost] = field(default_factory=dict[str, SideCost], kw_only=True)
     """What ran for this turn outside its own session, by that session's or thread's id. Its
     own rows record it: the outcome row leaves it out, the cost a person is shown counts it."""
+    on_spend: Callable[[Decimal], None] | None = field(default=None, kw_only=True)
+    """Hears what the reply's session cost so far, in US dollars at list price, each time the
+    host reads its running usage (`SpendGuard`): set where someone counts it as it runs."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""

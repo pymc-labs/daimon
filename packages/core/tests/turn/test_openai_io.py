@@ -680,6 +680,28 @@ async def test_the_guard_polls_the_meter_at_most_once_an_interval():
 
 
 @pytest.mark.asyncio
+async def test_a_guard_with_no_limit_tells_each_new_cost_and_stops_nothing(host):
+    io, _, wire, persistence = host
+    io = OpenAITurnIO(io._backend, SCOPE, SESSION, persistence=persistence, root_turn_id="root")
+    wire.turns.append(turn("root", "in_progress"))
+    heard: list[Decimal] = []
+
+    async def notify() -> None:
+        raise AssertionError("nothing was stopped, so nobody is told")
+
+    guard = SpendGuard(
+        limit_cents=None, price=_price(), notify=notify, interval_s=0, hear=heard.append
+    )
+    # 100 input and 20 output tokens at $1000/M is $0.12; then 50 more are written.
+    for _ in range(2):
+        assert await guard.exceeded(io.replay_usage) is False
+    wire.turns[-1]["usage"] = {**wire.turns[-1]["usage"], "output_tokens": 70}
+    assert await guard.exceeded(io.replay_usage) is False
+    assert heard[0] < heard[1] and len(heard) == 2, "the same cost again is no news"
+    assert heard[1] - heard[0] == Decimal("0.05")
+
+
+@pytest.mark.asyncio
 async def test_usage_is_priced_without_cache_writes_and_the_latest_revision_wins(host):
     io, _, wire, persistence = host
     io = OpenAITurnIO(io._backend, SCOPE, SESSION, persistence=persistence, root_turn_id="root")

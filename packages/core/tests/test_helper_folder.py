@@ -158,11 +158,12 @@ def test_a_file_that_is_left_out_does_not_count_as_a_header() -> None:
     ]
 
 
-def test_the_commands_name_the_same_link_for_all_three_moves() -> None:
-    pull, push, push_file = folder_commands("https://d.example/helper-folder/tok")
+def test_the_commands_name_the_same_link_for_every_move() -> None:
+    pull, push, push_file, delete_file = folder_commands("https://d.example/helper-folder/tok")
     assert (
         pull
         == 'mkdir -p shared && curl -sSf "https://d.example/helper-folder/tok" | tar -xz -C shared'
     )
     assert push == 'tar -cz -C shared . | curl -sS -T - "https://d.example/helper-folder/tok"'
-    assert push_file.endswith('"https://d.example/helper-folder/tok/<path>"')
+    for one in (push_file, delete_file):
+        assert one.endswith('"https://d.example/helper-folder/tok/<path>"')

@@ -149,16 +149,18 @@ async def reread_turn(
 
 
 class LateUsage:
-    """Background re-reads with bounded backoff, at most one per turn."""
+    """Background re-reads with bounded backoff, at most one per turn; `name` leads its logs."""
 
     def __init__(
         self,
         *,
+        name: str = "openai_late_usage",
         delays_s: Sequence[float] = DELAYS_S,
         max_pending: int = MAX_PENDING,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._name = name
         self._delays, self._sleep, self._clock = tuple(delays_s), sleep, clock
         self._max_pending = max_pending
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -171,7 +173,7 @@ class LateUsage:
         if key in self._tasks:
             return
         if len(self._tasks) >= self._max_pending:
-            log.warning("openai_late_usage.skipped", key=key, pending=len(self._tasks))
+            log.warning(f"{self._name}.skipped", key=key, pending=len(self._tasks))
             return
         # A fresh context: nothing of the turn that scheduled it (its lease) carries over.
         task = asyncio.create_task(self._run(key, reread), context=contextvars.Context())
@@ -192,13 +194,13 @@ class LateUsage:
                     return
             except Exception as error:  # a busy thread or failed read: retry later
                 log.info(
-                    "openai_late_usage.retry",
+                    f"{self._name}.retry",
                     causes=backend_refusal_causes(error),
                     key=key,
                     attempt=attempt,
                     error_class=type(error).__name__,
                 )
-        log.warning("openai_late_usage.unknown", key=key, attempts=len(self._delays))
+        log.warning(f"{self._name}.unknown", key=key, attempts=len(self._delays))
 
 
 #: The process's re-reads, shared by every OpenAI runtime.

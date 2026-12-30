@@ -11,7 +11,7 @@ import asyncio
 import gzip
 import json
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -67,6 +67,10 @@ DAIMON = "https://daimon.example/mcp"
 """Daimon's address for the hosted providers, which take only public HTTPS."""
 
 
+UseServer = Callable[[str, str], Awaitable[str]]
+"""Calls a tool of the server at an address, with its credential; what the tool answered."""
+
+
 def _sent(call: httpx.Request | bytes) -> str:
     """A write to a provider, or a turn the harness got less the tools it was told to refuse."""
     if isinstance(call, bytes):
@@ -82,11 +86,43 @@ def _sent(call: httpx.Request | bytes) -> str:
 
 @dataclass
 class GeminiWire:
-    """Gemini's API: it keeps the agents it is sent and ends every interaction at once."""
+    """Gemini's API: it keeps the agents it is sent and ends every interaction at once,
+    or those started while it is `running` when `finish` is called. A model that `uses` a
+    connected server calls it before it answers."""
 
     calls: list[httpx.Request] = field(default_factory=list)
     agents: dict[str, Any] = field(default_factory=dict)
     turns: int = 0
+    running: bool = False
+    output_tokens: int = 8
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
+    uses: tuple[str, UseServer] | None = None
+    said: str = "answer"
+
+    async def answer(self, call: httpx.Request) -> httpx.Response:
+        if self.uses is not None and call.method == "POST" and "/interactions" in call.url.path:
+            name, use = self.uses
+            [server] = [t for t in json.loads(call.content)["tools"] if t.get("name") == name]
+            self.said = await use(server["url"], server["headers"]["Authorization"])
+        return self.handle(call)
+
+    def finish(self) -> None:
+        self.running = False
+        self.ended.set()
+
+    async def stream(self) -> AsyncIterator[bytes]:
+        await self.ended.wait()
+        yield b'data: {"event_type":"interaction.completed","event_id":"done"}\n\n'
+
+    def interaction(self, name: str) -> dict[str, Any]:
+        """A running one has no steps yet and has not said what it used."""
+        status = "in_progress" if self.running else "completed"
+        raw = interaction(name, status=status, text=self.said)
+        if self.running:
+            del raw["usage"]
+            return {**raw, "steps": []}
+        raw["usage"]["total_output_tokens"] = self.output_tokens
+        return raw
 
     def handle(self, call: httpx.Request) -> httpx.Response:
         self.calls.append(call)
@@ -105,7 +141,10 @@ class GeminiWire:
         if call.method == "POST":
             self.turns += 1
             name = f"turn-{self.turns}"
-        return httpx.Response(200, json=interaction(name))
+        elif self.running and call.url.params.get("stream") == "true":
+            sse = {"content-type": "text/event-stream"}
+            return httpx.Response(200, headers=sse, content=self.stream())
+        return httpx.Response(200, json=self.interaction(name))
 
 
 @dataclass
@@ -247,13 +286,14 @@ async def team(moves: Moves, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[T
 
     def offline(client: httpx.AsyncClient, **options: Any) -> None:
         if options.keys() == {"trust_env", "timeout", "verify", "proxy"}:  # only Gemini's client
-            options["transport"] = httpx.MockTransport(team.gemini.handle)
+            options["transport"] = httpx.MockTransport(team.gemini.answer)
         build(client, **options)
         client.event_hooks["request"].append(served_here)
 
     async def served_here(request: httpx.Request) -> None:
         if request.url.host == httpx.URL(DAIMON).host:
-            request.url = httpx.URL(str(moves.e2e.settings.mcp.public_url))
+            here = httpx.URL(str(moves.e2e.settings.mcp.public_url))
+            request.url = request.url.copy_with(scheme=here.scheme, host=here.host, port=here.port)
             request.headers["host"] = request.url.netloc.decode()
 
     monkeypatch.setattr(httpx.AsyncClient, "__init__", offline)

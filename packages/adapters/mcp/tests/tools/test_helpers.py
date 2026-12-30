@@ -4,6 +4,7 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -938,6 +939,42 @@ async def test_the_list_gives_this_turns_asks_and_the_folder_commands(
     ]
     assert listed.folder is not None
     assert f"{ROOT}/helper-folder/folder-secret" in listed.folder.pull
+
+
+async def test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_commands(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool, "WAIT_S", 0.0)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime, host = world.runtime(URL), urlsplit(URL).hostname
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session, origin_id=origin.id, folder_token="folder-secret", folder_blocked=True
+        )
+    made = await _ask(runtime, auth, origin, "argon")
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.claim_queued(session, origin_id=origin.id, skip_conversations=(), limit=1)
+    await _put(
+        committing_sessionmaker, auth, origin, "argon/a.txt", b"abc", ask_id=uuid.UUID(made.ask_id)
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id)
+    )
+    waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id), ask_ids=[made.ask_id]
+    )
+    shown = await _ask(runtime, auth, origin, "other", files=["argon/a.txt"])
+
+    assert listed.folder is None, "its commands would fail there"
+    assert listed.folder_note is not None and f"allowing {host}" in listed.folder_note
+    [answer] = waited.answers
+    assert [(f.path, f.url) for f in answer.files] == [("argon/a.txt", None)]
+    assert answer.folder_note == listed.folder_note, "it may never have listed its helpers"
+    [ask] = await _asks(committing_sessionmaker, auth, origin, shown)
+    assert [f.id for f in ask.files] == ["argon/a.txt"], "another helper can still be shown it"
 
 
 async def test_an_upload_that_cannot_go_in_the_folder_refuses_the_ask(

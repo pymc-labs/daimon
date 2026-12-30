@@ -528,7 +528,7 @@ async def test_the_helper_gets_the_folder_and_what_it_saves_as_outputs_lands_in_
     )
 
     ask = run.final_ask
-    pull, push, _ = folder_commands(f"https://daimon.example/helper-folder/{ask.files_token}")
+    pull, push, *_ = folder_commands(f"https://daimon.example/helper-folder/{ask.files_token}")
     [request] = run.scene.sent[
         next(s for s, a in run.scene.session_agents.items() if a == HELPER_ID)
     ]

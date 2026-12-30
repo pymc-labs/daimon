@@ -22,6 +22,19 @@ from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 MAX_FOLDER_BYTES = 200_000_000
 MAX_FOLDER_FILES = 1_000
 MAX_PATH_CHARS = 300
+_NO_ROOM = (
+    f"There is no room left in the folder: it holds at most {MAX_FOLDER_BYTES // 1_000_000} MB "
+    f"and {MAX_FOLDER_FILES:,} files."
+)
+#: Why a write is refused, and what whoever wrote can do about it.
+FOLDER_FULL = (
+    f"{_NO_ROOM} Delete the files nobody needs any more with the folder's "
+    "delete_file command, then try again."
+)
+#: The same for an agent whose sandbox can't reach the folder, so can't delete from it.
+FOLDER_FULL_BLOCKED = (
+    f"{_NO_ROOM} They stay until you have answered this message, so ask for fewer or smaller files."
+)
 #: What an archive may unpack to: the folder, and a few headers for each of its files.
 MAX_UNPACKED_BYTES = MAX_FOLDER_BYTES + MAX_FOLDER_FILES * 4096
 #: What may be read between two entries of an archive: the parser holds all of it at once.
@@ -168,11 +181,12 @@ def read_archive(
 
 
 class FolderCommands(NamedTuple):
-    """The three shell commands that move the folder, for a link's base URL."""
+    """The shell commands that work on the folder, for a link's base URL."""
 
     pull: str
     push: str
     push_file: str
+    delete_file: str
 
 
 def folder_commands(base_url: str) -> FolderCommands:
@@ -184,6 +198,7 @@ def folder_commands(base_url: str) -> FolderCommands:
         # error text never reaches tar.
         push=f'tar -cz -C shared . | curl -sS -T - "{base_url}"',
         push_file=f'curl -sS -T <file> "{base_url}/<path>"',
+        delete_file=f'curl -sS -X DELETE "{base_url}/<path>"',
     )
 
 

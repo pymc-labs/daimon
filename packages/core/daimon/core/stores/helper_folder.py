@@ -47,6 +47,8 @@ class WriteReport:
     saved: list[str] = field(default_factory=list[str])
     kept_newer: list[str] = field(default_factory=list[str])
     """Entries equal to an earlier version of a file: an old copy, not an edit."""
+    stay_deleted: list[str] = field(default_factory=list[str])
+    """Entries equal to a version of a file deleted since: an old copy too."""
     blocked: list[str] = field(default_factory=list[str])
     """Entries whose name is already a file's folder, or whose folder is already a file."""
 
@@ -103,7 +105,7 @@ async def list_files(session: AsyncSession, *, origin_id: uuid.UUID) -> list[Hel
             HelperFolderFile.ask_id,
             HelperFolderFile.updated_at,
         )
-        .where(HelperFolderFile.origin_id == origin_id)
+        .where(HelperFolderFile.origin_id == origin_id, HelperFolderFile.deleted.is_(False))
         .order_by(HelperFolderFile.path)
     )
     return [HelperFolderFileRow.model_validate(row, from_attributes=True) for row in rows]
@@ -112,9 +114,23 @@ async def list_files(session: AsyncSession, *, origin_id: uuid.UUID) -> list[Hel
 async def read_file(session: AsyncSession, *, origin_id: uuid.UUID, path: str) -> bytes | None:
     return await session.scalar(
         select(HelperFolderFile.content).where(
-            HelperFolderFile.origin_id == origin_id, HelperFolderFile.path == path
+            HelperFolderFile.origin_id == origin_id,
+            HelperFolderFile.path == path,
+            HelperFolderFile.deleted.is_(False),
         )
     )
+
+
+async def list_hashes_by(
+    session: AsyncSession, *, origin_id: uuid.UUID, ask_id: uuid.UUID
+) -> set[str]:
+    """What one helper put in the folder in this ask, also when it was deleted since."""
+    rows = await session.scalars(
+        select(HelperFolderFile.sha256).where(
+            HelperFolderFile.origin_id == origin_id, HelperFolderFile.ask_id == ask_id
+        )
+    )
+    return set(rows)
 
 
 async def stream_files(
@@ -124,7 +140,7 @@ async def stream_files(
     the whole folder in memory."""
     result = await session.stream(
         select(HelperFolderFile)
-        .where(HelperFolderFile.origin_id == origin_id)
+        .where(HelperFolderFile.origin_id == origin_id, HelperFolderFile.deleted.is_(False))
         .order_by(HelperFolderFile.path)
         .execution_options(yield_per=4)
     )
@@ -137,22 +153,9 @@ def _folders_of(path: str) -> list[str]:
     return ["/".join(parts[: i + 1]) for i in range(len(parts))]
 
 
-async def write_files(
-    session: AsyncSession,
-    *,
-    access: FolderAccess,
-    files: AsyncIterable[tuple[str, bytes]],
-    keep_newer: bool,
-    now: datetime,
-) -> WriteReport:
-    """Save `files` (clean paths, `MAX_UPLOAD_BYTES` at most each) in the folder, in the
-    caller's transaction, one writer to a folder at a time.
-
-    A file equal to the current version is left as it is. With `keep_newer` (an archive: its
-    sender's copy holds files it never touched) one equal to an earlier version is left too.
-    Raises `FolderFullError` before the folder passes its limits; the caller's transaction
-    then drops everything this call saved. `LinkEndedError` when the link stopped working.
-    """
+async def _lock_for(session: AsyncSession, access: FolderAccess, now: datetime) -> None:
+    """One writer to a folder at a time, until its transaction ends. `LinkEndedError` when the
+    link stopped working meanwhile."""
     # Its own lock, never the origin's row: the asking turn's other writes do not wait.
     await session.execute(
         select(
@@ -163,12 +166,52 @@ async def write_files(
     )
     if not await _still_allowed(session, access, now):
         raise LinkEndedError
+
+
+async def delete_file(
+    session: AsyncSession, *, access: FolderAccess, path: str, now: datetime
+) -> bool:
+    """Delete one file; False when the folder has none at `path`. Its hashes stay, so that a
+    helper's older copy of the folder does not bring it back (`write_files`)."""
+    await _lock_for(session, access, now)
+    deleted = await session.scalar(
+        update(HelperFolderFile)
+        .where(
+            HelperFolderFile.origin_id == access.origin_id,
+            HelperFolderFile.path == path,
+            HelperFolderFile.deleted.is_(False),
+        )
+        .values(deleted=True, content=b"", size=0, updated_at=now)
+        .returning(HelperFolderFile.path)
+    )
+    return deleted is not None
+
+
+async def write_files(
+    session: AsyncSession,
+    *,
+    access: FolderAccess,
+    files: AsyncIterable[tuple[str, bytes]],
+    keep_newer: bool,
+    now: datetime,
+) -> WriteReport:
+    """Save `files` (clean paths, `MAX_UPLOAD_BYTES` at most each) in the folder, in the
+    caller's transaction.
+
+    A file equal to the current version is left as it is. With `keep_newer` (an archive: its
+    sender's copy holds files it never touched) one equal to an earlier version is left too,
+    and so is one equal to any version of a deleted file: that file stays deleted.
+    Raises `FolderFullError` before the folder passes its limits; the caller's transaction
+    then drops everything this call saved. `LinkEndedError` when the link stopped working.
+    """
+    await _lock_for(session, access, now)
     rows = await session.execute(
         select(
             HelperFolderFile.path,
             HelperFolderFile.size,
             HelperFolderFile.sha256,
             HelperFolderFile.old_sha256s,
+            HelperFolderFile.deleted,
         ).where(HelperFolderFile.origin_id == access.origin_id)
     )
     sizes: dict[str, int] = {}
@@ -176,17 +219,19 @@ async def write_files(
     # hold a path twice, and its last entry wins.
     versions: dict[str, list[str]] = {}
     for row in rows:
-        sizes[row.path] = row.size
+        if not row.deleted:
+            sizes[row.path] = row.size
         versions[row.path] = [*row.old_sha256s, row.sha256]
     folders = {folder for path in sizes for folder in _folders_of(path)}
     report = WriteReport()
     async for path, content in files:
         digest = (await asyncio.to_thread(hashlib.sha256, content)).hexdigest()
         held = versions.get(path, [])
-        if held[-1:] == [digest]:
+        deleted = path not in sizes
+        if held[-1:] == [digest] and not deleted:
             continue
         if keep_newer and digest in held and path not in report.saved:
-            report.kept_newer.append(path)
+            (report.stay_deleted if deleted else report.kept_newer).append(path)
             continue
         if path in folders or any(folder in sizes for folder in _folders_of(path)):
             report.blocked.append(path)
@@ -202,6 +247,7 @@ async def write_files(
             "size": len(content),
             "sha256": digest,
             "old_sha256s": older,
+            "deleted": False,
             "ask_id": access.ask_id,
             "updated_at": now,
         }

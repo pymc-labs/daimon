@@ -208,6 +208,7 @@ AFTER_MERGE_COLUMNS = {
     ("turn_origins", "helper_of"),
     ("turn_origins", "serves_helpers"),
     ("turn_origins", "helper_folder_token"),
+    ("turn_origins", "helper_folder_blocked"),
     ("turn_origins", "direct_mention_message_id"),
     ("turn_origins", "lease_holder"),
     ("turn_origins", "lease_fence"),

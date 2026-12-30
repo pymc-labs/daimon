@@ -3479,6 +3479,9 @@ class TurnOrigin(Base):
     # lanes and temporary helpers: the release before it set none. No index: this table
     # holds running turns only.
     helper_folder_token: Mapped[str | None]
+    # The asking agent's own sandbox can't reach that folder: its network doesn't allow
+    # Daimon's address, so its tools say so instead of handing it the commands.
+    helper_folder_blocked: Mapped[FalseFlag]
     # Set at admission, never by a caller: the turn may read a limited room its person can
     # read themselves (`daimon.core.authz`, READ_CHANNEL). True only for an interactive owner
     # DM turn and a routine fired by the scheduler's owner-DM path.
@@ -3572,6 +3575,8 @@ class HelperFolderFile(Base):
     # Hashes of the versions this one replaced: a whole-folder upload carries copies of
     # files its sender never touched, and must not put an old version back.
     old_sha256s: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
+    # A deleted file keeps its row, emptied: its hashes tell an old copy of it from a new file.
+    deleted: Mapped[FalseFlag]
     # The ask whose helper wrote this version; null when the asking agent did.
     ask_id: Mapped[uuid.UUID | None]
     updated_at: Mapped[TsNow]
