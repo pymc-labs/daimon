@@ -77,6 +77,8 @@ def test_check_command_uses_only_read_only_sessions() -> None:
     assert "load_backend_agent(" in source and "readonly," in source
     assert "find_agent_or_builtin(" in source and "records=readonly" in source
     assert "capture_source=channel_backend.NO_CAPTURE" in source
+    assert "planned = await service.plan_revision(" in source
+    assert "target_refusal=refusal" in source
     assert "async with revision_view(session, planned):" in source
     assert "signed_pairs_for_agent(" in source and "session=session" in source
     assert "async with readonly() as session" in source

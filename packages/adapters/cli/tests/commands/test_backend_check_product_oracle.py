@@ -27,6 +27,7 @@ from daimon.core.backend_check import (
     read_backend_inventory,
 )
 from daimon.core.channel_backend import (
+    AgentBackendRefused,
     AgentBackendService,
     AgentSettings,
     BackendActor,
@@ -63,6 +64,7 @@ from daimon.core.stores.domain import (
     AgentBackendRevision,
     AgentSandboxPin,
     FeatureTarget,
+    HostRule,
     SandboxPin,
     TenantRow,
     pin_json,
@@ -88,6 +90,10 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.selfhosted_offer import offer_hosted_models
+from daimon.testing.workflows import (
+    _publish as publish_test_workflow,  # pyright: ignore[reportPrivateUsage]
+)
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -550,24 +556,11 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 },
             }
             for spec in (valid_spec, {"invalid": True}):
-                flow = await workflows.create_workflow(
-                    db_session,
-                    tenant_id=tenant.id,
-                    owner_account_id=account.id,
-                    name=f"Hourly {len(spec)}",
-                    spec=spec,
-                )
-                await workflows.publish_version(
-                    db_session,
-                    tenant_id=tenant.id,
-                    workflow_id=flow.id,
-                    spec=spec,
-                    spec_hash=f"inventory-{flow.id}",
-                    source="web",
-                    published_by=account.id,
+                workflow_id = await publish_test_workflow(
+                    db_session, tenant.id, account.id, {**spec, "name": f"Hourly {len(spec)}"}, None
                 )
                 await workflows.set_status(
-                    db_session, tenant_id=tenant.id, workflow_id=flow.id, status="active"
+                    db_session, tenant_id=tenant.id, workflow_id=workflow_id, status="active"
                 )
         await db_session.commit()
         items, _proposed, saved = await _check_then_write(
@@ -830,6 +823,78 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         ("target", "breaks")
     ]:
         mismatches.append("refused target: writer refused but check did not")
+
+    # A host rule saved with the agent survives the proposed change. Both the
+    # check's planner and the real writer must refuse the proposed provider.
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    source_id = "host-held-agent"
+    name = "Host Held Agent"
+    await offer_hosted_models(
+        db_session,
+        tenant.id,
+        {"gateway/a": [{"slug": "acme-ai", "name": "Acme", "no_retention": True}]},
+    )
+    await db_session.commit()
+    agent = BackendAgent(
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=source_id),
+        name=name,
+        configuration_digest="host-held",
+    )
+    actor = BackendActor(tenant.id, account.id, Subject(is_admin=True))
+    service = AgentBackendService(sessions, enabled=True, deployment=settings)
+    current = await service.set_backend(
+        agent,
+        "selfhosted",
+        0,
+        actor,
+        model="gateway/a",
+        settings=AgentSettings(hosts=HostRule(no_retention=True)),
+    )
+    async with sessions() as session:
+        with pytest.raises(AgentBackendRefused) as refused:
+            await service.plan_revision(session, agent, "openai", current.local, "set")
+        assert refused.value.reason == "hosts_other_provider"
+        host_rows = await check_backend(
+            session,
+            CheckContext(
+                platform=tenant.platform,
+                identity=CheckIdentity.of(
+                    tenant.id, routing_name=name, agent_id=source_id, names=(name,)
+                ),
+                current=current,
+                target_refusal=refused.value.reason,
+                settings=settings,
+            ),
+            tenant_id=tenant.id,
+            target="openai",
+        )
+    record(host_rows)
+    actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
+    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
+    async with build_fake_anthropic(_agent_router(actual, environment).dispatch) as client:
+        runtime = replace(
+            build_cli_runtime(sessions, anthropic=client, settings=settings),
+            deployment_default=DeploymentDefault(agent_name=name, environment_name="Workspace"),
+        )
+        with pytest.raises(AgentBackendRefused) as writer_refused:
+            await agents_backend_change(
+                rt=runtime,
+                console=Console(file=StringIO()),
+                name=name,
+                backend="openai",
+                yes=True,
+                as_json=False,
+                selector=TenantSelector(tenant_id=str(tenant.id)),
+            )
+    shown_target = [item for item in host_rows if item.section == "target"]
+    if [(item.verdict, item.reason) for item in shown_target] != [
+        ("breaks", writer_refused.value.reason)
+    ]:
+        mismatches.append(
+            f"host rule: check {shown_target}, writer {writer_refused.value.reason}"
+        )
 
     # A claim is work still held by the scheduler. Finished executions are not claims.
     tenant = await make_tenant(db_session)
