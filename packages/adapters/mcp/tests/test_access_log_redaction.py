@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
 import threading
 import time
@@ -43,6 +44,13 @@ _FILE_SECRET = "test-signing-key"
 @contextmanager
 def _serve(factory: Callable[[], object]) -> Iterator[str]:
     """Run uvicorn the way deployment does (factory, default log config)."""
+    loggers = {
+        name: logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access")
+    }
+    saved = {
+        name: (logger.handlers[:], logger.level, logger.propagate, logger.disabled)
+        for name, logger in loggers.items()
+    }
     config = uvicorn.Config(factory, factory=True, host="127.0.0.1", port=0, lifespan="off")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=lambda: asyncio.run(server.serve()), daemon=True)
@@ -58,6 +66,12 @@ def _serve(factory: Callable[[], object]) -> Iterator[str]:
     finally:
         server.should_exit = True
         thread.join(timeout=20)
+        for name, logger in loggers.items():
+            handlers, level, propagate, disabled = saved[name]
+            logger.handlers[:] = handlers
+            logger.setLevel(level)
+            logger.propagate = propagate
+            logger.disabled = disabled
 
 
 def _production_mcp_app() -> object:

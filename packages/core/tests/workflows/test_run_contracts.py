@@ -46,9 +46,25 @@ def test_start_run_is_the_only_run_creator() -> None:
 
 def test_preflight_runs_before_a_run_is_created_or_a_step_spends() -> None:
     fns = _functions(ast.parse(RUNS.read_text()))
-    for name, spend in (("start_run", "create_run"), ("execute", "executor")):
+    for name, spend in (("start_run", "create_run"), ("_execute", "executor")):
         checks, spends = _called(fns[name], "check"), _called(fns[name], spend)
         assert checks and spends and max(checks) < min(spends), f"{name} checks before {spend}"
+    outer = fns["execute"]
+    calls = [
+        call
+        for call in ast.walk(outer)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    ]
+    assert [call.func.id for call in calls if call.func.id in {"_execute", "executor"}] == [
+        "_execute"
+    ], "execute reaches the executor only through the preflighted body"
+    assert any(
+        isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "_execute"
+        for node in ast.walk(outer)
+    ), "execute awaits the preflighted body"
 
 
 def test_every_trigger_path_starts_runs_through_start_run_and_ingress_starts_none() -> None:

@@ -13,6 +13,7 @@ from daimon.adapters.scheduler import workflows as loops_module
 from daimon.adapters.scheduler.workflows import WorkflowEngine, loops, run_once
 from daimon.adapters.scheduler.workflows.loops import polls_step, steps_step
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
+from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
 from daimon.core.stores import tenants, workflow_runs, workflow_triggers, workflow_waits, workflows
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import endings, engine, gate, polls, runs
@@ -40,11 +41,13 @@ NODES: dict[str, Any] = {
 async def _started(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
+    *,
+    nodes: dict[str, Any] | None = None,
 ) -> tuple[async_sessionmaker[AsyncSession], Settings, uuid.UUID]:
     tenant = await make_tenant(db_session)
     owner = await make_account(db_session, tenant=tenant)
     await tenants.set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
-    spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": NODES}
+    spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": nodes or NODES}
     flow = await workflows.create_workflow(
         db_session, tenant_id=tenant.id, owner_account_id=owner.id, name="T", spec=spec
     )
@@ -71,6 +74,77 @@ async def _started(
     run = await runs.start_run(sm, settings, tenant_id=tenant.id, start=start, now=NOW)
     assert not isinstance(run, Refusal), f"the run starts: {run}"
     return sm, settings, run.id
+
+
+@pytest.mark.parametrize(
+    ("entry", "failure_at", "outermost", "framework_logger"),
+    [
+        ("worker task", 2, "WorkflowEngine.spawn task", "workflows.item.failed"),
+        ("continued callback", 1, "WorkflowEngine.spawn done callback", "workflows.step.crashed"),
+    ],
+)
+async def test_a_deciding_worker_error_stays_marked_through_its_task_boundary(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    capsys: pytest.CaptureFixture[str],
+    entry: str,
+    failure_at: int,
+    outermost: str,
+    framework_logger: str,
+) -> None:
+    """Entry: deciding worker; outer frame: spawn task or continuation callback;
+    escaping logger: endings.contained or the scheduler's crash logger.
+    """
+    import sentry_sdk
+    import structlog
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+    from daimon.testing.sentry_capture import capture_sentry
+
+    marker = "PRIVATE_MAIL_MARKER_38af4"
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    sm, settings, run_id = await _started(db_session, db_committing_engine, nodes=nodes)
+    async with sm() as session:
+        [step] = await workflow_runs.list_steps(session, run_id)
+    claimed = await runs.claim(sm, step_id=step.id, owner="w1", lease=timedelta(minutes=1), now=NOW)
+    assert claimed is not None and claimed.content_free
+    ticks = 0
+
+    def clock() -> datetime:
+        nonlocal ticks
+        ticks += 1
+        if ticks == failure_at:
+            raise RuntimeError(f"worker quoted {marker}")
+        return NOW
+
+    worker = WorkflowEngine(sm, settings, {}, owner="w1", clock=clock)
+    configure_logging("INFO", process="test")
+    try:
+        with capture_sentry() as transport:
+            worker.spawn(claimed)
+            await worker.drain()
+            sentry_sdk.flush()
+    finally:
+        structlog.reset_defaults()
+        clear_process_state()
+    rendered = capsys.readouterr().out
+    assert framework_logger in rendered
+    assert marker not in rendered, f"{entry} escaped {outermost}"
+    assert any(
+        isinstance(payload, dict)
+        and any(
+            value.get("type") == "RuntimeError"
+            for value in (payload.get("exception") or {}).get("values", [])
+        )
+        for payload in transport.payloads
+    ), "the worker's escaping error must reach the error reporter"
+    assert marker not in transport.rendered()
 
 
 async def test_a_manual_run_finishes_through_the_loops(

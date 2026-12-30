@@ -24,6 +24,7 @@ import io
 import json
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any, Literal
 from unittest.mock import AsyncMock
 
@@ -32,6 +33,8 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
+    BetaManagedAgentsAgent,
+    BetaManagedAgentsCustomSkill,
     FileMetadata,
 )
 from anthropic.types.beta.sessions import (
@@ -73,7 +76,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
 from daimon.core.errors import TurnError
-from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.stores.domain import FeatureTarget
@@ -82,6 +85,8 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
+from daimon.core.workflows.agent_step import tools_of
+from daimon.core.workflows.spec import AgentNode
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -141,7 +146,9 @@ def _fake_session_json(session_id: str = _SESSION_ID, model_id: str = _MODEL_ID)
     ).model_dump(mode="json")
 
 
-def _register_agent_environment_routes(router: MARouter, *, model_id: str = _MODEL_ID) -> None:
+def _register_agent_environment_routes(
+    router: MARouter, *, model_id: str = _MODEL_ID, agent: BetaManagedAgentsAgent | None = None
+) -> None:
     """Serve GET /v1/agents/{id} and GET /v1/environments/{id} with validated
     SDK payloads.
 
@@ -152,8 +159,10 @@ def _register_agent_environment_routes(router: MARouter, *, model_id: str = _MOD
     """
 
     def handle_agent_retrieve(request: httpx.Request, match: Any) -> httpx.Response:
-        agent = ma_agent(id=match.group(1), name="test-agent", model=model_id, created_at=_NOW)
-        return httpx.Response(200, json=agent.model_dump(mode="json"))
+        found = agent or ma_agent(
+            id=match.group(1), name="test-agent", model=model_id, created_at=_NOW
+        )
+        return httpx.Response(200, json=found.model_dump(mode="json"))
 
     def handle_environment_retrieve(request: httpx.Request, match: Any) -> httpx.Response:
         environment = ma_environment(
@@ -207,6 +216,7 @@ def _build_client(
     send_capture: list[dict[str, Any]] | None = None,
     session_create_capture: list[dict[str, Any]] | None = None,
     terminal_less_script: bool = False,
+    agent: BetaManagedAgentsAgent | None = None,
 ) -> AsyncAnthropic:
     """Build transport-level client with session create + stream + send handlers.
 
@@ -259,8 +269,261 @@ def _build_client(
         )
     # The unattended gate reads the session before each send.
     router.add("GET", r"/v1/sessions/[^/]+$", lambda _r, _m: httpx.Response(200, json=session_json))
-    _register_agent_environment_routes(router, model_id=model_id)
+    _register_agent_environment_routes(router, model_id=model_id, agent=agent)
     return build_fake_anthropic(router.dispatch)
+
+
+async def test_deciding_step_creation_offers_only_its_mail_server_tools(
+    run_turn: RunTurn,
+) -> None:
+    """The provider's session create payload, before any run-time refusal, has no
+    third-party server or tool that could carry text from the mail."""
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "agent_toolset_20260401",
+            "configs": [],
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        },
+        *[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": name,
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+                "configs": [],
+            }
+            for name in ("daimon-mcp", "github", "docs")
+        ],
+    ]
+    agent = ma_agent(
+        id="agent_x",
+        name="test-agent",
+        model=_MODEL_ID,
+        created_at=_NOW,
+        mcp_servers=[
+            {"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"},
+            {"type": "url", "name": "github", "url": "https://x/github/mcp"},
+            {"type": "url", "name": "docs", "url": "https://x/docs"},
+        ],
+        tools=tools,
+        skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+    )
+    sent: list[dict[str, Any]] = []
+    deciding_tools = tools_of(
+        AgentNode.model_validate(
+            {"kind": "agent", "instructions": "Decide the mail", "tools": sorted(DECIDE_STEP_TOOLS)}
+        )
+    )
+    step = headless_runner.StepTurn(
+        tools=deciding_tools,
+        decide=lambda base: base,
+        workflow_run_id=uuid.uuid4(),
+        workflow_step_id=uuid.uuid4(),
+        on_session=AsyncMock(return_value=None),
+        content_free=True,
+        skills=(
+            BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_channel", version="latest"),
+        ),
+    )
+    await run_turn(
+        anthropic=_build_client(_idle_events(), session_create_capture=sent, agent=agent),
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="Decide the mail",
+        step=step,
+    )
+    offered = sent[0]["agent"]
+    assert offered == {
+        "type": "agent_with_overrides",
+        "id": "agent_x",
+        "skills": [],
+        "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"}],
+        "tools": [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {
+                    "enabled": False,
+                    "permission_policy": {"type": "always_allow"},
+                },
+                "configs": [
+                    {
+                        "name": name.split("/", 1)[1],
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                    for name in sorted(DECIDE_STEP_TOOLS)
+                ],
+            }
+        ],
+    }
+
+    from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.sessions import create_session
+
+    await create_session(
+        _build_client(_idle_events(), session_create_capture=sent, agent=agent),
+        agent=agent,
+        environment=ma_environment(id="env_x", name="test-env", created_at=_NOW.isoformat()),
+        channel_skills=step.skills,
+        identity=SessionIdentity(
+            {"agent_skills": "dynamic", "channel_skills": "dynamic"}, loads_skills=True
+        ),
+        mail_deciding=True,
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+    assert sent[1]["agent"] == offered
+
+    # The stateful stand-in enforces the provider's skills/read constraint at
+    # session creation and again if the unattended gate updates the session.
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    await run_turn(
+        anthropic=client,
+        agent_id=agent.id,
+        environment_id="env_x",
+        trigger_message="Decide the mail",
+        step=step,
+        mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
+    )
+    assert len(state.sessions) == 1
+    session = next(iter(state.sessions.values()))
+    assert state.sent_batches, "the turn reached the unattended send gate"
+    assert session.agent.skills == []
+    assert [server.name for server in session.agent.mcp_servers] == ["daimon-mcp"]
+    assert [tool.mcp_server_name for tool in session.agent.tools] == ["daimon-mcp"]
+    assert len(session.agent.tools[0].configs) == len(DECIDE_STEP_TOOLS)
+    assert {config.name for config in session.agent.tools[0].configs if config.enabled is True} == {
+        name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS
+    }
+    assert session.resources == [] and session.vault_ids == []
+    assert session.agent.tools[0].model_dump(mode="json")["default_config"][
+        "permission_policy"
+    ] == {"type": "always_ask"}, "the gate updated the session without adding skills or read"
+    await run_turn(
+        anthropic=client,
+        agent_id=agent.id,
+        environment_id="env_x",
+        trigger_message="Continue the decision",
+        session_id=session.id,
+        step=replace(step, resume=True),
+        mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
+    )
+    assert len(state.sessions) == 1 and len(state.sent_batches) == 1
+
+
+def _skilled_mail_agent() -> BetaManagedAgentsAgent:
+    return ma_agent(
+        id="agent_old",
+        name="old-agent",
+        model=_MODEL_ID,
+        created_at=_NOW,
+        skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            },
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            },
+        ],
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"}],
+    )
+
+
+def _resumed_deciding_step() -> headless_runner.StepTurn:
+    return headless_runner.StepTurn(
+        tools=tools_of(
+            AgentNode.model_validate(
+                {"kind": "agent", "instructions": "Decide", "tools": sorted(DECIDE_STEP_TOOLS)}
+            )
+        ),
+        decide=lambda base: base,
+        workflow_run_id=uuid.uuid4(),
+        workflow_step_id=uuid.uuid4(),
+        on_session=AsyncMock(return_value=None),
+        content_free=True,
+        resume=True,
+    )
+
+
+async def test_deciding_step_refuses_an_old_session_before_it_receives_mail(
+    headless_identity: HeadlessIdentity,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    agent = _skilled_mail_agent()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
+    step = _resumed_deciding_step()
+    with pytest.raises(AdmissionDenied) as refused:
+        await headless_runner.run_turn(
+            anthropic=client,
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message="Decide the mail",
+            session_id=old.id,
+            step=step,
+            tenant_id=headless_identity.tenant_id,
+            account_id=headless_identity.account_id,
+            tool_safety=OPEN_TOOL_SAFETY,
+            mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
+        )
+    assert refused.value.cause == "session_lost"
+    assert not state.sent_batches
+    step.on_session.assert_not_awaited()
+
+
+async def test_deciding_step_resumes_a_saved_session_with_only_its_mail_tools(
+    headless_identity: HeadlessIdentity,
+) -> None:
+    from daimon.core.sessions import create_session
+
+    agent = _skilled_mail_agent()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    mcp_settings = McpSettings(public_url=HttpUrl("https://x/mcp"))
+    saved = await create_session(
+        client,
+        agent=agent,
+        environment=ma_environment(id="env_x", name="test-env", created_at=_NOW.isoformat()),
+        mail_deciding=True,
+        mcp_settings=mcp_settings,
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+    assert saved.agent.skills == []
+    assert [tool.mcp_server_name for tool in saved.agent.tools] == ["daimon-mcp"]
+    step = _resumed_deciding_step()
+
+    await headless_runner.run_turn(
+        anthropic=client,
+        agent_id=agent.id,
+        environment_id="env_x",
+        trigger_message="Continue the decision",
+        session_id=saved.id,
+        step=step,
+        tenant_id=headless_identity.tenant_id,
+        account_id=headless_identity.account_id,
+        tool_safety=OPEN_TOOL_SAFETY,
+        mcp_settings=mcp_settings,
+    )
+
+    assert len(state.sessions) == 1
+    step.on_session.assert_awaited_once_with(saved.id)
 
 
 @pytest.mark.parametrize("origin", ["chat", "routine", "relay", "handoff"])
