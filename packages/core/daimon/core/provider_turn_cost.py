@@ -125,7 +125,7 @@ class _Footer:
     #: The turn this footer closes, with its markup, and what its helpers used as shown.
     turn: TurnObservation | None = None
     markup: Decimal = Decimal(1)
-    sides: tuple[Decimal, bool] | None = None
+    sides: tuple[Decimal, bool, bool] | None = None
     #: The one edit in flight; it shows `latest` until that one landed.
     task: asyncio.Task[None] | None = None
 
@@ -134,6 +134,11 @@ def _place(outcome: TurnObservation | None) -> tuple[str, str, str | None] | Non
     return (
         None if outcome is None else (str(outcome.tenant_id), outcome.platform, outcome.thread_id)
     )
+
+
+def _sides(outcome: TurnObservation | None, markup: Decimal) -> tuple[Decimal, bool, bool] | None:
+    """What a footer shows of the turn's helpers: the sum, whether all is known, its mark."""
+    return None if outcome is None else (*outcome.side_cost(markup), outcome.side_estimated)
 
 
 @dataclass(eq=False)
@@ -207,7 +212,7 @@ class LateTurnCosts:
                 None if debit is None else (debit, estimated),
                 turn=outcome,
                 markup=markup,
-                sides=None if outcome is None else outcome.side_cost(markup),
+                sides=_sides(outcome, markup),
             )
             self._bound(self._waiting, key)
         return guessed if debit is None else float(debit)
@@ -237,7 +242,7 @@ class LateTurnCosts:
             final=True,
             turn=outcome,
             markup=markup,
-            sides=outcome.side_cost(markup),
+            sides=_sides(outcome, markup),
         )
         self._bound(self._waiting, key)
 
@@ -330,7 +335,7 @@ class LateTurnCosts:
 
     def _shown(self, footer: _Footer) -> bool:
         """Whether the footer already shows the newest debit and what the helpers used."""
-        sides = None if footer.turn is None else footer.turn.side_cost(footer.markup)
+        sides = _sides(footer.turn, footer.markup)
         return footer.latest == footer.shown and sides == footer.sides
 
     def _over(self, footer: _Footer) -> bool:
@@ -373,7 +378,7 @@ class LateTurnCosts:
                 if self._over(footer):
                     del self._waiting[key]
                 return
-            sides = None if footer.turn is None else footer.turn.side_cost(footer.markup)
+            sides = _sides(footer.turn, footer.markup)
             try:
                 applied = await footer.show(float(latest[0]), estimated=latest[1])
             except Exception:  # a footer edit is cosmetic: a failed one is retried, then dropped

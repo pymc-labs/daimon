@@ -357,6 +357,10 @@ async def test_every_footer_counts_what_the_helpers_used(platform: str) -> None:
         platform, own, _with_helpers(platform, SideCost(Decimal("0.5")), SideCost(None))
     )
     assert any("$0.515 (estimate)" in w for w in unsure()), f"{platform}: {unsure()}"
+    guessed = await _finish_turn(
+        platform, own, _with_helpers(platform, SideCost(Decimal("0.5"), estimated=True))
+    )
+    assert any("$0.515 (estimate)" in w for w in guessed()), f"{platform}: {guessed()}"
     nothing = ProviderUsageTotals()
     blank = await _finish_turn(platform, nothing, _with_helpers(platform, SideCost(Decimal("0.5"))))
     assert not any("$" in write for write in blank()), f"{platform} showed a helper alone"

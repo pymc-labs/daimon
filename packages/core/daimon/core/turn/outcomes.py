@@ -118,6 +118,8 @@ class SideCost:
     """At list price, before the markup; None while it isn't known."""
     refs: tuple[dict[str, str], ...] = ()
     """Its billed requests, as `TurnObservation.usage_refs` names them."""
+    estimated: bool = False
+    """Whether `usd` counts a request priced before its usage was read."""
 
 
 _WORKER_STATUS: Mapping[str, HelperAskStatus] = {
@@ -333,6 +335,16 @@ class TurnObservation:
             return None
         total = sum((sample.cost or Decimal(0) for sample in samples), Decimal(0))
         return (total * markup).quantize(Decimal("0.000001"))
+
+    @property
+    def estimated(self) -> bool:
+        """Whether `billed_cost` counts a request priced before its usage was read."""
+        return any(sample.usage.estimated for sample in self._counted_samples())
+
+    @property
+    def side_estimated(self) -> bool:
+        """Whether `side_cost` counts one."""
+        return any(cost.estimated for cost in self.side_costs.values())
 
     def side_cost(self, markup: Decimal) -> tuple[Decimal, bool]:
         """What `side_costs` add to the cost shown, with the markup, and whether all of it is

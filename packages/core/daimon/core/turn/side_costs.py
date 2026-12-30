@@ -31,7 +31,7 @@ def shown_cost(
             observation, own=own, estimated=estimated, markup=markup, show=show
         )
     extra, known = observation.side_cost(markup)
-    return own + float(extra), estimated or not known
+    return own + float(extra), estimated or observation.side_estimated or not known
 
 
 def shown_refs(observation: TurnObservation) -> list[dict[str, str]]:
@@ -57,7 +57,11 @@ def helper_turn_cost(observation: TurnObservation, *, status: HelperAskStatus) -
     if own is None and not refs and status != "done":
         own = Decimal(0)
     copies, known = observation.side_cost(_LIST_PRICE)
-    return SideCost(own + copies if own is not None and known else None, tuple(refs))
+    return SideCost(
+        own + copies if own is not None and known else None,
+        tuple(refs),
+        estimated=observation.estimated or observation.side_estimated,
+    )
 
 
 def follow_helper(helper: TurnObservation, asker: TurnObservation, ask: str) -> None:

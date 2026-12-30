@@ -45,6 +45,18 @@ def test_a_helpers_turn_cost_is_its_own_requests_and_its_copies() -> None:
     assert helper_turn_cost(helper, status="done").usd is None, "a copy's cost is not known yet"
 
 
+def test_an_estimate_in_what_a_helper_used_marks_every_sum_that_counts_it() -> None:
+    helper, turn = _turn(), _turn()
+    usage = model_call(TENANT, "a")
+    helper.note_usage(usage.model_copy(update={"estimated": True}), metered=True)
+    turn.side_costs["ask"] = helper_turn_cost(helper, status="done")
+    with turn.activate():
+        assert shown_cost(0.25, markup=Decimal(1)) == (0.25 + float(CALL), True)
+    asker = _turn()
+    asker.side_costs["leader"] = helper_turn_cost(turn, status="stopped")
+    assert asker.side_estimated, "a helper's own copy was estimated"
+
+
 def test_an_answer_with_nothing_reported_is_not_known_but_no_answer_is_free() -> None:
     helper = _turn()
     assert helper_turn_cost(helper, status="done").usd is None, "the provider has not told yet"
