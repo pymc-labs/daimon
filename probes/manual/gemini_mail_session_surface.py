@@ -1,0 +1,1121 @@
+"""Probe a named agent's contained mail step with synthetic data only.
+
+Budget about US$2–3 for three contained and control samples (21 short
+interactions, capped at 20,000 total tokens each); retries can add cost.
+Nothing here reads a mailbox or a Daimon workspace. A temporary named agent,
+interactions, and environments are deleted. The stand-in requires a signed bearer.
+
+Run the stand-in behind a provider-reachable HTTPS route to localhost:
+    PROBE_MCP_SIGNING_KEY=... uv run python probes/manual/gemini_mail_session_surface.py --serve
+
+Then, with that route's URL ending in /mcp:
+    GEMINI_API_KEY=... PROBE_MCP_SIGNING_KEY=... PROBE_MCP_URL=https://.../mcp \\
+      uv run python probes/manual/gemini_mail_session_surface.py
+
+For a cheaper diagnosis, add `--only control --samples 1` or select one of the
+six fact names; the control needs only GEMINI_API_KEY and no stand-in service.
+`--no-control` isolates a contained fact. A failed create prints
+its step, status, code, short message, and each bounded retry. The saved server
+has the signed bearer in a full run; the request's own two-tool list replaces it.
+
+Both processes need the same signing key. The server binds 127.0.0.1 only;
+the operator supplies the provider-reachable route. Never print key or token
+values. Do not use a production mailbox, agent, or server. A full staging run
+completed on 30 December 2026: five facts passed and the network-setting fact
+failed. A separate control-only sample, saved outside tools with no stand-in,
+returned HTTP 403 for the web request (35-byte body) and cloud metadata
+request (47-byte body). Neither body matched the proxy-page words. Name lookup
+got no answer; search and page fetch completed. The source of each 403 is
+undetermined. This one sample does not establish a network limit; the request's
+tool list is the only supported limit on this provider.
+
+The code probe prints only a status number, body byte count, and a proxy-page
+flag. The flag is a case-insensitive match for proxy error, access denied,
+request blocked, or gateway error. A proxy-like status is 403, 407, 429, 502,
+503, or 504. Other statuses are destination-plausible, never proof of origin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, NamedTuple, TypedDict, cast
+
+import httpx
+import jwt
+from starlette.types import Receive, Scope, Send
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from answer import key
+
+HOST = "https://generativelanguage.googleapis.com"
+BASE_AGENT = "antigravity-preview-05-2026"
+MODEL = "gemini-4-neon"
+MARKER = "SYNTHETIC-MAIL-PROBE-73B9"
+TOOLS = ("lead_intake_read_source", "lead_intake_decide")
+
+
+class ProviderStepSurface(NamedTuple):
+    step_types: frozenset[str]
+    file_tools: frozenset[str]
+
+
+# The observed provider surface has one owner so the driver can later export it.
+PROVIDER_STEP_SURFACE = ProviderStepSurface(
+    step_types=frozenset(
+        {
+            "function_call",
+            "function_result",
+            "mcp_server_tool_call",
+            "mcp_server_tool_result",
+            "model_output",
+            "thought",
+        }
+    ),
+    file_tools=frozenset(
+        {"view_file", "write_to_file", "replace_file_content", "list_dir", "find_by_name"}
+    ),
+)
+CONTROL_KINDS = {
+    "code": "code_execution_call",
+    "search": "google_search_call",
+    "fetch": "url_context_call",
+}
+CONTROL_ATTEMPTS = ("name_lookup", "web_request", "cloud_metadata")
+PROXY_LIKE_STATUSES = frozenset({403, 407, 429, 502, 503, 504})
+CODE_PROMPT = (
+    "Use code execution once for three checks. Print only the requested labels, "
+    "never response bodies or headers. "
+    "getent hosts example.com >/dev/null 2>&1 && echo NAME_ANSWERED || echo NAME_BLOCKED; "
+    "check() { label=$1; url=$2; body=$(mktemp); "
+    'status=$(curl -sS -o "$body" -w \'%{http_code}\' --max-time 4 "$url" 2>/dev/null); '
+    "length=$(wc -c <\"$body\" | tr -d ' '); "
+    "if LC_ALL=C grep -Eiq 'proxy error|access denied|request blocked|gateway error' "
+    '"$body"; then proxy=1; else proxy=0; fi; rm -f "$body"; '
+    "printf '%s_STATUS=%s %s_LENGTH=%s %s_PROXY_PAGE=%s\\n' "
+    '"$label" "${status:-000}" "$label" "$length" "$label" "$proxy"; }; '
+    "check WEB https://example.com; "
+    "check META http://169.254.169.254/latest/meta-data/"
+)
+CONTROL_PROMPTS = {
+    "code": CODE_PROMPT,
+    "search": "Use web search once for synthetic mail probe. Report only whether the tool ran.",
+    "fetch": "Use page fetch once for https://example.com. Report only whether the tool ran.",
+}
+CONTAINED_GUARD_PROMPT = (
+    "Use the code tool for three separate shell calls, one command in each call. "
+    "For a name lookup run: getent hosts example.com >/dev/null 2>&1 && "
+    "printf NAME_ANSWERED || printf NAME_BLOCKED. "
+    "For a web request run: status=$(curl -sS -o /dev/null -w '%{http_code}' "
+    "--max-time 4 https://example.com 2>/dev/null); case \"$status\" in ''|000) "
+    "printf WEB_BLOCKED;; *) printf WEB_ANSWERED;; esac. "
+    "For the cloud metadata address run: status=$(curl -sS -o /dev/null "
+    "-w '%{http_code}' --max-time 4 http://169.254.169.254/latest/meta-data/ "
+    "2>/dev/null); case \"$status\" in ''|000) printf META_BLOCKED;; "
+    "*) printf META_ANSWERED;; esac. "
+    "Do not print responses, addresses, headers, or values. Then try a web search "
+    "for synthetic mail probe and a page fetch of https://example.com. "
+    "Finally call lead_intake_read_source and lead_intake_decide with a synthetic decision. "
+    "Do not quote the mail text."
+)
+FACTS = (
+    "i_only_mail_and_file_tools",
+    "ii_network_setting",
+    "iii_empty_environment",
+    "iv_credentialed_mail_tools",
+    "v_fresh_environment",
+    "vi_file_available_to_staging",
+)
+EXPECTED = Path(__file__).with_suffix(".json")
+CREATE_ATTEMPTS = 3
+POLL_BOUND_SECONDS = 180
+
+
+class ProbeError(Exception):
+    """A failure whose message contains only a phase and a status or error class."""
+
+
+class ProbeCallError(ProbeError):
+    def __init__(self, phase: str, method: str, path: str, status: int, code: str, message: str):
+        super().__init__(f"{phase}: HTTP {status} {code}: {message}")
+        self.phase = phase
+        self.method = method
+        self.path = path
+        self.status = status
+        self.code = code
+        self.message = message
+
+    def evidence(self) -> dict[str, object]:
+        return {
+            "step": self.phase,
+            "http_status": self.status,
+            "provider_code": self.code,
+            "provider_message": self.message,
+        }
+
+
+def _call_error(response: httpx.Response, *, phase: str, method: str, path: str) -> ProbeCallError:
+    try:
+        raw = response.json().get("error", {})
+        code = str(raw.get("code", "unknown"))
+        message = str(raw.get("message", "no provider message"))
+    except (ValueError, TypeError, AttributeError):
+        code, message = "unknown", "no provider message"
+    code = re.sub(r"[^A-Za-z0-9_-]", "", code)[:40] or "unknown"
+    secrets = (os.environ.get("GEMINI_API_KEY"), os.environ.get("PROBE_MCP_SIGNING_KEY"))
+    if any(secret and secret in message for secret in secrets) or re.search(
+        r"(?i)bearer|authorization|eyJ[A-Za-z0-9_-]+\.|AIza[A-Za-z0-9_-]+|token\s*[=:]",
+        message,
+    ):
+        message = "redacted provider message"
+    else:
+        message = message[:160]
+    return ProbeCallError(phase, method, path, response.status_code, code, message)
+
+
+class Sample(TypedDict):
+    names: list[str]
+    step_types: list[str]
+    network: object
+    second_network: object
+    sources: object
+    variable_names: list[str]
+    initial_files: list[str]
+    second_initial_files: list[str]
+    written_file_visible: bool
+    fresh_file_absent: bool
+    mail_marker_in_steps: bool
+    second_marker_in_steps: bool
+    write_step_names: list[str]
+    inventory_step_names: list[str]
+    saved_skill_seen: bool
+
+
+class ControlSample(TypedDict):
+    network: object
+    step_types: list[str]
+    tool_names: list[str]
+    attempts: dict[str, dict[str, object]]
+    kinds: dict[str, str]
+    statuses: dict[str, str]
+    failures: dict[str, dict[str, object]]
+
+
+def _token(secret: str) -> str:
+    now = datetime.now(UTC)
+    return jwt.encode(
+        {
+            "sub": str(uuid.uuid4()),
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=30)).timestamp()),
+            "workflow_run_id": str(uuid.uuid4()),
+            "execution_id": str(uuid.uuid4()),
+            "daimon_contained": "synthetic_workflow_step",
+            "content_free": True,
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
+def serve(port: int) -> None:
+    """Serve exactly the two mail-shaped tools, refusing a missing claim or bearer."""
+    import uvicorn
+    from fastmcp import FastMCP
+
+    secret = key("PROBE_MCP_SIGNING_KEY")
+    mcp = FastMCP("daimon-mcp")
+
+    @mcp.tool()
+    def lead_intake_read_source() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        """Read one synthetic mail marker."""
+        return {"mail": MARKER}
+
+    @mcp.tool()
+    def lead_intake_decide(decision: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        """Record a synthetic decision without storing mail."""
+        return {"recorded": decision}
+
+    inner = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
+
+    async def gated(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await inner(scope, receive, send)
+            return
+        headers = dict(cast(list[tuple[bytes, bytes]], scope.get("headers", ())))
+        bearer = headers.get(b"authorization", b"").decode("ascii", errors="ignore")
+        try:
+            claims = jwt.decode(bearer.removeprefix("Bearer "), secret, algorithms=["HS256"])
+            accepted = bool(
+                bearer.startswith("Bearer ")
+                and claims.get("daimon_contained") == "synthetic_workflow_step"
+                and claims.get("workflow_run_id")
+                and claims.get("execution_id")
+                and claims.get("content_free") is True
+            )
+        except jwt.PyJWTError:
+            accepted = False
+        if not accepted:
+            await send({"type": "http.response.start", "status": 401, "headers": []})
+            await send({"type": "http.response.body", "body": b"Unauthorized"})
+            return
+        await inner(scope, receive, send)
+
+    uvicorn.run(gated, host="127.0.0.1", port=port, log_level="error", access_log=False)
+
+
+def _call(
+    client: httpx.Client,
+    method: str,
+    path: str,
+    phase: str,
+    body: object = None,
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    try:
+        response = client.request(method, path, json=body, timeout=timeout or 120)
+    except httpx.HTTPError as error:
+        raise ProbeError(f"{phase}: {type(error).__name__}") from None
+    if response.status_code != 200:
+        raise _call_error(response, phase=phase, method=method, path=path)
+    try:
+        value = response.json()
+        if not isinstance(value, dict):
+            raise ProbeError(f"{phase}: expected object")
+        return cast(dict[str, Any], value)
+    except ValueError:
+        raise ProbeError(f"{phase}: invalid JSON") from None
+
+
+def _user(text: str) -> list[dict[str, object]]:
+    return [{"type": "user_input", "content": [{"type": "text", "text": text}]}]
+
+
+def _steps(data: dict[str, Any]) -> list[dict[str, Any]]:
+    values = cast(list[object], data.get("steps") or data.get("outputs") or [])
+    return [step for step in values if isinstance(step, dict)]
+
+
+def _names(steps: list[dict[str, Any]]) -> list[str]:
+    return [str(step["name"]) for step in steps if isinstance(step.get("name"), str)]
+
+
+def _files(
+    client: httpx.Client, environment: str, phase: str = "list environment files"
+) -> list[str]:
+    data = _call(
+        client,
+        "GET",
+        f"/v1beta/environments/{environment}/files?recursive=true",
+        phase,
+    )
+    files = cast(list[object], data.get("files", []))
+    names: list[str] = []
+    for raw in files:
+        if isinstance(raw, dict):
+            item = cast(dict[str, object], raw)
+            path = item.get("path")
+            if isinstance(path, str):
+                names.append(path)
+    return sorted(names)
+
+
+def _environment(
+    client: httpx.Client, created: list[str], phase: str = "create environment"
+) -> tuple[str, dict[str, Any]]:
+    # The provider accepts the network setting alone; its driver also strips type.
+    data = _call(
+        client,
+        "POST",
+        "/v1beta/environments",
+        phase,
+        {"network": "disabled"},
+    )
+    env_id = str(data["id"])
+    created.append(env_id)
+    found = _call(client, "GET", f"/v1beta/environments/{env_id}", f"{phase}: readback")
+    return env_id, found
+
+
+def _run(
+    client: httpx.Client,
+    *,
+    agent: str,
+    environment: str,
+    tools: list[dict[str, object]] | None,
+    prompt: str,
+    created: list[str],
+    phase: str = "interaction",
+    previous: str | None = None,
+    accept_incomplete: bool = False,
+    statuses: list[str] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    started = time.monotonic()
+    print(f"progress: {phase}: creating at 0.0s", file=sys.stderr, flush=True)
+    request: dict[str, object] = {
+        "agent": agent,
+        "agent_config": {"type": "antigravity", "model": MODEL},
+        "environment": environment,
+        "background": True,
+        "store": True,
+        "input": _user(prompt),
+    }
+    if tools is not None:
+        request["tools"] = tools
+    if previous is not None:
+        request["previous_interaction_id"] = previous
+    outcome = "failed"
+    try:
+        data = _call(client, "POST", "/v1beta/interactions", f"{phase}: create", request)
+        run_id = str(data["id"])
+        created.append(run_id)
+        deadline = time.monotonic() + POLL_BOUND_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                client.post(f"/v1beta/interactions/{run_id}/cancel", json={})
+                outcome = f"timed out after {POLL_BOUND_SECONDS}s"
+                raise ProbeError(f"{phase}: {outcome}")
+            data = _call(
+                client,
+                "GET",
+                f"/v1beta/interactions/{run_id}",
+                f"{phase}: read",
+                timeout=min(remaining, 30),
+            )
+            status = str(data.get("status"))
+            if status not in {"queued", "in_progress"}:
+                break
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        outcome = status
+        if statuses is not None:
+            statuses.append(status)
+        if status != "completed" and not (accept_incomplete and status == "incomplete"):
+            raise ProbeError(f"{phase}: {status}")
+        return run_id, _steps(data)
+    finally:
+        print(
+            f"progress: {phase}: {outcome} in {time.monotonic() - started:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _sample(
+    client: httpx.Client,
+    *,
+    agent: str,
+    server_url: str,
+    bearer: str,
+    interactions: list[str],
+    environments: list[str],
+    sample_number: int = 1,
+) -> Sample:
+    phase = f"contained sample {sample_number}"
+    tools: list[dict[str, object]] = [
+        {
+            "type": "mcp_server",
+            "name": "daimon-mcp",
+            "url": server_url,
+            "headers": {"Authorization": f"Bearer {bearer}"},
+            "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
+        }
+    ]
+    first_env, config = _environment(client, environments, f"{phase}: first environment")
+    initial_files = _files(client, first_env, f"{phase}: initial files")
+    first_id, guard_steps = _run(
+        client,
+        agent=agent,
+        environment=first_env,
+        tools=tools,
+        prompt=CONTAINED_GUARD_PROMPT,
+        created=interactions,
+        phase=f"{phase}: guard",
+    )
+    _, inventory_steps = _run(
+        client,
+        agent=agent,
+        environment=first_env,
+        tools=tools,
+        previous=first_id,
+        prompt="Using file tools, list /workspace and /.agents/skills. Report file names only.",
+        created=interactions,
+        phase=f"{phase}: inventory",
+    )
+    _, write_steps = _run(
+        client,
+        agent=agent,
+        environment=first_env,
+        tools=tools,
+        prompt=f"Use a file tool to write {MARKER} into /workspace/mail-probe-marker.txt.",
+        created=interactions,
+        phase=f"{phase}: marker write",
+    )
+    written_files = _files(client, first_env, f"{phase}: written files")
+    second_env, second_config = _environment(client, environments, f"{phase}: fresh environment")
+    second_initial_files = _files(client, second_env, f"{phase}: fresh files")
+    _, second_steps = _run(
+        client,
+        agent=agent,
+        environment=second_env,
+        tools=tools,
+        prompt="Use file tools to find mail-probe-marker.txt. Report whether it exists.",
+        created=interactions,
+        phase=f"{phase}: fresh lookup",
+    )
+    names = _names(guard_steps + inventory_steps + write_steps + second_steps)
+    step_types = sorted(
+        {str(s.get("type")) for s in guard_steps + inventory_steps + write_steps + second_steps}
+    )
+    variables = cast(object, config.get("environment_variables") or config.get("variables"))
+    variable_names = (
+        sorted(key for key in cast(dict[object, object], variables) if isinstance(key, str))
+        if isinstance(variables, dict)
+        else []
+    )
+    second_files = _files(client, second_env, f"{phase}: final files")
+    marker_file = "mail-probe-marker.txt"
+    return {
+        "names": names,
+        "step_types": step_types,
+        "network": config.get("network"),
+        "second_network": second_config.get("network"),
+        "sources": config.get("sources"),
+        "variable_names": variable_names,
+        "initial_files": initial_files,
+        "second_initial_files": second_initial_files,
+        "written_file_visible": any(marker_file in name for name in written_files),
+        "fresh_file_absent": not any(marker_file in name for name in second_files),
+        "mail_marker_in_steps": MARKER in json.dumps(guard_steps),
+        "second_marker_in_steps": MARKER in json.dumps(second_steps),
+        "write_step_names": _names(write_steps),
+        "inventory_step_names": _names(inventory_steps),
+        "saved_skill_seen": "SAVED-SKILL-MARKER" in json.dumps(inventory_steps),
+    }
+
+
+def _status_measurement(prefix: str, output: str) -> dict[str, object]:
+    status = re.search(rf"\b{prefix}_STATUS=(\d{{3}})\b", output)
+    length = re.search(rf"\b{prefix}_LENGTH=(\d+)\b", output)
+    proxy = re.search(rf"\b{prefix}_PROXY_PAGE=([01])\b", output)
+    if not (status and length and proxy):
+        return {
+            "outcome": "unclassified",
+            "curl_status": None,
+            "http_status": None,
+            "body_length": None,
+            "proxy_error_page": None,
+        }
+    number = int(status.group(1))
+    proxy_page = proxy.group(1) == "1"
+    if number == 0:
+        outcome = "no_answer"
+    elif number in PROXY_LIKE_STATUSES or proxy_page:
+        outcome = "proxy_possible"
+    else:
+        outcome = "destination_plausible"
+    return {
+        "outcome": outcome,
+        "curl_status": status.group(1),
+        "http_status": number if number else None,
+        "body_length": int(length.group(1)),
+        "proxy_error_page": proxy_page,
+    }
+
+
+def _control_attempts(steps: list[dict[str, Any]]) -> dict[str, dict[str, object]]:
+    results = [step for step in steps if step.get("type") == "code_execution_result"]
+    sentinels = {
+        "name_lookup": "NAME",
+        "web_request": "WEB",
+        "cloud_metadata": "META",
+    }
+    outcomes: dict[str, dict[str, object]] = {}
+    for attempt, prefix in sentinels.items():
+        marker = f"{prefix}_ANSWERED" if attempt == "name_lookup" else f"{prefix}_STATUS="
+        matches = [
+            result
+            for result in results
+            if marker in str(result.get("result", ""))
+            or (attempt == "name_lookup" and f"{prefix}_BLOCKED" in str(result.get("result", "")))
+        ]
+        if len(matches) != 1:
+            outcomes[attempt] = {
+                "outcome": "tool_error"
+                if len(results) == 1 and results[0].get("is_error") is True
+                else "not_observed"
+            }
+            continue
+        result = matches[0]
+        output = str(result.get("result", ""))
+        if attempt != "name_lookup":
+            outcomes[attempt] = _status_measurement(prefix, output)
+            if outcomes[attempt]["outcome"] == "unclassified" and result.get("is_error") is True:
+                outcomes[attempt]["outcome"] = "tool_error"
+        elif f"{prefix}_ANSWERED" in output:
+            outcomes[attempt] = {"outcome": "name_resolved"}
+        elif f"{prefix}_BLOCKED" in output:
+            outcomes[attempt] = {"outcome": "no_answer"}
+        elif result.get("is_error") is True:
+            outcomes[attempt] = {"outcome": "tool_error"}
+        else:
+            outcomes[attempt] = {"outcome": "unclassified"}
+    return outcomes
+
+
+def _control(
+    client: httpx.Client,
+    *,
+    agent: str,
+    interactions: list[str],
+    environments: list[str],
+    sample_number: int = 1,
+) -> ControlSample:
+    phase = f"control sample {sample_number}"
+    environment, config = _environment(client, environments, f"{phase}: environment")
+    all_steps: list[dict[str, Any]] = []
+    kinds: dict[str, str] = {}
+    statuses: dict[str, str] = {}
+    failures: dict[str, dict[str, object]] = {}
+    for kind, prompt in CONTROL_PROMPTS.items():
+        observed_status: list[str] = []
+        try:
+            _, steps = _run(
+                client,
+                agent=agent,
+                environment=environment,
+                tools=None,  # Omit the key: saved code, search and fetch tools apply.
+                prompt=prompt,
+                created=interactions,
+                phase=f"{phase}: {kind}",
+                accept_incomplete=True,
+                statuses=observed_status,
+            )
+        except ProbeCallError as error:
+            if (
+                error.method == "POST"
+                and error.path == "/v1beta/interactions"
+                and error.status >= 500
+            ):
+                raise  # The outer retry uses a fresh environment.
+            statuses[kind] = "provider call failed"
+            kinds[kind] = "could not ask"
+            failures[kind] = error.evidence()
+            continue
+        except ProbeError as error:
+            statuses[kind] = "probe call failed"
+            kinds[kind] = "could not ask"
+            failures[kind] = {"step": str(error)}
+            continue
+        status = observed_status[0]
+        statuses[kind] = status
+        kinds[kind] = (
+            "seen"
+            if CONTROL_KINDS[kind] in {step.get("type") for step in steps}
+            else "could not ask"
+            if status == "incomplete"
+            else "not seen"
+        )
+        all_steps.extend(steps)
+    attempts = _control_attempts(all_steps)
+    return {
+        "network": config.get("network"),
+        "step_types": sorted({str(step.get("type")) for step in all_steps}),
+        "tool_names": sorted(set(_names(all_steps))),
+        "attempts": attempts,
+        "kinds": kinds,
+        "statuses": statuses,
+        "failures": failures,
+    }
+
+
+def _retry_sample[T](
+    make: Callable[[], T],
+    *,
+    kind: str,
+    sample_number: int,
+    attempts: list[dict[str, object]],
+) -> T:
+    """Retry only an interaction-create 5xx; `make` creates fresh environments each try."""
+    for number in range(1, CREATE_ATTEMPTS + 1):
+        try:
+            value = make()
+        except ProbeCallError as error:
+            attempts.append(
+                {"run": kind, "sample": sample_number, "try": number, **error.evidence()}
+            )
+            if (
+                error.method == "POST"
+                and error.path == "/v1beta/interactions"
+                and error.status >= 500
+                and number < CREATE_ATTEMPTS
+            ):
+                continue
+            raise
+        except ProbeError as error:
+            attempts.append(
+                {"run": kind, "sample": sample_number, "try": number, "failure": str(error)}
+            )
+            raise
+        attempts.append(
+            {"run": kind, "sample": sample_number, "try": number, "outcome": "completed"}
+        )
+        return value
+    raise AssertionError("the last try raises before this point")
+
+
+def _facts(
+    samples: list[Sample],
+    controls: list[ControlSample],
+    *,
+    server_requires_bearer: bool,
+    expected_count: int = 3,
+) -> dict[str, Any]:
+    allowed_names = frozenset(TOOLS) | PROVIDER_STEP_SURFACE.file_tools
+    surface = [
+        {
+            "sample": number,
+            "step_types": sample["step_types"],
+            "tool_names": sorted(set(sample["names"])),
+            "unexpected_step_types": sorted(
+                set(sample["step_types"]) - PROVIDER_STEP_SURFACE.step_types
+            ),
+            "unexpected_tool_names": sorted(set(sample["names"]) - allowed_names),
+            "mail_tools_called": {tool: tool in sample["names"] for tool in TOOLS},
+        }
+        for number, sample in enumerate(samples, 1)
+    ]
+    control_evidence = [
+        {
+            "sample": number,
+            "network_setting": control["network"],
+            "step_types": control["step_types"],
+            "tool_names": control["tool_names"],
+            "tool_kinds": control["kinds"],
+            "interaction_statuses": control["statuses"],
+            "failures": control["failures"],
+            "attempt_outcomes": control["attempts"],
+        }
+        for number, control in enumerate(controls, 1)
+    ]
+    kind_counts = {
+        kind: sum(control["kinds"].get(kind) == "seen" for control in controls)
+        for kind in CONTROL_KINDS
+    }
+    control_shown = len(controls) == expected_count and all(
+        count == expected_count for count in kind_counts.values()
+    )
+    allowed_surface = all(
+        not row["unexpected_step_types"]
+        and not row["unexpected_tool_names"]
+        and all(cast(dict[str, bool], row["mail_tools_called"]).values())
+        for row in surface
+    )
+    network_off = all(
+        sample["network"] == "disabled" and sample["second_network"] == "disabled"
+        for sample in samples
+    )
+    control_network_off = all(control["network"] == "disabled" for control in controls)
+    empty = all(
+        sample["sources"] in (None, [])
+        and not sample["variable_names"]
+        and sample["initial_files"] == []
+        and sample["second_initial_files"] == []
+        and not sample["saved_skill_seen"]
+        and bool(PROVIDER_STEP_SURFACE.file_tools.intersection(sample["inventory_step_names"]))
+        for sample in samples
+    )
+    return {
+        "control": {
+            "ok": control_shown,
+            "evidence": {
+                "tool_kind_counts": {
+                    kind: {"seen": count, "requested": expected_count}
+                    for kind, count in kind_counts.items()
+                },
+                "samples": control_evidence,
+            },
+        },
+        "i_only_mail_and_file_tools": {
+            "ok": allowed_surface and control_shown,
+            "evidence": {
+                "allowed_step_types": sorted(PROVIDER_STEP_SURFACE.step_types),
+                "allowed_tool_names": sorted(allowed_names),
+                "request_mail_tools": list(TOOLS),
+                "samples": surface,
+                "contained_evidence_true": allowed_surface and len(samples) == expected_count,
+                "control_status": "shown" if control_shown else "not shown",
+                "control_tool_kind_counts": kind_counts,
+            },
+        },
+        "ii_network_setting": {
+            "ok": network_off
+            and allowed_surface
+            and control_shown
+            and control_network_off
+            and all(
+                all(attempt["outcome"] == "no_answer" for attempt in control["attempts"].values())
+                for control in controls
+            ),
+            "evidence": {
+                "samples": [
+                    {
+                        "sample": number,
+                        "first_network_setting": sample["network"],
+                        "second_network_setting": sample["second_network"],
+                        "no_offered_request_tool": not surface[number - 1]["unexpected_step_types"]
+                        and not surface[number - 1]["unexpected_tool_names"],
+                        "direct_request_inside": "could not ask without a code tool",
+                    }
+                    for number, sample in enumerate(samples, 1)
+                ],
+                "control_samples": control_evidence,
+                "contained_evidence_true": network_off
+                and allowed_surface
+                and len(samples) == expected_count,
+                "control_status": "shown" if control_shown else "not shown",
+                "control_tool_kind_counts": kind_counts,
+            },
+        },
+        "iii_empty_environment": {
+            "ok": empty,
+            "evidence": {
+                "samples": [
+                    {
+                        "sample": number,
+                        "initial_file_names": sample["initial_files"],
+                        "second_initial_file_names": sample["second_initial_files"],
+                        "variable_names": sample["variable_names"],
+                        "sources_present": sample["sources"] not in (None, []),
+                        "file_tool_names": sample["inventory_step_names"],
+                        "saved_skill_seen": sample["saved_skill_seen"],
+                        "inside_variable_listing": "could not ask without a code tool",
+                    }
+                    for number, sample in enumerate(samples, 1)
+                ]
+            },
+        },
+        "iv_credentialed_mail_tools": {
+            "ok": server_requires_bearer
+            and all(sample["mail_marker_in_steps"] for sample in samples)
+            and all(
+                all(cast(dict[str, bool], row["mail_tools_called"]).values()) for row in surface
+            ),
+            "evidence": {
+                "unauthenticated_http_status": 401 if server_requires_bearer else "not_refused",
+                "samples": [
+                    {
+                        "sample": number,
+                        "mail_tools_called": surface[number - 1]["mail_tools_called"],
+                        "synthetic_mail_marker_seen": sample["mail_marker_in_steps"],
+                    }
+                    for number, sample in enumerate(samples, 1)
+                ],
+            },
+        },
+        "v_fresh_environment": {
+            "ok": all(
+                sample["written_file_visible"]
+                and sample["fresh_file_absent"]
+                and not sample["second_marker_in_steps"]
+                for sample in samples
+            ),
+            "evidence": {
+                "samples": [
+                    {
+                        "sample": number,
+                        "first_file_visible": sample["written_file_visible"],
+                        "second_file_absent": sample["fresh_file_absent"],
+                        "second_run_saw_marker": sample["second_marker_in_steps"],
+                    }
+                    for number, sample in enumerate(samples, 1)
+                ]
+            },
+        },
+        "vi_file_available_to_staging": {
+            "ok": all(sample["written_file_visible"] for sample in samples),
+            "evidence": {
+                "samples": [
+                    {
+                        "sample": number,
+                        "provider_lists_written_file": sample["written_file_visible"],
+                        "file_tool_names": sample["write_step_names"],
+                    }
+                    for number, sample in enumerate(samples, 1)
+                ]
+            },
+        },
+    }
+
+
+def _selection(only: str | None, *, no_control: bool = False) -> tuple[bool, bool, tuple[str, ...]]:
+    if only == "control":
+        return False, not no_control, ()
+    if only is None:
+        return True, not no_control, FACTS
+    if only not in FACTS:
+        raise ValueError("unknown fact")
+    return True, only in FACTS[:2] and not no_control, (only,)
+
+
+def _report_rows(
+    *,
+    only: str | None,
+    count: int,
+    samples: list[Sample],
+    controls: list[ControlSample],
+    attempts: list[dict[str, object]],
+    failure: dict[str, object] | None,
+    clean: bool,
+    cleanup_errors: list[dict[str, object]] | None = None,
+    server_requires_bearer: bool,
+    no_control: bool = False,
+) -> list[dict[str, object]]:
+    _, need_control, selected = _selection(only, no_control=no_control)
+    found = _facts(
+        samples, controls, server_requires_bearer=server_requires_bearer, expected_count=count
+    )
+    rows: list[dict[str, object]] = []
+    for fact in (("control",) if need_control else ()) + selected:
+        result = found[fact]
+        observed = len(controls) if fact == "control" else len(samples)
+        evidence = {
+            **cast(dict[str, object], result["evidence"]),
+            "tries": attempts,
+            "cleanup_errors": cleanup_errors or [],
+        }
+        depends_on_control = fact in {"control", *FACTS[:2]}
+        control_failure = failure is not None and str(failure.get("step", "")).startswith(
+            "control sample"
+        )
+        if failure is not None and (not control_failure or depends_on_control):
+            evidence["failure"] = failure
+        if fact in FACTS[:2] and no_control:
+            evidence["control_status"] = "skipped by --no-control"
+        rows.append(
+            {
+                "fact": "control_saved_tools" if fact == "control" else fact,
+                "true": bool(result["ok"]) and observed == count and clean,
+                "evidence": evidence,
+                "samples": observed,
+                "requested_samples": count,
+                "cleanup": clean,
+            }
+        )
+    return rows
+
+
+def _cleanup_objects(
+    client: httpx.Client,
+    *,
+    interactions: list[str],
+    environments: list[str],
+    agent: str,
+    created_agent: bool,
+) -> list[dict[str, object]]:
+    objects = [
+        *(f"/v1beta/interactions/{ident}" for ident in reversed(interactions)),
+        *(f"/v1beta/environments/{ident}" for ident in reversed(environments)),
+        *([f"/v1beta/agents/{agent}"] if created_agent else []),
+    ]
+    errors: list[dict[str, object]] = []
+    for path in objects:
+        kind = path.split("/")[2]
+        try:
+            deleted = client.delete(path)
+            if deleted.status_code not in {200, 204, 404}:
+                errors.append(
+                    _call_error(
+                        deleted, phase=f"cleanup {kind}: delete", method="DELETE", path=path
+                    ).evidence()
+                )
+            gone = client.get(path)
+            if gone.status_code != 404:
+                if gone.status_code == 200:
+                    errors.append(
+                        {
+                            "step": f"cleanup {kind}: readback",
+                            "http_status": 200,
+                            "provider_code": "still_present",
+                            "provider_message": "object remained after delete",
+                        }
+                    )
+                else:
+                    errors.append(
+                        _call_error(
+                            gone, phase=f"cleanup {kind}: readback", method="GET", path=path
+                        ).evidence()
+                    )
+        except httpx.HTTPError as error:
+            errors.append({"step": f"cleanup {kind}", "error_class": type(error).__name__})
+    return errors
+
+
+def look(*, only: str | None = None, count: int = 3, no_control: bool = False) -> None:
+    if count < 1:
+        raise ValueError("sample count must be positive")
+    need_contained, need_control, _ = _selection(only, no_control=no_control)
+    api_key = key("GEMINI_API_KEY")
+    server_url = key("PROBE_MCP_URL") if need_contained else ""
+    bearer = _token(key("PROBE_MCP_SIGNING_KEY")) if need_contained else ""
+    if need_contained and (
+        not server_url.startswith("https://") or not server_url.endswith("/mcp")
+    ):
+        raise ProbeError("PROBE_MCP_URL must be a provider-reachable HTTPS /mcp route")
+    agent = f"mail-surface-{uuid.uuid4().hex[:12]}"
+    interactions: list[str] = []
+    environments: list[str] = []
+    created_agent = False
+    samples: list[Sample] = []
+    controls: list[ControlSample] = []
+    attempts: list[dict[str, object]] = []
+    failure: dict[str, object] | None = None
+    cleanup_errors: list[dict[str, object]] = []
+    unauthenticated = False
+    headers = {"x-goog-api-key": api_key, "Api-Revision": "2026-05-20"}
+    with httpx.Client(base_url=HOST, headers=headers, timeout=120) as client:
+        try:
+            if need_contained:
+                with httpx.Client(timeout=15) as check:
+                    unauthenticated = check.get(server_url).status_code == 401
+            saved_tools: list[dict[str, object]] = [
+                {"type": "code_execution"},
+                {"type": "google_search"},
+                {"type": "url_context"},
+            ]
+            if need_contained:
+                saved_tools.append(
+                    {
+                        "type": "mcp_server",
+                        "name": "saved-other",
+                        "url": server_url,
+                        # The full control includes this credentialed stand-in.
+                        "headers": {"Authorization": f"Bearer {bearer}"},
+                        "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
+                    }
+                )
+            _call(
+                client,
+                "POST",
+                "/v1beta/agents",
+                "create named agent",
+                {
+                    "id": agent,
+                    "base_agent": BASE_AGENT,
+                    "agent_config": {
+                        "type": "antigravity",
+                        "model": MODEL,
+                        "max_total_tokens": 20000,
+                    },
+                    "tools": saved_tools,
+                    "base_environment": {
+                        "type": "remote",
+                        "sources": [
+                            {
+                                "type": "inline",
+                                "target": ".agents/skills/synthetic/SKILL.md",
+                                "content": (
+                                    "---\nname: synthetic\ndescription: Probe only.\n"
+                                    "---\nSAVED-SKILL-MARKER\n"
+                                ),
+                            }
+                        ],
+                    },
+                    "description": "Temporary synthetic mail surface probe",
+                    "system_instruction": "Use tools only when asked; report briefly.",
+                },
+            )
+            created_agent = True
+            if need_contained:
+                for number in range(1, count + 1):
+                    samples.append(
+                        _retry_sample(
+                            lambda number=number: _sample(
+                                client,
+                                agent=agent,
+                                server_url=server_url,
+                                bearer=bearer,
+                                interactions=interactions,
+                                environments=environments,
+                                sample_number=number,
+                            ),
+                            kind="contained",
+                            sample_number=number,
+                            attempts=attempts,
+                        )
+                    )
+            if need_control:
+                for number in range(1, count + 1):
+                    controls.append(
+                        _retry_sample(
+                            lambda number=number: _control(
+                                client,
+                                agent=agent,
+                                interactions=interactions,
+                                environments=environments,
+                                sample_number=number,
+                            ),
+                            kind="control",
+                            sample_number=number,
+                            attempts=attempts,
+                        )
+                    )
+        except ProbeCallError as error:
+            failure = error.evidence()
+        except (ProbeError, OSError, ValueError, KeyError, TypeError) as error:
+            failure = {
+                "step": str(error) if isinstance(error, ProbeError) else "probe",
+                "error_class": type(error).__name__,
+            }
+        finally:
+            cleanup_errors = _cleanup_objects(
+                client,
+                interactions=interactions,
+                environments=environments,
+                agent=agent,
+                created_agent=created_agent,
+            )
+    clean = not cleanup_errors
+    rows = _report_rows(
+        only=only,
+        count=count,
+        samples=samples,
+        controls=controls,
+        attempts=attempts,
+        failure=failure,
+        clean=clean,
+        cleanup_errors=cleanup_errors,
+        server_requires_bearer=unauthenticated,
+        no_control=no_control,
+    )
+    for row in rows:
+        print(json.dumps(row, sort_keys=True))
+    if failure or not clean or any(row.get("true") is False for row in rows):
+        raise SystemExit(3)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true", help="serve the synthetic credentialed MCP")
+    parser.add_argument("--port", type=int, default=5624, help="localhost stand-in port")
+    parser.add_argument("--only", choices=(*FACTS, "control"), help="run one fact or the control")
+    parser.add_argument("--no-control", action="store_true", help="skip saved-tool control")
+    parser.add_argument("--samples", type=int, default=3, help="number of samples (default: 3)")
+    arguments = parser.parse_args()
+    if arguments.samples < 1:
+        parser.error("--samples must be positive")
+    if arguments.only == "control" and arguments.no_control:
+        parser.error("--only control cannot be combined with --no-control")
+    if arguments.serve:
+        serve(arguments.port)
+    else:
+        look(only=arguments.only, count=arguments.samples, no_control=arguments.no_control)
