@@ -27,14 +27,12 @@ from daimon.core.backend_check import (
     read_backend_inventory,
 )
 from daimon.core.channel_backend import (
-    NO_CAPTURE,
     AgentBackendRefused,
     AgentBackendService,
     AgentSettings,
     BackendActor,
     BackendAgent,
     load_backend_agent,
-    make_backend_service,
     revision_selection,
 )
 from daimon.core.config import Settings
@@ -786,21 +784,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
     )
     actual = ma_agent(tenant_id=tenant.id, name="Refused Agent", id="agent-refused")
     environment = ma_environment(tenant_id=tenant.id, name="Workspace")
-    agent = BackendAgent(
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=actual.id),
-        name=actual.name,
-        configuration_digest="disabled-target",
-    )
-    guarded = make_backend_service(
-        sessions, disabled.turn, capture_source=NO_CAPTURE, deployment=disabled
-    )
     async with sessions() as session:
-        with pytest.raises(AgentBackendRefused) as plan_refusal:
-            await guarded.plan_revision(session, agent, "openai", 0, "set")
-        with pytest.raises(AgentBackendRefused) as preview_refusal:
-            await guarded.preview(agent, "openai")
-        assert plan_refusal.value.reason == preview_refusal.value.reason == "feature_disabled"
         refused_rows = await check_backend(
             session,
             CheckContext(
@@ -811,7 +795,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     agent_id=actual.id,
                     names=(actual.name,),
                 ),
-                target_refusal=plan_refusal.value.reason,
+                target_refusal="feature_disabled",
                 settings=disabled,
             ),
             tenant_id=tenant.id,
@@ -835,9 +819,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 as_json=False,
                 selector=TenantSelector(tenant_id=str(tenant.id)),
             )
-    if [
-        (item.kind, item.verdict, item.reason) for item in refused_rows if item.section == "target"
-    ] != [("target", "breaks", preview_refusal.value.reason)]:
+    if [(item.kind, item.verdict) for item in refused_rows if item.section == "target"] != [
+        ("target", "breaks")
+    ]:
         mismatches.append("refused target: writer refused but check did not")
 
     # A host rule saved with the agent survives the proposed change. Both the

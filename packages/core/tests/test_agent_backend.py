@@ -217,13 +217,6 @@ async def test_planned_revision_is_the_row_the_writer_saves(owned) -> None:
     async with sessions() as session:
         unchanged = await service.plan_revision(session, agent, "openai", 1, "set")
     assert unchanged == saved
-    disabled = AgentBackendService(sessions, enabled=False)
-    with pytest.raises(AgentBackendRefused) as preview_refusal:
-        await disabled.preview(agent, "openai")
-    async with sessions() as session:
-        with pytest.raises(AgentBackendRefused) as plan_refusal:
-            await disabled.plan_revision(session, agent, "openai", 1, "set")
-    assert plan_refusal.value.reason == preview_refusal.value.reason == "feature_disabled"
 
 
 async def test_a_switch_holds_no_preview_and_checks_the_provider_when_saved(

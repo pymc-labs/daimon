@@ -108,18 +108,9 @@ from typer.core import TyperGroup
 class AgentCommands(TyperGroup):
     """Discover optional commands only when the agent group is used."""
 
-    _backend_commands: dict[str, click.Command] | None = None
-
     def _prune_disabled(self) -> None:
-        backend = self.commands.get("backend")
-        if not isinstance(backend, click.Group):
-            return
-        if self._backend_commands is None:
-            self._backend_commands = dict(backend.commands)
-        if channel_backend.backend_selection_enabled(load_turn_settings()):
-            backend.commands = dict(self._backend_commands)
-        else:
-            backend.commands = {"check": self._backend_commands["check"]}
+        if not channel_backend.backend_selection_enabled(load_turn_settings()):
+            self.commands.pop("backend", None)
 
     def list_commands(self, ctx: click.Context) -> list[str]:
         self._prune_disabled()
@@ -1202,14 +1193,17 @@ def agents_backend_check_command(
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
                 planned = None
                 refusal = None
-                expected_revision = current.local if current else 0
-                operation = "set"
-                try:
-                    planned = await service.plan_revision(
-                        session, agent, target, expected_revision, operation, model=model
-                    )
-                except channel_backend.AgentBackendRefused as error:
-                    refusal = error.reason
+                if not service.enabled:
+                    refusal = "feature_disabled"
+                else:
+                    expected_revision = current.local if current else 0
+                    operation = "set"
+                    try:
+                        planned = await service.plan_revision(
+                            session, agent, target, expected_revision, operation, model=model
+                        )
+                    except channel_backend.AgentBackendRefused as error:
+                        refusal = error.reason
                 signed_pairs = ()
                 signed_error = None
                 if target != DEFAULT_BACKEND:
