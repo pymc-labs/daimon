@@ -238,7 +238,9 @@ async def test_the_app_reads_the_room_from_discord_itself_once_for_both_doors(bo
     assert (await both.connection())["content"][0]["text"] == REFUSE_NO_ELIGIBLE_SPACE
     assert await asyncio.gather(*shared) == ["bot_refused"]
     assert discord.bot_reads == 1
-    assert {discord.server.reads[part] for part in ("guild", "channels", "threads")} == {1}
+    reads = {part: discord.server.reads[part] for part in ("guild", "channels", "threads")}
+    # One scan. The guild's other read is the look at the caller's own roles, before it.
+    assert reads == {"guild": 2, "channels": 1, "threads": 1}
     assert both.sent() == [] and await both.setup.stored() == (None, None)
 
 
