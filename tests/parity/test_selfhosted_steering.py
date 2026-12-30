@@ -33,7 +33,7 @@ ARRIVALS = {
     "slack/daimon/adapters/slack/direct_messages.py": "handle_direct_message",
     "teams/daimon/adapters/teams/app.py": "_orchestrate",
     # Agent chat over MCP, for agent keys and the hub, on any provider but Claude.
-    "../core/daimon/core/agent_chat_turns.py": "_send",
+    "../core/daimon/core/agent_chat_turns.py": "_send_with_key",
 }
 
 # The loader each chat arrival offers with a message's files.
@@ -204,7 +204,7 @@ def _assert_offer_callers(paths: list[tuple[Path, Path]]) -> None:
     assert _offer_callers(paths) == {
         ("packages/core/daimon/core/turn/thread_queue.py", "HeldThreads", "offer"),
         ("packages/core/daimon/core/dm_debounce.py", "DmBurst", "offer"),
-        ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "_send"),
+        ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "_send_with_key"),
         ("packages/core/daimon/core/agent_chat_turns.py", "AgentChats", "recover_offer"),
     }
 
@@ -220,8 +220,14 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
     send = next(
         node
         for node in chats.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_send_with_key"
+    )
+    wrapper = next(
+        node
+        for node in chats.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "_send"
     )
+    assert _calls(wrapper, "_send_with_key"), "the public send path must enter the keyed offer"
     assert any(
         keyword.arg == "offer_key"
         for call in _calls(send, "queue_next")
@@ -250,8 +256,9 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
         for node in chats.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "reattach"
     )
-    assert "claimed.next_turn_id" in ast.unparse(reattach)
-    assert "claimed.next_message" in ast.unparse(reattach)
+    assert _calls(reattach, "recoverable_offer")
+    assert "claimed.next_turn_id" not in ast.unparse(reattach)
+    assert "claimed.next_message" not in ast.unparse(reattach)
     for path, owner, methods in (
         ("turn/thread_queue.py", "ThreadQueue", ("_pop",)),
         ("dm_debounce.py", "DmBurst", ("answer", "ask_again")),
@@ -291,6 +298,92 @@ def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
         for call in _calls(next_reply, "partition_followups")
         for keyword in call.keywords
     ), "a locked finish must not await the harness"
+
+
+def test_mutable_queue_fields_cannot_supply_taken_input_evidence() -> None:
+    store = _tree(ROOT / "packages/core/daimon/core/stores/agent_chat_conversations.py")
+    methods = {node.name: node for node in store.body if isinstance(node, ast.AsyncFunctionDef)}
+    for name in ("queued_text_for_input", "_offered_text", "recorded_taken"):
+        text = ast.unparse(methods[name])
+        assert not any(
+            f".next_{field}" in text for field in ("message", "role", "role_ids", "sender")
+        ), name
+    assert _calls(methods["queued_text_for_input"], "_offered_text")
+    assert _calls(methods["recoverable_offer"], "_offered_text")
+    host = _tree(ROOT / "packages/core/daimon/core/turn/hosted_io.py")
+    selfhosted = next(
+        node
+        for node in host.body
+        if isinstance(node, ast.ClassDef) and node.name == "SelfHostedTurnIO"
+    )
+    taken_key = next(
+        node
+        for node in selfhosted.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_taken_key"
+    )
+    assert "_steer_messages" not in ast.unparse(taken_key)
+
+    # Every current read is classified as queued work, an exact comparison
+    # against saved proof, or live text enrichment. A new read needs review.
+    fields = {
+        "next_turn_id",
+        "next_message",
+        "next_sender",
+        "next_role",
+        "next_role_ids",
+        "_steer_messages",
+    }
+
+    def reads(path: Path) -> dict[str, dict[str, int]]:
+        found = {}
+        for node in ast.walk(_tree(path)):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            names = [
+                child.attr
+                for child in ast.walk(node)
+                if isinstance(child, ast.Attribute)
+                and isinstance(child.ctx, ast.Load)
+                and child.attr in fields
+            ]
+            if names:
+                found[node.name] = {name: names.count(name) for name in set(names)}
+        return found
+
+    assert reads(ROOT / "packages/core/daimon/core/stores/agent_chat_conversations.py") == {
+        "_queued": {
+            "next_message": 2,
+            "next_turn_id": 2,
+            "next_role": 1,
+            "next_role_ids": 1,
+            "next_sender": 2,
+        },
+        "queued_text_for_input": {"next_turn_id": 1},
+        "recoverable_offer": {
+            "next_turn_id": 3,
+            "next_message": 2,
+            "next_sender": 2,
+            "next_role": 1,
+            "next_role_ids": 1,
+        },
+        "record_processed_offer": {"next_turn_id": 1, "next_message": 1},
+        "_next_reply": {"next_message": 1},
+        "queue_next": {"next_turn_id": 3, "next_message": 3},
+        "finish_turn": {
+            "next_turn_id": 1,
+            "next_message": 1,
+            "next_sender": 1,
+            "next_role": 1,
+            "next_role_ids": 1,
+        },
+    }
+    assert reads(ROOT / "packages/core/daimon/core/agent_chat_turns.py") == {
+        "_send_with_key": {"next_turn_id": 1}
+    }
+    assert reads(ROOT / "packages/core/daimon/core/turn/hosted_io.py") == {
+        "_record_event": {"_steer_messages": 1},
+        "_steer": {"_steer_messages": 1},
+    }
 
 
 @pytest.mark.parametrize(

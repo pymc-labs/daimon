@@ -2577,6 +2577,65 @@ async def test_fresh_recorded_reader_matches_the_stable_wire_input_id(composed) 
     assert await host._recorded_taken(key)
 
 
+async def test_recovered_send_opens_its_reply_with_the_saved_root(composed) -> None:
+    """The saved send receipt names the root before recovery offers can run."""
+    from daimon.core.turn import steering
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    first = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="first"),)),),
+        key="first",
+    )
+    assert first.turn_id is not None
+    wire.events.pop()  # The root is still running when the saved send returns.
+    offers = []
+
+    def handle(call):
+        if call.url.path.endswith("/input"):
+            body = json.loads(call.content)
+            offers.append(body)
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "delivered"})
+        return None
+
+    wire.intercept = handle
+
+    class Persistence:
+        async def mutate(self, session, kind, payload, call, response, status):
+            return first
+
+        async def record(self, session, event, *, source_key=None):
+            return None
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        baseline_loader=baseline,
+    )
+    reply = steering.begin()
+    assert steering.bind("ann", prepared.session_ref.id) is reply
+
+    async def recover() -> None:
+        assert await steering.offer(reply, "ann", "follow-up", "follow-up")
+
+    reply.on_open = recover
+    await io.send([{"type": "user.message", "content": [{"type": "text", "text": "first"}]}])
+    await reply.wait_recovery()
+    assert io._root == first.turn_id
+    assert [offer["input_id"] for offer in offers] == ["follow-up"]
+
+
 @pytest.mark.parametrize("offer_key", ["follow-up", "channel:123.45"])
 async def test_a_fresh_driver_and_host_replay_taken_input_without_offer_maps(composed, offer_key):
     from daimon.core.dm_debounce import DmBurst

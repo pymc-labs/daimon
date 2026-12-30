@@ -547,6 +547,9 @@ class HostedTurnIO:
     def _expected_turn(self, new_turn: bool) -> str | None:
         return None
 
+    def _sent_root(self, receipt: SendReceipt) -> None:
+        """A provider may identify its root in the saved send receipt."""
+
     async def _deliver(
         self, inputs: tuple[InputEvent, ...], key: str, expected: str | None
     ) -> SendReceipt:
@@ -606,6 +609,8 @@ class HostedTurnIO:
             )
         if receipt.status not in ("queued", "processed"):
             raise ProviderError("upstream", retryable=False, native_code="host_send_rejected")
+        if new_turn:
+            self._sent_root(receipt)
 
     async def status(self) -> str:
         session = await self._edge(self._backend.sessions.retrieve(self._scope, self._session))
@@ -1036,6 +1041,13 @@ SelfHostedBaselineLoader = Callable[
 class SelfHostedTurnIO(HostedTurnIO):
     codec = SELFHOSTED
     _usage_pages, _usage_page_size = 5, 100
+    _root: str | None
+
+    def _sent_root(self, receipt: SendReceipt) -> None:
+        # A resumed send can return its saved receipt before the event stream
+        # reveals the root. Recovery offers open immediately after this call.
+        if self._root is None and receipt.turn_id is not None:
+            self._root = receipt.turn_id
 
     def __init__(
         self,
@@ -1141,15 +1153,13 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     def _taken_key(self, event: Event, payload: UserMessagePayload) -> str | None:
         """The harness input id is the offer key on the wire, including after reattach."""
-        if not payload.input_id:
+        if not payload.input_id or event.native.event_type != "user_input":
             return None
         if isinstance(self._backend.events, SteerKeyLookup):
             known = self._backend.events.steer_key(self._session, payload.input_id)
-            if known is not None and (
-                event.native.event_type == "user_input" or known in self._steer_messages
-            ):
+            if known is not None:
                 return known
-        return payload.input_id if event.native.event_type == "user_input" else None
+        return payload.input_id
 
     async def _recorded_taken(self, key: str) -> bool:
         """Check the harness's saved input, using the same key after a worker handover."""

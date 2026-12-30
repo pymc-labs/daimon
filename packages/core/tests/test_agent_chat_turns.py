@@ -41,6 +41,7 @@ from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.events import Event, TextPart, UserMessagePayload
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
+from mux.errors import ProviderError
 from mux.state.lease import Slot
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -63,9 +64,11 @@ class Harness:
         self.ready: dict[str, asyncio.Event] = {}
         self.waiters: set[asyncio.Task[bool]] = set()
         self.take = True
+        self.refuse_offer = False
         self.lose_offer = False
         self.offer_gate: asyncio.Event | None = None
         self.offer_entered = asyncio.Event()
+        self.offered: list[tuple[str, str]] = []
         self.steered: list[str] = []
         self.outputs: SessionOutputs | None = None
 
@@ -78,11 +81,14 @@ class Harness:
         reply = steering.bind(request.caller.external_user_id, "session-1")
 
         async def steer(text: str, key: str, media: object) -> str:
+            self.offered.append((text, key))
             if self.offer_gate is not None:
                 self.offer_entered.set()
                 await self.offer_gate.wait()
             if self.lose_offer:
                 raise ConnectionError("harness answer lost")
+            if self.refuse_offer:
+                raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
             if not self.take:
                 return "queued"
             self.steered.append(text)
@@ -549,7 +555,7 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) ->
     assert harness.steered == ["steered"], "the running turn took the first"
     assert queued.status == "running" and queued.next_message == "later"
     assert queued.next_turn_id is not None
-    assert "steered" in queued.processed_offers.values()
+    assert queued.processed_offers == {}, "the sender consumed its definitive receipt"
     harness.release.set()
     await turns.join(agent_chats)
     messages = [request.message for request in harness.requests]
@@ -605,7 +611,7 @@ async def test_mcp_keeps_the_receipt_of_the_reply_it_offered_to(world, turns) ->
     runner.reply = steering.begin()  # another turn may bind while the offer returns
     harness.offer_gate.set()
     queued = await sending
-    assert queued.next_message is None and "processed late" in queued.processed_offers.values()
+    assert queued.next_message is None and queued.processed_offers == {}
     runner.reply = reply
     harness.release.set()
     await turns.join(agent_chats)
@@ -884,7 +890,7 @@ async def test_successor_finishes_a_prior_replys_unsettled_offer_without_stickin
     await turns.join(agent_chats)
     done = await agent_chats.get(**key)
     assert done is not None and done.status == "idle"
-    assert [request.message for request in harness.requests] == ["A"]
+    assert [request.message for request in harness.requests] == ["A", "B"]
 
 
 async def test_processed_offer_after_successor_starts_is_not_queued(world, turns) -> None:
@@ -1002,8 +1008,8 @@ async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
         )
 
 
-async def test_reattach_requeries_a_processed_receipt_lost_before_commit(world, turns) -> None:
-    """The harness remembers processed; the old process left only a queued row."""
+async def test_reattach_keeps_a_receipt_lost_before_commit_uncertain(world, turns) -> None:
+    """A receipt that was never saved cannot turn queued work into proof."""
     key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
     async with world.deps.sessionmaker.begin() as db:
         await conversations.create(
@@ -1068,16 +1074,24 @@ async def test_reattach_requeries_a_processed_receipt_lost_before_commit(world, 
     await turns.join(restarted)
     done = await restarted.get(**key)
     assert done is not None and done.status == "idle"
-    assert done.next_message is None and done.processed_offers == {"lost-receipt": "follow-up"}
-    assert [request.message for request in harness.requests] == ["first"]
+    assert done.next_message is None and done.processed_offers == {}
+    assert [request.message for request in harness.requests] == ["first", "follow-up"]
 
 
-async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(world, turns) -> None:
+@pytest.mark.parametrize(
+    ("saved_offer", "recovery_processed"), [(False, False), (True, False), (True, True)]
+)
+async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(
+    world, turns, monkeypatch, saved_offer, recovery_processed
+) -> None:
+    monkeypatch.setattr(steering, "_ASKS", 1)
     stopped = Harness()
     gone = turns.process(stopped)
     row = await gone.start(world.caller, agent_name="helper", message="first")
     await turns.ready(gone, stopped, row)
     assert row.turn_id is not None
+    sender = row.sender
+    assert sender is not None
     key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
     channel = ChannelRef(tenant_id=str(row.tenant_id), platform="discord", channel_id="c")
     await PostgresStateStore(world.deps.sessionmaker).put_binding(
@@ -1094,7 +1108,13 @@ async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(world, 
     )
     async with world.deps.sessionmaker.begin() as db:
         queued = await conversations.queue_next(
-            db, **key, turn_id="taken", message="taken once", offer_key="taken", now=NOW
+            db,
+            **key,
+            turn_id="taken",
+            message="taken once",
+            sender=sender,
+            offer_key="taken",
+            now=NOW,
         )
         assert queued is not None and queued.next_message == "taken once"
         db.add(
@@ -1112,20 +1132,148 @@ async def test_reattached_turn_drops_a_follow_up_taken_before_its_marker(world, 
                 },
             )
         )
+        if saved_offer:
+            db.add(
+                Journal(
+                    session_id="session-1",
+                    sequence=1,
+                    tenant_id=row.tenant_id,
+                    source_key="selfhosted:message:steer:taken",
+                    revision=0,
+                    preview=False,
+                    event={
+                        "type": "user.message",
+                        "payload": {
+                            "input_id": "selfhosted:message:steer:taken",
+                            "content": [{"type": "text", "text": "taken once"}],
+                            "mode": "steer",
+                        },
+                    },
+                )
+            )
         marked = await conversations.heartbeat(
             db, **key, turn_id=row.turn_id, now=NOW - timedelta(minutes=5)
         )
         assert marked is not None
     resumed = Harness()
+    resumed.refuse_offer = not recovery_processed
+    resumed.take = recovery_processed
     resumed.release.set()
     sweeper = turns.process(resumed)
     assert await sweeper.reattach_stale() == 1
     await turns.join(sweeper)
-    assert [request.message for request in resumed.requests] == ["first"]
+    assert [request.message for request in resumed.requests] == (
+        ["first"] if saved_offer else ["first", "taken once"]
+    )
+    assert resumed.steered == (["taken once"] if recovery_processed else [])
+    assert set(resumed.offered) == ({("taken once", "taken")} if saved_offer else set())
     current = await sweeper.get(row.tenant_id, row.id)
     assert current is not None and current.status == "idle"
+    assert current.processed_offers == {}, "completed recovery has no sender waiting"
     stopped.release.set()
     await turns.join(gone)
+
+
+@pytest.mark.parametrize("revoked_sender", [False, True])
+async def test_reattach_keeps_uncertain_queued_work_for_its_own_admission(
+    world, turns, monkeypatch, revoked_sender
+) -> None:
+    """A taken A without a local offer record cannot prove B was taken too."""
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": uuid.uuid4()}
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision=chats.agent_revision(world.current["admission"]),
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db, **key, turn_id="first", message="first", now=NOW)
+        await conversations.set_session(db, **key, session_id="session-1")
+    channel = ChannelRef(tenant_id=str(key["tenant_id"]), platform="discord", channel_id="c")
+    await PostgresStateStore(world.deps.sessionmaker).put_binding(
+        ProviderBinding(
+            id="binding-" + uuid.uuid4().hex,
+            thread=ThreadRef(
+                channel=channel, thread_id=chats.agent_chat_scope(key["conversation_id"])
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "session-1"},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    async with world.deps.sessionmaker.begin() as db:
+        if revoked_sender:
+            queued_sender = conversations.Sender(
+                platform="discord", external_user_id="bob", surface="agent_chat"
+            )
+            await conversations.queue_next(
+                db,
+                **key,
+                turn_id="B",
+                message="B",
+                sender=queued_sender,
+                now=NOW,
+            )
+        else:
+            await conversations.queue_next(db, **key, turn_id="A", message="A", now=NOW)
+            await conversations.queue_next(db, **key, turn_id="B", message="B", now=NOW)
+            # The harness took A, but the answer and local text write were lost.
+            db.add(
+                Journal(
+                    session_id="session-1",
+                    sequence=0,
+                    tenant_id=key["tenant_id"],
+                    source_key="harness:user_input:A",
+                    revision=0,
+                    preview=False,
+                    event={
+                        "type": "user.message",
+                        "payload": {"input_id": "A", "content": [], "mode": "steer"},
+                        "native": {"event_type": "user_input"},
+                    },
+                )
+            )
+        await db.execute(
+            update(AgentChatConversation)
+            .where(AgentChatConversation.id == key["conversation_id"])
+            .values(runner_seen_at=NOW - timedelta(days=1))
+        )
+    if revoked_sender:
+        prior = chats.admit
+
+        async def refuse_revoked(deps: Any, **kw: Any) -> Admission:
+            if kw.get("external_user_id") == "bob":
+                raise AdmissionDenied(reason="invoker_not_allowed")
+            return await prior(deps, **kw)
+
+        monkeypatch.setattr(chats, "admit", refuse_revoked)
+    harness = Harness()
+    harness.release.set()
+    restarted = turns.process(harness)
+    assert await restarted.reattach_stale() == 1
+    await turns.join(restarted)
+    assert harness.steered == [], "an unproven queue is never re-offered"
+    done = await restarted.get(**key)
+    assert done is not None
+    if revoked_sender:
+        assert [request.message for request in harness.requests] == ["first"]
+        assert done.status == "failed"
+    else:
+        assert [request.message for request in harness.requests] == ["first", "A\n\nB"]
+        assert done.status == "idle"
 
 
 @pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())
@@ -1212,7 +1360,7 @@ async def test_generated_mcp_offer_orders_start_one_reply_per_message(
 
     class Events:
         def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
-            return offer_key if input_id == "selfhosted:message:" + offer_key else None
+            return offer_key if input_id == offer_key else None
 
     class JournalEdge:
         async def record(self, session: ResourceRef, event: Event, *, source_key=None) -> None:
@@ -1254,9 +1402,18 @@ async def test_generated_mcp_offer_orders_start_one_reply_per_message(
         root_turn_id="root",
     )
     io._steer_messages[offer_key] = UserMessage(content=(TextPart(text="also this"),), mode="steer")
-    input_event = selfhosted_state.message_event(
+    raw_event = selfhosted_state.message_event(
         session, UserMessage(content=(), mode="steer"), offer_key, cursor=None
-    ).model_copy(update={"turn_id": "root"})
+    )
+    input_event = raw_event.model_copy(
+        update={
+            "turn_id": "root",
+            "payload": UserMessagePayload(input_id=offer_key, content=(), mode="steer").model_dump(
+                mode="json"
+            ),
+            "native": raw_event.native.model_copy(update={"event_type": "user_input"}),
+        }
+    )
     settling: asyncio.Task[None] | None = None
     for event in order:
         if event == "answer":

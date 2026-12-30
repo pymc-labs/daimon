@@ -445,6 +445,7 @@ class AgentChats:
         self._heartbeat_s, self._stale_after = heartbeat_s, stale_after
         self._runners: dict[uuid.UUID, _Runner] = {}
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        self._pending_sends: dict[uuid.UUID, set[str]] = {}
 
     async def get(
         self, tenant_id: uuid.UUID, conversation_id: uuid.UUID
@@ -592,6 +593,7 @@ class AgentChats:
         error: str | None,
         cost_usd: Decimal | None,
         now: datetime,
+        retain_processed: Callable[[], Sequence[str]] | None = None,
     ) -> AgentChatConversationRow | None:
         """Resolve each locked queue key outside its row lock, then decide from saved proof."""
         while True:
@@ -605,6 +607,7 @@ class AgentChats:
                         error=error,
                         cost_usd=cost_usd,
                         now=now,
+                        retain_processed=retain_processed,
                     )
             except conversations.UnsettledOffers as pending:
                 for offer_key in pending.keys:
@@ -621,6 +624,40 @@ class AgentChats:
         wait: bool,
     ) -> AgentChatConversationRow:
         turn_id = f"turn_{uuid.uuid4().hex}"
+        pending = self._pending_sends.setdefault(row.id, set())
+        pending.add(turn_id)
+        try:
+            return await self._send_with_key(
+                row,
+                admission,
+                caller,
+                message,
+                turn_id=turn_id,
+                lifecycle=lifecycle,
+                wait=wait,
+            )
+        finally:
+            pending.discard(turn_id)
+            if not pending:
+                self._pending_sends.pop(row.id, None)
+            # A settled receipt served this sender's locked decision. If it
+            # was cancelled before that decision, it no longer has a reader.
+            async with self._deps.sessionmaker.begin() as db:
+                await conversations.consume_processed_offer(
+                    db, tenant_id=row.tenant_id, conversation_id=row.id, key=turn_id
+                )
+
+    async def _send_with_key(
+        self,
+        row: AgentChatConversationRow,
+        admission: Admission,
+        caller: ChatCaller,
+        message: str,
+        *,
+        turn_id: str,
+        lifecycle: TurnLifecycle | None,
+        wait: bool,
+    ) -> AgentChatConversationRow:
         runner = self._runners.get(row.id)
         person = row.external_user_id
         offer_key = turn_id if runner is not None else None
@@ -659,6 +696,12 @@ class AgentChats:
                             ),
                         )
                         if taken:
+                            if turn_id in processed_offers:
+                                consumed = await conversations.consume_processed_offer(
+                                    db, **key, key=turn_id
+                                )
+                                assert consumed is not None
+                                return consumed
                             return current
                     began = await conversations.begin_turn(
                         db,
@@ -745,7 +788,7 @@ class AgentChats:
                     async def recover_offer(
                         key: str = offer_key,
                         text: str = offer_text,
-                        person: str = row.external_user_id,
+                        person: str = _caller_of(row).external_user_id,
                     ) -> None:
                         assert runner.reply is not None
                         await steering.offer(runner.reply, person, text, key)
@@ -763,6 +806,9 @@ class AgentChats:
                     error=error,
                     cost_usd=cost,
                     now=self._clock(),
+                    retain_processed=lambda conversation_id=row.id: tuple(
+                        self._pending_sends.get(conversation_id, ())
+                    ),
                 )
                 admitted = await self._next(following)
                 if admitted is None:
@@ -988,24 +1034,23 @@ class AgentChats:
         stopped = claimed.archived_at is not None or claimed.cancel_requested
         if stopped or get_profile(profile).provider != "selfhosted":
             claimed = await self._finish_turn(
-                **key,
+                tenant_id=row.tenant_id,
+                conversation_id=row.id,
                 turn_id=row.turn_id,
                 error=None if stopped else RESTARTED,
                 cost_usd=None,
                 now=now,
             )
         if (admitted := await self._next(claimed)) is not None:
-            recover_offer = (
-                (claimed.next_turn_id, claimed.next_message)
-                if claimed is not None
-                and claimed.next_turn_id is not None
-                and claimed.next_message is not None
+            recover_offer = None
+            if (
+                claimed is not None
+                and admitted[0].turn_id == claimed.turn_id
                 and not stopped
                 and get_profile(profile).provider == "selfhosted"
-                else None
-            )
-            if claimed is None or admitted[0].turn_id != claimed.turn_id:
-                recover_offer = None
+            ):
+                async with self._deps.sessionmaker() as db:
+                    recover_offer = await conversations.recoverable_offer(db, claimed)
             self._spawn(*admitted, _Quiet(), recover_offer=recover_offer)
         return True
 

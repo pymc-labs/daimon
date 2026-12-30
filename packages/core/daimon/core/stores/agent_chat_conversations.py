@@ -11,7 +11,7 @@ runner that lost its turn (resumed elsewhere, archived) changes nothing.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -342,13 +342,56 @@ async def queued_text_for_input(
     )
     if current is None:
         return None
-    candidates = (
-        [(current.next_turn_id, current.next_message)] if current.next_turn_id else []
-    ) + list(current.processed_offers.items())
-    for key, text in candidates:
-        if text is not None and steer_input_id(target, key) == input_id:
+    # The queue is work still to do. Its key can locate an immutable offer,
+    # but its appendable text cannot describe what the harness received.
+    for key, text in current.processed_offers.items():
+        if steer_input_id(target, key) == input_id:
+            return key, text
+    key = current.next_turn_id
+    if key is not None and steer_input_id(target, key) == input_id:
+        text = await _offered_text(session, target.id, input_id)
+        if text is not None:
             return key, text
     return None
+
+
+async def _offered_text(session: AsyncSession, session_id: str, input_id: str) -> str | None:
+    """The text journaled for an offer at its send, never a later queued append."""
+    event = await session.scalar(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.source_key == "selfhosted:message:steer:" + input_id,
+        )
+    )
+    if event is None or event.get("type") != "user.message":
+        return None
+    payload = event.get("payload", {})
+    if payload.get("mode") != "steer":
+        return None
+    parts = payload.get("content", [])
+    if len(parts) != 1 or parts[0].get("type") != "text":
+        return None
+    return parts[0].get("text")
+
+
+async def recoverable_offer(
+    session: AsyncSession, row: AgentChatConversationRow
+) -> tuple[str, str] | None:
+    """An exact saved offer for this running reply and its own admitted sender."""
+    if (
+        row.session_id is None
+        or row.next_turn_id is None
+        or row.next_message is None
+        or row.next_sender is None
+        or row.next_sender != row.sender
+        or row.next_role != row.role
+        or row.next_role_ids != row.role_ids
+    ):
+        return None
+    text = await _offered_text(session, row.session_id, row.next_turn_id)
+    if text is None or text != row.next_message:
+        return None
+    return row.next_turn_id, text
 
 
 async def record_processed_offer(
@@ -363,7 +406,7 @@ async def record_processed_offer(
     current = await session.scalar(
         select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
     )
-    if current is not None:
+    if current is not None and current.archived_at is None:
         current.processed_offers = {**current.processed_offers, key: text}
         # A worker rolled back to the scalar queue must not dispatch this
         # definitively processed message. Never clear a joined later message.
@@ -372,6 +415,23 @@ async def record_processed_offer(
             current.next_role_ids = []
             current.next_sender = None
         await session.flush()
+
+
+async def consume_processed_offer(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, key: str
+) -> AgentChatConversationRow | None:
+    """The sender has read this receipt under the lock; it needs no heartbeat copy."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
+    )
+    if current is None:
+        return None
+    if key in current.processed_offers:
+        current.processed_offers = {
+            name: text for name, text in current.processed_offers.items() if name != key
+        }
+        await session.flush()
+    return _row(current)
 
 
 async def recorded_taken(
@@ -396,9 +456,20 @@ async def recorded_taken(
         )
     )
     events = list(rows)
+    # Older journal rows have no marker and no copied text. Their session and
+    # input id still prove the harness event; the separate send row proves text.
+    raw = await session.scalars(
+        select(Journal.event).where(
+            Journal.session_id == session_id,
+            Journal.event["type"].astext == "user.message",
+            Journal.event["native"]["event_type"].astext == "user_input",
+            Journal.event["payload"]["input_id"].astext == input_id,
+        )
+    )
     proof = (
         marker is not None
         and marker.get("payload", {}).get("key") == key
+        or bool(list(raw))
         or any(
             event.get("type") == "user.message"
             and event.get("native", {}).get("event_type") == "user_input"
@@ -498,6 +569,7 @@ async def finish_turn(
     error: str | None,
     cost_usd: Decimal | None,
     now: datetime,
+    retain_processed: Callable[[], Sequence[str]] | None = None,
 ) -> AgentChatConversationRow | None:
     """End `turn_id`: its queued follow-up starts at once, else the conversation rests (idle,
     or failed with `error`). None when `turn_id` is no longer the conversation's turn."""
@@ -514,6 +586,12 @@ async def finish_turn(
         current.bundle_id = None
     shown = _settle(current, turn_id, cost_usd)
     waiting = await _next_reply(session, current)
+    # A sender that offered through this still-running process may be waiting
+    # for its row-lock decision. All other receipts served the finished reply.
+    keep: set[str] = set(retain_processed()) if retain_processed is not None else set()
+    current.processed_offers = {
+        key: text for key, text in current.processed_offers.items() if key in keep
+    }
     if waiting and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
         current.role, current.role_ids = current.next_role, current.next_role_ids
@@ -713,6 +791,7 @@ async def archive(
             archived_at=now,
             next_turn_id=None,
             next_message=None,
+            processed_offers={},
             updated_at=now,
         ),
     )

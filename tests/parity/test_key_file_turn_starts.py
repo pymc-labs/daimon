@@ -737,7 +737,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Import, export, or declaration mentions the name without starting a turn.",
     ),
-    ("core/daimon/core/agent_chat_turns.py", "AgentChats._send", "offer"): Row(
+    ("core/daimon/core/agent_chat_turns.py", "AgentChats._send_with_key", "offer"): Row(
         1,
         frozenset(["a turn on an existing Claude session outside chat"]),
         "Existing session is sent without changing its file.",

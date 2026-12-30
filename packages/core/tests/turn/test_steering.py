@@ -68,7 +68,7 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order, con
 
     class Events:
         def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
-            return "m1" if input_id == "selfhosted:message:m1" else None
+            return "m1" if input_id == "m1" else None
 
     class Journal:
         async def record(self, session: ResourceRef, event: Event, *, source_key=None) -> None:
@@ -90,9 +90,18 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order, con
         cast(Any, backend), scope, session, persistence=cast(Any, Journal()), root_turn_id="root"
     )
     io._steer_messages["m1"] = UserMessage(content=(TextPart(text="also this"),), mode="steer")
-    input_event = selfhosted_state.message_event(
+    raw_event = selfhosted_state.message_event(
         session, UserMessage(content=(), mode="steer"), "m1", cursor=None
-    ).model_copy(update={"turn_id": "root"})
+    )
+    input_event = raw_event.model_copy(
+        update={
+            "turn_id": "root",
+            "payload": UserMessagePayload(input_id="m1", content=(), mode="steer").model_dump(
+                mode="json"
+            ),
+            "native": raw_event.native.model_copy(update={"event_type": "user_input"}),
+        }
+    )
 
     async def send(text: str, key: str, media: Any) -> str:
         entered.set()

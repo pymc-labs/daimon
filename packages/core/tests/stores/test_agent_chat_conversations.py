@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from daimon.core._models import AgentChatConversation
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.turn import steering
@@ -120,6 +121,52 @@ async def test_a_queued_follow_up_from_before_keyed_rows_still_starts(
     assert following is not None and (following.turn_id, following.message) == ("next", "next")
 
 
+@pytest.mark.parametrize("processed_receipt", [False, True])
+async def test_replay_never_uses_an_appended_queue_as_offered_text(
+    db_session: AsyncSession,
+    processed_receipt: bool,
+) -> None:
+    account = await make_account(db_session)
+    key = {"tenant_id": account.tenant_id, "conversation_id": uuid.uuid4()}
+    await conversations.create(
+        db_session,
+        **key,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    await conversations.begin_turn(db_session, **key, turn_id="first", message="first", now=NOW)
+    await conversations.set_session(db_session, **key, session_id="session-offer")
+    await conversations.queue_next(db_session, **key, turn_id="A", message="A", now=NOW)
+    await conversations.queue_next(db_session, **key, turn_id="B", message="B", now=NOW)
+    if processed_receipt:
+        await conversations.record_processed_offer(db_session, **key, key="A", text="A")
+    target = ResourceRef(
+        id="session-offer",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="account",
+        tenant_id="tenant",
+        account_id="account",
+    )
+    assert await conversations.queued_text_for_input(
+        db_session, tenant_id=account.tenant_id, target=target, input_id="A"
+    ) == (("A", "A") if processed_receipt else None)
+    following = await conversations.finish_turn(
+        db_session, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+    )
+    assert following is not None and following.message == "A\n\nB"
+
+
 async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
     db_session: AsyncSession,
 ) -> None:
@@ -226,6 +273,12 @@ async def test_mixed_workers_use_the_legacy_queue_as_the_authority(
         db_session, **processed, turn_id="after-upgrade", error=None, cost_usd=None, now=NOW
     )
     assert upgraded is not None and upgraded.status == "idle" and upgraded.next_message is None
+    assert upgraded.processed_offers == {}
+    await conversations.record_processed_offer(
+        db_session, **processed, key="late", text="late answer"
+    )
+    archived = await conversations.archive(db_session, **processed, now=NOW)
+    assert archived is not None and archived.processed_offers == {}
 
 
 async def test_old_drain_then_same_text_from_a_new_sender_keeps_the_new_identity(
@@ -347,6 +400,7 @@ async def test_settlement_receipt_survives_restart_before_finish(
     )
     assert following is not None and following.status == "idle"
     assert following.next_message is None
+    assert following.processed_offers == {}, "completed replies shed settled receipts"
 
 
 async def test_exact_receipt_for_one_paragraph_message_still_counts_after_restart(
