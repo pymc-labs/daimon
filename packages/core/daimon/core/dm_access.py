@@ -39,6 +39,7 @@ from daimon.core.dm_routing import (
 from daimon.core.features.snapshot import feature_by_agent
 from daimon.core.membership import MembershipResolver
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
+from daimon.core.notice_facts import fact_lines
 from daimon.core.permissions import dm_source_limited
 from daimon.core.stores import dm_access as store
 from daimon.core.stores.access_policy import load_access_policy
@@ -383,6 +384,14 @@ async def decide_dm(
     )
 
 
+def sealed_since(conversation: DirectMessageRow, server: str | None = None) -> str:
+    """The notice that this DM closed, with the channel to go back to and, where a person may
+    be in several, its server."""
+    channel = conversation.source_channel_id
+    where = fact_lines(("Channel", f"<#{channel}>" if channel else None), ("Server", server))
+    return f"{SEALED_SINCE_MESSAGE}\n\n{where}" if where else SEALED_SINCE_MESSAGE
+
+
 def source_is_sealed(policy: TenantAccessPolicy, conversation: DirectMessageRow) -> bool:
     """Whether any recorded source of this conversation is sealed now (fails closed)."""
     return not conversation.is_cold and dm_source_limited(
@@ -419,7 +428,7 @@ async def private_chat_over(
     if conversation is None:
         return CHAT_OVER
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    return SEALED_SINCE_MESSAGE if source_is_sealed(policy, conversation) else None
+    return sealed_since(conversation) if source_is_sealed(policy, conversation) else None
 
 
 def tenant_ready(tenant: TenantRow | None, *, platform: str | None = None) -> bool:

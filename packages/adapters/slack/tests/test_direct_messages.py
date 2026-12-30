@@ -741,6 +741,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     """A file-only message reaches the turn; a self-hosted turn's saved file is uploaded to
     the private chat through the shared sweep, unless access was revoked meanwhile."""
     from daimon.core.direct_messages import SEALED_SINCE_MESSAGE, DirectMessageAccessRevoked
+    from daimon.core.dm_access import sealed_since
     from daimon.core.output_runtime import ArtifactOutputRuntime
     from mux.contracts.ids import ResourceRef
 
@@ -763,7 +764,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs, conversation=row))
     monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     check = AsyncMock(
-        side_effect=DirectMessageAccessRevoked(revoked, message=SEALED_SINCE_MESSAGE)
+        side_effect=DirectMessageAccessRevoked(revoked, message=sealed_since(row))
         if revoked
         else None
     )
@@ -806,10 +807,9 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
         for call in client.chat_postMessage.await_args_list
         if "attachments" in call.kwargs
     ]
+    closed = f"{SEALED_SINCE_MESSAGE}\n\nChannel: <#{_CHANNEL}>"
     assert notices == (
-        [dm_module.notice_fields(SEALED_SINCE_MESSAGE)["attachments"]]
-        if revoked == "source_sealed"
-        else []
+        [dm_module.notice_fields(closed)["attachments"]] if revoked == "source_sealed" else []
     )
     if revoked:
         client.files_upload_v2.assert_not_awaited()

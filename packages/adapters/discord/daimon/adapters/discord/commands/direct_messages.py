@@ -79,7 +79,6 @@ from daimon.core.continuity.continuation import ResponderChanged, continuation_a
 from daimon.core.continuity.messages import render_fresh_start
 from daimon.core.continuity.wakes import is_transient_denial
 from daimon.core.direct_messages import (
-    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
     DirectMessageClaimLost,
@@ -105,6 +104,7 @@ from daimon.core.dm_access import (
     decide_dm,
     list_dm_agents,
     list_routable_dm_agents,
+    sealed_since,
 )
 from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
 from daimon.core.dm_failures import DmStage, report_dm_issue
@@ -831,6 +831,10 @@ class DirectMessageCog(commands.Cog):
 
     def _server_name(self, workspace_id: str) -> str:
         return server_name(self.bot, workspace_id) or "an unavailable server"
+
+    def _sealed_card(self, conversation: DirectMessageRow) -> discord.ui.LayoutView:
+        server = server_name(self.bot, conversation.workspace_id)
+        return notice_card(sealed_since(conversation, server))
 
     def _failure(self, exc: Exception, fallback: str, workspace_id: str) -> str:
         """What the DM says about `exc`; a refusal names the server it is about."""
@@ -2265,7 +2269,7 @@ class DirectMessageCog(commands.Cog):
             exc = latch.refusal.__cause__ or exc  # what refused the card came first
         reason = exc.reason if isinstance(exc, DirectMessageAccessRevoked) else None
         if reason == "source_sealed":
-            said = notice_card(SEALED_SINCE_MESSAGE)
+            said = self._sealed_card(conversation)
         elif reason == "claim_superseded":
             said = notice_card(str(DirectMessageClaimLost()))
         elif isinstance(exc, DirectMessageMembershipUnknown):
@@ -2365,7 +2369,7 @@ class DirectMessageCog(commands.Cog):
                 self._suppress(message, exc.reason)
                 if exc.reason == "source_sealed":
                     with contextlib.suppress(discord.HTTPException):
-                        await self._post(message, notice_card(SEALED_SINCE_MESSAGE))
+                        await self._post(message, self._sealed_card(reply.conversation))
                 if isinstance(exc, DirectMessageMembershipUnknown):
                     await self._tell_files_unsent(message, reply.conversation, card)
                 raise AdmissionDenied(reason="invoker_not_allowed") from exc

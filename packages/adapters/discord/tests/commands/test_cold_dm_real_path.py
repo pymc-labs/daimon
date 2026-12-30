@@ -205,6 +205,12 @@ def _not_checked(tenant):
     return f"I couldn't check that you're still in **Server {tenant.external_id}**."
 
 
+def _closed(tenant):
+    """The notice of a DM that closed: which channel to go back to, and in which server."""
+    where = f"Channel: <#123>\nServer: Server {tenant.external_id}"
+    return f"{SEALED_SINCE_MESSAGE}\n\n{where}"
+
+
 def answers(msg):
     """Answers the person saw: a plain text send, under the turn's card when there is one."""
     return [
@@ -631,7 +637,7 @@ async def test_moved_source_sealed_is_quarantined_with_one_notice(real_dm, seal_
         await seal_source()
     msg = message()
     await real_dm.cog.on_message(msg)
-    assert [sent_text(call) for call in msg.channel.send.await_args_list] == [SEALED_SINCE_MESSAGE]
+    assert [sent_text(call) for call in msg.channel.send.await_args_list] == [_closed(tenant)]
     assert len(real_dm.provider.submissions) == int(seal_during_turn)
     assert await active(real_dm) is None
     assert all(

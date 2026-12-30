@@ -43,7 +43,6 @@ from daimon.core.continuity.private_chats import PRIVATE_REASONS, dispatch_priva
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
-    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
     DirectMessageAccessRevoked,
     DirectMessageMembershipUnknown,
@@ -145,7 +144,7 @@ def _error_message(exc: Exception, *, settings: Settings, team_id: str) -> str:
     other failure gets its cause lines and a Ref, never the exception's text.
     """
     if isinstance(exc, DirectMessageAccessRevoked) and exc.reason == "source_sealed":
-        return SEALED_SINCE_MESSAGE
+        return str(exc)
     if isinstance(exc, DirectMessageMembershipUnknown):
         return files_unsent_message("this workspace")
     if isinstance(exc, SlackApiError):

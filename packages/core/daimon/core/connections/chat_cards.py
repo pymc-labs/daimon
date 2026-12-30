@@ -28,6 +28,7 @@ from daimon.core.connections.people import person_of
 from daimon.core.connections.presser import Presser, actor_of
 from daimon.core.cron_words import routine_phrase
 from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.mcp_oauth.handshake import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores import connection_run_asks as asks
@@ -66,6 +67,16 @@ class Task:
 
     name: str
     where: str | None = None
+
+
+def _named(link: str, platform: str) -> str:
+    """A sign-in link behind a name, since its address fills the screen. A Teams toast is plain
+    text, so it shows the address."""
+    if platform == "teams":
+        return link
+    if platform == "slack":
+        return f"<{link}|{INVITE_BUTTON_LABEL}>"
+    return f"[{INVITE_BUTTON_LABEL}]({link})"
 
 
 def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, str] | None:
@@ -243,7 +254,9 @@ async def press(
         return (
             link
             if isinstance(link, Refused)
-            else Refused(SIGN_IN.format(name=conn.name, link=link), notice=True)
+            else Refused(
+                SIGN_IN.format(name=conn.name, link=_named(link, person.platform)), notice=True
+            )
         )
     done = await approval.approve(sm, person, conn.id, now=now)
     return done if isinstance(done, Refused) else outcome_card(conn.name, allowed=True)

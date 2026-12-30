@@ -35,7 +35,13 @@ from daimon.core.continuity.continuation import (
     handoff_work_may_cross,
     load_asking_agent_id,
 )
-from daimon.core.dm_access import DMS_OFF, dm_agent_of, permits_dm, private_chat_refusal
+from daimon.core.dm_access import (
+    DMS_OFF,
+    dm_agent_of,
+    permits_dm,
+    private_chat_refusal,
+    sealed_since,
+)
 from daimon.core.dm_access import SEALED_SINCE_MESSAGE as SEALED_SINCE_MESSAGE
 from daimon.core.dm_access import source_is_sealed as _source_is_sealed
 from daimon.core.dm_access import tenant_ready as tenant_ready
@@ -475,7 +481,7 @@ async def _quarantine(deps: TurnDeps, conversation: DirectMessageRow) -> None:
         raise DirectMessageAccessRevoked(
             "delivery_access_revoked", message="Private access revoked."
         )
-    raise DirectMessageAccessRevoked("source_sealed", message=SEALED_SINCE_MESSAGE)
+    raise DirectMessageAccessRevoked("source_sealed", message=sealed_since(conversation))
 
 
 async def _require_source_still_unsealed(deps: TurnDeps, conversation: DirectMessageRow) -> None:

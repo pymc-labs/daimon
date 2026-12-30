@@ -16,7 +16,6 @@ import pytest
 from daimon.adapters.discord.card import DM_RESTARTED_TEXT, TURN_RESTARTED_TITLE
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-from daimon.core.direct_messages import SEALED_SINCE_MESSAGE
 from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.membership import Membership
@@ -24,7 +23,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing.stopped_clock import stopped_clock
 from sqlalchemy import text
 
-from .test_cold_dm_real_path import _not_checked, _typed, active, moved_chat
+from .test_cold_dm_real_path import _closed, _not_checked, _typed, active, moved_chat
 from .test_cold_dm_real_path import real_dm as real_dm
 from .test_dm_card_recovery import _revoke, _rows  # pyright: ignore[reportPrivateUsage]
 from .test_dm_identity_card import (
@@ -149,7 +148,7 @@ async def test_a_reply_cut_off_midway_says_so_in_place_of_its_card(
 ) -> None:
     meanwhile, said, buttons = {
         "refused": (_revoke, [module._REFUSED_NOTICE], ["Change"]),  # pyright: ignore[reportPrivateUsage]
-        "sealed": (_seal, [SEALED_SINCE_MESSAGE], []),
+        "sealed": (_seal, [_closed(real_dm.tenants[0])], []),
         "deleted": (_delete, [], []),
         "unknown": (_go_dark, [_unknown(real_dm, "Send your message again")], []),
     }[ending]

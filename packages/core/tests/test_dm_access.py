@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.direct_messages import (
@@ -21,6 +21,7 @@ from daimon.core.direct_messages import (
     start_dm,
 )
 from daimon.core.dm_access import (
+    SEALED_SINCE_MESSAGE,
     DmAgent,
     DmAgentListing,
     decide_dm,
@@ -55,7 +56,12 @@ from daimon.core.stores.direct_messages import (
 )
 from daimon.core.turn.admission import Admission, AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_dm_conversation,
+    make_platform_principal,
+    make_tenant,
+)
 from daimon.testing.ma import MARouter
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
@@ -134,6 +140,24 @@ async def test_only_a_private_chat_ends_when_dms_go_off(db_session_factory, plat
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
         why = await private_chat_over(session, **place, scope_id=thread)
     assert (why is not None and "are off here" in why) is over, why
+
+
+@pytest.mark.parametrize("source", ["123", None], ids=["channel", "started before sources"])
+async def test_a_chat_closed_by_its_channel_names_the_channel(db_session_factory, source):
+    """The person is sent back to it, so they are told which one it is."""
+    tenant, account, _ = await seed(db_session_factory)
+    policy = TenantAccessPolicy(channel_rules={"123": ChannelRule(readers="inside")})
+    async with db_session_factory.begin() as session:
+        await make_dm_conversation(
+            session, tenant=tenant, account_id=account.id, source_channel_id=source
+        )
+        await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+        why = await private_chat_over(
+            session, tenant_id=tenant.id, account_id=account.id, platform="discord",
+            scope_id="dm:1",
+        )  # fmt: skip
+    where = f"\n\nChannel: <#{source}>" if source else ""
+    assert why == f"{SEALED_SINCE_MESSAGE}{where}"
 
 
 @pytest.mark.parametrize(("platform", "on"), [("discord", True), ("slack", True), ("teams", True)])
