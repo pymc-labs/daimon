@@ -89,7 +89,11 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
         async with read_only_snapshot(rt.sessionmaker) as session:
             chosen = await agent_backends.current_many(session, tenant.id, list(ids.values()))
             for agent in attached:
-                pairs.extend(await signed_pairs_for_agent(rt, tenant, agent, revisions=chosen))
+                pairs.extend(
+                    await signed_pairs_for_agent(
+                        rt, tenant, agent, session=session, revisions=chosen
+                    )
+                )
     return sorted(pairs, key=lambda p: (p.closed is not None, p.workspace, p.agent, p.server))
 
 
@@ -105,8 +109,6 @@ async def signed_pairs_for_agent(
 
     `revisions` is a bulk read from that same snapshot; absent it, read this agent there.
     """
-    if session is not None and revisions is not None:
-        raise ValueError("session and revisions cannot be combined")
     settings = rt.settings
     if settings.mcp.public_url is None:
         raise ConfigError("DAIMON_MCP__PUBLIC_URL is unset, so no signed address can be told.")

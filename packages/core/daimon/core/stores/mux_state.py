@@ -145,6 +145,13 @@ async def database_clock(session: AsyncSession) -> datetime:
     return db_now
 
 
+async def transaction_clock(session: AsyncSession) -> datetime:
+    """The transaction's snapshot time for a repeatable lease inventory."""
+    db_now = await session.scalar(select(func.transaction_timestamp()))
+    assert db_now is not None
+    return db_now
+
+
 def fixed_clock(now: datetime) -> Clock:
     """A clock stuck at `now`, for tests that move time by hand."""
 

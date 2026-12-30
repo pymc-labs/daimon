@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from io import StringIO
+from pathlib import Path
 from typing import Literal
 
 import httpx
@@ -16,6 +18,7 @@ from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.authz import Subject
 from daimon.core.backend_check import (
+    ACCEPTABLE_KINDS,
     CheckContext,
     CheckIdentity,
     CheckItem,
@@ -55,7 +58,7 @@ from daimon.core.stores.domain import (
     pin_json,
     stored_pin,
 )
-from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.feature_values import get_feature_value, set_feature_value
 from daimon.core.stores.routines import (
     agent_may_hold_private_job,
     claim_due_fireable,
@@ -189,12 +192,26 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("routine pin kept", None, "openai", "routine", "kept"),
         SavedState("refused destination with pin", None, "openai", "routine", "refused"),
         SavedState("refused destination without pin", None, "openai", None, "refused"),
+        SavedState("DM binding allowed", None, "anthropic", None, "dm"),
         SavedState("DM binding", None, "openai", None, "dm"),
         SavedState("saved private job", None, "openai", None, "private"),
+        SavedState("saved private job allowed", None, "anthropic", None, "private"),
+        SavedState("timer wake allowed", None, "anthropic", None, "follow", "timer"),
         SavedState("timer wake in kept thread", None, "openai", None, "kept", "timer"),
+        SavedState("long job wake allowed", None, "anthropic", None, None, "job_finished"),
+        SavedState("long job wake refused", None, "openai", None, None, "job_finished"),
+        SavedState("watch allowed", None, "anthropic", None, None, None, True),
         SavedState("watch at target", None, "openai", None, None, None, True),
     )
     mismatches: list[str] = []
+    seen_kinds: set[str] = set()
+    seen_words: dict[str, set[str]] = {}
+
+    def record(rows: list[CheckItem]) -> None:
+        for item in rows:
+            seen_kinds.add(item.kind)
+            seen_words.setdefault(item.kind, set()).add(item.verdict)
+
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = Settings.model_validate(
         {
@@ -224,7 +241,6 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             else None
         )
         routine = None
-        before_matches = None
         if state.job_route is not None:
             if state.job_route in ("kept", "dm", "private"):
                 principal = await make_platform_principal(
@@ -300,16 +316,6 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     surface="cli",
                     pin=pin_json(pin),
                 )
-                if state.job_route != "refused":
-                    subject = routine_subject(routine)
-                    before_provider = await routine_fire_provider(
-                        db_session, subject, platform=tenant.platform, home=subject.home_channel_id
-                    )
-                    chosen = await pinned_opt_in(db_session, routine, tenant.platform)
-                    assert chosen is not None
-                    chosen_pin = stored_pin(chosen)
-                    assert chosen_pin is not None
-                    before_matches = provider_pin_matches_provider(chosen_pin, before_provider)
         if state.wake_reason is not None:
             await record_continuation(
                 db_session,
@@ -371,6 +377,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             current=current,
             settings=settings,
         )
+        record(items)
         target = next(item for item in items if item.section == "target")
         if target.verdict != "listed":
             mismatches.append(f"{state.label}: target {target.verdict}, writer saved {saved.local}")
@@ -447,6 +454,20 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                         f"{state.label}: saved private job {job.verdict}, live {private_allowed}"
                     )
             if state.pin_tier is not None:
+                async with sessions() as session:
+                    stored = await get_feature_value(
+                        session,
+                        tenant_id=tenant.id,
+                        target=FeatureTarget(
+                            state.pin_tier,
+                            agent_id=source_id if state.pin_tier == "agent" else None,
+                            routine_id=routine.id if state.pin_tier == "routine" else None,
+                        ),
+                        key="routine_sandbox_tools",
+                    )
+                assert stored is not None
+                stored_provider = stored_pin(stored)
+                assert stored_provider is not None
                 shown = next(
                     item
                     for item in items
@@ -467,10 +488,30 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     chosen_pin = stored_pin(chosen)
                     assert chosen_pin is not None
                     after_matches = provider_pin_matches_provider(chosen_pin, after_provider)
-                    expected_word = "changes" if before_matches != after_matches else "listed"
+                    expected_word = "listed" if after_matches else "changes"
                 if shown.verdict != expected_word:
                     mismatches.append(
                         f"{state.label}: opt-in {shown.verdict}, live {expected_word}"
+                    )
+                value_row = next(
+                    item
+                    for item in items
+                    if item.section == "opt_ins"
+                    and item.kind == "sandbox_opt_in"
+                    and item.ref == str(routine.id if state.pin_tier == "routine" else source_id)
+                )
+                if refused and state.pin_tier == "routine":
+                    value_expected = "listed"
+                else:
+                    provider = saved.backend if state.pin_tier == "agent" else after_provider
+                    value_expected = (
+                        "listed"
+                        if provider_pin_matches_provider(stored_provider, provider)
+                        else "changes"
+                    )
+                if value_row.verdict != value_expected:
+                    mismatches.append(
+                        f"{state.label}: stored opt-in {value_row.verdict}, live {value_expected}"
                     )
 
     # A claim is work still held by the scheduler. Finished executions are not claims.
@@ -530,6 +571,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 current=current,
                 settings=settings,
             )
+            record(items)
             async with sessions() as session:
                 shared_work = await open_agent_work(
                     session, tenant_id=tenant.id, agent_id=source_id
@@ -557,7 +599,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 await complete_claim(db_session, open_row)
                 await db_session.commit()
 
-    # Two callers can share a thread but hold different per-caller slots.
+    # A running reply blocks by workspace, even when another caller or agent owns it.
     for shared_slot, lease_channel in ((False, "room"), (True, "room"), (True, "elsewhere")):
         tenant = await make_tenant(db_session)
         alice = await make_account(db_session, tenant=tenant)
@@ -620,26 +662,56 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             current=None,
             settings=settings,
         )
-        alice_slot = Slot(thread=thread, account_id=None if shared_slot else str(alice.id))
+        record(items)
         async with sessions() as session:
             product_lease = await mux_state.current_lease(session, slot, lock=False)
-            alice_lease = await mux_state.current_lease(session, alice_slot, lock=False)
-            shared_work = await open_agent_work(session, tenant_id=tenant.id, agent_id=source_id)
+            product_open = await open_agent_work(session, tenant_id=tenant.id, agent_id=source_id)
+            lease_id = await session.scalar(
+                text(
+                    "SELECT id FROM thread_lease WHERE tenant_id = :tenant "
+                    "AND platform = :platform AND channel_id = :channel "
+                    "AND thread_id = :thread AND account_id IS NOT DISTINCT FROM :account"
+                ),
+                {
+                    "tenant": tenant.id,
+                    "platform": slot.thread.channel.platform,
+                    "channel": slot.thread.channel.channel_id,
+                    "thread": slot.thread.thread_id,
+                    "account": slot.account_id,
+                },
+            )
         assert isinstance(product_lease, tuple)
-        live_blocked = isinstance(alice_lease, tuple)
-        if live_blocked and shared_work == 0:
-            mismatches.append(f"lease shared={shared_slot}: product open work missed held slot")
-        shown_blocked = any(
-            item.verdict == "breaks" and item.kind == "claimed_work"
-            for item in items
-            if item.section == "claimed_work"
-        )
-        if shown_blocked != live_blocked:
+        running = [item for item in items if item.section == "running_replies"]
+        shown = [item for item in running if item.verdict == "breaks"]
+        if len(shown) != 1 or shown[0].kind != "running-reply":
             mismatches.append(
                 f"lease shared={shared_slot}, channel={lease_channel}: "
-                f"check blocks {shown_blocked}, "
-                f"caller's slot blocks {live_blocked}"
+                f"running replies {[(item.verdict, item.kind) for item in running]}"
             )
+        if product_open and str(lease_id) not in {item.ref for item in shown}:
+            mismatches.append(
+                f"lease shared={shared_slot}: product counted lease {lease_id} absent from check"
+            )
+        async with sessions() as session:
+            await mux_state.release_lease(session, product_lease[0])
+            await session.commit()
+        async with sessions() as session:
+            after = await check_backend(
+                session,
+                CheckContext(
+                    platform=tenant.platform,
+                    identity=CheckIdentity.of(
+                        tenant.id, routing_name=agent.name, agent_id=source_id, names=(agent.name,)
+                    ),
+                    current=_saved,
+                    planned=_saved,
+                    settings=settings,
+                ),
+                tenant_id=tenant.id,
+                target="openai",
+            )
+        if any(item.kind == "running-reply" for item in after):
+            mismatches.append(f"lease shared={shared_slot}: released reply still listed")
 
     # A closed signed address is an exact refusal. An open inventory row says
     # nothing about whether a particular turn can use the address.
@@ -732,6 +804,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 tenant_id=tenant.id,
                 target="openai",
             )
+            record(shown)
         assert any(item.section == "signed_servers" and item.verdict == "breaks" for item in shown)
         await agents_backend_change(
             rt=runtime,
@@ -782,10 +855,41 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             target="openai",
         )
     assert not unread.complete
+    record(unread.rows)
     assert any(
         item.verdict == "unknown" and "Could not read" in item.reason for item in unread.rows
     )
     assert not mismatches, "\n".join(mismatches)
+    # A new decision row needs a product state in this oracle before it can ship.
+    source = Path(check_backend.__code__.co_filename).read_text()
+    decision_sections = {
+        "target",
+        "storage",
+        "jobs",
+        "private_job_creation",
+        "opt_ins",
+        "pending_wakes",
+        "watches",
+        "signed_servers",
+        "claimed_work",
+        "running_replies",
+    }
+    literal_kinds = {
+        call.args[1].value
+        for call in ast.walk(ast.parse(source))
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "row"
+        and len(call.args) > 1
+        and isinstance(call.args[0], ast.Constant)
+        and call.args[0].value in decision_sections
+        and isinstance(call.args[1], ast.Constant)
+        and isinstance(call.args[1].value, str)
+    }
+    assert literal_kinds | ACCEPTABLE_KINDS <= seen_kinds
+    for kind in ACCEPTABLE_KINDS - {"running-reply"}:
+        assert {"listed", "breaks"} <= seen_words[kind], (kind, seen_words[kind])
+    assert "breaks" in seen_words["running-reply"]
 
 
 async def test_partial_agent_record_keeps_live_identity(

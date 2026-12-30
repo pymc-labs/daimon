@@ -221,6 +221,7 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
                 "shared_conversations",
                 "conversations",
                 "claimed_work",
+                "running_replies",
             }
             storage = payload["sections"]["storage"]
             if target == "anthropic":

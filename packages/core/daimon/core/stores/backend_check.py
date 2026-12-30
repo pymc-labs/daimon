@@ -7,16 +7,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from daimon.core._models import (
-    ChannelConfigRevision,
+    AgentChatConversation,
     HelperAsk,
     HostCallCard,
     LongJobRecord,
-    ProviderBinding,
-    ProviderBindingSlot,
     Routine,
     TaskContinuation,
     ThreadLease,
-    ThreadSession,
     WorkflowRun,
     WorkflowStep,
     WorkflowVersion,
@@ -25,7 +22,7 @@ from daimon.core._models import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.long_jobs import scope as long_job_scope
-from daimon.core.stores.mux_state import current_lease
+from daimon.core.stores.mux_state import current_lease, transaction_clock
 from daimon.core.stores.routines import (
     _open_claim,  # pyright: ignore[reportPrivateUsage]
     _unfinished,  # pyright: ignore[reportPrivateUsage]
@@ -34,7 +31,7 @@ from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
-from sqlalchemy import Integer, String, and_, cast, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -42,6 +39,82 @@ from sqlalchemy.ext.asyncio import AsyncSession
 class ClaimedWork:
     kind: str
     ref: str
+
+
+@dataclass(frozen=True)
+class RunningReply:
+    ref: str
+    platform: str
+    thread_id: str
+    unreadable: bool = False
+
+
+async def list_running_replies(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[list[RunningReply], bool]:
+    """Judge every unreleased workspace lease at this transaction's time."""
+    result: list[RunningReply] = []
+    after_id: uuid.UUID | None = None
+    while True:
+        query = select(ThreadLease).where(
+            ThreadLease.tenant_id == tenant_id, ThreadLease.active.is_not(None)
+        )
+        if after_id is not None:
+            query = query.where(ThreadLease.id > after_id)
+        page = (await session.scalars(query.order_by(ThreadLease.id).limit(100))).all()
+        if not page:
+            break
+        for candidate in page:
+            # JSONB stores a released lease as JSON null, which passes IS NOT NULL.
+            if candidate.active is None:
+                continue
+            slot = Slot(
+                thread=ThreadRef(
+                    channel=ChannelRef(
+                        tenant_id=str(tenant_id),
+                        platform=candidate.platform,
+                        channel_id=candidate.channel_id,
+                    ),
+                    thread_id=candidate.thread_id,
+                ),
+                account_id=candidate.account_id,
+            )
+            state = await current_lease(session, slot, lock=False, clock=transaction_clock)
+            if state != "expired":
+                result.append(
+                    RunningReply(
+                        str(candidate.id),
+                        candidate.platform,
+                        candidate.thread_id,
+                        unreadable=not isinstance(state, tuple),
+                    )
+                )
+                if len(result) > 500:
+                    return result[:500], True
+        if len(page) < 100:
+            break
+        after_id = page[-1].id
+    return result, False
+
+
+async def count_other_agent_chats(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+) -> int:
+    """Count this agent's chats that a new revision will end."""
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(AgentChatConversation)
+            .where(
+                AgentChatConversation.tenant_id == tenant_id,
+                AgentChatConversation.agent_id.in_((agent_id, str(agent_uuid))),
+                AgentChatConversation.status != "running",
+                AgentChatConversation.archived_at.is_(None),
+            )
+        )
+        or 0
+    )
 
 
 async def list_claimed_agent_work(
@@ -57,7 +130,6 @@ async def list_claimed_agent_work(
     """List claims and running work, without treating queued wakes as a drain block."""
     agent_uuid = agent_uuid or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     spellings = (agent_id, str(agent_uuid))
-    names = tuple(dict.fromkeys((agent_name, *agent_names)))
     await long_job_scope(session, tenant_id)
     queries = (
         (
@@ -99,79 +171,19 @@ async def list_claimed_agent_work(
             "long_job",
             select(LongJobRecord.id).where(
                 LongJobRecord.tenant_id == tenant_id,
-                or_(LongJobRecord.agent_id.in_(spellings), LongJobRecord.agent_name.in_(names)),
+                LongJobRecord.agent_id.in_(spellings),
                 LongJobRecord.state.in_(("queued", "launching", "running")),
             ),
         ),
-    )
-    lease_queries = (
-        select(
-            ThreadLease.id,
-            ThreadLease.platform,
-            ThreadLease.channel_id,
-            ThreadLease.thread_id,
-            ThreadLease.account_id,
-        )
-        .join(
-            ThreadSession,
-            and_(
-                ThreadSession.tenant_id == ThreadLease.tenant_id,
-                ThreadSession.platform == ThreadLease.platform,
-                ThreadSession.channel_id == ThreadLease.channel_id,
-                ThreadSession.thread_id == ThreadLease.thread_id,
-                or_(
-                    ThreadLease.account_id.is_(None),
-                    ThreadLease.account_id == cast(ThreadSession.account_id, String),
-                ),
+        (
+            "agent_chat",
+            select(AgentChatConversation.id).where(
+                AgentChatConversation.tenant_id == tenant_id,
+                AgentChatConversation.agent_id.in_(spellings),
+                AgentChatConversation.status == "running",
+                AgentChatConversation.archived_at.is_(None),
             ),
-        )
-        .where(
-            ThreadLease.tenant_id == tenant_id,
-            ThreadLease.active.is_not(None),
-            ThreadSession.ma_agent_id.in_(spellings),
-            ThreadSession.status == "live",
-        )
-        .distinct(),
-        select(
-            ThreadLease.id,
-            ThreadLease.platform,
-            ThreadLease.channel_id,
-            ThreadLease.thread_id,
-            ThreadLease.account_id,
-        )
-        .join(
-            ProviderBindingSlot,
-            and_(
-                ProviderBindingSlot.tenant_id == ThreadLease.tenant_id,
-                ProviderBindingSlot.platform == ThreadLease.platform,
-                ProviderBindingSlot.channel_id == ThreadLease.channel_id,
-                ProviderBindingSlot.thread_id == ThreadLease.thread_id,
-                ProviderBindingSlot.account_id.is_not_distinct_from(ThreadLease.account_id),
-            ),
-        )
-        .join(
-            ProviderBinding,
-            and_(
-                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
-                ProviderBinding.generation == ProviderBindingSlot.generation,
-            ),
-        )
-        .join(
-            ChannelConfigRevision,
-            and_(
-                ChannelConfigRevision.tenant_id == ProviderBindingSlot.tenant_id,
-                ChannelConfigRevision.platform == ProviderBindingSlot.platform,
-                ChannelConfigRevision.channel_id == ProviderBindingSlot.channel_id,
-                ChannelConfigRevision.local
-                == ProviderBinding.binding["config_revision"].astext.cast(Integer),
-            ),
-        )
-        .where(
-            ThreadLease.tenant_id == tenant_id,
-            ThreadLease.active.is_not(None),
-            ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_uuid),
-        )
-        .distinct(),
+        ),
     )
     result: list[ClaimedWork] = []
     truncated = False
@@ -181,7 +193,7 @@ async def list_claimed_agent_work(
         truncated |= len(ids) > 500
     candidates = select(Routine).where(
         Routine.tenant_id == tenant_id,
-        or_(Routine.agent_id.in_(spellings), Routine.agent_name.in_(names)),
+        Routine.agent_id.in_(spellings),
         or_(
             Routine.delivery_status.in_(("pending", "claimed")),
             and_(Routine.last_fired_at.is_not(None), _unfinished()),
@@ -211,31 +223,6 @@ async def list_claimed_agent_work(
         if routine_count > 500 or len(page) < 100:
             break
         after_id = page[-1].id
-    held_ids: set[str] = set()
-    unknown_held_ids: set[str] = set()
-    for query in lease_queries:
-        rows = (await session.execute(query.limit(501))).all()
-        for lease_id, platform, channel_id, thread_id, account_id in rows[:500]:
-            slot = Slot(
-                thread=ThreadRef(
-                    channel=ChannelRef(
-                        tenant_id=str(tenant_id), platform=platform, channel_id=channel_id
-                    ),
-                    thread_id=thread_id,
-                ),
-                account_id=account_id,
-            )
-            lease = await current_lease(session, slot, lock=False)
-            if isinstance(lease, tuple):
-                held_ids.add(str(lease_id))
-            elif lease == "invalid":
-                unknown_held_ids.add(str(lease_id))
-        truncated |= len(rows) > 500
-    result.extend(ClaimedWork("thread_lease", lease_id) for lease_id in sorted(held_ids))
-    result.extend(
-        ClaimedWork("thread_lease_unknown", lease_id) for lease_id in sorted(unknown_held_ids)
-    )
-
     rows = (
         await session.execute(
             select(WorkflowStep.id, WorkflowStep.node_id, WorkflowVersion.spec)

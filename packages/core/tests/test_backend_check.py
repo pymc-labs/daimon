@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -19,8 +20,15 @@ from daimon.core.backend_check import (
 )
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.db import read_only_snapshot
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import agent_backends, mux_state, watches, workflows
+from daimon.core.stores import (
+    agent_backends,
+    agent_chat_conversations,
+    mux_state,
+    watches,
+    workflows,
+)
 from daimon.core.stores.agent_rekey import open_agent_work
 from daimon.core.stores.domain import AgentBackendRevision, ContinuationReason
 from daimon.core.stores.routines import claim_due_fireable, release_unstarted_slot
@@ -38,8 +46,8 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.profiles import PERSISTENT_WORKSPACE, backend_selection
 from mux.state.lease import Slot
-from sqlalchemy import update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def _context(
@@ -401,7 +409,10 @@ async def test_held_lease_and_claimed_routine_block(
     )
     claimed = [item for item in items if item.kind == "claimed_work" and item.verdict == "breaks"]
     assert any(item.ref == str(routine.id) for item in claimed)
-    assert any("thread_lease" in item.reason for item in claimed)
+    replies = [item for item in items if item.kind == "running-reply"]
+    assert len(replies) == 1 and replies[0].verdict == "breaks"
+    assert "discord thread" in replies[0].reason
+    assert not check_blocks(accepted_items(replies, {"running-reply"}))
     assert check_blocks(accepted_items(claimed, {"claimed_work"}))
     assert await open_agent_work(db_session, tenant_id=tenant.id, agent_id="agent-1") >= 1
 
@@ -500,10 +511,7 @@ async def test_hosted_binding_lease_blocks_while_thread_is_listed(
     )
     assert any(item.kind == "thread_binding" and item.verdict == "listed" for item in items)
     assert any(item.kind == "room_pin" and item.ref == "unused" for item in items)
-    assert any(
-        item.kind == "claimed_work" and item.verdict == "breaks" and "thread_lease" in item.reason
-        for item in items
-    )
+    assert any(item.kind == "running-reply" and item.verdict == "breaks" for item in items)
     await create_thread_session(
         db_session,
         tenant_id=tenant.id,
@@ -519,13 +527,162 @@ async def test_hosted_binding_lease_blocks_while_thread_is_listed(
         .where(ThreadLease.tenant_id == tenant.id)
         .values(active={"invalid": "lease"})
     )
-    from daimon.core.stores.backend_check import list_claimed_agent_work
+    from daimon.core.stores.backend_check import list_running_replies
 
-    claims, incomplete = await list_claimed_agent_work(
-        db_session, tenant_id=tenant.id, agent_id="agent-1", agent_name="Agent One"
-    )
+    claims, incomplete = await list_running_replies(db_session, tenant_id=tenant.id)
     assert not incomplete
-    assert [claim.kind for claim in claims].count("thread_lease_unknown") == 1
+    assert len(claims) == 1 and claims[0].unreadable
+
+
+async def test_running_agent_chat_blocks_and_other_chats_change(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    now = datetime.now(UTC)
+    running_id, idle_id = uuid.uuid4(), uuid.uuid4()
+    for conversation_id in (running_id, idle_id):
+        await agent_chat_conversations.create(
+            db_session,
+            conversation_id=conversation_id,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            external_user_id="owner",
+            agent_id="agent-1",
+            agent_name="Agent One",
+            platform="cli",
+            channel_id="agent-chat",
+            surface="cli",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="old",
+            title=None,
+            now=now,
+        )
+    assert await agent_chat_conversations.begin_turn(
+        db_session,
+        tenant_id=tenant.id,
+        conversation_id=running_id,
+        turn_id="turn-1",
+        message="hello",
+        now=now,
+    )
+    items = await check_backend(
+        db_session,
+        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="openai"),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    assert any(
+        item.kind == "claimed_work" and item.ref == str(running_id) and item.verdict == "breaks"
+        for item in items
+    )
+    assert not any(item.kind == "claimed_work" and item.ref == str(idle_id) for item in items)
+    assert any(
+        item.kind == "agent_chat_changes" and item.verdict == "changes" and "1 other" in item.reason
+        for item in items
+    )
+    context = _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="openai")
+    unchanged = await check_backend(
+        db_session,
+        replace(context, current=context.planned),
+        tenant_id=tenant.id,
+        target="openai",
+    )
+    assert not any(item.kind == "agent_chat_changes" for item in unchanged)
+
+
+async def test_running_replies_skip_expired_pages_and_cover_other_platforms(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.stores.backend_check import list_running_replies
+
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    for index in range(505):
+        old = await mux_state.acquire_lease(
+            db_session,
+            Slot(
+                thread=ThreadRef(
+                    channel=ChannelRef(
+                        tenant_id=str(tenant.id), platform="discord", channel_id="room"
+                    ),
+                    thread_id=f"old-{index}",
+                ),
+                account_id=None,
+            ),
+            holder="worker",
+            turn_id=f"old-{index}",
+            clock=mux_state.fixed_clock(now - timedelta(days=1)),
+            ttl=timedelta(seconds=1),
+        )
+        if index % 2 == 0:
+            await mux_state.release_lease(db_session, old)
+    held = await mux_state.acquire_lease(
+        db_session,
+        Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(tenant.id), platform="web", channel_id="chat"),
+                thread_id="current",
+            ),
+            account_id=None,
+        ),
+        holder="worker",
+        turn_id="current",
+        clock=mux_state.database_clock,
+        ttl=timedelta(minutes=5),
+    )
+    await db_session.execute(
+        update(ThreadLease)
+        .where(ThreadLease.tenant_id == tenant.id, ThreadLease.thread_id == "current")
+        .values(id=uuid.UUID(int=(1 << 128) - 1))
+    )
+    await db_session.flush()
+    rows, incomplete = await list_running_replies(db_session, tenant_id=tenant.id)
+    assert not incomplete
+    assert [(row.platform, row.thread_id, row.unreadable) for row in rows] == [
+        ("web", "current", False)
+    ]
+    await mux_state.release_lease(db_session, held)
+    rows, incomplete = await list_running_replies(db_session, tenant_id=tenant.id)
+    assert rows == [] and not incomplete
+
+
+async def test_running_reply_uses_the_snapshot_when_lease_is_renewed(
+    db_session: AsyncSession, db_nullpool_engine: AsyncEngine
+) -> None:
+    from daimon.core.stores.backend_check import list_running_replies
+
+    tenant = await make_tenant(db_session)
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="room"),
+            thread_id="snapshot-thread",
+        ),
+        account_id=None,
+    )
+    lease = await mux_state.acquire_lease(
+        db_session,
+        slot,
+        holder="worker",
+        turn_id="reply",
+        clock=mux_state.database_clock,
+        ttl=timedelta(minutes=5),
+    )
+    await db_session.commit()
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with read_only_snapshot(sessions) as reader:
+        await reader.scalar(text("SELECT count(*) FROM thread_lease"))
+        async with sessions() as writer:
+            await mux_state.renew_lease(
+                writer, lease, clock=mux_state.database_clock, ttl=timedelta(minutes=10)
+            )
+            await writer.commit()
+        rows, incomplete = await list_running_replies(reader, tenant_id=tenant.id)
+        assert not incomplete
+        assert [(row.platform, row.thread_id, row.unreadable) for row in rows] == [
+            ("discord", "snapshot-thread", False)
+        ]
 
 
 async def test_active_long_job_is_listed_on_every_provider(

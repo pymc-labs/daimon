@@ -31,7 +31,11 @@ from daimon.core.routine_sandbox import (
 )
 from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.stores.agent_backends import revision_view
-from daimon.core.stores.backend_check import list_claimed_agent_work
+from daimon.core.stores.backend_check import (
+    count_other_agent_chats,
+    list_claimed_agent_work,
+    list_running_replies,
+)
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
     AgentBackendRevision,
@@ -61,7 +65,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 Word = Literal["listed", "changes", "breaks", "unknown"]
 ACCEPTABLE_KINDS = frozenset(
-    {"watch", "private-job-create", "long-job-wake", "dm-signing", "timer-wake"}
+    {"watch", "private-job-create", "long-job-wake", "dm-signing", "timer-wake", "running-reply"}
 )
 
 
@@ -92,6 +96,7 @@ SECTIONS: tuple[Section, ...] = (
     Section("shared_conversations", "stored thread mode and bindings", None),
     Section("conversations", "live conversations", None),
     Section("claimed_work", "claimed-work lister", None),
+    Section("running_replies", "unreleased workspace leases", "current_lease"),
 )
 
 
@@ -933,6 +938,20 @@ async def check_backend(
             "pins and picks may keep their provider.",
         )
     )
+    if proposed is not None and proposed != context.current:
+        other_chats = await count_other_agent_chats(
+            session, tenant_id=tenant_id, agent_id=identity.agent_id
+        )
+        if other_chats:
+            items.append(
+                row(
+                    "conversations",
+                    "agent_chat_changes",
+                    identity.routing_name,
+                    "changes",
+                    f"{other_chats} other agent chats end when this revision is saved.",
+                )
+            )
 
     claimed, claimed_truncated = await list_claimed_agent_work(
         session,
@@ -956,4 +975,20 @@ async def check_backend(
             )
         )
     items.extend(complete_rows("claimed_work", claims, complete=not claimed_truncated))
+    running, running_truncated = await list_running_replies(session, tenant_id=tenant_id)
+    replies = [
+        row(
+            "running_replies",
+            "running-reply",
+            fact.ref,
+            "unknown" if fact.unreadable else "breaks",
+            f"{fact.platform} thread {fact.thread_id}: a reply is running here; "
+            "the check does not tell whose. Wait and rerun, or accept: "
+            "a reply that is running at the switch finishes on its present provider."
+            if not fact.unreadable
+            else f"{fact.platform} thread {fact.thread_id}: lease could not be read.",
+        )
+        for fact in running
+    ]
+    items.extend(complete_rows("running_replies", replies, complete=not running_truncated))
     return items

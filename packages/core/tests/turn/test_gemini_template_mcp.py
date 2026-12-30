@@ -1782,6 +1782,7 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
 ):
     """An agent chat turn runs unattended, as nobody can answer a card, yet a person asked."""
     from daimon.core.agent_chat_turns import ChatCaller, DriveRequest, agent_chat_scope, drive_turn
+    from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
     from daimon.core.stores import workspace_members
     from daimon.core.turn import template_mcp
     from daimon.core.turn.admission import AdmitRequest
@@ -1831,11 +1832,31 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
         async with request.deps.sessionmaker.begin() as db:
             members.append((await _requester(db, request)).external_id)
     await member_list(*members)
+    check_context = CheckContext(
+        platform=request.platform,
+        identity=CheckIdentity.of(
+            request.tenant_id,
+            routing_name=request.admission.agent.name,
+            agent_id=request.admission.agent.id,
+            names=(request.admission.agent.name,),
+        ),
+    )
     seen: list[bool] = []
     original = httpx.MockTransport.handle_async_request
 
     async def reload_during_the_turn(self, call):
         if not seen and call.method == "POST" and "interactions" in call.url.path:
+            if admitted == "agent_chat":
+                async with request.deps.sessionmaker() as db:
+                    inventory = await check_backend(
+                        db,
+                        check_context,
+                        tenant_id=request.tenant_id,
+                        target="openai",
+                    )
+                assert any(
+                    item.kind == "running-reply" and item.verdict == "breaks" for item in inventory
+                )
             seen.append(await _live_turn_token(request))
             await member_list(*(members if person == "stays" else ()))
             # Only a renewal that began after the reload reaches past this.
@@ -1875,6 +1896,12 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
     )
     assert state.error is None
     assert seen == [True] * (2 if renews else 3)
+    if admitted == "agent_chat":
+        async with request.deps.sessionmaker() as db:
+            finished = await check_backend(
+                db, check_context, tenant_id=request.tenant_id, target="openai"
+            )
+        assert not any(item.kind == "running-reply" for item in finished)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

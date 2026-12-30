@@ -240,7 +240,7 @@ def test_workspace_inventory_uses_one_snapshot_and_bulk_revision_read() -> None:
         for node in calls
         if isinstance(node.func, ast.Name) and node.func.id == "signed_pairs_for_agent"
     )
-    assert {keyword.arg for keyword in reader.keywords} == {"revisions"}
+    assert {keyword.arg for keyword in reader.keywords} == {"session", "revisions"}
 
 
 async def test_one_agent_reader_uses_the_callers_snapshot_and_revision_view(
@@ -298,7 +298,7 @@ async def test_one_agent_reader_uses_the_callers_snapshot_and_revision_view(
     assert check_blocks(accepted_items(signed, {"signed_server"}))
 
 
-async def test_one_agent_reader_refuses_session_and_bulk_revisions_together(
+async def test_one_agent_reader_keeps_bulk_revision_priority_with_a_session(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     rt, _ = await _runtime(schema_sessionmaker)
@@ -308,8 +308,8 @@ async def test_one_agent_reader_refuses_session_and_bulk_revisions_together(
     )
     agent = next(agent for agent in agents[tenant.id] if agent.name == "Researcher")
     async with read_only_snapshot(rt.sessionmaker) as session:
-        with pytest.raises(ValueError, match="session and revisions cannot be combined"):
-            await signed_pairs_for_agent(rt, tenant, agent, session=session, revisions={})
+        pairs = await signed_pairs_for_agent(rt, tenant, agent, session=session, revisions={})
+    assert pairs and {pair.answers_on for pair in pairs} == {"default"}
 
 
 async def test_nothing_opens_while_the_connector_relay_is_off(
