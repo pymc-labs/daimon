@@ -540,6 +540,135 @@ async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fres
     )
 
 
+@pytest.mark.parametrize(("old_id", "old_revision"), [(False, False), (True, False), (True, True)])
+async def test_a_saved_job_check_matches_its_scheduler_fire(
+    fresh_tenant, switched_request, old_id, old_revision
+):
+    from decimal import Decimal
+
+    from daimon.adapters.scheduler.main import _build_fire
+    from daimon.core.authz import Subject
+    from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
+    from daimon.core.channel_backend import (
+        AgentBackendService,
+        BackendActor,
+        load_backend_agent,
+    )
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.ma_resolver import new_resolver_cache
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores.agent_backends import current
+    from daimon.core.stores.domain import BackendAgent
+    from daimon.core.stores.routines import create_routine, get_routine
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.testing.factories import make_ledger_entry, make_tenant_config
+    from daimon.testing.settings_mock import bare_settings
+
+    request, _, _ = fresh_tenant
+    sessions = request.deps.sessionmaker
+    source = request.admission.agent
+    switched_request[5].add_agent_list(source)
+    switched_request[5].add_environment_list(request.admission.environment)
+    tenant_id = request.tenant_id
+    channel_id = request.admission.backend_revision.channel.channel_id
+    settings = bare_settings()
+    settings = settings.model_copy(
+        update={
+            "turn": settings.turn.model_copy(
+                update={"channel_backends": True, "agent_backends": True}
+            )
+        }
+    )
+    loaded_agent = await load_backend_agent(
+        request.deps.anthropic,
+        sessions,
+        tenant_id=tenant_id,
+        agent_name=request.admission.config.agent_name,
+        actual_agent=source,
+    )
+    async with sessions.begin() as session:
+        tenant = await get_tenant(session, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(
+            session,
+            tenant=tenant,
+            agent_name=request.admission.config.agent_name,
+            environment_name=request.admission.config.environment_name,
+        )
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+        job = await create_routine(
+            session,
+            tenant_id=tenant_id,
+            created_by_user_id=request.external_user_id,
+            agent_id="retired-agent" if old_id else source.id,
+            agent_name=request.admission.config.agent_name,
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="report",
+            destination_kind="channel",
+            destination_id=channel_id,
+            channel_id=channel_id,
+        )
+    async with sessions() as session:
+        original = await current(
+            session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id)
+        )
+        assert original is not None
+    service = AgentBackendService(sessions, enabled=True)
+    actor = BackendActor(tenant_id, request.admission.account_id, Subject(is_admin=True))
+    if old_revision:
+        retired = BackendAgent(
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
+            name=request.admission.config.agent_name,
+            configuration_digest="retired",
+        )
+        await service.set_backend(retired, "gemini", 0, actor)
+    before = await service.set_backend(loaded_agent, "anthropic", original.local, actor)
+    async with sessions() as session:
+        proposed = await service.plan_revision(session, loaded_agent, "openai", before.local, "set")
+        items = await check_backend(
+            session,
+            CheckContext(
+                platform=request.platform,
+                identity=CheckIdentity.of(
+                    tenant_id,
+                    routing_name=request.admission.config.agent_name,
+                    agent_id=source.id,
+                    names=(request.admission.config.agent_name,),
+                ),
+                current=before,
+                planned=proposed,
+                settings=settings,
+                anthropic=request.deps.anthropic,
+                sessionmaker=sessions,
+                loaded_agent=loaded_agent,
+            ),
+            tenant_id=tenant_id,
+            target="openai",
+        )
+    shown = next(item for item in items if item.section == "jobs" and item.ref == str(job.id))
+    saved = await service.set_backend(loaded_agent, "openai", before.local, actor)
+    assert saved.backend == "openai"
+    fire = await _build_fire(
+        client=request.deps.anthropic,
+        sm=sessions,
+        settings=settings,
+        deployment_default=DeploymentDefault(
+            agent_name=request.admission.config.agent_name,
+            environment_name=request.admission.config.environment_name,
+        ),
+        resolver_cache=new_resolver_cache(),
+        dm_turn_deps=replace(request.deps, settings=settings),
+    )
+    await fire(job)
+    async with sessions() as session:
+        fired = await get_routine(session, job.id, tenant_id=tenant_id)
+    assert fired is not None
+    assert shown.verdict == "breaks"
+    assert "sandbox" in (fired.last_error or "").lower()
+
+
 async def test_an_open_gpt_thread_continues_in_a_fresh_session_once_the_project_is_named(
     fresh_tenant,
 ):

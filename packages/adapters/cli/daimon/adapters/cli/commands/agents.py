@@ -78,7 +78,7 @@ from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.errors import SpecError, StoreError
+from daimon.core.errors import DaimonError, SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
@@ -98,7 +98,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
-from mux.errors import InvalidConfig, UnsupportedCapability
+from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
 from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1268,6 +1268,9 @@ def agents_backend_check_command(
                         signed_pairs=signed_pairs,
                         signed_error=signed_error,
                         settings=settings,
+                        anthropic=rt.anthropic,
+                        sessionmaker=readonly,
+                        loaded_agent=agent,
                     ),
                     tenant_id=tenant_id,
                     target=target,
@@ -1333,10 +1336,8 @@ def agents_backend_check_command(
             SQLAlchemyError,
             ValidationError,
             APIError,
-            channel_backend.AgentBackendRefused,
-            channel_backend.BackendUnsupported,
-            InvalidConfig,
-            UnsupportedCapability,
+            DaimonError,
+            MuxError,
         ) as error:
             rows = unreadable_rows(error)
             sections = {

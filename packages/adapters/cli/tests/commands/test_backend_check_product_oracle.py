@@ -8,8 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Literal, cast
+from typing import Literal
 
 import httpx
 import pytest
@@ -44,20 +43,18 @@ from daimon.core.db import read_only_session_factory
 from daimon.core.errors import StoreError
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.provider_routine import with_routine_sandbox
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
     watch_report_supported,
 )
-from daimon.core.routine_provider import routine_fire_provider, routine_fire_resolution
+from daimon.core.routine_provider import routine_fire_provider
 from daimon.core.routine_sandbox import (
-    RoutineSandbox,
     pinned_opt_in,
     provider_pin_matches_run_agent,
 )
 from daimon.core.rule_views import is_routine_parent_unknown
-from daimon.core.scope import DeploymentDefault, ResolvedConfig
+from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_server_access import list_refusal
 from daimon.core.stores import (
     agent_backends,
@@ -90,8 +87,6 @@ from daimon.core.stores.routines import (
 )
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.core.turn.admission import Admission
-from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtimes import require_shared_agent_thread
 from daimon.testing.factories import (
@@ -215,26 +210,30 @@ async def _check_then_write(
     settings: Settings,
 ) -> tuple[list[CheckItem], AgentBackendRevision, AgentBackendRevision]:
     expected = current.local if current else 0
-    async with sessions() as session:
-        proposed = await service.plan_revision(session, agent, target, expected, "set")
-        items = await check_backend(
-            session,
-            CheckContext(
-                platform=tenant.platform,
-                identity=CheckIdentity.of(
-                    tenant.id, routing_name=name, agent_id=source_id, names=(name,)
-                ),
-                current=current,
-                planned=proposed,
-                settings=settings,
-            ),
-            tenant_id=tenant.id,
-            target=target,
-        )
     actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
     environment = ma_environment(tenant_id=tenant.id, name="Workspace")
     router = _agent_router(actual, environment)
     async with build_fake_anthropic(router.dispatch) as client:
+        admitted = await load_backend_agent(client, sessions, tenant_id=tenant.id, agent_name=name)
+        async with sessions() as session:
+            proposed = await service.plan_revision(session, agent, target, expected, "set")
+            items = await check_backend(
+                session,
+                CheckContext(
+                    platform=tenant.platform,
+                    identity=CheckIdentity.of(
+                        tenant.id, routing_name=name, agent_id=source_id, names=(name,)
+                    ),
+                    current=current,
+                    planned=proposed,
+                    settings=settings,
+                    anthropic=client,
+                    sessionmaker=sessions,
+                    loaded_agent=admitted,
+                ),
+                tenant_id=tenant.id,
+                target=target,
+            )
         runtime = replace(
             build_cli_runtime(sessions, anthropic=client, settings=settings),
             deployment_default=DeploymentDefault(agent_name=name, environment_name="Workspace"),
@@ -318,6 +317,27 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         SavedState("shared mode allowed", "anthropic", "openai", shared_mode=True),
         SavedState("other saved work", "anthropic", "openai", inventory=True),
     )
+    expected_jobs = {
+        "agent pin follows": "breaks",
+        "target pin with tools off": "breaks",
+        "recreated agent with old pin": "breaks",
+        "job needs a sandbox": "breaks",
+        "job uses provider tools": "listed",
+        "pinned channel job": "breaks",
+        "channel profile governs job": "breaks",
+        "agent pin kept": "unknown",
+        "routine pin follows": "breaks",
+        "routine pin kept": "unknown",
+        "refused destination with pin": "listed",
+        "refused destination without pin": "listed",
+        "DM binding allowed": "unknown",
+        "DM binding": "unknown",
+        "saved private job": "breaks",
+        "saved private job allowed": "listed",
+        "timer wake allowed": "listed",
+        "timer wake in kept thread": "unknown",
+    }
+    assert {state.label for state in states if state.job_route is not None} == set(expected_jobs)
     mismatches: list[str] = []
     seen_kinds: set[str] = set()
     seen_words: dict[str, set[str]] = {}
@@ -763,7 +783,11 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                         if routine.private
                         else True
                     )
-                if job.verdict != "unknown" and f"after {after_provider}" not in job.reason:
+                if (
+                    job.verdict != "unknown"
+                    and state.job_route != "private"
+                    and f"after {after_provider}" not in job.reason
+                ):
                     mismatches.append(
                         f"{state.label}: job provider row {job.reason}, live {after_provider}"
                     )
@@ -771,71 +795,11 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     mismatches.append(
                         f"{state.label}: saved private job {job.verdict}, live {private_allowed}"
                     )
-                if routine.enabled and not routine.private:
-                    async with sessions() as session:
-                        chosen = await pinned_opt_in(session, routine, tenant.platform)
-                    actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
-                    environment = ma_environment(tenant_id=tenant.id, name="Workspace")
-                    router = _agent_router(actual, environment)
-                    async with sessions() as session:
-                        fire_choice = await routine_fire_resolution(
-                            session, routine_subject(routine), platform=tenant.platform
-                        )
-                    live_revision = (
-                        fire_choice.revision
-                        if isinstance(fire_choice.revision, ConfigRevision)
-                        else ConfigRevision.create(
-                            ChannelRef(
-                                tenant_id=str(tenant.id),
-                                platform=tenant.platform,
-                                channel_id="room",
-                            ),
-                            1,
-                            backend_selection(after_provider),
-                        )
+                expected_job = expected_jobs[state.label]
+                if job.verdict != expected_job:
+                    mismatches.append(
+                        f"{state.label}: job tools {job.verdict}, expected {expected_job}: {job.reason}"
                     )
-                    admission = Admission(
-                        account_id=account.id,
-                        agent=actual,
-                        environment=environment,
-                        config=ResolvedConfig(),
-                        backend_revision=live_revision,
-                        backend_revision_origin="agent",
-                    )
-
-                    async def on_drift() -> None:
-                        return None
-
-                    sandbox = (
-                        RoutineSandbox(stored_pin(chosen), on_drift=on_drift)
-                        if chosen is not None and stored_pin(chosen) is not None
-                        else None
-                    )
-                    async with build_fake_anthropic(router.dispatch) as client:
-                        deps = cast(
-                            TurnDeps,
-                            SimpleNamespace(
-                                anthropic=client, sessionmaker=sessions, settings=settings
-                            ),
-                        )
-                        try:
-                            await with_routine_sandbox(
-                                deps,
-                                admission,
-                                sandbox,
-                                tenant_id=tenant.id,
-                                platform=tenant.platform,
-                            )
-                        except AdmissionDenied:
-                            expected_job = "breaks"
-                        else:
-                            expected_job = "listed"
-                    if fire_choice.revision is None:
-                        expected_job = "unknown"
-                    if job.verdict != expected_job:
-                        mismatches.append(
-                            f"{state.label}: job tools {job.verdict}, live {expected_job}"
-                        )
             if state.pin_tier is not None:
                 async with sessions() as session:
                     stored = await get_feature_value(
@@ -860,6 +824,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 )
                 if refused:
                     expected_word = "listed"
+                elif state.job_route == "kept":
+                    expected_word = "unknown"
                 else:
                     async with sessions() as session:
                         subject = routine_subject(routine)
@@ -887,6 +853,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 )
                 if refused and state.pin_tier == "routine":
                     value_expected = "listed"
+                elif state.job_route == "kept" and state.pin_tier == "routine":
+                    value_expected = "unknown"
                 else:
                     provider = saved.backend if state.pin_tier == "agent" else after_provider
                     value_expected = (

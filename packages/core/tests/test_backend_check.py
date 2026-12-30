@@ -93,7 +93,7 @@ def _context(
     )
 
 
-async def test_saved_routine_lists_its_place_and_provider(
+async def test_saved_routine_lists_its_place_and_unknown_admission(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -105,9 +105,9 @@ async def test_saved_routine_lists_its_place_and_provider(
         target="gemini",
     )
     routine = next(item for item in items if item.kind == "routine" and item.ref == str(row.id))
-    assert routine.verdict == "listed"
+    assert routine.verdict == "unknown"
     assert "None:None" in routine.reason
-    assert "after gemini" in routine.reason
+    assert "Admission inputs could not be read" in routine.reason
     assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
 
@@ -128,11 +128,11 @@ async def test_saved_shared_mode_asks_the_live_shared_thread_rule(
 
 
 @pytest.mark.parametrize(
-    ("backend", "with_opt_in", "refused"),
-    [("openai", False, True), ("openai", True, True), ("gemini", False, False)],
+    ("backend", "with_opt_in"),
+    [("openai", False), ("openai", True), ("gemini", False)],
 )
-async def test_saved_job_asks_the_live_sandbox_rule(
-    db_session: AsyncSession, backend: str, with_opt_in: bool, refused: bool
+async def test_saved_job_without_admission_inputs_stays_unknown(
+    db_session: AsyncSession, backend: str, with_opt_in: bool
 ) -> None:
     tenant = await make_tenant(db_session)
     routine = await make_routine(
@@ -156,25 +156,23 @@ async def test_saved_job_asks_the_live_sandbox_rule(
         target=backend,
     )
     job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
-    assert (job.verdict == "breaks") is refused
-    if refused:
-        assert check_blocks(accepted_items([job], {"routine"}))
+    assert job.verdict == "unknown"
+    assert "Admission inputs could not be read" in job.reason
+    assert check_blocks(accepted_items([job], {"routine"}))
 
 
 @pytest.mark.parametrize(
-    ("guardrail_off", "settings_present", "expected", "reason"),
+    ("guardrail_off", "settings_present"),
     [
-        (True, True, "breaks", "backend_unsupported"),
-        (False, True, "unknown", "environment is unconfirmed"),
-        (True, False, "unknown", "Tool setting is unreadable"),
+        (True, True),
+        (False, True),
+        (True, False),
     ],
 )
-async def test_job_pin_on_target_follows_the_unattended_tool_guardrail(
+async def test_job_pin_without_admission_inputs_stays_unknown(
     db_session: AsyncSession,
     guardrail_off: bool,
     settings_present: bool,
-    expected: str,
-    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     routine = await make_routine(
@@ -217,8 +215,8 @@ async def test_job_pin_on_target_follows_the_unattended_tool_guardrail(
         target="openai",
     )
     job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
-    assert job.verdict == expected
-    assert reason in job.reason
+    assert job.verdict == "unknown"
+    assert "Admission inputs could not be read" in job.reason
     assert check_blocks([job])
 
 
@@ -392,8 +390,8 @@ async def test_job_provider_uses_workspace_platform_and_saved_channel(
         target="gemini",
     )
     job = next(item for item in items if item.kind == "routine" and item.ref == str(routine.id))
-    assert job.verdict == "breaks"  # the pinned provider's shell needs an opt-in
-    assert "provider now openai, after openai" in job.reason
+    assert job.verdict == "unknown"
+    assert "provider now openai" in job.reason
 
 
 def test_incomplete_claimed_read_cannot_say_none_or_be_accepted() -> None:

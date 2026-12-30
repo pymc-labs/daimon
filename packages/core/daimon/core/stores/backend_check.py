@@ -11,9 +11,11 @@ from daimon.core._models import (
     HelperAsk,
     HostCallCard,
     LongJobRecord,
+    ProviderBindingSlot,
     Routine,
     TaskContinuation,
     ThreadLease,
+    ThreadSession,
     WorkflowRun,
     WorkflowStep,
     WorkflowVersion,
@@ -22,7 +24,7 @@ from daimon.core._models import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.long_jobs import scope as long_job_scope
-from daimon.core.stores.mux_state import current_lease, transaction_clock
+from daimon.core.stores.mux_state import current_lease, get_binding, transaction_clock
 from daimon.core.stores.routines import (
     _open_claim,  # pyright: ignore[reportPrivateUsage]
     _unfinished,  # pyright: ignore[reportPrivateUsage]
@@ -47,6 +49,49 @@ class RunningReply:
     platform: str
     thread_id: str
     unreadable: bool = False
+
+
+async def has_thread_kept_state(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> bool:
+    """Whether admission may read a retained binding or an older session in this thread.
+
+    It checks every caller and agent: admission chooses a slot only after these
+    stored facts are known, so a switch inventory cannot safely pick one.
+    """
+    slots = (
+        await session.scalars(
+            select(ProviderBindingSlot).where(
+                ProviderBindingSlot.tenant_id == tenant_id,
+                ProviderBindingSlot.platform == platform,
+                ProviderBindingSlot.thread_id == thread_id,
+            )
+        )
+    ).all()
+    for candidate in slots:
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(tenant_id),
+                    platform=platform,
+                    channel_id=candidate.channel_id,
+                ),
+                thread_id=thread_id,
+            ),
+            account_id=candidate.account_id,
+        )
+        if await get_binding(session, slot) is not None:
+            return True
+    older_session = await session.scalar(
+        select(ThreadSession.id)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.platform == platform,
+            ThreadSession.thread_id == thread_id,
+        )
+        .limit(1)
+    )
+    return older_session is not None
 
 
 async def list_running_replies(

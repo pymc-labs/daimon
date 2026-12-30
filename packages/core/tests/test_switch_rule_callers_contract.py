@@ -163,6 +163,7 @@ _CORE_RULES = {
         "false",
         "A timer, finished job, or watch report can wake on this provider.",
         (
+            FixedCall(CORE + "backend_check.py", "check_backend", ()),
             FixedCall(CORE + "continuity/timers.py", "can_fire_on", (("arg:1", "timer"),)),
             FixedCall(CORE + "turn/unattended.py", "require_unattended_work", ()),
             FixedCall(
@@ -186,6 +187,12 @@ _CORE_RULES = {
     ),
     ("routine_sandbox.py", "provider_pin_matches_provider"): ProviderRule(
         "static", "false", "Whether an existing sandbox opt-in names the admitted provider."
+    ),
+    ("routine_sandbox.py", "provider_pin_matches_run_agent"): ProviderRule(
+        "static", "false", "saved pin names the admitted agent and provider"
+    ),
+    ("routine_sandbox.py", "provider_pin_allows_tools"): ProviderRule(
+        "static", "false", "saved pin and tool guardrail cover the admitted fire"
     ),
     ("self_helpers.py", "translates_self_roster"): ProviderRule(
         "static", "neither", "stored self roster takes host translation on this profile"
@@ -487,10 +494,9 @@ _CORE_RULES = {
         "An agent's own conversation in a shared thread.",
         (
             FixedCall(
-                CORE + "turn/prepare.py",
-                "bind_session_impl",
+                CORE + "turn/runtimes.py",
+                "require_agent_shared_thread",
                 (("shared", True), ("agent_choice", True)),
-                "admission.shared_owner is not None and admission.backend_revision_origin == 'agent'",
             ),
             FixedCall(CORE + "turn/gemini_prepare.py", "_prepare_gemini_turn", ()),
         ),
@@ -2827,7 +2833,6 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),
     ("packages/core/daimon/core/turn/run.py", "wake_profile_supported"),
-    ("packages/core/daimon/core/turn/prepare.py", "require_shared_agent_thread"),
     ("packages/core/daimon/core/turn/prepare.py", "provider_dm_binding_enabled"),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "require_shared_agent_thread"),
     ("packages/core/daimon/core/fire/run.py", "routine_uses_dm_fire"),
@@ -2914,7 +2919,7 @@ SWITCH_EXPORTS = {
     ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
-        "provider_run_matches_pin",
+        "provider_pin_matches_run_agent",
     ),
     (CORE + "continuity/timers.py", "timer_dispatch_scope"): (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
@@ -2929,8 +2934,8 @@ SWITCH_EXPORTS = {
         "require_shared_agent_thread",
     ),
     (CORE + "turn/runtimes.py", "require_shared_agent_thread"): (
-        CORE + "turn/prepare.py",
-        "bind_session_impl",
+        CORE + "turn/runtimes.py",
+        "require_agent_shared_thread",
     ),
     (CORE + "turn/unattended.py", "automatic_native_tools_refused"): (
         CORE + "turn/unattended.py",
@@ -3053,6 +3058,8 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
         ("routine_provider.py", "routine_fire_provider"),
         ("routine_provider.py", "routine_fire_resolution"),
         ("channel_backend.py", "agent_native_choice"),
+        ("channel_backend.py", "decide_turn_backend"),
+        ("turn/admission.py", "admission_channel_pin"),
         ("provider_routine.py", "routine_sandbox_profile"),
         ("workflows/preflight.py", "provider_refusals"),
         ("workflows/preflight.py", "step_provider"),
@@ -3288,6 +3295,7 @@ def test_live_path_calls_shared_switch_decision(path: str, decision: str) -> Non
     [
         ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
         ("packages/core/daimon/core/continuity/timers.py", "timer_dispatch_scope"),
+        ("packages/core/daimon/core/turn/admission.py", "admission_channel_pin"),
     ],
 )
 def test_switch_decision_is_in_module_exports(path: str, name: str) -> None:

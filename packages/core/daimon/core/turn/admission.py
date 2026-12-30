@@ -257,6 +257,7 @@ __all__ = [
     "DmSource",
     "MissingTurnConfigError",
     "admit",
+    "admission_channel_pin",
     "carries_platform_skills",
     "StandingRequest",
     "reauthorize",

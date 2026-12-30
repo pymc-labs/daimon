@@ -11,11 +11,16 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Literal, Protocol
 
+from anthropic import AsyncAnthropic
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     BackendUnsupported,
+    channel_ref,
+    decide_turn_backend,
+    load_backend_agent,
     revision_selection,
     stored_revision_selection,
 )
@@ -25,15 +30,20 @@ from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import (
     require_routine_sandbox,
-    routine_sandbox_needs_opt_in,
     routine_sandbox_profile,
+    routine_scope_channel,
 )
 from daimon.core.provider_switch_rules import (
     provider_dm_binding_enabled,
     wake_profile_supported,
     watch_report_supported,
 )
-from daimon.core.routine_provider import routine_fire_provider, routine_fire_resolution
+from daimon.core.routine_provider import (
+    routine_fire_provider,
+    routine_fire_resolution,
+    routine_thread_id,
+    routine_uses_dm_fire,
+)
 from daimon.core.routine_sandbox import (
     builtins_allowed,
     opted_in_by_many,
@@ -45,12 +55,15 @@ from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.backend_check import (
     count_other_agent_chats,
+    has_thread_kept_state,
     list_claimed_agent_work,
     list_running_replies,
 )
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
     AgentBackendRevision,
+    BackendAgent,
+    RoutineRow,
     stored_pin,
 )
 from daimon.core.stores.feature_values import list_feature_values
@@ -66,17 +79,25 @@ from daimon.core.stores.thread_models import list_agent_thread_model_choices
 from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_agent
 from daimon.core.stores.watches import count_tenant_watches_for_check, list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
+from daimon.core.turn.admission import (
+    _require_backend_origin,  # pyright: ignore[reportPrivateUsage]
+    admission_channel_pin,
+)
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtimes import require_agent_shared_thread
+from daimon.core.turn.unattended import shell_always_on
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
-from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.config import (
+    DEFAULT_BACKEND,
+    ResolvedBackend,
+)
 from mux.contracts.ids import Provider
 from mux.errors import InvalidConfig, UnsupportedCapability
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Word = Literal["listed", "changes", "breaks", "unknown"]
 ACCEPTABLE_KINDS = frozenset(
@@ -98,7 +119,7 @@ SECTIONS: tuple[Section, ...] = (
     Section("storage", "operator target id", None),
     Section(
         "jobs",
-        "routines and routine_fire_provider",
+        "routines, routine_fire_resolution, admission_channel_pin, decide_turn_backend",
         "private_job_save_allowed / provider_dm_binding_enabled / require_routine_sandbox",
     ),
     Section("private_job_creation", "stored agent identity", "agent_may_hold_private_job"),
@@ -186,6 +207,100 @@ class CheckContext:
     signed_pairs: tuple[SignedPairFact, ...] = ()
     signed_error: str | None = None
     settings: Settings | None = None
+    anthropic: AsyncAnthropic | None = None
+    sessionmaker: async_sessionmaker[AsyncSession] | None = None
+    loaded_agent: BackendAgent | None = None
+
+
+@dataclass(frozen=True)
+class JobAdmissionFacts:
+    provider: Provider | None
+    agent_id: str | None
+    selection: ResolvedBackend | None
+    unreadable: str | None = None
+    routed_provider: Provider | None = None
+
+
+async def read_job_admitted_agent(
+    context: CheckContext,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    admitted_by_name: dict[str, BackendAgent],
+) -> BackendAgent:
+    """Use admission's loader once for each routing name in this inventory."""
+    if name not in admitted_by_name:
+        if name == context.identity.routing_name and context.loaded_agent is not None:
+            admitted_by_name[name] = context.loaded_agent
+        else:
+            assert context.anthropic is not None and context.sessionmaker is not None
+            admitted_by_name[name] = await load_backend_agent(
+                context.anthropic, context.sessionmaker, tenant_id=tenant_id, agent_name=name
+            )
+    return admitted_by_name[name]
+
+
+async def job_admission_facts(
+    session: AsyncSession,
+    context: CheckContext,
+    routine: RoutineRow,
+    admitted_by_name: dict[str, BackendAgent],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+) -> JobAdmissionFacts:
+    """Compose the scheduler route and the same stored reads used by admission.
+
+    A DM has a fresh scope, and a retained thread needs admission's caller slot.
+    Neither can be reconstructed from a saved routine row.
+    """
+    subject = routine_subject(routine)
+    if routine_uses_dm_fire(subject):
+        return JobAdmissionFacts(None, None, None, "Fresh DM scope cannot be read from this job.")
+    thread_id = routine_thread_id(subject, platform=platform)
+    if thread_id is not None and await has_thread_kept_state(
+        session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+    ):
+        return JobAdmissionFacts(None, None, None, "Thread has kept state; rehearse on staging.")
+    route = await routine_fire_resolution(
+        session, subject, platform=platform, home=subject.home_channel_id
+    )
+    if context.settings is None or context.anthropic is None or context.sessionmaker is None:
+        return JobAdmissionFacts(None, None, None, "Admission inputs could not be read.")
+    admitted = await read_job_admitted_agent(
+        context,
+        tenant_id=tenant_id,
+        name=subject.agent_name,
+        admitted_by_name=admitted_by_name,
+    )
+    if admitted.source is None:
+        return JobAdmissionFacts(None, None, None, "Admitted agent source could not be read.")
+    own_id = admitted.source.ref.id
+    place = channel_ref(tenant_id, platform, routine_scope_channel(subject))
+    pin, _ = await admission_channel_pin(
+        session, place, selection_enabled=context.settings.turn.channel_backends
+    )
+    if pin is not None:
+        return JobAdmissionFacts(pin.backend, own_id, pin, routed_provider=route.provider)
+    if not context.settings.turn.channel_backends:
+        return JobAdmissionFacts(None, own_id, None, "Backend selection is off for this place.")
+    decided = await decide_turn_backend(
+        session,
+        place,
+        admitted,
+        validate_origin=partial(
+            _require_backend_origin, agent_backends=context.settings.turn.agent_backends
+        ),
+    )
+    if decided.revision is not None:
+        selection = decided.revision
+    elif decided.selection is not None:
+        selection = decided.selection
+    else:
+        return JobAdmissionFacts(
+            None, own_id, None, "The default profile could not be read from a saved choice."
+        )
+    return JobAdmissionFacts(selection.backend, own_id, selection, routed_provider=route.provider)
 
 
 def row(section: str, kind: str, ref: str, word: Word, reason: str) -> CheckItem:
@@ -290,6 +405,7 @@ async def check_backend(
 ) -> list[CheckItem]:
     """Read one snapshot of the closed section list without predicting a live run."""
     identity = context.identity
+    admitted_by_name: dict[str, BackendAgent] = {}
     now = context.now or datetime.now(UTC)
     proposed = context.planned
     selection = revision_selection(proposed)
@@ -345,6 +461,7 @@ async def check_backend(
         if workspace is not None
         else {}
     )
+    kept_state_count = 0
     for routine in routines:
         place = f"{routine.destination_kind}:{routine.destination_id}"
         subject = routine_subject(routine)
@@ -383,139 +500,139 @@ async def check_backend(
                 )
                 continue
             async with revision_view(session, proposed):
-                fire_choice = await routine_fire_resolution(
-                    session, subject, platform=workspace.platform, home=subject.home_channel_id
-                )
-                after = fire_choice.provider
                 saved_private_allowed = (
                     await private_job_save_allowed(session, routine) if routine.private else True
                 )
-        except (ValueError, KeyError) as error:
+                admission_facts = None
+                if not routine.private:
+                    admission_facts = await job_admission_facts(
+                        session,
+                        context,
+                        routine,
+                        admitted_by_name,
+                        tenant_id=tenant_id,
+                        platform=workspace.platform,
+                    )
+        except (ValueError, KeyError, AgentBackendRefused, BackendUnsupported) as error:
             jobs.append(
                 row(
                     "jobs",
                     "routine",
                     str(routine.id),
                     "unknown",
-                    f"{place}: provider unreadable ({type(error).__name__}).",
+                    f"{place}: admission could not be read ({type(error).__name__}).",
                 )
+            )
+            continue
+        if routine.private:
+            jobs.append(
+                row(
+                    "jobs",
+                    "private_job" if not saved_private_allowed else "routine",
+                    str(routine.id),
+                    "breaks" if not saved_private_allowed else "listed",
+                    f"private_job_save_allowed: {routine.name}; {place}; provider now {before}; "
+                    "the fresh DM scope is not predicted.",
+                )
+            )
+            continue
+        assert admission_facts is not None
+        if admission_facts.unreadable is not None:
+            if admission_facts.unreadable.startswith("Thread has kept state"):
+                kept_state_count += 1
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "unknown",
+                    f"{routine.name}; {place}; provider now {before}; {admission_facts.unreadable}",
+                )
+            )
+            continue
+        after = admission_facts.provider
+        admitted_id = admission_facts.agent_id
+        selected = admission_facts.selection
+        if after is None or admitted_id is None or selected is None:
+            jobs.append(
+                row("jobs", "routine", str(routine.id), "unknown", "Admission is unreadable.")
             )
             continue
         facts = (
             f"{routine.name}; {place}; enabled {routine.enabled}; "
-            f"private {routine.private}; provider now {before}, after {after}."
+            f"private {routine.private}; provider now {before}, after {after}; "
+            f"scheduler route after {admission_facts.routed_provider}. "
+            "This verdict covers the sandbox opt-in, not admission of a fire."
         )
-        if routine.private and not saved_private_allowed:
+        if not routine.enabled:
+            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+            continue
+        profile = routine_sandbox_profile(selected)
+        pin = None
+        guardrail_on = None
+        if tiers.get(routine.id) is not None:
+            deciding = await pinned_opt_in(session, routine, workspace.platform)
+            if deciding is None or (pin := stored_pin(deciding)) is None:
+                jobs.append(
+                    row("jobs", "routine", str(routine.id), "unknown", "Sandbox pin is unreadable.")
+                )
+                continue
+            if provider_pin_matches_run_agent(pin, after, admitted_id):
+                if context.settings is None:
+                    jobs.append(
+                        row(
+                            "jobs",
+                            "routine",
+                            str(routine.id),
+                            "unknown",
+                            "Tool setting is unreadable.",
+                        )
+                    )
+                    continue
+                guardrail_on = await builtins_allowed(
+                    None,
+                    context.settings,
+                    tenant_id,
+                    workspace.platform,
+                    admitted_id,
+                    session=session,
+                )
+        opted_in = provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)
+        try:
+            require_routine_sandbox(profile, opted_in=opted_in)
+        except AdmissionDenied as error:
             jobs.append(
                 row(
                     "jobs",
-                    "private_job",
+                    "routine",
                     str(routine.id),
                     "breaks",
-                    f"private_job_save_allowed: {facts}",
+                    f"{error.reason}: this job needs its tools turned on; {facts}",
                 )
             )
-        elif routine.enabled and not routine.private:
-            if fire_choice.revision is None:
-                jobs.append(
-                    row(
-                        "jobs",
-                        "routine",
-                        str(routine.id),
-                        "unknown",
-                        "Job place has a provider but no readable revision; rehearse on staging.",
-                    )
+            continue
+        if opted_in and shell_always_on(profile):
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "unknown",
+                    "Sandbox pin matches, but its environment is unconfirmed; rehearse on staging.",
                 )
-                continue
-            profile = routine_sandbox_profile(fire_choice.revision)
-            pin = None
-            guardrail_on = None
-            if tiers.get(routine.id) is not None:
-                deciding = await pinned_opt_in(session, routine, workspace.platform)
-                if deciding is None:
-                    jobs.append(
-                        row(
-                            "jobs",
-                            "routine",
-                            str(routine.id),
-                            "unknown",
-                            "Sandbox pin is unreadable.",
-                        )
-                    )
-                    continue
-                pin = stored_pin(deciding)
-                if pin is None:
-                    jobs.append(
-                        row(
-                            "jobs",
-                            "routine",
-                            str(routine.id),
-                            "unknown",
-                            "Sandbox pin is unreadable.",
-                        )
-                    )
-                    continue
-                if provider_pin_matches_run_agent(pin, after, identity.agent_id):
-                    if context.settings is None:
-                        jobs.append(
-                            row(
-                                "jobs",
-                                "routine",
-                                str(routine.id),
-                                "unknown",
-                                "Tool setting is unreadable.",
-                            )
-                        )
-                        continue
-                    try:
-                        guardrail_on = await builtins_allowed(
-                            None,
-                            context.settings,
-                            tenant_id,
-                            workspace.platform,
-                            identity.agent_id,
-                            session=session,
-                        )
-                    except SQLAlchemyError:
-                        jobs.append(
-                            row(
-                                "jobs",
-                                "routine",
-                                str(routine.id),
-                                "unknown",
-                                "Tool setting is unreadable.",
-                            )
-                        )
-                        continue
-            opted_in = provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)
-            try:
-                require_routine_sandbox(profile, opted_in=opted_in)
-            except AdmissionDenied as error:
-                jobs.append(
-                    row(
-                        "jobs",
-                        "routine",
-                        str(routine.id),
-                        "breaks",
-                        f"{error.reason}: this job needs its tools turned on; {facts}",
-                    )
-                )
-                continue
-            if opted_in and routine_sandbox_needs_opt_in(profile):
-                jobs.append(
-                    row(
-                        "jobs",
-                        "routine",
-                        str(routine.id),
-                        "unknown",
-                        "Sandbox pin matches, but its environment is unconfirmed; "
-                        "rehearse on staging.",
-                    )
-                )
-                continue
-            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
-        else:
-            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+            )
+            continue
+        jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+    if kept_state_count:
+        jobs.append(
+            row(
+                "jobs",
+                "kept_state_count",
+                identity.routing_name,
+                "unknown",
+                f"{kept_state_count} jobs have a thread with kept state; rehearse each on staging.",
+            )
+        )
     if any(routine.destination_kind == "dm" for routine in routines):
         if proposed is None:
             jobs.append(
@@ -627,26 +744,25 @@ async def check_backend(
             )
             continue
         value_provider_after: Provider | None = None
+        job_read: JobAdmissionFacts | None = None
         if value.routine_id is None:
             if selection is not None:
                 value_provider_after = selection.backend
         else:
             for routine in routines:
-                if routine.id != value.routine_id:
-                    continue
-                subject = routine_subject(routine)
-                assert workspace is not None
-                try:
+                if routine.id == value.routine_id:
+                    assert workspace is not None
                     async with revision_view(session, proposed):
-                        value_provider_after = await routine_fire_provider(
+                        job_read = await job_admission_facts(
                             session,
-                            subject,
+                            context,
+                            routine,
+                            admitted_by_name,
+                            tenant_id=tenant_id,
                             platform=workspace.platform,
-                            home=subject.home_channel_id,
                         )
-                except (ValueError, KeyError):
-                    pass
-                break
+                    value_provider_after = job_read.provider
+                    break
         if value_provider_after is None:
             opt_ins.append(
                 row(
@@ -658,9 +774,26 @@ async def check_backend(
                 )
             )
             continue
+        if value.routine_id is None:
+            admitted_id = identity.agent_id
+        elif job_read is not None:
+            admitted_id = job_read.agent_id
+        else:
+            admitted_id = None
+        if admitted_id is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "sandbox_opt_in",
+                    str(value.routine_id),
+                    "unknown",
+                    "Admitted agent is unreadable.",
+                )
+            )
+            continue
         word: Word = (
             "listed"
-            if provider_pin_matches_run_agent(pin, value_provider_after, identity.agent_id)
+            if provider_pin_matches_run_agent(pin, value_provider_after, admitted_id)
             else "changes"
         )
         opt_ins.append(
@@ -701,26 +834,29 @@ async def check_backend(
             )
             continue
         assert workspace is not None
-        subject = routine_subject(routine)
-        try:
-            async with revision_view(session, proposed):
-                job_provider_after = await routine_fire_provider(
-                    session,
-                    subject,
-                    platform=workspace.platform,
-                    home=subject.home_channel_id,
-                )
-        except (ValueError, KeyError):
+        async with revision_view(session, proposed):
+            job_read = await job_admission_facts(
+                session,
+                context,
+                routine,
+                admitted_by_name,
+                tenant_id=tenant_id,
+                platform=workspace.platform,
+            )
+        if job_read.provider is None or job_read.agent_id is None:
             opt_ins.append(
                 row(
                     "opt_ins",
                     "job_opt_in",
                     str(routine.id),
                     "unknown",
-                    "Job provider is unreadable.",
+                    "Job admission is unreadable.",
                 )
             )
             continue
+        job_provider_after = job_read.provider
+        admitted_id = job_read.agent_id
+        assert workspace is not None
         deciding = await pinned_opt_in(session, routine, workspace.platform)
         if deciding is None:
             opt_ins.append(
@@ -747,7 +883,7 @@ async def check_backend(
             continue
         word = (
             "listed"
-            if provider_pin_matches_run_agent(deciding_pin, job_provider_after, identity.agent_id)
+            if provider_pin_matches_run_agent(deciding_pin, job_provider_after, admitted_id)
             else "changes"
         )
         opt_ins.append(

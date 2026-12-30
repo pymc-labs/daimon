@@ -12,6 +12,8 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "is_routine_parent_unknown": ("row",),
     "routine_fire_provider": ("session", "row", "platform", "home"),
     "routine_fire_resolution": ("session", "row", "platform", "home"),
+    "admission_channel_pin": ("session", "channel", "selection_enabled"),
+    "decide_turn_backend": ("session", "channel", "agent", "validate_origin", "thread"),
     "private_job_save_allowed": ("session", "row"),
     "agent_may_hold_private_job": ("session", "tenant_id", "agent_id", "agent_name"),
     "signed_pairs_for_agent": ("rt", "tenant", "agent", "session", "revisions"),
@@ -29,7 +31,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
         "agent_id",
         "session",
     ),
-    "routine_sandbox_needs_opt_in": ("profile_id",),
+    "shell_always_on": ("profile_id",),
     "routine_sandbox_profile": ("revision",),
     "opted_in_by_many": ("session", "rows", "platform"),
     "pinned_opt_in": ("session", "row", "platform"),
@@ -54,6 +56,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
 OMITTED: dict[str, frozenset[str]] = {
     "plan_revision": frozenset({"settings", "captured", "preview_out"}),
     "signed_pairs_for_agent": frozenset({"revisions"}),
+    "decide_turn_backend": frozenset({"thread"}),
     "require_routine_sandbox": frozenset({"refusal"}),
 }
 
@@ -68,6 +71,7 @@ READ_PRODUCERS = frozenset(
         "list_routines_for_tenant",
         "find_agent_or_builtin",
         "load_backend_agent",
+        "read_job_admitted_agent",
         "preview",
         "current_backend_revision",
         "plan_revision",
@@ -76,11 +80,17 @@ READ_PRODUCERS = frozenset(
         "routine_subject",
         "routine_fire_provider",
         "routine_fire_resolution",
+        "admission_channel_pin",
+        "decide_turn_backend",
+        "channel_ref",
+        "routine_scope_channel",
+        "has_thread_kept_state",
         "stored_pin",
         "pinned_opt_in",
         "provider_pin_allows_tools",
         "builtins_allowed",
-        "routine_sandbox_needs_opt_in",
+        "job_admission_facts",
+        "shell_always_on",
         "routine_sandbox_profile",
     }
 )
@@ -146,6 +156,21 @@ def _read_value(
     if isinstance(node, ast.Await):
         return _read_value(node.value, scope=scope, parents=parents, before=before, seen=seen)
     if isinstance(node, ast.Call):
+        if (
+            _call_name(node) == "partial"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "_require_backend_origin"
+            and len(node.keywords) == 1
+            and node.keywords[0].arg == "agent_backends"
+        ):
+            return _read_value(
+                node.keywords[0].value,
+                scope=scope,
+                parents=parents,
+                before=before,
+                seen=seen,
+            )
         return _call_name(node) in READ_PRODUCERS
     if not isinstance(node, ast.Name):
         return False
@@ -223,8 +248,8 @@ def test_check_decision_arguments_are_read_values() -> None:
     assert argument_violations(cli_source, function="agents_backend_check_command") == []
     assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
     assert {"builtins_allowed": frozenset({"session_factory"})} == BUILT_INPUTS
-    assert "provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)" in core_source
-    assert "routine_sandbox_profile(fire_choice.revision)" in core_source
+    assert "provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)" in core_source
+    assert "routine_sandbox_profile(selected)" in core_source
     assert "preview.setting_revision" in cli_source
     assert "preview.target_model" in cli_source
     assert "channel_backend.SET_BACKEND_OPERATION" in cli_source
@@ -243,8 +268,8 @@ def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> Non
     assert len(sandbox) == len(shared) == 1
     assert [ast.unparse(arg) for arg in sandbox[0].args] == ["profile"]
     assert {kw.arg: ast.unparse(kw.value) for kw in sandbox[0].keywords} == {"opted_in": "opted_in"}
-    assert "provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)" in source
-    assert "if opted_in and routine_sandbox_needs_opt_in(profile):" in source
+    assert "provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)" in source
+    assert "if opted_in and shell_always_on(profile):" in source
     assert [ast.unparse(arg) for arg in shared[0].args] == ["profile"]
     assert shared[0].keywords == []
     assert "selection = revision_selection(proposed)" in source
