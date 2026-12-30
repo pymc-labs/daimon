@@ -297,9 +297,11 @@ async def test_agent_save_requires_live_admin(
     platform: Literal["discord", "slack"],
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(committing_sessionmaker, monkeypatch, [org], platform=platform) as editor:
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], platform=platform, requester="member"
+    ) as editor:
         hidden, _ = await editor.page()
-        live = AsyncMock(side_effect=[False, AdminAttestationUnavailable("lookup failed"), True])
+        live = AsyncMock(return_value=False)
         monkeypatch.setattr(github_connect_flow, "attest_native_admin", live)
         denied = await editor.save(hidden, repo="101")
         assert denied.status_code == 403
@@ -309,6 +311,36 @@ async def test_agent_save_requires_live_admin(
             assert (await github_connect.invitation_status(session, hidden["invitation"]))[
                 0
             ] == "active"
+        unavailable = AsyncMock(side_effect=AdminAttestationUnavailable("lookup failed"))
+        monkeypatch.setattr(github_connect_flow, "attest_native_admin", unavailable)
+        retry = await editor.save(hidden, repo="101")
+        assert retry.status_code == 403
+        assert await editor.grants() == {}
+        async with editor.sessionmaker() as session:
+            assert (await github_connect.invitation_status(session, hidden["invitation"]))[
+                0
+            ] == "active"
+        attested = AsyncMock(return_value=True)
+        monkeypatch.setattr(github_connect_flow, "attest_native_admin", attested)
+        saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200
+        assert await editor.grants() == {101: "write"}
+        assert live.await_count == unavailable.await_count == 1
+        assert attested.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_stored_admin_gets_retry_when_live_attestation_is_unavailable(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        hidden, _ = await editor.page()
+        monkeypatch.setattr(
+            github_connect_flow,
+            "attest_native_admin",
+            AsyncMock(side_effect=AdminAttestationUnavailable("lookup failed")),
+        )
         retry = await editor.save(hidden, repo="101")
         assert retry.status_code == 503
         assert "Try again in a minute." in retry.text
@@ -317,10 +349,6 @@ async def test_agent_save_requires_live_admin(
             assert (await github_connect.invitation_status(session, hidden["invitation"]))[
                 0
             ] == "active"
-        saved = await editor.save(hidden, repo="101")
-        assert saved.status_code == 200
-        assert await editor.grants() == {101: "write"}
-        assert live.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -808,6 +836,18 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
         assert [repo.scope for repo in repos] == ["agent"], "an owner's repos are agent-scoped"
 
 
+@pytest.mark.asyncio
+async def test_attested_platform_admin_with_stored_user_role_saves_agent_editor(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org], requester="member") as editor:
+        hidden, _ = await editor.page()
+        saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200, saved.text[:300]
+        assert await editor.grants() == {101: "write"}
+
+
 async def _editor_waits_for_grants(
     editor: _Editor, writer_pid: int, save: asyncio.Task[httpx.Response]
 ) -> None:
@@ -897,6 +937,9 @@ async def test_editor_save_refuses_a_demoted_admin_after_the_grants_wait(
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
     async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
         hidden, _ = await editor.page()
+        monkeypatch.setattr(
+            github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
+        )
         async with editor.sessionmaker.begin() as writer:
             await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
             await acquire_github_locks(
@@ -1108,20 +1151,32 @@ async def test_an_owner_removed_between_mint_and_save_is_refused(
 async def test_an_owner_removed_during_the_save_is_refused_inside_the_transaction(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The owner is read again in the write transaction, never a stale stored admin role."""
+    """A save waiting for grants uses ownership after that wait."""
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
     async with _editor(committing_sessionmaker, monkeypatch, [org], requester="owner") as editor:
-        async with editor.sessionmaker.begin() as session:
-            await set_role(session, editor.account_id, Role.ADMIN)  # stale stored role
         hidden, _ = await editor.page()
         monkeypatch.setattr(
             github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
         )
-        reads = AsyncMock(side_effect=[True, False])  # owner at the first check, gone by the save
-        monkeypatch.setattr(github_connect_flow, "owns_agent", reads)
-        denied = await editor.save(hidden, repo="101")
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, repo="101"))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await agent_owners.clear_owner(
+                    writer, tenant_id=editor.tenant_id, agent_id=editor.agent_id
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to answer after owner removal"):
+            denied = await saving
         assert denied.status_code == 403
-        assert reads.await_count == 2
         assert await editor.grants() == {}
 
 

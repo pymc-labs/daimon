@@ -185,7 +185,7 @@ async def test_request_switch_modes_keep_their_own_wait_kind(
     assert result.message == (
         "No admin can see this channel. Ask an admin to run /github."
         if mode != "on"
-        else "I've asked them to link GitHub. The request continues when they have."
+        else "I couldn't show you the card to link GitHub. Run /github home to link your account. I'll go on after that."
     )
     async with committing_sessionmaker() as session:
         rows = await list_asker_requests(session, tenant_id=tenant.id, account_id=account.id)
@@ -356,7 +356,7 @@ async def test_on_request_table_through_tool(
     if case in ("no_tie", "broken"):
         assert (
             result.message
-            == "I've asked them to link GitHub. The request continues when they have."
+            == "I couldn't show you the card to link GitHub. Run /github home to link your account. I'll go on after that."
         )
     if case in ("unsettled", "unsettled_stale"):
         assert result.message == (
@@ -911,7 +911,7 @@ async def test_decision_snapshot_never_mixes_states_or_old_identity(
     elif changed in ("stale_answer", "identity_changed"):
         assert result.status == "waiting" and "checking" in result.message
     elif changed in ("unlinked", "broken_link"):
-        assert result.status == "waiting" and "asked them to link GitHub" in result.message
+        assert result.status == "waiting" and "couldn't show you the card" in result.message
     else:
         assert result.status == "personal_link" and "link GitHub" in result.message
         async with committing_sessionmaker() as session:

@@ -8,6 +8,7 @@ press on the card does is tested with the Discord adapter.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import discord.http
 import pytest
 from aioresponses import CallbackResult, aioresponses
@@ -31,19 +33,24 @@ from daimon.adapters.mcp.tools.github_requests import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
+from daimon.core.github_request_decisions import approve_connected
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
-from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
+    _thread_lock_key,
     list_asker_requests,
     lookup_request,
     request_access,
 )
 from daimon.core.stores.github_links import save_verified_link
-from daimon.core.stores.github_person_identity import pair
+from daimon.core.stores.github_person_identity import pair, unpair_person
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.turn_origin import turn_origin
 from daimon.testing.factories import (
     make_account,
     make_broken_github_sign_in,
@@ -53,8 +60,9 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_own_dm_cards import _github_runtime, _turn, _words
 from .test_own_dm_cards import chat as chat
@@ -365,6 +373,8 @@ async def test_person_rows_use_the_own_dm_card_and_keep_the_tool_answer(
         if case == "refused"
         else "Still checking their GitHub access. The request continues when the check is done."
         if case == "checking"
+        else "I couldn't show you the card to link GitHub. Run /github home to link your account. I'll go on after that."
+        if not can_post
         else "I've asked them to link GitHub. The request continues when they have."
     )
     assert result.message == expected_message, (
@@ -497,7 +507,17 @@ async def test_a_member_without_own_access_does_not_learn_that_the_server_has_th
     assert "connected" not in dm.words("9102")
 
 
-async def test_denial_replaces_the_requesters_existing_dm_card(person_dm: Dm) -> None:
+@pytest.mark.parametrize(
+    ("own_level", "expected_status", "expected_words"),
+    [
+        ("write", "ready", "GitHub access is ready"),
+        ("read", "unavailable", "This GitHub account doesn't have access"),
+        ("limit", "unavailable", "This team allows you to read"),
+    ],
+)
+async def test_settled_row_replaces_the_requesters_existing_dm_card(
+    person_dm: Dm, own_level: str, expected_status: str, expected_words: str
+) -> None:
     dm = person_dm
     await person_mode(dm)
     first = await dm.ask()
@@ -506,6 +526,14 @@ async def test_denial_replaces_the_requesters_existing_dm_card(person_dm: Dm) ->
         "Cancel request": "cancel",
     }
     await connect(dm, granted=True)
+    if own_level == "limit":
+        async with dm.runtime.session_factory.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = 'read' WHERE tenant_id = :tenant"
+                ),
+                {"tenant": dm.auth.tenant_id},
+            )
     now = datetime.now(UTC)
     async with dm.runtime.session_factory.begin() as session:
         await pair(
@@ -518,13 +546,13 @@ async def test_denial_replaces_the_requesters_existing_dm_card(person_dm: Dm) ->
         )
         await make_github_account_access(
             session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
-            repo_id=701, level="read", checked_at=now,
+            repo_id=701, level="read" if own_level == "read" else "write", checked_at=now,
             fresh_until=now + timedelta(hours=1),
         )  # fmt: skip
     result = await dm.ask()
-    assert result.status == "unavailable" and result.request_id is None
+    assert result.status == expected_status and result.request_id is None
     assert list(dm.cards) == ["9101"], "the one card is changed in place"
-    assert "This GitHub account doesn't have access" in dm.words()
+    assert expected_words in dm.words()
     assert "Cancel request" not in json.dumps(dm.cards["9101"])
 
 
@@ -544,6 +572,115 @@ async def test_a_person_who_must_link_github_gets_the_button_on_the_card(dm: Dm)
     assert result.message == "Link your GitHub account from the card here. I'll go on after that."
     assert "Server: Acme" in dm.words() and "Link GitHub so Daimon can check" in dm.words()
     assert dm.buttons() == {"Link GitHub": "link", "Cancel request": "cancel"}
+
+
+async def test_on_person_wait_with_failed_card_delivery_gives_home_recovery(
+    person_dm: Dm, chat: Any
+) -> None:
+    await person_mode(person_dm)
+    await connect(person_dm, granted=True)
+    chat.member = 10007  # The platform refuses the card after the request is saved.
+    result = await person_dm.ask()
+    assert result.status == "waiting"
+    assert "couldn't show you the card to link GitHub" in result.message
+    assert "Run /github home" in result.message
+    assert person_dm.cards == {}
+
+
+async def test_pairing_removed_during_last_request_lock_is_handled_after_admin_approval(
+    person_dm: Dm,
+) -> None:
+    dm = person_dm
+    await person_mode(dm)
+    await connect(dm)
+    async with dm.runtime.session_factory.begin() as session:
+        await pair(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            platform=None, platform_user_id=None, github_user_id=42, login="maya",
+            made_by=dm.auth.account_id,
+        )  # fmt: skip
+    agent_id = derive_agent_uuid(
+        tenant_id=dm.auth.tenant_id, ma_agent_id=dm.origin.responder_ma_agent_id
+    )
+    key = _thread_lock_key(
+        dm.auth.tenant_id, "discord", dm.origin.thread_id, dm.auth.account_id, agent_id
+    )
+    engine = dm.runtime.session_factory.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    async with dm.runtime.session_factory.begin() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+        )
+        holder_pid = int(await holder.scalar(text("SELECT pg_backend_pid()")))
+        asking = asyncio.create_task(dm.ask())
+        watcher = await asyncpg.connect(
+            dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+        try:
+            async with hang_limit("request to wait on its thread lock"):
+                while not await watcher.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                    "$1::integer = ANY(pg_blocking_pids(pid)) "
+                    "AND query LIKE '%pg_advisory_xact_lock%')",
+                    holder_pid,
+                ):
+                    assert not asking.done(), "request ended before the thread lock"
+            assert await unpair_person(
+                holder,
+                tenant_id=dm.auth.tenant_id,
+                account_id=dm.auth.account_id,
+                platform="discord",
+                platform_user_id=dm.auth.platform_user_id,
+            )
+        except BaseException:
+            asking.cancel()
+            await asyncio.gather(asking, return_exceptions=True)
+            raise
+        finally:
+            await watcher.close()
+    async with hang_limit("request after pairing removal"):
+        first = await asking
+    assert first.request_id is not None and first.status == "no_admin"
+    async with dm.runtime.session_factory.begin() as session:
+        tenant = await get_tenant(session, dm.auth.tenant_id)
+        assert tenant is not None
+        admin_account = await make_account(session, tenant=tenant)
+        await set_role(session, admin_account.id, Role.ADMIN)
+    assert await approve_connected(
+        dm.runtime.session_factory,
+        tenant_id=dm.auth.tenant_id,
+        request_id=first.request_id,
+        account_id=admin_account.id,
+    )
+    async with dm.runtime.session_factory() as session:
+        approved = await lookup_request(session, request_id=first.request_id)
+        continuation = await get_continuation(session, idempotency_key=first.request_id)
+    assert approved is not None and approved.status == "ready"
+    assert approved.approved_by_account_id == admin_account.id and continuation is not None
+    async with turn_origin(
+        dm.runtime.session_factory,
+        tenant_id=dm.auth.tenant_id,
+        account_id=dm.auth.account_id,
+        platform="discord",
+        parent_channel_id=dm.origin.parent_channel_id,
+        thread_id=dm.origin.thread_id,
+        responder_ma_agent_id=dm.origin.responder_ma_agent_id,
+        responder_name=dm.origin.responder_name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+        chat_session_id=dm.auth.chat_session_id,
+    ) as continued:
+        second = await request_github_access_impl(
+            dm.runtime, dm.auth, origin_context_id=str(continued.id), repo_name=SITE,
+            required_ability="write", remaining_work="Fix the footer of the site",
+        )  # fmt: skip
+    assert second.status == "waiting" and second.request_id is not None
+    async with dm.runtime.session_factory() as session:
+        waiting = await lookup_request(session, request_id=second.request_id)
+    assert waiting is not None and waiting.waits_for == "person"
+    assert "Link GitHub" in dm.words("9102")
+    assert dm.buttons("9102") == {"Link GitHub": "link", "Cancel request": "cancel"}
 
 
 async def test_asking_for_another_repo_ends_the_first_card(dm: Dm) -> None:
@@ -738,6 +875,8 @@ async def test_slack_person_rows_reach_a_direct_message(
         if case == "refused"
         else "Still checking their GitHub access. The request continues when the check is done."
         if case == "checking"
+        else "I couldn't show you the card to link GitHub. Run /github to link your account. I'll go on after that."
+        if not can_post
         else "I've asked them to link GitHub. The request continues when they have."
     )
     if case == "refused":

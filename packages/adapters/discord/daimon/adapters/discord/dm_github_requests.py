@@ -26,7 +26,7 @@ from daimon.core.dm_access import private_chat_over
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_connect_cards import resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import dm_card_parts, requester_card
+from daimon.core.github_request_cards import continuation_card_text, dm_card_parts, requester_card
 from daimon.core.github_request_decisions import (
     ConnectOrigin,
     added_text,
@@ -266,11 +266,7 @@ async def show_ready(
     message, server = await _posted(client, runtime, request)
     try:
         if message is not None and _buttons(await message.fetch()):
-            text = (
-                f"✓ An admin added this repo. {request.agent_name} is continuing."
-                if mode == "on"
-                else f"✓ GitHub access is ready. {request.agent_name} is continuing."
-            )
+            text = continuation_card_text(request, mode=mode)
             view = _card(request, text, server=server)
             await message.edit(**card_edit(view), allowed_mentions=_NONE)
     except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as err:

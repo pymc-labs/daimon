@@ -411,13 +411,9 @@ async def _request_as_main(
                 ("Cancel request",),
             )
         )
-        home = "/github home" if origin.platform == "discord" else "/github"
         return GitHubRequestResult(
             status="personal_link",
-            message="Link your GitHub account from the card here. I'll go on after that."
-            if await show(card, url=url)
-            else f"I couldn't show you the card to link GitHub. Run {home} to link your account. "
-            "I'll go on after that.",
+            message=_link_card_message(origin.platform, shown=await show(card, url=url)),
             request_id=request.id,
         )
     return await _deliver_saved_admin_wait(
@@ -569,6 +565,16 @@ def _person_wait_message(state: PersonState) -> str:
     return "Still checking their GitHub access. The request continues when the check is done."
 
 
+def _link_card_message(platform: str, *, shown: bool) -> str:
+    if shown:
+        return "Link your GitHub account from the card here. I'll go on after that."
+    home = "/github home" if platform == "discord" else "/github"
+    return (
+        f"I couldn't show you the card to link GitHub. Run {home} to link your account. "
+        "I'll go on after that."
+    )
+
+
 async def _request_as_person(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -700,6 +706,35 @@ async def _request_as_person(
             )
         raise ToolError(str(error)) from error
     if outcome in ("ready", "limit", "refused"):
+        retired_id = next(
+            (
+                old.id
+                for old in earlier
+                if (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
+            ),
+            None,
+        )
+        if (
+            retired_id is not None
+            and origin.platform == "discord"
+            and origin.thread_id.startswith(DM_SCOPE_PREFIX)
+            and outcome != "refused"
+        ):
+            await deliver_private_request_card(
+                runtime,
+                tenant_id=origin.tenant_id,
+                platform=origin.platform,
+                workspace_id=auth.external_id or "",
+                request_id=retired_id,
+                recipient_account_id=origin.account_id,
+                platform_user_id=auth.platform_user_id,
+                card=RequestCard(
+                    "GitHub access is ready. Continue the request."
+                    if outcome == "ready"
+                    else settled_card_text("limit"),
+                    None,
+                ),
+            )
         if outcome == "ready":
             return GitHubRequestResult(
                 status="ready", message="GitHub access is ready. Continue the request."
@@ -731,14 +766,7 @@ async def _request_as_person(
             link_url=link_url,
             repo_name=repo_name,
             poster=(auth, turn_origin_place(origin)),
-            replace_request_id=next(
-                (
-                    old.id
-                    for old in earlier
-                    if (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
-                ),
-                None,
-            ),
+            replace_request_id=retired_id,
         )
         return GitHubRequestResult(
             status="unavailable",
@@ -776,7 +804,7 @@ async def _request_as_person(
                     platform_user_id=auth.platform_user_id,
                     root_url=str(root),
                 )
-        await deliver_private_request_card(
+        shown = await deliver_private_request_card(
             runtime,
             tenant_id=origin.tenant_id,
             platform=origin.platform,
@@ -798,7 +826,11 @@ async def _request_as_person(
         return GitHubRequestResult(
             status="waiting",
             request_id=request.id,
-            message=_person_wait_message(person),
+            message=(
+                _link_card_message(origin.platform, shown=False)
+                if not shown and person in ("no_tie", "broken_sign_in")
+                else _person_wait_message(person)
+            ),
         )
     return await _deliver_saved_admin_wait(
         runtime,

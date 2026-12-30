@@ -42,6 +42,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     list_asker_requests,
     lookup_request,
+    ready_and_continue,
     record_delivery,
     request_access,
 )
@@ -101,6 +102,12 @@ async def test_personal_denial_recovery_button_in_direct_message(dm: Dm, presser
     if presser == MAYA:
         assert "Server: Acme" in shown and "Link GitHub" in shown
         assert shown.count("Link GitHub.") == 1, shown
+        changed = interaction.edit_original_response.call_args.kwargs["view"]
+        assert "Get a new link" in {
+            button.label
+            for button in changed.walk_children()
+            if isinstance(button, discord.ui.Button)
+        }
     else:
         assert "This link is unavailable." in shown
         assert "Link GitHub" not in shown
@@ -224,6 +231,7 @@ async def ask(
     *buttons: tuple[str, str],
     admin: bool = True,
     linked: bool = True,
+    person_wait: bool = False,
     server: uuid.UUID | None = None,
 ) -> Chat:
     """Maya's agent asked for `SITE`, and its card is in her direct message."""
@@ -277,6 +285,7 @@ async def ask(
             repo_name=SITE,
             requested_work="fix the footer",
             is_admin=admin,
+            waits_for="person" if person_wait else None,
         )
         await record_delivery(
             session,
@@ -479,6 +488,20 @@ async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) 
     )
     assert expected in chat.text
     assert not chat.buttons and not chat.posted
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(dm: Dm, mode: str) -> None:
+    chat = await ask(dm, admin=False, person_wait=True)
+    async with dm.sessions.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+        assert await ready_and_continue(session, tenant_id=dm.tenant_id, request_id=chat.request.id)
+    assert await chat.goes_on() == [ANSWER]
+    assert "✓ helper is continuing." in chat.text
+    assert "An admin added" not in chat.text and "access is ready" not in chat.text
 
 
 @pytest.mark.parametrize(

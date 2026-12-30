@@ -39,6 +39,7 @@ from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import get_feature_value
 from daimon.core.stores.github_access import AgentRepo
 from daimon.core.stores.github_follow_org import agent_follows
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.hang_limit import hang_limit
 from pydantic import SecretStr
@@ -52,7 +53,14 @@ from sqlalchemy.ext.asyncio import (
 from packages.core.tests.test_github_lock_recording import LockEvent, SqlRecorder, _locks
 
 # The harness is defined next to the route tests.
-from .test_oauth_github_permissions import WRITE_INSTALLATION, _Editor, _editor, _Org, _settings
+from .test_oauth_github_permissions import (
+    WRITE_INSTALLATION,
+    _Editor,
+    _editor,
+    _editor_waits_for_grants,
+    _Org,
+    _settings,
+)
 
 # The suite stubs the module attribute for every test; these tests ask the real function.
 _REAL_ORG_PROOF = github_connect_follow.org_proof
@@ -244,6 +252,34 @@ async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
         assert row is not None and row.set_by == editor.account_id and row.surface == "web"
         assert job == "pending", "the org is read now, not in an hour"
         assert "gets new repos added to its org on its own" in saved.text
+
+
+@pytest.mark.asyncio
+async def test_follow_org_save_refuses_stored_admin_demoted_during_grants_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
+    async with _editor(committing_sessionmaker, monkeypatch, [_ORG]) as editor:
+        hidden, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, **_FOLLOW))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await set_role(writer, editor.account_id, Role.USER)
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("follow-org save after admin demotion"):
+            response = await saving
+        assert response.status_code == 403
+        assert await editor.grants() == {}
+        assert not await _follows(editor)
 
 
 @dataclass

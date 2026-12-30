@@ -70,7 +70,7 @@ from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.features.staged import github_person_mode
-from daimon.core.github_request_cards import dm_card_parts
+from daimon.core.github_request_cards import continuation_card_text, dm_card_parts
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -719,11 +719,7 @@ async def go_on_in_private(
                     else "off"
                 )
             if request is not None and request.status == "ready":
-                sentence = (
-                    f"✓ An admin added this repo. {request.agent_name} is continuing."
-                    if mode == "on"
-                    else f"✓ GitHub access is ready. {request.agent_name} is continuing."
-                )
+                sentence = continuation_card_text(request, mode=mode)
                 title, body = dm_card_parts(
                     sentence,
                     server=workspace_name or team_id,

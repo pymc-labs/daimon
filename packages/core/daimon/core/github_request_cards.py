@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from daimon.core.notice_facts import fact_lines
-from daimon.core.stores.github_access_requests import AccessRequest
+from daimon.core.stores.github_access_requests import AccessRequest, is_person_wait
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,15 @@ def dm_admin_step_card(request: AccessRequest, *, own_access: bool) -> RequestCa
         None,
         ("Cancel request",),
     )
+
+
+def continuation_card_text(request: AccessRequest, *, mode: str) -> str:
+    """Describe the saved wait that woke the turn without claiming its outcome."""
+    if is_person_wait(request):
+        return f"✓ {request.agent_name} is continuing."
+    if mode == "on":
+        return f"✓ An admin added this repo. {request.agent_name} is continuing."
+    return f"✓ GitHub access is ready. {request.agent_name} is continuing."
 
 
 def slack_mrkdwn_escape(value: str) -> str:

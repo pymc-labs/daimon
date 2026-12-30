@@ -268,7 +268,11 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                         [
                             discord.ui.Button(
                                 label="Link GitHub", style=discord.ButtonStyle.link, url=url
-                            )
+                            ),
+                            discord.ui.Button(
+                                label="Get a new link",
+                                custom_id=f"github_person_link:{account_id}",
+                            ),
                         ]
                     ),
                 ),

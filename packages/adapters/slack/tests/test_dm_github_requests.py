@@ -39,6 +39,7 @@ from daimon.core.stores.github_access_requests import (
     AccessRequest,
     list_asker_requests,
     lookup_request,
+    ready_and_continue,
     record_delivery,
     request_access,
 )
@@ -80,7 +81,7 @@ def reached(scene: Scene, channel: str) -> list[str]:
     return [shown_text(post) for post in said]
 
 
-async def ask(chat: _Private, who: Who) -> AccessRequest:
+async def ask(chat: _Private, who: Who, *, person_wait: bool = False) -> AccessRequest:
     """The agent asked for `SITE` in this person's direct message, and its card is there."""
     person, row = chat.person(who), chat.rooms.chats[who]
     async with chat.scene.runtime.sessionmaker.begin() as session:
@@ -91,6 +92,7 @@ async def ask(chat: _Private, who: Who) -> AccessRequest:
             agent_id=derive_agent_uuid(tenant_id=person.tenant_id, ma_agent_id=AGENT),
             ma_agent_id=AGENT, agent_name="helper", repo_name=SITE,
             requested_work="fix the footer", is_admin=who == "admin",
+            waits_for="person" if person_wait else None,
         )  # fmt: skip
         await record_delivery(
             session, tenant_id=person.tenant_id, request_id=request.id,
@@ -233,6 +235,24 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mo
     )
     assert expected in card
     assert await grants(chat) == 1, "the turn kept the grant"
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(
+    scene: Scene, mode: str
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member", person_wait=True)
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+        assert await ready_and_continue(session, tenant_id=scene.tenant_id, request_id=request.id)
+    assert ANSWER in "\n".join(await chat.poll())
+    card = "\n".join(reached(scene, "D_MEMBER"))
+    assert "✓ helper is continuing." in card
+    assert "An admin added" not in card and "access is ready" not in card
 
 
 @pytest.mark.parametrize(

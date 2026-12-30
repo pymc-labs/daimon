@@ -109,6 +109,27 @@ class _SaveAuthorityChanged(Exception):
     """The account or invitation lost save authority while confirmation waited."""
 
 
+def _may_manage_agent_now(
+    invitation: github_connect.Invitation | None,
+    requester: AccountIdentityRow | None,
+    owns_the_agent: bool,
+    attested: bool,
+) -> bool:
+    """Main's editor authority rule, using rows from one point in the save."""
+    if (
+        invitation is None
+        or requester is None
+        or requester.account_id != invitation.requester_account_id
+        or requester.tenant_id != invitation.tenant_id
+    ):
+        return False
+    if invitation.agent_id is None:
+        return True
+    if invitation.operator_issued:
+        return requester.role is Role.ADMIN
+    return owns_the_agent or requester.role is Role.ADMIN or attested
+
+
 ADMIN_RETRY = "Couldn't confirm you're still an admin. Try again in a minute."
 _CHANGED = "The agent's repos changed. Reload and try again."
 _NO_LONGER_MANAGES = "You can no longer manage this agent."
@@ -408,26 +429,24 @@ class GitHubConnectFlow:
         requester: AccountIdentityRow,
         live: BetaManagedAgentsAgent | None,
     ) -> bool:
-        if invitation.agent_id is None:
-            return True
-        if invitation.operator_issued:
-            return requester.tenant_id == invitation.tenant_id and requester.role == Role.ADMIN
+        if invitation.agent_id is None or invitation.operator_issued:
+            return _may_manage_agent_now(invitation, requester, False, False)
         if self._deployment_default is None:
             return False
         if live is None or requester.tenant_id != invitation.tenant_id:
             return False
         # A current owner manages their own agent without platform authority.
-        if await self._requester_owns_agent(session, invitation, live):
+        owns_the_agent = await self._requester_owns_agent(session, invitation, live)
+        if _may_manage_agent_now(invitation, requester, owns_the_agent, False):
             return True
         # Only platform authority enters account roles. Preserve the existing
         # native snapshot for viewing this link; every save separately attests
         # live authority below. Delegates need a fresh check even to view it.
-        if requester.role is Role.ADMIN:
-            return True
         try:
-            return await self._attest(requester, db_session=session)
+            attested = await self._attest(requester, db_session=session)
         except AdminAttestationUnavailable:
             return False
+        return _may_manage_agent_now(invitation, requester, owns_the_agent, attested)
 
     async def _requester_owns_agent(
         self,
@@ -1388,7 +1407,7 @@ class GitHubConnectFlow:
                     still_admin = await self._attest(requester)
                 except AdminAttestationUnavailable:
                     return transient_error(ADMIN_RETRY, 503)
-                if not still_admin:
+                if not still_admin and (follow_id is not None or requester.role is not Role.ADMIN):
                     return _error(
                         "Only an admin can turn this on." if acts_as_owner else _NO_LONGER_MANAGES,
                         403,
@@ -1423,10 +1442,9 @@ class GitHubConnectFlow:
                 transaction_requester = await get_account_with_tenant(
                     session, account_id=invitation.requester_account_id
                 )
-                manages = transaction_requester is not None and (
-                    await self._requester_owns_agent(session, invitation, live)
-                    or (still_admin and transaction_requester.role is Role.ADMIN)
-                    or (invitation.operator_issued and transaction_requester.role is Role.ADMIN)
+                owns_before_confirm = await self._requester_owns_agent(session, invitation, live)
+                manages = _may_manage_agent_now(
+                    invitation, transaction_requester, owns_before_confirm, still_admin
                 )
                 if not manages:
                     return _error(_NO_LONGER_MANAGES, 403)
@@ -1467,13 +1485,8 @@ class GitHubConnectFlow:
                     owns_now = await self._requester_owns_agent(session, current_invitation, live)
                     if (
                         current_invitation.requester_account_id != invitation.requester_account_id
-                        or not (
-                            owns_now
-                            or (still_admin and locked_requester.role is Role.ADMIN)
-                            or (
-                                current_invitation.operator_issued
-                                and locked_requester.role is Role.ADMIN
-                            )
+                        or not _may_manage_agent_now(
+                            current_invitation, locked_requester, owns_now, still_admin
                         )
                         or (follow_id is not None and locked_requester.role is not Role.ADMIN)
                     ):
