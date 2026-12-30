@@ -24,16 +24,18 @@ from typing import Final
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._outbound import OutgoingPost, prepare_posts
+from daimon.adapters.mcp.tools._outbound import OutgoingPost, prepare_posts, turn_scope
 from daimon.adapters.mcp.tools.discord import (
     PostedWizard,
 )
 from daimon.adapters.mcp.tools.discord import (
     _post_wizard_impl as _post_wizard_discord_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.discord._wizard import NO_FORM_IN_DM
 from daimon.adapters.mcp.tools.teams._send import (
     _post_teams_wizard_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.outbound.mentions import RenderedPost
 from daimon.core.outbound.reach import ReachPlan
 from daimon.core.stores.wizard_session import create_wizard_session
@@ -87,11 +89,21 @@ async def _post_wizard_impl(
     def validate(rendered: list[RenderedPost]) -> None:
         validated.append(_validated(rendered[0].text, stripped_steps))
 
+    scope = await turn_scope(runtime, auth)
+    if (
+        auth.platform == "discord"
+        and scope.origin is not None
+        and scope.origin.thread_id.startswith(DM_SCOPE_PREFIX)
+        and channel_id in (scope.origin.thread_id, scope.origin.parent_channel_id)
+    ):
+        # Said before the reach plan, which would ask for a plan no form here needs.
+        raise ToolError(NO_FORM_IN_DM)
     await prepare_posts(
         runtime,
         auth,
         [OutgoingPost(text=prompt, place=channel_id)],
         plan=plan,
+        scope=scope,
         validate=validate,
         pings=False,  # the form goes out with mentions suppressed, so it reaches no one by tag
     )

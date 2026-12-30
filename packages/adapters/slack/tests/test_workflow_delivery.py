@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -153,10 +154,27 @@ async def test_a_failed_run_sends_the_owner_an_error_card(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = await _world(db_session, FAILS)
+    await world.share()
     await world.run()
     [message] = (await _deliver(world, monkeypatch)).surviving_messages()
-    assert "Workflow run failed" in message.card_texts[0], message
-    assert message.card_texts[1].startswith('Run 1 of "T" failed.'), message
+    title, facts = message.card_texts
+    assert title == "\N{CROSS MARK} *T failed*", message
+    assert re.fullmatch(
+        r"Run: 1\nFailed: <!date\^\d+\^\{date_short_pretty\} at \{time\}\|[^>]+>\nStep: F\n"
+        r"Cause: The workflow ends as failed at this step\.",
+        facts,
+    ), "one fact a line, the time in the reader's own zone"
+
+
+def test_a_notice_opens_its_run_and_shows_a_cause_as_written() -> None:
+    facts = "Failed: <!date^1^{time}|1970-01-01 00:00 UTC>\nCause: <!channel> & <b>"
+    card = workflow_delivery._notice_fields("T failed", facts, "https://daimon.example/r")  # pyright: ignore[reportPrivateUsage]
+    [_, section, actions] = card["blocks"]
+    assert section["text"]["text"] == (
+        "Failed: <!date^1^{time}|1970-01-01 00:00 UTC>\nCause: &lt;!channel&gt; &amp; &lt;b&gt;"
+    ), "only the time stays live"
+    [button] = actions["elements"]
+    assert (button["text"]["text"], button["url"]) == ("Open run", "https://daimon.example/r")
 
 
 async def test_a_titled_post_goes_under_one_title_post_and_says_where(
@@ -326,7 +344,7 @@ async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
     open_dm.assert_awaited_once_with(users="U1")
     assert notice.destination_id == "D0OWNER"
     expected = {
-        "bad_id": ("destination_invalid", "the place to post is not a valid channel id"),
+        "bad_id": ("destination_invalid", "The place to post is not a valid channel id"),
         "bot_not_in_channel": ("bot_not_in_channel", "Daimon is not in that channel"),
     }
     note, reason = expected[case]

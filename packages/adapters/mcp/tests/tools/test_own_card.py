@@ -79,6 +79,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, object]]
         (_origin("slack", "dm:abc"), {"channel_id": "channel-1", "thread_ts": None}),
         (_origin("teams", "19:chat@thread.v2"), {"thread_id": "19:chat@thread.v2"}),
         (_origin("discord"), {"channel_id": "thread-1"}),
+        (_origin("discord", f"dm:{uuid.uuid4()}"), {"channel_id": "channel-1"}),
         (_origin("discord", f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"), {"channel_id": "channel-1"}),
     ],
 )

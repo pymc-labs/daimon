@@ -1752,7 +1752,7 @@ def _press(
     sessions: async_sessionmaker[AsyncSession],
     *,
     channel_id: int = _THREAD_ID,
-    guild_id: int = _GUILD,
+    guild_id: int | None = _GUILD,
 ) -> Any:
     interaction = MagicMock()
     interaction.client.runtime.sessionmaker = sessions
@@ -1822,6 +1822,12 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
     interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
     assert sent["ephemeral"] is True, "only the person who taps gets the file"
     assert (sent["file"].filename, sent["file"].fp.read()) == ("acme-sow-v1.pdf", b"draft one")
+
+    private = _press(sessions, guild_id=None)
+    sent = await _tap(private, get.custom_id)
+    private.response.defer.assert_awaited_once_with()
+    assert "ephemeral" not in sent, "in a private chat the version is an ordinary message"
+    assert sent["file"].fp.read() == b"draft one"
 
     for elsewhere, why in (
         (_press(sessions, channel_id=999), "another thread"),

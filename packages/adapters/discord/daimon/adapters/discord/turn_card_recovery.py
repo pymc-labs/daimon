@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from daimon.adapters.discord.card import (
+    DM_RESTARTED_TEXT,
     TURN_RESTARTED_TITLE,
     card_edit,
     card_view,
@@ -76,6 +77,7 @@ async def post_initial_turn_card(
     channel_id: str | None = None,
     message_ids: tuple[str, ...] = (),
     owner_key: int | None = None,
+    post: bool = True,
     make_lifecycle: Callable[
         [UUID, Callable[[discord.Message], Awaitable[None]]], DiscordTurnLifecycle
     ],
@@ -124,7 +126,8 @@ async def post_initial_turn_card(
             await session.commit()
 
     lifecycle = make_lifecycle(intent.id, record_posted_message)
-    await lifecycle.post_initial()
+    if post:
+        await lifecycle.post_initial()
     return intent, lifecycle
 
 
@@ -170,7 +173,7 @@ async def expire_unrecoverable_turn_card(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     intent: TurnCardIntentRow,
-    thread: discord.Thread | None,
+    thread: discord.Thread | discord.DMChannel | None,
     max_age_s: int,
     reason: str,
     candidate_message_ids: set[int] | None = None,
@@ -184,7 +187,7 @@ async def expire_unrecoverable_turn_card(
     if (current_time - intent.created_at).total_seconds() < max_age_s:
         return False
     if (
-        thread is not None
+        isinstance(thread, discord.Thread)
         and thread.guild.me is None  # pyright: ignore[reportUnnecessaryComparison]
         and not allow_missing_member
     ):
@@ -210,8 +213,11 @@ async def expire_unrecoverable_turn_card(
 
     deleted = 0
     if thread is not None:
-        member = thread.guild.me
-        if member is not None and thread.permissions_for(member).manage_messages:  # pyright: ignore[reportUnnecessaryComparison]
+        # The bot can always delete its own message in a direct message.
+        member = None if isinstance(thread, discord.DMChannel) else thread.guild.me
+        if isinstance(thread, discord.DMChannel) or (
+            member is not None and thread.permissions_for(member).manage_messages  # pyright: ignore[reportUnnecessaryComparison]
+        ):
             ids = set(candidate_message_ids or ())
             if intent.message_id is not None:
                 try:
@@ -381,7 +387,7 @@ def recovered_reply_edit(message: discord.Message, reply: str) -> dict[str, Any]
 
 
 async def find_turn_card_message(
-    thread: discord.Thread,
+    thread: discord.Thread | discord.DMChannel,
     *,
     turn_id: UUID,
     created_after: datetime,
@@ -443,7 +449,7 @@ async def reconcile_turn_card_intent(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     intent: TurnCardIntentRow,
-    thread: discord.Thread,
+    thread: discord.Thread | discord.DMChannel,
     client: discord.Client | None = None,
     restarted: bool = True,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -564,7 +570,7 @@ async def reconcile_turn_card_intent(
 
 
 async def _reconcile_matching_messages(
-    thread: discord.Thread,
+    thread: discord.Thread | discord.DMChannel,
     *,
     client: discord.Client | None = None,
     intent_id: UUID,
@@ -623,7 +629,9 @@ async def _mark_card_interrupted(
             source="intent_recovery",
         )
         card = notice_card(
-            "@mention Daimon with your request to try again.",
+            DM_RESTARTED_TEXT
+            if isinstance(message.channel, discord.DMChannel)
+            else "@mention Daimon with your request to try again.",
             title=TURN_RESTARTED_TITLE if restarted else "Stopped.",
         )
         if client is not None and message.webhook_id is not None:

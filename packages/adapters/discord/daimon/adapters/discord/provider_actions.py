@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import TypedDict
 
 import structlog
-from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.press import tell_presser
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
@@ -25,6 +25,8 @@ import discord
 
 log = structlog.get_logger(__name__)
 _RETIRE_S = 2.0
+#: The status of a card nobody answered, in a direct message.
+NOT_ANSWERED = "Not answered in time."
 
 
 def _words(
@@ -55,6 +57,7 @@ class ProviderActionView(discord.ui.LayoutView):
         channel_id: int,
         answer: asyncio.Future[NativeActionResponse | None] | None,
         status: str | None = None,
+        direct: bool = False,
     ) -> None:
         super().__init__(timeout=None)
         self.prompt = prompt
@@ -67,6 +70,8 @@ class ProviderActionView(discord.ui.LayoutView):
         container.add_item(discord.ui.TextDisplay(f"**{status or title}**"))
         if status is not None:
             container.add_item(discord.ui.TextDisplay(title))
+            if direct and status == NOT_ANSWERED:
+                container.add_item(discord.ui.TextDisplay("-# Ask again if it still matters."))
         if answer is not None:
             row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
             token = secrets.token_urlsafe(12)
@@ -89,10 +94,12 @@ class ProviderActionView(discord.ui.LayoutView):
                 button.callback = callback
                 row.add_item(button)
             container.add_item(row)
+            expires = f"<t:{int(prompt.context.expires_at.timestamp())}:R>"
             container.add_item(
                 discord.ui.TextDisplay(
-                    "-# Only the requester may answer. It expires "
-                    f"<t:{int(prompt.context.expires_at.timestamp())}:R>."
+                    f"-# Expires {expires}."
+                    if direct
+                    else f"-# Only the requester may answer. It expires {expires}."
                 )
             )
         self.add_item(container)
@@ -112,11 +119,7 @@ class ProviderActionView(discord.ui.LayoutView):
             self.answer.set_result(None)
             refusal = "This request expired."
         if refusal is not None:
-            await interaction.response.send_message(
-                view=notice_card(refusal),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await tell_presser(interaction, refusal)
             return
         if self.answer is not None:
             self.choice = label
@@ -139,7 +142,8 @@ def discord_provider_action_hook(
         answer: asyncio.Future[NativeActionResponse | None] = (
             asyncio.get_running_loop().create_future()
         )
-        view = ProviderActionView(prompt, channel_id=channel_id, answer=answer)
+        direct = isinstance(channel, discord.DMChannel)
+        view = ProviderActionView(prompt, channel_id=channel_id, answer=answer, direct=direct)
         try:
             message = await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         except asyncio.CancelledError:
@@ -151,7 +155,8 @@ def discord_provider_action_hook(
             answer.cancel()
             log.warning("discord.provider_action.post_failed")
             return None
-        status = "Expired"
+        expired = NOT_ANSWERED if direct else "Expired"
+        status = expired
         try:
             remaining = max(0.0, (prompt.context.expires_at - datetime.now(UTC)).total_seconds())
             async with asyncio.timeout(remaining):
@@ -169,7 +174,7 @@ def discord_provider_action_hook(
         except TimeoutError:
             return None
         except asyncio.CancelledError:
-            status = "Expired" if datetime.now(UTC) >= prompt.context.expires_at else "Stopped"
+            status = expired if datetime.now(UTC) >= prompt.context.expires_at else "Stopped"
             raise
         finally:
             view.stop()
@@ -178,7 +183,7 @@ def discord_provider_action_hook(
             await edit_card_within(
                 message.edit(
                     view=ProviderActionView(
-                        prompt, channel_id=channel_id, answer=None, status=status
+                        prompt, channel_id=channel_id, answer=None, status=status, direct=direct
                     ),
                     allowed_mentions=discord.AllowedMentions.none(),
                 ),

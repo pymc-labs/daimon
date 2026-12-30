@@ -116,12 +116,17 @@ class World:
         started = {"kind": "person", "account_id": str(account_id)}
         return await self.run(run_as_account_id=account_id, triggered_by=started, **kw)
 
-    async def add_editor(self, account_id: uuid.UUID) -> None:
-        """Share the workflow with `account_id` as an editor."""
+    async def share(self) -> None:
+        """Let everyone in the workspace see the workflow and its runs."""
         async with self.sm.begin() as s:
             await s.execute(
                 update(Workflow).where(Workflow.id == self.workflow_id).values(visibility="shared")
             )
+
+    async def add_editor(self, account_id: uuid.UUID) -> None:
+        """Share the workflow with `account_id` as an editor."""
+        await self.share()
+        async with self.sm.begin() as s:
             await workflows.set_access(
                 s,
                 tenant_id=self.tenant_id,

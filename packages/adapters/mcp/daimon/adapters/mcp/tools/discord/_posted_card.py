@@ -72,7 +72,12 @@ def build_card_view(card: PostedCard) -> discord.ui.LayoutView:
     container.add_item(discord.ui.TextDisplay(f"**{card.headline}**"))
     if card.facts:
         container.add_item(discord.ui.Separator(visible=False))
-        container.add_item(discord.ui.TextDisplay("\n\n".join(f"-# {fact}" for fact in card.facts)))
+        container.add_item(
+            discord.ui.TextDisplay(
+                # Small print covers one line only, so a code block goes without it.
+                "\n\n".join(f if f.startswith("```") else f"-# {f}" for f in card.facts)
+            )
+        )
     if card.buttons:
         container.add_item(discord.ui.Separator(visible=False))
         action_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()

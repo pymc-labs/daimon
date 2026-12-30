@@ -19,10 +19,11 @@ owner so a process that lost its lease can change nothing.
 from __future__ import annotations
 
 import uuid as _uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal, get_args
 
 from daimon.core._models import TaskContinuation
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import (
     ContinuationReason,
     TaskContinuationRow,
@@ -74,6 +75,9 @@ async def record_continuation(
     """
     if reason not in get_args(ContinuationReason):
         raise ValueError("unsupported continuation reason")
+    if available_at is None and thread_id.startswith(DM_SCOPE_PREFIX):
+        # The end of a turn runs a thread's queue; only the poller reads a private chat's.
+        available_at = datetime.now(UTC)
     if reason == "watch_fired":
         from daimon.core.continuity.continuation import require_writable_reason
 

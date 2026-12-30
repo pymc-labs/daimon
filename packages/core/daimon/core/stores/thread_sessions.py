@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid as _uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -478,6 +478,23 @@ async def get_latest_thread_session(
     if orm is None:
         return None
     return ThreadSessionRow.model_validate(orm)
+
+
+async def recent_agents(
+    session: AsyncSession, *, accounts: Mapping[_uuid.UUID, _uuid.UUID]
+) -> list[tuple[_uuid.UUID, str]]:
+    """The (tenant, Managed Agents id) pairs these accounts (by tenant) talked to, latest first."""
+    rows = await session.execute(
+        select(ThreadSession.tenant_id, ThreadSession.ma_agent_id)
+        .where(
+            ThreadSession.tenant_id.in_(accounts.keys()),
+            ThreadSession.account_id.in_(accounts.values()),
+            ThreadSession.ma_agent_id.is_not(None),
+        )
+        .group_by(ThreadSession.tenant_id, ThreadSession.ma_agent_id)
+        .order_by(func.max(ThreadSession.last_turn_at).desc())
+    )
+    return [(tenant_id, agent) for tenant_id, agent in rows if agent is not None]
 
 
 async def last_model_marks(

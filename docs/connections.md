@@ -20,7 +20,7 @@ Daimon asks the server how people sign in, then posts one card with the server's
 
 | Button | What happens |
 | --- | --- |
-| **For everyone here** | It is connected and everyone in the team can use it at once. Only the team sees this button. In a public thread of one Space the button names the Space and shares with its people. |
+| **For everyone here** | It is connected and everyone in the team can use it at once. Only the team sees this button. In a public thread of one Space the button names the Space and shares with its people. In a Discord DM it names the server. |
 | **Only for me** | It is connected for that person alone. |
 | **Cancel** | Nothing is connected. |
 
