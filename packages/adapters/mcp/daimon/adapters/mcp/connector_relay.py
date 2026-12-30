@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -29,7 +30,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
-from daimon.adapters.mcp.contained_access import admits_claims, visible_claims
+from daimon.adapters.mcp.contained_access import ContainedDecision, decision_claims
 from daimon.adapters.mcp.door_relay import (
     SessionRequest,
     log_hosted_refusal,
@@ -140,6 +141,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+_ACTIVE_CONTAINMENT: ContextVar[ContainedDecision | None] = ContextVar(
+    "active_contained_relay_decision", default=None
+)
 
 CONNECTOR_ROUTE: Final = RELAY_PATH + "/{server_key}"
 FEATURE: Final = "mcp_connector_relay"
@@ -562,6 +566,7 @@ class ConnectorRelay:
         load_hosted_agent: LoadHostedAgent | None = None,
         load_agent: LoadAgent | None = None,
         calls: CallLog | None = None,
+        runtime: McpRuntime | None = None,
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
@@ -569,6 +574,7 @@ class ConnectorRelay:
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
         self._load_hosted_agent, self._load_agent = load_hosted_agent, load_agent
         self._calls = calls
+        self._runtime = runtime
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
         self._world, self._signed_door, self._signed = world, signed_door, signed
@@ -639,7 +645,12 @@ class ConnectorRelay:
             return parsed
         message, raw_body = parsed
         method = str(message["method"])
-        if method == "initialize" and "id" in message and _awaits_turn(claims, turn, credential):
+        if (
+            method == "initialize"
+            and "id" in message
+            and CONTAINED_CLAIM not in claims
+            and _awaits_turn(claims, turn, credential)
+        ):
             # OpenAI discovers servers on session creation and retries a refused
             # initialize at turn start, when its vault holds the bound credential.
             log_hosted_refusal(key, method, "turn_unbound")
@@ -663,6 +674,45 @@ class ConnectorRelay:
         return not isinstance(platform, str) or not deployment_on(self._settings, FEATURE, platform)
 
     async def answer(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+        *,
+        connection: bool = False,
+        by_rule: bool = False,
+    ) -> Response:
+        """Resolve one contained allowance before discovery, OAuth, or an upstream request."""
+        decision = await decision_claims(self._runtime, claims)
+        if decision is not None:
+            allowed = decision.tools.get(key, frozenset())
+            method = str(message["method"])
+            params = message.get("params")
+            tool = params.get("name") if isinstance(params, dict) else None
+            if not allowed:
+                if method == "tools/list" and "id" in message:
+                    return _reply(message["id"], {"tools": []})
+                return _error(message.get("id"), -32001, REFUSED_TEXT)
+            if method == "tools/call" and tool not in allowed:
+                return _error(message.get("id"), -32001, REFUSED_TEXT)
+        bound = _ACTIVE_CONTAINMENT.set(decision)
+        try:
+            return await self._answer(
+                key, claims, message, raw_body, connection=connection, by_rule=by_rule
+            )
+        finally:
+            _ACTIVE_CONTAINMENT.reset(bound)
+
+    def _contained_visible(self, server: str) -> frozenset[str] | None:
+        decision = _ACTIVE_CONTAINMENT.get()
+        return None if decision is None else decision.tools.get(server, frozenset())
+
+    def _contained_permits(self, server: str, tool: str | None) -> bool:
+        visible = self._contained_visible(server)
+        return visible is None or (tool in visible if tool is not None else bool(visible))
+
+    async def _answer(
         self,
         key: str,
         claims: Mapping[str, object],
@@ -1042,20 +1092,13 @@ class ConnectorRelay:
                         key, run, claims, message, raw_body, saved_agent=saved
                     )
                 named_tool = params.get("name") if method == "tools/call" else None
-                visible = (
-                    await visible_claims(self._sessionmaker, self._settings, claims, server=key)
-                    if method == "tools/list"
-                    else None
-                )
+                visible = self._contained_visible(key) if method == "tools/list" else None
                 if (
                     not visible
                     if method == "tools/list" and CONTAINED_CLAIM in claims
-                    else not await admits_claims(
-                        self._sessionmaker,
-                        self._settings,
-                        claims,
-                        server=key,
-                        tool=(named_tool if isinstance(named_tool, str) else "")
+                    else not self._contained_permits(
+                        key,
+                        (named_tool if isinstance(named_tool, str) else "")
                         if method == "tools/call"
                         else None,
                     )
@@ -1089,16 +1132,9 @@ class ConnectorRelay:
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
         named_tool = params.get("name") if method == "tools/call" else None
-        if method != "tools/list" and not await admits_claims(
-            self._sessionmaker,
-            self._settings,
-            claims,
-            server=connector.key,
-            tool=named_tool
-            if isinstance(named_tool, str)
-            else ""
-            if method == "tools/call"
-            else None,
+        if method != "tools/list" and not self._contained_permits(
+            connector.key,
+            named_tool if isinstance(named_tool, str) else "" if method == "tools/call" else None,
         ):
             return _error(request_id, -32001, REFUSED_TEXT)
         if (call := open_call()) is not None:
@@ -1307,19 +1343,10 @@ class ConnectorRelay:
         request_id, method = message["id"], str(message["method"])
         params = message.get("params")
         named_tool = params.get("name") if isinstance(params, dict) else None
-        visible = (
-            await visible_claims(self._sessionmaker, self._settings, claims, server=key)
-            if method == "tools/list"
-            else None
-        )
-        if method != "tools/list" and not await admits_claims(
-            self._sessionmaker,
-            self._settings,
-            claims,
-            server=key,
-            tool=(named_tool if isinstance(named_tool, str) else "")
-            if method == "tools/call"
-            else None,
+        visible = self._contained_visible(key) if method == "tools/list" else None
+        if method != "tools/list" and not self._contained_permits(
+            key,
+            (named_tool if isinstance(named_tool, str) else "") if method == "tools/call" else None,
         ):
             return _error(request_id, -32001, REFUSED_TEXT)
         if (answer := _handshake(request_id, method, key)) is not None:
@@ -1445,7 +1472,7 @@ class ConnectorRelay:
     ) -> Tools:
         if CONTAINED_CLAIM not in claims:
             return tools
-        visible = await visible_claims(self._sessionmaker, self._settings, claims, server=server)
+        visible = self._contained_visible(server)
         return tuple(item for item in tools if visible is not None and item.get("name") in visible)
 
     @staticmethod
@@ -1835,6 +1862,7 @@ def build_connector_relay(
     auth: TokenVerifier,
     public_url: str,
     *,
+    open_session: OpenSession = interactive_session,
     signed_door: SignedDoor | None = None,
     signed: SignedServers | None = None,
     calls: CallLog | None = None,
@@ -1931,10 +1959,12 @@ def build_connector_relay(
         load_connectors=load_connectors,
         token_for=token_for,
         post_card=partial(post_connector_card, runtime),
+        open_session=open_session,
         world=runtime.eval_world,
         signed_door=signed_door,
         signed=signed,
         load_hosted_agent=load_hosted_agent,
         load_agent=load_agent,
         calls=calls,
+        runtime=runtime,
     )

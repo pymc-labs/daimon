@@ -497,11 +497,11 @@ class CapabilityGateMiddleware(Middleware):
         ctx = context.fastmcp_context
         auth = await ctx.get_state("auth") if ctx is not None else None
         if isinstance(auth, AuthIdentity) and not await admits_identity(
-            self._runtime.session_factory,
-            self._runtime.settings,
+            self._runtime,
             auth,
             server=DAIMON_SERVER_NAME,
             tool=tool,
+            arguments=context.message.arguments,
         ):
             raise ToolError(RUN_UNAVAILABLE)
         if isinstance(auth, AuthIdentity) and (
@@ -574,8 +574,7 @@ class CapabilityGateMiddleware(Middleware):
             from daimon.adapters.mcp.contained_access import visible_identity
 
             visible = await visible_identity(
-                self._runtime.session_factory,
-                self._runtime.settings,
+                self._runtime,
                 auth,
                 server=DAIMON_SERVER_NAME,
             )

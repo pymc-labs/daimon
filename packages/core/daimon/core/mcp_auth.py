@@ -579,8 +579,17 @@ def _live_agent_row(
         and row.purpose == "internal"
         and not row.scopes
         and row.eval_item_id is None
-        and (row.platform, row.channel_id)
-        == ((None, None) if hold is None else (hold.platform, hold.channel_id))
+        and (
+            (row.platform, row.channel_id)
+            == ((None, None) if hold is None else (hold.platform, hold.channel_id))
+            or (
+                hold is None
+                and row.contained is not None
+                and row.surface == "provider_turn"
+                and row.platform is not None
+                and row.channel_id is not None
+            )
+        )
     )
 
 

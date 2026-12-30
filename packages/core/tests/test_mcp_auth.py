@@ -37,9 +37,11 @@ from daimon.core.mcp_auth import (
     CONTENT_FREE_CLAIM,
     HOST_BUILTINS_CLAIM,
     TEMPLATE_TURN_LABELS,
+    SessionCredential,
     authorize_coding_token,
     coding_key_ttl_days,
     coding_token_channel,
+    live_session_token_row,
     mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_cli_mcp_token,
@@ -823,6 +825,24 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
     assert row is not None
     assert row.contained == grant.to_record()
     assert verified_grant(contained, row) is not None
+    assert row.expires_at is not None
+    credential = SessionCredential(
+        tenant_id,
+        account_id,
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=run.agent_id),
+        "origin",
+        None,
+        row.jti,
+        row.expires_at,
+        None,
+    )
+    assert live_session_token_row(row, authority=credential, jti=row.jti, expires_at=row.expires_at)
+    assert not live_session_token_row(
+        row.model_copy(update={"contained": None}),
+        authority=credential,
+        jti=row.jti,
+        expires_at=row.expires_at,
+    )
     for changed in (
         {"account_id": uuid.uuid4()},
         {"platform": "slack"},

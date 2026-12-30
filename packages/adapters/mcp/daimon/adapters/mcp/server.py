@@ -214,6 +214,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
 
 if TYPE_CHECKING:
+    from daimon.adapters.mcp.connector_relay import OpenSession
     from stripe._http_client import HTTPClient as StripeHTTPClient
 
 log = structlog.get_logger(__name__)
@@ -350,6 +351,7 @@ def create_mcp_app(
     anthropic: AsyncAnthropic | None = None,
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
+    connector_open_session: OpenSession | None = None,
 ) -> ContentFreeRequest:
     """ASGI app factory.
 
@@ -1008,7 +1010,11 @@ def create_mcp_app(
             methods=GITHUB_ROUTER_METHODS,
         )
     if effective_settings.mcp.public_url is not None:
-        from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
+        from daimon.adapters.mcp.connector_relay import (
+            CONNECTOR_ROUTE,
+            build_connector_relay,
+            interactive_session,
+        )
 
         # Registered always; the deployment feature is read per request, so off is a 404.
         public_url = str(effective_settings.mcp.public_url)
@@ -1016,6 +1022,7 @@ def create_mcp_app(
             runtime,
             effective_auth,
             public_url,
+            open_session=connector_open_session or interactive_session,
             signed_door=signed_room,
             signed=signed_servers,
             calls=calls,

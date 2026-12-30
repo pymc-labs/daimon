@@ -18,7 +18,6 @@ import json
 import uuid
 from pathlib import Path
 
-import httpx
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.verifier import (
@@ -31,7 +30,7 @@ from daimon.adapters.mcp.auth.verifier import (
     would_coding_key_pass,
 )
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.contained_run import ContainedGrant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
@@ -42,18 +41,14 @@ from daimon.core.mcp_auth import (
     mint_operator_mcp_token,
 )
 from daimon.core.operator_tokens import OperatorScope
-from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.agent_owners import clear_owner, set_owner
 from daimon.core.stores.domain import Role, WorkspaceMoveMapRow
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
-from daimon.core.stores.routines import get_routine
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_move import id_map_from_rows, rewrite_stored_ids, upsert_map_entry
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.asgi import mcp_session
-from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import (
     make_account,
     make_cli_principal,
@@ -61,7 +56,7 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.shared_helpers import door_settings
-from pydantic import HttpUrl, PostgresDsn, SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -230,106 +225,9 @@ async def test_contained_claim_requires_its_rows_exact_grant(
     assert await verifier.verify_token(token) is None
 
 
-@pytest.mark.parametrize("admin", [False, True], ids=["owner", "admin"])
-async def test_contained_credential_reaches_real_tool_listing(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    admin: bool,
-) -> None:
-    from daimon.adapters.mcp import contained_access
-
-    evaluations = {"authority": 0, "ceiling": 0}
-    original_authority = contained_access.authority
-    original_ceiling = contained_access.ceiling_now
-
-    async def counted_authority(*args: object, **kwargs: object) -> bool:
-        evaluations["authority"] += 1
-        return await original_authority(*args, **kwargs)  # type: ignore[arg-type]
-
-    async def counted_ceiling(*args: object, **kwargs: object) -> object:
-        evaluations["ceiling"] += 1
-        return await original_ceiling(*args, **kwargs)  # type: ignore[arg-type]
-
-    # patch-ok: pass-through counters measure complete-list evaluations.
-    monkeypatch.setattr(contained_access, "authority", counted_authority)
-    monkeypatch.setattr(contained_access, "ceiling_now", counted_ceiling)
-    settings = Settings(
-        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
-        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
-        mcp=McpSettings(jwt_secret=SecretStr(SECRET.decode()), public_url=HttpUrl("https://x/mcp")),
-    )
-    grant = ContainedGrant(
-        "private_job",
-        frozenset({"now"}),
-        frozenset(),
-        (),
-        (),
-        (),
-        "agent_one",
-        str(settings.mcp.public_url),
-    )
-    now = dt.datetime.now(dt.UTC)
-    async with sessionmaker.begin() as s:
-        tenant = await make_tenant(s)
-        account = await make_account(s, tenant=tenant)
-        if admin:
-            await set_role(s, account.id, Role.ADMIN)
-        await make_platform_principal(
-            s, platform=tenant.platform, external_id="42", tenant=tenant, account=account
-        )
-        routine = await new_routine(
-            s, tenant, agent_id=grant.agent_id, created_by_user_id="42", destination_kind="dm"
-        )
-        await set_routine_private(s, routine.id)
-        live = await get_routine(s, routine.id, tenant_id=tenant.id)
-        assert live is not None
-        execution = await new_routine_execution(
-            s,
-            tenant_id=tenant.id,
-            routine_id=routine.id,
-            revision=await revision_now(s, live),
-            expires_at=now + dt.timedelta(minutes=5),
-        )
-        token = await mint_agent_mcp_token(
-            s,
-            account_id=account.id,
-            tenant_id=tenant.id,
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=grant.agent_id),
-            label="turn",
-            secret=SECRET,
-            now=now,
-            ttl_days=120 / 86400,
-            chat_execution=True,
-            surface="provider_turn",
-            platform=tenant.platform,
-            channel_id="dm:contained-run",
-            contained_grant=grant,
-            contained_id=execution,
-        )
-    app = create_mcp_app(settings=settings, sessionmaker=sessionmaker)
-    listing = await mcp_session(app, token=token, method="tools/list")
-    tools = {tool["name"] for tool in listing["result"]["tools"]}  # type: ignore[index]
-    assert tools == {"now"}
-    assert evaluations == {"authority": 1, "ceiling": 1}
-    admitted = await mcp_session(
-        app, token=token, method="tools/call", params={"name": "now", "arguments": {}}
-    )
-    assert admitted["result"]["isError"] is False  # type: ignore[index]
-    refused = await mcp_session(
-        app, token=token, method="tools/call", params={"name": "list_routines", "arguments": {}}
-    )
-    assert refused["result"]["isError"] is True  # type: ignore[index]
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://x"
-    ) as client:
-        bundle = await client.put("/bundles", headers={"Authorization": f"Bearer {token}"})
-    assert bundle.status_code == 403
-
-
 async def test_provider_dm_credential_is_refused_off_and_accepted_on(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.config import Settings
 
     now = dt.datetime.now(dt.UTC)
     agent_id = uuid.uuid4()
@@ -1723,7 +1621,6 @@ async def test_a_coding_key_minted_from_the_cli_keeps_working(
 async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
     sessionmaker: async_sessionmaker[AsyncSession], restriction: str
 ) -> None:
-    from daimon.core.config import Settings
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import DOOR_CLAIM, RelayBinding

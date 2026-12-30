@@ -32,6 +32,7 @@ from daimon.core.skill_loading import (
     search_loadable_skills,
     servable_text,
 )
+from daimon.core.stores.domain import TurnOriginRow
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import Scope
@@ -47,8 +48,16 @@ _NO_DOWNLOAD = (
 async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> CallerSkills:
     """The calling conversation's loadable skills; none when the call is not from one. Read by
     the indexed caller lookup of each running turn, the grant compared in core."""
+    held, _ = await session_skills_with_origin(runtime, auth)
+    return held
+
+
+async def session_skills_with_origin(
+    runtime: McpRuntime, auth: AuthIdentity
+) -> tuple[CallerSkills, TurnOriginRow | None]:
+    """The same live skill lookup, with the origin that established the place."""
     if (grant := auth.chat_session_id) is None:
-        return CallerSkills()
+        return CallerSkills(), None
     for origin in await list_running_origins(runtime, auth):
         found = await caller_loadable_skills(
             runtime.session_factory,
@@ -58,8 +67,8 @@ async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> CallerSkill
             origin=origin,
         )
         if found is not None:
-            return found
-    return CallerSkills()
+            return found, origin
+    return CallerSkills(), None
 
 
 def _scope(auth: AuthIdentity) -> Scope:
@@ -67,8 +76,10 @@ def _scope(auth: AuthIdentity) -> Scope:
 
 
 async def _skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[LoadableSkill, ...]:
+    visible = await visible_skills_identity(runtime, auth)
+    if visible is not None and not visible:
+        raise ToolError(_NONE)
     held = (await session_skills(runtime, auth)).skills
-    visible = await visible_skills_identity(runtime.session_factory, runtime.settings, auth)
     if visible is not None:
         held = tuple(pin for pin in held if pin in visible)
     if not held:
@@ -164,8 +175,10 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         disk. Follow what it says; load another of its files by `path`.
         """
         auth = await _auth(ctx)
+        visible = await visible_skills_identity(runtime, auth)
+        if visible is not None and not visible:
+            raise ToolError(_NONE)
         held = await session_skills(runtime, auth)
-        visible = await visible_skills_identity(runtime.session_factory, runtime.settings, auth)
         pins = (
             held.skills if visible is None else tuple(pin for pin in held.skills if pin in visible)
         )

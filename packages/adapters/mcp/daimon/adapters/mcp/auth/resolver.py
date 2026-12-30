@@ -38,11 +38,13 @@ sees only the tools tagged with its scopes.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
 from daimon.core.channel_audience import AudienceMode
-from daimon.core.contained_run import ContainedClaim, ContainedGrant
+from daimon.core.contained_run import ContainedClaim, ContainedGrant, parse_contained_claim
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.turn_hold import TurnHold
 
@@ -203,6 +205,61 @@ class AuthIdentity:
         """The caller is from another organisation (or unknown for this turn): its held
         credential says so, or its principal is marked foreign."""
         return (self.hold is not None and self.hold.client) or self.foreign_home_id is not None
+
+
+def contained_identity_from_claims(
+    claims: Mapping[str, object], grant: ContainedGrant
+) -> AuthIdentity | None:
+    """One verified row binding, with the turn claims needed by the live asker."""
+    from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_LABEL_CLAIM
+    from daimon.core.mcp_auth import (
+        ACTION_STEP_CLAIM,
+        CONTAINED_CLAIM,
+        ROUTINE_STARTED_PRIVATE_CLAIM,
+    )
+
+    run = grant.binding
+    claim = parse_contained_claim(claims.get(CONTAINED_CLAIM))
+    if run is None or claim is None or claim != ContainedClaim.of(grant, run):
+        return None
+
+    def named_uuid(name: str) -> uuid.UUID | None:
+        raw = claims.get(name)
+        try:
+            return uuid.UUID(raw) if isinstance(raw, str) else None
+        except ValueError:
+            return None
+
+    if run.kind == "private_job" and named_uuid("execution_id") != run.id:
+        return None
+
+    chat_id = claims.get("chat_session_id")
+    label = claims.get(TOKEN_LABEL_CLAIM)
+    asker = claims.get("platform_user_id")
+    external = claims.get("external_id")
+    private = claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)
+    return AuthIdentity(
+        tenant_id=run.tenant_id,
+        account_id=run.account_id,
+        role=Role.USER,
+        platform=run.platform,
+        external_id=external if isinstance(external, str) else None,
+        platform_user_id=asker if isinstance(asker, str) else None,
+        chat_agent_id=derive_agent_uuid(tenant_id=run.tenant_id, ma_agent_id=grant.agent_id),
+        bound_channel_id=run.channel_id,
+        chat_session_id=chat_id if isinstance(chat_id, str) else None,
+        routine_id=named_uuid("routine_id"),
+        execution_id=named_uuid("execution_id"),
+        workflow_run_id=named_uuid("workflow_run_id"),
+        routine_started_private=private if type(private) is bool else None,
+        token_label=label if isinstance(label, str) else None,
+        token_kind="agent",
+        is_chat_execution=claims.get(CHAT_EXECUTION_CLAIM) is True,
+        no_confirmation_surface=claims.get("no_confirmation_surface") is True,
+        action_step=claims.get(ACTION_STEP_CLAIM) is True,
+        contained_claim=claim,
+        contained_grant=grant,
+    )
 
 
 def token_channel_id(auth: AuthIdentity) -> str | None:

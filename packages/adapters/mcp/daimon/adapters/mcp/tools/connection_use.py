@@ -20,7 +20,7 @@ from daimon.adapters.mcp.connection_tools import (
     overview,
     register_connection_tools,
 )
-from daimon.adapters.mcp.contained_access import admits_identity
+from daimon.adapters.mcp.contained_access import ContainedDecision, decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
@@ -75,19 +75,16 @@ class _Approved(Connection):
     asking: Asking
     policy: ToolSafetyPolicy
     proof_missing: bool = False
+    visible_tools: frozenset[str] | None = None
 
     async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
+        if self.visible_tools is not None and not self.visible_tools:
+            return []
         listed = await Connection._listed(self)
         if not isinstance(listed, list):
             return listed
-        from daimon.adapters.mcp.contained_access import visible_identity
-
-        server = self.reach.connection.signed_server or self.reach.connection.key
-        visible = await visible_identity(
-            self.runtime.session_factory, self.runtime.settings, self.auth, server=server
-        )
-        if visible is not None:
-            listed = [tool for tool in listed if tool.name in visible]
+        if self.visible_tools is not None:
+            listed = [tool for tool in listed if tool.name in self.visible_tools]
         if not self.proof_missing:
             return listed
         return [
@@ -104,13 +101,8 @@ class _Approved(Connection):
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         resolved = self.reach.connection.signed_server or self.reach.connection.key
-        if not await admits_identity(
-            self.runtime.session_factory,
-            self.runtime.settings,
-            self.auth,
-            server=resolved,
-            tool=tool,
-        ):
+        decision = await decide_contained(self.runtime, self.auth)
+        if decision is not None and not decision.permits(resolved, tool):
             raise ToolError(RUN_UNAVAILABLE)
         # With nobody there to approve, `calls` refuses what asks first itself.
         if self.auth.routine_id is not None:
@@ -170,6 +162,7 @@ def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
 
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
+    decision: ContainedDecision | None = await decide_contained(runtime, auth)
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
     before_private = use
@@ -191,6 +184,10 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     caller = ByAgent(asking.turn, verdict, private=private)
 
     def using(reach: Reach) -> _Approved | None:
+        server = reach.connection.signed_server or reach.connection.key
+        visible = None if decision is None else decision.tools.get(server, frozenset())
+        if visible is not None and not visible:
+            return None
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
@@ -198,16 +195,20 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
             only = attached.get(reach.connection.signed_server or "", frozenset())
         if only is not None and not only:
             return None
+        if visible is not None:
+            only = visible if only is None else only & visible
+            if not only:
+                return None
         return _Approved(
             deps, caller, reach, reach.handle,
             only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
-            proof_missing=private and not proven,
+            proof_missing=private and not proven, visible_tools=visible,
             **({"refusal": PRIVATE_CONNECTION_TOOL_REFUSAL} if private else {}),
         )  # fmt: skip
 
     async def by_name(wanted: str) -> Connection | Refused:
         # A private run may refuse a name, but must never leave a first-use ask for anyone.
-        if private:
+        if private and decision is None:
             waiting = before_private.named(wanted)
             if (
                 isinstance(waiting, Reach)
@@ -229,7 +230,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
             else await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
         )
         if isinstance(found, Refused):
-            return Refused(missing) if private else found
+            return Refused(missing) if private or decision is not None else found
         return using(found) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing

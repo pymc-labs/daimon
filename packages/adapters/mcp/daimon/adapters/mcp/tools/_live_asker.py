@@ -30,6 +30,7 @@ from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_routine import dm_routine, prove_dm_routine
 from daimon.core.features.snapshot import deployment_on
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS, SessionCredential
 from daimon.core.mcp_identity import SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -147,7 +148,11 @@ async def _agent_chat(
 
 
 async def _step(
-    runtime: McpRuntime, auth: AuthIdentity, agent_id: uuid.UUID, run_id: uuid.UUID
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    agent_id: uuid.UUID,
+    run_id: uuid.UUID,
+    contained_agent_id: str | None = None,
 ) -> Asking | None:
     """The workflow step the credential is for, while it runs."""
     sm, settings, tenant_id = runtime.session_factory, runtime.settings, auth.tenant_id
@@ -159,12 +164,25 @@ async def _step(
         step = await running_step_limits(
             sm, settings, tenant_id=tenant_id, run_id=run_id, execution_id=auth.execution_id
         )
-    agent = await find_executing_agent(runtime, auth, agent_id)
-    if step is None or agent is None:
+    if step is None:
         return None
+    if contained_agent_id is None:
+        agent = await find_executing_agent(runtime, auth, agent_id)
+        if agent is None:
+            return None
+        contained_agent_id = agent.id
     held = None if auth.hold is None else auth.hold.channel_id
     async with runtime.session_factory() as session:
-        return Asking(await turn_of_run(session, step.work, agent.id, held=held), None, step)
+        return Asking(
+            await turn_of_run(
+                session,
+                step.work,
+                contained_agent_id,
+                held=held,
+            ),
+            None,
+            step,
+        )
 
 
 async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
@@ -172,10 +190,30 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
     held by a person or an operator."""
     if auth.chat_agent_id is None or auth.agent_id is not None or auth.is_operator:
         return None
+    contained_agent_id = None
+    if auth.contained_claim is not None:
+        grant = auth.contained_grant
+        if (
+            grant is None
+            or grant.binding is None
+            or grant.binding.tenant_id != auth.tenant_id
+            or grant.binding.account_id != auth.account_id
+            or derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=grant.agent_id)
+            != auth.chat_agent_id
+        ):
+            return None
+        contained_agent_id = grant.agent_id
     if auth.workflow_run_id is not None:
-        return await _step(runtime, auth, auth.chat_agent_id, auth.workflow_run_id)
+        return await _step(
+            runtime, auth, auth.chat_agent_id, auth.workflow_run_id, contained_agent_id
+        )
     async with runtime.session_factory() as session:
         place, origin = await placed_turn(runtime, auth, session=session)
+        if contained_agent_id is not None and (
+            not place.known
+            or (origin is not None and origin.responder_ma_agent_id != contained_agent_id)
+        ):
+            return None
         if auth.eval_item_id is not None:  # it checks the agent, for nobody
             place = CallPlace.unknown(auth.tenant_id, place.platform)
         alone = auth.fire_bound or auth.eval_item_id is not None
@@ -186,6 +224,8 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
             return Asking(await turn_of(session, origin, place, now=now, shared=shared), origin)
     if origin is not None:
         agent_id = origin.responder_ma_agent_id
+    elif contained_agent_id is not None:
+        agent_id = contained_agent_id
     elif (agent := await find_executing_agent(runtime, auth, auth.chat_agent_id)) is not None:
         agent_id = agent.id
     else:

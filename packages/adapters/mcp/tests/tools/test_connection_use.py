@@ -18,6 +18,9 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HAVE, HUB_NOTE
+from daimon.adapters.mcp.contained_access import (
+    _live_connections,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
@@ -42,10 +45,11 @@ from daimon.core.config import (
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections import approval, chat_cards, manage, views
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Deps, Done, Person
+from daimon.core.connections.model import Deps, Done, Person, Reach
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
-from daimon.core.connector_relay import ToolsCache
+from daimon.core.connector_relay import ToolsCache, connectors_of
+from daimon.core.contained_run import ContainedGrant
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
@@ -53,7 +57,12 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import PostedCard
 from daimon.core.private_job import NEEDS_OWNER_YES, tools_digest
 from daimon.core.routine_approval import revision_now
-from daimon.core.stores import connection_approvals, mux_state
+from daimon.core.stores import (
+    connection_approvals,
+    connection_consents,
+    connector_tokens,
+    mux_state,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -84,8 +93,10 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mux.contracts.actions import UserToolConfirmation
 from mux.contracts.events import Event, NativeProvenance
-from mux.contracts.ids import ResourceRef
-from mux.contracts.resources import ProviderBinding
+from mux.contracts.extensions import ExtensionConfig
+from mux.contracts.ids import ModelRef, ResourceRef
+from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding
+from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
@@ -318,6 +329,174 @@ async def _scene(
     monkeypatch.setattr("daimon.adapters.mcp.tools.discord._switch_card.post_switch_card", post)
     monkeypatch.setattr(mux_state, "read_events", journal)
     return scene
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "approved",
+        "share_revoked",
+        "approval_revoked",
+        "signed_in_without_press",
+        "only_in_empty_dm",
+        "extension_only_with_override",
+        "change_default_ask",
+        "change_without_row",
+        "thread_parent_consent",
+    ],
+)
+async def test_contained_connection_preflight_matches_live_reach(scene: Scene, state: str) -> None:
+    await scene.turns.turn(dm=state != "thread_parent_consent")
+    await scene.allow()
+    runtime = scene.turns.runtime
+    identity = (
+        scene.identity(requester_account_id=scene.turns.ana.id)
+        if state == "thread_parent_consent"
+        else scene.identity()
+    )
+    asking = await connection_use.live_asker(runtime, identity)
+    assert asking is not None
+    connection = await scene.connection()
+    grant = ContainedGrant(
+        "watch_report",
+        frozenset(),
+        frozenset(),
+        (),
+        (("tracker", "https://mcp.example.com/mcp/connectors/tracker"),),
+        (("tracker", frozenset({"list_issues"})),),
+        AGENT,
+        definition_urls=(("tracker", connection.url),),
+        connection_servers=("tracker",),
+    )
+    definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
+    if state == "share_revoked":
+        async with scene.sessions.begin() as session:
+            for share in await store.list_shares(session, tenant_id=scene.turns.tenant.id):
+                assert await store.drop_share(
+                    session, tenant_id=scene.turns.tenant.id, share_id=share.id
+                )
+    elif state == "approval_revoked":
+        await scene.disallow()
+    elif state == "signed_in_without_press":
+        await scene.disallow()
+        async with scene.sessions.begin() as session:
+            await connector_tokens.upsert_connector_token(
+                session,
+                tenant_id=connection.tenant_id,
+                account_id=scene.turns.ana.id,
+                agent_id=connection.id,
+                server_url=connection.url,
+                access_token_encrypted=b"test",
+                refresh_token_encrypted=None,
+                token_endpoint="https://auth.example.test/token",
+                client_id="test",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                scope=None,
+                resource=None,
+                expires_at=None,
+                refresh_owner="daimon",
+                now=datetime.now(UTC),
+            )
+    elif state == "only_in_empty_dm":
+        async with scene.sessions.begin() as session:
+            assert await store.set_only_in(
+                session, tenant_id=connection.tenant_id, connection_id=connection.id, channels=[]
+            )
+    elif state == "extension_only_with_override":
+        definition = AgentSpec(
+            name="Analyst",
+            model=ModelRef(provider="selfhosted", id="model"),
+            mcp_servers=(MCPConnection(name="tracker", url=connection.url),),
+            extensions=(
+                ExtensionConfig(
+                    namespace=AGENT_TOOLS_NAMESPACE,
+                    version=1,
+                    value={
+                        "tools": [
+                            {
+                                "type": "mcp_toolset",
+                                "mcp_server_name": "tracker",
+                                "default_config": {
+                                    "enabled": True,
+                                    "permission_policy": {"type": "always_allow"},
+                                },
+                                "configs": [{"name": "create_issue", "enabled": False}],
+                            }
+                        ]
+                    },
+                ),
+            ),
+        )
+        grant = replace(
+            grant,
+            connector_reads=(("tracker", frozenset({"list_issues", "create_issue"})),),
+            connection_servers=(),
+        )
+    elif state == "change_default_ask":
+        async with scene.sessions.begin() as session:
+            await store.note_tools(
+                session,
+                tenant_id=connection.tenant_id,
+                connection_id=connection.id,
+                listed=[store.ToolNote("create_issue", "change", {})],
+            )
+    elif state == "thread_parent_consent":
+        assert asking.turn.channel is not None
+        assert asking.turn.channel.place_id == "C1"
+        assert asking.turn.place.thread_id == "T1"
+        assert asking.turn.common
+        async with scene.sessions.begin() as session:
+            await connection_consents.allow(session, asking.turn.channel, connection.id)
+    assert runtime.connections is not None
+    live = await rule.agent_use(
+        runtime.connections.upstream.sessions,
+        runtime.settings,
+        asking.turn,
+        now=runtime.connections.upstream.clock(),
+    )
+    found = live.find("tracker") if isinstance(live, rule.AgentUse) else None
+    if state == "extension_only_with_override":
+        connector = connectors_of(definition)["tracker"]
+        expected = {
+            "tracker": frozenset(
+                tool
+                for tool in dict(grant.connector_reads)["tracker"]
+                if connector.permission(tool) == "auto"
+            )
+        }
+    else:
+        expected = (
+            {"tracker": frozenset({"list_issues"})}
+            if isinstance(live, rule.AgentUse)
+            and isinstance(found, Reach)
+            and found in (*live.usable, *live.by_name)
+            else {}
+        )
+    assert await _live_connections(runtime, asking, grant, definition) == expected
+    if state == "thread_parent_consent":
+        async with scene.sessions.begin() as session:
+            await connection_consents.end_for_connection(session, connection_id=connection.id)
+        after = await rule.agent_use(
+            runtime.connections.upstream.sessions,
+            runtime.settings,
+            asking.turn,
+            now=runtime.connections.upstream.clock(),
+        )
+        reachable = after.find("tracker") if isinstance(after, rule.AgentUse) else None
+        narrowed = (
+            {"tracker": frozenset({"list_issues"})}
+            if isinstance(after, rule.AgentUse)
+            and isinstance(reachable, Reach)
+            and reachable in (*after.usable, *after.by_name)
+            else {}
+        )
+        assert await _live_connections(runtime, asking, grant, definition) == narrowed
+        assert narrowed != expected
+    if state in {"change_default_ask", "change_without_row"}:
+        # Stage one admits the connection name. Stage two keeps the live default permission.
+        refusal = await _refusal(scene, "use_tool", CHANGE)
+        assert refusal == "This asks the person first. Call make_change with the same values."
 
 
 # --- A person's press, on every provider ----------------------------------------------
