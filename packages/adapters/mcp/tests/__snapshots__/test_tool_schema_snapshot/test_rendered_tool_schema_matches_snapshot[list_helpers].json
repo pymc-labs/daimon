@@ -2,7 +2,7 @@
   "description": [
     "Who you may ask for help in this turn, the helpers you have asked, and the shared folder.",
     "",
-    "`helpers` is who you may give to `ask_helper` (id, name, purpose): `self` is a copy of",
+    "`helpers` is who `ask_helper` can ask (id, name, purpose): `self` is a copy of",
     "you, `new` a temporary helper on any model the person may use here. `asks` is the",
     "helpers you asked in this message (id, helper, title, status). `folder` holds the",
     "commands to get, put back and delete files in the folder you share with them. If your",

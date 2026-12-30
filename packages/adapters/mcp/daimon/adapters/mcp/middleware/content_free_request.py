@@ -32,6 +32,8 @@ ROUTE_CREDENTIALS: dict[str, tuple[str, str]] = {
     "/web": ("never", _NO_DECIDING_TOOL),
     "/uploads/{token}": ("never", _NO_DECIDING_TOOL),
     "/helper-files/{token}/{name}": ("never", _NO_DECIDING_TOOL),
+    "/helper-folder/{token}": ("never", _NO_DECIDING_TOOL),
+    "/helper-folder/{token}/{path:path}": ("never", _NO_DECIDING_TOOL),
     "/skill-files/{token}": ("never", _NO_DECIDING_TOOL),
     "/coding-keys/claim": ("never", _NO_DECIDING_TOOL),
     "/healthz": ("never", _NO_DECIDING_TOOL),

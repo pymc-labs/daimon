@@ -822,8 +822,10 @@ def create_mcp_app(
         methods=["GET", "PUT"],
     )
     folder_route = build_helper_folder_route(effective_sessionmaker)
-    for pattern in ("/helper-folder/{token}", "/helper-folder/{token}/{path:path}"):
-        app.add_route(pattern, folder_route, methods=["GET", "PUT", "DELETE"])
+    app.add_route("/helper-folder/{token}", folder_route, methods=["GET", "PUT", "DELETE"])
+    app.add_route(
+        "/helper-folder/{token}/{path:path}", folder_route, methods=["GET", "PUT", "DELETE"]
+    )
     if effective_settings.mcp.jwt_secret is not None:
         app.add_route(
             "/skill-files/{token}",
