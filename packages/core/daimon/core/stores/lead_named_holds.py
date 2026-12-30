@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Final
 from uuid import UUID, uuid4
 
 from daimon.core._models import LeadNamedHold
 from daimon.core.stores.tenants import live_tenant_ids
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 # The sender times out after 30 seconds; reclaim inside the platform's short
 # nonce deduplication window when a process dies before recording the result.
@@ -20,8 +23,50 @@ REFUSAL_REASONS = frozenset(
         "Discord could not deliver a private message",
         "Recipient is unavailable",
         "Private message did not arrive after five tries",
+        "Private message delivery could not be confirmed",
+        "Private message blocked by delivery policy",
     }
 )
+
+
+class Condition(StrEnum):
+    DELIVERED = "delivered"
+    TEMPORARY_FAILURE = "temporary_failure"
+    PERMANENT_FAILURE = "permanent_failure"
+    POLICY_BLOCKED = "policy_blocked"
+    WORKER_STOPPING = "worker_stopping"
+    NO_LONGER_ELIGIBLE = "no_longer_eligible"
+    ATTEMPTS_EXHAUSTED = "attempts_exhausted"
+
+
+class Outcome(StrEnum):
+    SENT = "sent"
+    RETRY = "retry"
+    REFUSED = "refused"
+    GIVE_BACK = "give_back"
+
+
+# Every delivery condition has one outcome. The caller supplies a fixed refusal
+# reason for permanent failures; the other rows use the reasons below.
+OUTCOME_BY_CONDITION: Final = {
+    Condition.DELIVERED: Outcome.SENT,
+    Condition.TEMPORARY_FAILURE: Outcome.RETRY,
+    Condition.PERMANENT_FAILURE: Outcome.REFUSED,
+    Condition.POLICY_BLOCKED: Outcome.REFUSED,
+    Condition.WORKER_STOPPING: Outcome.GIVE_BACK,
+    Condition.NO_LONGER_ELIGIBLE: Outcome.GIVE_BACK,
+    Condition.ATTEMPTS_EXHAUSTED: Outcome.REFUSED,
+}
+
+
+def live_hold(now: datetime) -> ColumnElement[bool]:
+    """The single visibility rule for delivery reads of held mail."""
+    return LeadNamedHold.expires_at > now
+
+
+def may_send(row: LeadNamedHold, person: str, now: datetime, attempts: int) -> bool:
+    """The one send permission, checked under the hold row lock at every boundary."""
+    return person in row.recipient_ids and row.expires_at > now and 0 < attempts <= MAX_ATTEMPTS
 
 
 @dataclass(frozen=True)
@@ -33,6 +78,7 @@ class Claim:
     sealed_link: bytes
     token: str
     nonce: str
+    previous: dict[str, str | int]
 
 
 async def due(
@@ -48,7 +94,7 @@ async def due(
                     LeadNamedHold.deliveries,
                 )
                 .where(
-                    LeadNamedHold.expires_at > now,
+                    live_hold(now),
                     LeadNamedHold.tenant_id.in_(live_tenant_ids()),
                 )
                 .order_by(LeadNamedHold.created_at)
@@ -76,11 +122,12 @@ async def claim(
             .where(
                 LeadNamedHold.tenant_id == tenant_id,
                 LeadNamedHold.source_digest == digest,
+                live_hold(now),
                 LeadNamedHold.tenant_id.in_(live_tenant_ids()),
             )
             .with_for_update()
         )
-        if row is None or row.expires_at <= now or person not in row.recipient_ids:
+        if row is None:
             return None
         state = row.deliveries.get(person, {})
         if state.get("state") in ("sent", "refused"):
@@ -92,9 +139,15 @@ async def claim(
             and datetime.fromisoformat(state["at"]) > now - retry_after
         ):
             return None
+        attempts = int(state.get("attempts", 0))
+        if state.get("state") == "sending" and attempts >= MAX_ATTEMPTS:
+            _refuse(row, person, now, "Private message delivery could not be confirmed")
+            return None
+        if not may_send(row, person, now, attempts + 1):
+            return None
         token = str(uuid4())
         nonce = state.get("nonce") or str(uuid4().int & ((1 << 64) - 1))
-        attempts = int(state.get("attempts", 0)) + 1
+        attempts += 1
         row.deliveries = {
             **row.deliveries,
             person: {
@@ -105,13 +158,79 @@ async def claim(
                 "attempts": attempts,
             },
         }
-        return Claim(tenant_id, digest, row.guild_id, person, row.encrypted_link, token, nonce)
+        return Claim(
+            tenant_id, digest, row.guild_id, person, row.encrypted_link, token, nonce, dict(state)
+        )
+
+
+def _refuse(row: LeadNamedHold, person: str, now: datetime, reason: str) -> None:
+    row.deliveries = {
+        **row.deliveries,
+        person: {
+            "state": OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED].value,
+            "at": now.isoformat(),
+            "reason": reason,
+        },
+    }
+
+
+async def lock_for_send(session: AsyncSession, item: Claim, now: datetime) -> LeadNamedHold | None:
+    """Call within a transaction that remains open through the bounded outbound call."""
+    row = await session.scalar(
+        select(LeadNamedHold)
+        .where(
+            LeadNamedHold.tenant_id == item.tenant_id,
+            LeadNamedHold.source_digest == item.digest,
+            live_hold(now),
+            LeadNamedHold.tenant_id.in_(live_tenant_ids()),
+        )
+        .with_for_update()
+    )
+    if row is None:
+        return None
+    state = row.deliveries.get(item.recipient, {})
+    if state.get("token") != item.token or not may_send(
+        row, item.recipient, now, int(state.get("attempts", 0))
+    ):
+        return None
+    return row
+
+
+def settle_locked(
+    row: LeadNamedHold, item: Claim, state: Outcome, reason: str | None, now: datetime
+) -> None:
+    """Settle while the same row lock still fences erasure and other workers."""
+    previous = row.deliveries.get(item.recipient, {})
+    if previous.get("token") != item.token:
+        return
+    if state == Outcome.GIVE_BACK:
+        deliveries = dict(row.deliveries)
+        if item.previous:
+            deliveries[item.recipient] = item.previous
+        else:
+            deliveries.pop(item.recipient, None)
+        row.deliveries = deliveries
+        return
+    attempts = int(previous["attempts"])
+    if state == Outcome.RETRY and attempts >= MAX_ATTEMPTS:
+        state = OUTCOME_BY_CONDITION[Condition.ATTEMPTS_EXHAUSTED]
+        reason = "Private message did not arrive after five tries"
+    entry: dict[str, str | int] = {"state": state.value, "at": now.isoformat()}
+    if state == Outcome.RETRY:
+        entry.update(attempts=attempts, nonce=item.nonce)
+    if state == Outcome.REFUSED:
+        entry["reason"] = (
+            reason
+            if reason in REFUSAL_REASONS
+            else "Private message delivery could not be confirmed"
+        )
+    row.deliveries = {**row.deliveries, item.recipient: entry}
 
 
 async def settle(
     sessions: async_sessionmaker[AsyncSession],
     item: Claim,
-    state: str,
+    state: Outcome,
     reason: str | None,
     now: datetime,
 ) -> None:
@@ -122,38 +241,24 @@ async def settle(
             .where(
                 LeadNamedHold.tenant_id == item.tenant_id,
                 LeadNamedHold.source_digest == item.digest,
+                live_hold(now),
             )
             .with_for_update()
         )
-        if row is None or row.deliveries.get(item.recipient, {}).get("token") != item.token:
-            return
-        previous = row.deliveries[item.recipient]
-        attempts = int(previous["attempts"])
-        if state == "paused":
-            state = "retry"
-            attempts -= 1
-        elif state == "retry" and attempts >= MAX_ATTEMPTS:
-            state = "refused"
-            reason = "Private message did not arrive after five tries"
-        entry: dict[str, str | int] = {"state": state, "at": now.isoformat()}
-        if state in ("retry", "sending"):
-            entry.update(attempts=attempts, nonce=item.nonce)
-        if state == "refused":
-            entry["reason"] = (
-                reason if reason in REFUSAL_REASONS else "Private message could not be delivered"
-            )
-        row.deliveries = {**row.deliveries, item.recipient: entry}
+        if row is not None:
+            settle_locked(row, item, state, reason, now)
 
 
 async def issues(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: UUID
+    sessions: async_sessionmaker[AsyncSession], tenant_id: UUID, now: datetime | None = None
 ) -> list[tuple[str, datetime, str, str]]:
     """Only the operator CLI calls this; no mail identity, text or link leaves here."""
+    now = now or datetime.now(UTC)
     async with sessions() as session:
         rows = (
             await session.execute(
                 select(LeadNamedHold.kind, LeadNamedHold.deliveries)
-                .where(LeadNamedHold.tenant_id == tenant_id)
+                .where(LeadNamedHold.tenant_id == tenant_id, live_hold(now))
                 .order_by(LeadNamedHold.created_at)
             )
         ).all()

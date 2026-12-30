@@ -135,6 +135,10 @@ class OfflineDiscordGateway:
     This models an accepting Discord server, not a pixel/browser renderer.
     """
 
+    # Synthetic boundary for Discord's documented short nonce window. Tests
+    # exercise both sides; they do not assert the live service's exact duration.
+    NONCE_WINDOW_S = 180.0
+
     def __init__(self, *, evidence_id: str, channel_id: int, clock: Callable[[], float]) -> None:
         self.evidence_id = evidence_id
         self.channel_id = channel_id
@@ -145,6 +149,7 @@ class OfflineDiscordGateway:
         self._next_id = next(_MESSAGE_IDS)
         self._file_bytes: dict[str, bytes] = {}
         self._failures: dict[str, Exception] = {}
+        self._nonces: dict[str, tuple[int, float]] = {}
 
     def fail_next(self, operation: Literal["send", "edit", "delete"], error: Exception) -> None:
         self._failures[operation] = error
@@ -216,6 +221,11 @@ class OfflineDiscordGateway:
     async def send_message(self, channel_id: int, *, params: MultipartParameters) -> MessagePayload:
         self._check(channel_id, "send")
         request, response_fields = self._request(params)
+        nonce = request.get("nonce") if request.get("enforce_nonce") is True else None
+        if nonce is not None:
+            previous = self._nonces.get(str(nonce))
+            if previous is not None and self.clock() - previous[1] < self.NONCE_WINDOW_S:
+                return cast("MessagePayload", json.loads(json.dumps(self._messages[previous[0]])))
         message_id = self._next_id
         self._next_id += 100
         payload: dict[str, Any] = {
@@ -243,6 +253,8 @@ class OfflineDiscordGateway:
         }
         payload["content"] = payload.get("content") or ""
         self._messages[message_id] = payload
+        if nonce is not None:
+            self._nonces[str(nonce)] = (message_id, self.clock())
         self._orders[message_id] = len(self._orders)
         self._record("send", message_id, request)
         return cast("MessagePayload", json.loads(json.dumps(payload)))

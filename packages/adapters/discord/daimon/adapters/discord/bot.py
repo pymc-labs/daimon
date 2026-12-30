@@ -194,7 +194,7 @@ from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
 from daimon.core.lead_intake_notices import run_lead_notice_poller
-from daimon.core.lead_named_hold_notices import run_named_hold_poller
+from daimon.core.lead_named_hold_notices import poll_interval, run_named_hold_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
@@ -1607,6 +1607,7 @@ class DaimonBot(commands.Bot):
                             self.runtime.settings.direct_message_policies,
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
+                        interval_s=poll_interval(self.runtime.settings.named_hold_retry_seconds),
                         retry_after=timedelta(
                             seconds=self.runtime.settings.named_hold_retry_seconds
                         ),

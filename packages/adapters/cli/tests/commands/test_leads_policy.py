@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,8 +10,20 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands import leads
-from daimon.core.lead_intake import IntakePolicy, IntakeRoute
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake import (
+    IntakeConfig,
+    IntakePolicy,
+    IntakeRoute,
+    LeadSource,
+    LeadSourceKind,
+)
+from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_named_holds import Outcome, claim, settle
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from typer.testing import CliRunner
 
 
@@ -29,11 +41,13 @@ class _Store:
 
 
 @pytest.fixture(autouse=True)
-def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
+def _offline(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    context: dict[str, Any] = {"sessions": None}
+
     @asynccontextmanager
     async def runtime(_: object) -> AsyncIterator[Any]:
         class Runtime:
-            sessionmaker = None
+            sessionmaker = context["sessions"]
 
         yield Runtime()
 
@@ -46,6 +60,7 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(leads, "IntakeStore", _Store)
     monkeypatch.setattr(leads, "build_multifernet", lambda _keys: None)
     _Store.stored = IntakePolicy()
+    return context
 
 
 def test_options_merge_and_clear_stands_alone() -> None:
@@ -74,14 +89,49 @@ def test_options_merge_and_clear_stands_alone() -> None:
     assert _Store.stored == IntakePolicy()
 
 
-def test_failed_delivery_command_uses_the_policy_operator_route_and_fixed_fields() -> None:
-    policy_source = inspect.getsource(leads.policy)
-    issue_source = inspect.getsource(leads.held_issues)
-    for boundary in ("load_settings()", "build_runtime(settings)"):
-        assert boundary in policy_source and boundary in issue_source
-    at = datetime(2026, 12, 29, tzinfo=UTC)
-    printed = leads._held_issue_line(  # pyright: ignore[reportPrivateUsage]
-        "legal", at, "8", "Recipient is unavailable"
-    )
-    assert printed == "legal | 2026-12-29T00:00:00+00:00 | 8 | Recipient is unavailable"
-    assert "mail" not in printed.lower()
+def test_failed_delivery_command_prints_populated_and_empty_lists(
+    db_nullpool_engine: AsyncEngine, db_clean: None, _offline: dict[str, Any]
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    _offline["sessions"] = sessions
+
+    async def arrange() -> tuple[uuid.UUID, uuid.UUID, datetime]:
+        async with sessions() as session, session.begin():
+            tenant = await make_tenant(session)
+            empty = await make_tenant(session)
+        fernet = build_multifernet((Fernet.generate_key().decode(),))
+        store = IntakeStore(sessions, fernet, tenant.id)
+        config = IntakeConfig(
+            agent_id=uuid.uuid4(),
+            mode="active",
+            guild_id="1",
+            channel_id="2",
+            gmail_mailbox="owner@example.test",
+            source_connection_id="gmail-1",
+            crm_connection_id="crm-1",
+            portal_id="3",
+            recipients=("sales@example.test",),
+            notifier_user_ids=("8",),
+            reconciliation_start=datetime.now(UTC),
+        )
+        await store.configure(config, {"hubspot_access_token": "synthetic"})
+        source = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-message-id"
+        )
+        await store.capture_named_hold(config, source, "legal", ("8",))
+        now = datetime.now(UTC)
+        item = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
+        assert item is not None
+        await settle(sessions, item, Outcome.REFUSED, "Recipient is unavailable", now)
+        return tenant.id, empty.id, now
+
+    tenant_id, empty_id, at = asyncio.run(arrange())
+    run = CliRunner().invoke
+    populated = run(leads.leads_app, ["held-issues", str(tenant_id)])
+    assert populated.exit_code == 0, populated.output
+    assert populated.output.strip() == (f"legal | {at.isoformat()} | 8 | Recipient is unavailable")
+    assert "private-message-id" not in populated.output
+    assert "owner@example.test" not in populated.output
+    empty = run(leads.leads_app, ["held-issues", str(empty_id)])
+    assert empty.exit_code == 0, empty.output
+    assert empty.output.strip() == "No failed private deliveries."

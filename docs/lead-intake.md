@@ -126,7 +126,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-A named recipient gets a private message with a link to held mail. The mail stays unread. Delivery retries after temporary failures, then stops after five attempts. A policy operator can list failed deliveries; intake readers, records and health cannot see them:
+Recipients receive a private link to unread held mail. Failures retry up to five times. After Discord's short duplicate protection window, a crash retry sends again rather than risk silence. Policy operators can list failed deliveries; intake readers, records and health cannot:
 
 ```bash
 daimon leads held-issues TENANT_UUID

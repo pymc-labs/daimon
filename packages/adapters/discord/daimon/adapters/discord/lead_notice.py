@@ -13,6 +13,13 @@ from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_notices import LeadNotice, SendNotice
 from daimon.core.lead_named_hold_notices import Send as SendNamedHold
 from daimon.core.stores.lead_intake_notices import Outcome
+from daimon.core.stores.lead_named_holds import (
+    OUTCOME_BY_CONDITION,
+    Condition,
+)
+from daimon.core.stores.lead_named_holds import (
+    Outcome as HoldOutcome,
+)
 
 import discord
 
@@ -89,12 +96,34 @@ def discord_named_hold_notifier(
     """Send the fixed link-only card to a captured recipient in a private message."""
 
     async def send(
-        tenant_id: uuid.UUID, guild_id: str, recipient: str, url: str, nonce: str
-    ) -> tuple[str, str | None]:
-        if is_closed() or not env_admits(policies, tenant_id, recipient):
-            return "paused", None
+        tenant_id: uuid.UUID,
+        guild_id: str,
+        recipient: str,
+        url: str,
+        nonce: str,
+        may_send: Callable[[], bool],
+    ) -> tuple[HoldOutcome, str | None]:
+        if is_closed():
+            return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+        if not may_send():
+            return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
+        if not env_admits(policies, tenant_id, recipient):
+            return OUTCOME_BY_CONDITION[
+                Condition.POLICY_BLOCKED
+            ], "Private message blocked by delivery policy"
         try:
             dm = await open_dm(int(guild_id), int(recipient))
+            # Opening a private channel can wait while retention expires.
+            # The caller holds the hold row lock; erasure cannot pass this send.
+            if is_closed():
+                return OUTCOME_BY_CONDITION[Condition.WORKER_STOPPING], None
+            if not may_send():
+                return OUTCOME_BY_CONDITION[Condition.NO_LONGER_ELIGIBLE], None
+            if not env_admits(policies, tenant_id, recipient):
+                return (
+                    OUTCOME_BY_CONDITION[Condition.POLICY_BLOCKED],
+                    "Private message blocked by delivery policy",
+                )
             await dm.send(
                 view=card_view(
                     "A mail in the shared inbox needs you.\n"
@@ -110,12 +139,14 @@ def discord_named_hold_notifier(
                 allowed_mentions=discord.AllowedMentions.none(),
                 nonce=nonce,
             )
-            return "sent", None
+            return OUTCOME_BY_CONDITION[Condition.DELIVERED], None
         except discord.HTTPException as exc:
             if _permanent_delivery_refusal(exc):
-                return "refused", "Discord could not deliver a private message"
-            return "retry", None
+                return OUTCOME_BY_CONDITION[
+                    Condition.PERMANENT_FAILURE
+                ], "Discord could not deliver a private message"
+            return OUTCOME_BY_CONDITION[Condition.TEMPORARY_FAILURE], None
         except (LookupError, ValueError):
-            return "refused", "Recipient is unavailable"
+            return OUTCOME_BY_CONDITION[Condition.PERMANENT_FAILURE], "Recipient is unavailable"
 
     return send
