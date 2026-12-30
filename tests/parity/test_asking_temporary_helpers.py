@@ -1867,7 +1867,7 @@ async def test_a_temporary_helper_calls_a_connected_server_it_was_given_through_
         e2e.gateway.script([say("Reading")])
     team.moves.openai.uses = team.gemini.uses = ("notes", _read_note)
 
-    async with _asking(team) as turn:
+    async with _asking(team, hosted=to != A) as turn:
         answer = await turn.ask("new", model=to[1], tools=["notes", "daimon-mcp"])
 
     assert answer.status == "done", answer.reply
