@@ -88,7 +88,7 @@ class Context:
                 and (spec.network.mode != "unrestricted" or spec.network.allowed_hosts)
             )
         ):
-            raise self.unsupported("environment_execution_policy")
+            raise self.missing_capability_error("environment_execution_policy")
 
-    def unsupported(self, name: str) -> UnsupportedCapability:
+    def missing_capability_error(self, name: str) -> UnsupportedCapability:
         return UnsupportedCapability((name,), "selfhosted.loop")

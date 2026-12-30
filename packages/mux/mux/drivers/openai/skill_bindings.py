@@ -41,7 +41,7 @@ def encode(pins: Sequence[SkillRef], context: Context) -> str:
             )
             or (pin.version is not None and _VERSION.fullmatch(pin.version) is None)
         ):
-            raise context.unsupported("skill_catalogue_or_version")
+            raise context.missing_capability_error("skill_catalogue_or_version")
         text(pin.id)
     value = json.dumps(
         [pin.model_dump(mode="json", exclude_none=True) for pin in pins], separators=(",", ":")
@@ -59,7 +59,7 @@ def _compact(pins: Sequence[SkillRef], context: Context) -> str:
     An unset field is empty; a digest is base64url.
     """
     if any(sep in pin.id for pin in pins for sep in "|,;"):
-        raise context.unsupported("skill_catalogue_or_version")
+        raise context.missing_capability_error("skill_catalogue_or_version")
     prefix = os.path.commonprefix([pin.id for pin in pins])
     fields: list[str] = []
     for pin in pins:
@@ -84,7 +84,7 @@ def encode_metadata(pins: Sequence[SkillRef], context: Context) -> Object:
     payload = _compact(pins, context)
     chunks = [payload[i : i + _VALUE] for i in range(0, len(payload), _VALUE)]
     if len(chunks) > _CHUNKS_V2:
-        raise context.unsupported("skill_metadata_size")
+        raise context.missing_capability_error("skill_metadata_size")
     digest = hashlib.sha256(payload.encode()).hexdigest()
     return {
         KEY: f"chunks2:{len(chunks)}:{digest}",
