@@ -8,6 +8,7 @@ what that row says when the next turn is admitted.
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
@@ -25,9 +26,9 @@ from daimon.core.stores.thread_models import (
 from daimon.core.thread_models import (
     _MODEL_EFFORTS,  # pyright: ignore[reportPrivateUsage]
     THREAD_MODEL_CHOICES,
+    ThreadModelChange,
     ThreadModelRefused,
     apply_thread_model,
-    choose_thread_model,
     conversation_key,
     describe_thread_model,
     keep_effort,
@@ -37,6 +38,9 @@ from daimon.core.thread_models import (
     sent_effort,
     with_model_override,
 )
+from daimon.core.thread_models import (
+    choose_thread_model as _choose_thread_model,
+)
 from daimon.core.who_answers import starts_over
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_tenant
@@ -44,6 +48,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _AGENT = ma_agent(id="ag_1", name="daimon", model="claude-sonnet-5-5")
+
+
+async def choose_thread_model(
+    sessionmaker: async_sessionmaker[AsyncSession], **kwargs: Any
+) -> ThreadModelChange:
+    """Use the test agent as the owner of a person's model choice."""
+    kwargs.setdefault(
+        "agent_id", derive_agent_uuid(tenant_id=kwargs["tenant_id"], ma_agent_id=_AGENT.id)
+    )
+    return await _choose_thread_model(sessionmaker, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -196,6 +210,7 @@ async def test_a_choice_that_cannot_run_falls_back_to_the_agents_own_model(
             platform="discord",
             thread_id="T1",
             model=stored,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT.id),
         )
     async with db_session_factory() as session:
         applied = await apply_thread_model(
@@ -262,7 +277,7 @@ async def test_effort_only_keeps_the_pickers_agent_and_old_rows_change_no_answer
     # A row issued before agent_id existed still applies to either Claude agent.
     old = {**where, "thread_id": "old"}
     async with db_session_factory.begin() as session:
-        await set_thread_model(session, **old, model="claude-haiku-5-5")
+        session.add(ThreadModelSetting(**old, model="claude-haiku-5-5", agent_id=None))
     async with db_session_factory() as session:
         assert await get_thread_model_agent(session, **old) is None
         before = await apply_thread_model(
@@ -484,7 +499,13 @@ async def test_an_effort_is_kept_for_an_openai_conversation_and_gemini_takes_non
     await db_session.commit()
     pick = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "T1"}
     async with db_session_factory.begin() as session:
-        await set_thread_model(session, **pick, model="gpt-6-luna", provider="openai")
+        await set_thread_model(
+            session,
+            **pick,
+            model="gpt-6-luna",
+            provider="openai",
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT.id),
+        )
 
     change = await choose_thread_model(db_session_factory, effort="high", **pick)
     assert (change.model_id, change.effort) == ("gpt-6-luna", "high")

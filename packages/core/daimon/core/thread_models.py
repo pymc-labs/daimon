@@ -251,6 +251,8 @@ async def choose_thread_model(
         raise ThreadModelRefused("Pick a model, an effort, or both.")
     model_id = resolve_choice(choice) if choice is not None else None
     chosen, reset = resolve_effort(effort)
+    if agent_id is None and (model_id is not None or chosen is not None or reset):
+        raise ThreadModelRefused("This conversation has no answering agent to own that choice.")
     async with sessionmaker.begin() as session:
         if chosen is not None:
             running = (

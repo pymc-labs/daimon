@@ -47,6 +47,12 @@ from daimon.core.stores.agent_rekey import (
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.thread_models import (
+    delete_consents_for_agent,
+    get_thread_model_agent,
+    set_thread_model,
+)
+from daimon.core.thread_models import apply_thread_model
 from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.persistence import BindingSuperseded, TurnPersistence
@@ -395,6 +401,48 @@ async def test_a_move_when_the_old_agent_had_thread_consents_then_drops_them(
         left = set(await session.scalars(select(ThreadModelConsent.agent_id)))
     other = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_other")
     assert left == {other}, "the old agent's consents go; another agent's stay"
+
+
+async def test_a_deleted_agents_model_pick_keeps_its_owner_and_does_not_notify_another(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_old")
+    key = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "thread"}
+    await set_thread_model(db_session, **key, model="gpt-6-luna", provider="openai", agent_id=old)
+    await delete_consents_for_agent(db_session, agent_id=old)
+    assert await get_thread_model_agent(db_session, **key) == old
+    other = await apply_thread_model(
+        db_session,
+        agent=ma_agent(id="agent_other", name="other", model="claude-sonnet-5-5"),
+        tenant_id=tenant.id,
+        platform="discord",
+        conversation_id="thread",
+        anthropic_backend=True,
+    )
+    assert not other.fell_back and other.model_override is None
+
+
+async def test_a_converted_agents_model_pick_moves_with_its_id(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_old")
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_new")
+    key = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "thread"}
+    await set_thread_model(db_session, **key, model="claude-haiku-5-5", agent_id=old)
+    await rekey_agent(db_session, tenant_id=tenant.id, old_id="agent_old", new_id="agent_new")
+    await delete_consents_for_agent(db_session, agent_id=old)
+    assert await get_thread_model_agent(db_session, **key) == new
+    applied = await apply_thread_model(
+        db_session,
+        agent=ma_agent(id="agent_new", name="new", model="claude-sonnet-5-5"),
+        tenant_id=tenant.id,
+        platform="discord",
+        conversation_id="thread",
+        anthropic_backend=True,
+    )
+    assert applied.model_override == "claude-haiku-5-5" and not applied.fell_back
 
 
 async def test_round_trip_keeps_name_owner_threads_routines_and_rules(

@@ -98,7 +98,8 @@ def who_answers(place: Place, person: Person | None, setup: Setup) -> Answers | 
         agents: dict[str, str] = {}
         for space in candidates:
             if space.agent is not None:
-                agents.setdefault(normalize_agent_name(space.agent), space.agent)
+                key = normalize_agent_name(space.agent)
+                agents[key] = min(agents.get(key, space.agent), space.agent)
         if len(agents) == 1:
             return Answers(next(iter(agents.values())), 1)
         if len(agents) > 1:

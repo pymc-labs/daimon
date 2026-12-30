@@ -26,6 +26,7 @@ import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_names import same_configured_agent
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
@@ -59,6 +60,7 @@ from daimon.core.stores import (
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
+    compiled_spaces,
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
@@ -421,6 +423,18 @@ async def archive_agent_and_cleanup(
         live = next((other for other in active if other.id == agent.id), None)
         if live is None or not set(own_agent_names("", live)).issubset(names):
             raise AgentArchiveChanged()
+        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
+        await lock_access_policy(session, tenant_id=tenant_id)
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        held_by = sorted(
+            space.name
+            for space in compiled_spaces(policy).values()
+            if any(same_configured_agent(space.agent, alias) for alias in names)
+        )
+        if held_by:
+            raise UserFacingError(
+                f"{name} answers for {', '.join(held_by)}. Give those Spaces another agent first."
+            )
         used = {
             alias
             for other in active

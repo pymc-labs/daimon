@@ -64,7 +64,14 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     lookup_dm_groups,
 )
-from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounce_seconds
+from daimon.core.dm_debounce import (
+    PICK_EXPIRED,
+    PICK_SECONDS,
+    DmAnswerIdentity,
+    DmBurst,
+    current_dm_answer_name,
+    debounce_seconds,
+)
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
@@ -413,9 +420,21 @@ async def handle_direct_message(
     if (joined := bursts.join(key, event)) is not None:
         # The turn waiting or running here answers this message too; a running one
         # may take it at once, files and all (`daimon.core.turn.steering`).
-        await joined.offer(
+        async def answer_name() -> str | None:
+            identity = joined.answer_identity
+            if identity is None:
+                return None
+            return await current_dm_answer_name(
+                runtime.sessionmaker,
+                identity,
+                user_id=user_id,
+                default=runtime.deployment_default,
+            )
+
+        await joined.offer_for_answer(
             user_id,
             event,
+            answer_name,
             partial(_attached, runtime, event, team_id) if event.get("files") else None,
         )
         with contextlib.suppress(*TURN_ERRORS):
@@ -562,7 +581,9 @@ async def _answer_burst(
             user_id=user_id,
             groups=user_group_lookup(runtime, client, team_id=team_id),
         )
-    answer = _answerer(runtime, client, conversation, key, groups=groups, thread=thread)
+    answer = _answerer(
+        runtime, client, conversation, key, groups=groups, thread=thread, burst=burst
+    )
     await burst.answer(seconds, react, answer)
 
 
@@ -575,6 +596,7 @@ def _answerer(
     groups: frozenset[str] | None,
     thread: dict[str, Any],
     continues: TaskContinuationRow | None = None,
+    burst: DmBurst[dict[str, Any]] | None = None,
 ) -> Callable[[list[dict[str, Any]]], Awaitable[None]]:
     """One turn per group of messages in `conversation`; its failure is told, not raised.
 
@@ -584,6 +606,14 @@ def _answerer(
 
     async def on_agent(name: str) -> None:
         nonlocal identity
+        if burst is not None:
+            burst.answer_identity = DmAnswerIdentity(
+                conversation.tenant_id,
+                "slack",
+                conversation.channel_id,
+                conversation.scope_id,
+                name,
+            )
         if not identity_enabled_for(runtime.settings, "slack", team_id):
             return
         try:

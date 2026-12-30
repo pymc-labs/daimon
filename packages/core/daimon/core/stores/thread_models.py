@@ -15,7 +15,7 @@ from daimon.core.stores.domain import AgentBackendRevision
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from pydantic import TypeAdapter
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -122,12 +122,14 @@ async def set_thread_model(
     `provider` None (or Claude's) keeps the legacy Claude-only row. `reset_effort`
     returns the effort to the agent's own.
     """
+    if agent_id is None:
+        raise ValueError("a new conversation model pick needs its answering agent id")
     stored = None if provider in (None, DEFAULT_BACKEND) else provider
     chosen_effort = None if reset_effort else effort
     changes: dict[str, object] = {"updated_at": func.now()}
     if model is not None:
         changes |= {"model": model, "provider": stored}
-    if model is not None and agent_id is not None:
+    if model is not None:
         changes["agent_id"] = agent_id
     if reset_effort or effort is not None:
         changes["effort"] = chosen_effort
@@ -245,8 +247,3 @@ async def clear_thread_model(
 async def delete_consents_for_agent(session: AsyncSession, *, agent_id: uuid.UUID) -> None:
     """A deleted agent's thread consents: no agents table cascades them."""
     await session.execute(delete(ThreadModelConsent).where(ThreadModelConsent.agent_id == agent_id))
-    await session.execute(
-        update(ThreadModelSetting)
-        .where(ThreadModelSetting.agent_id == agent_id)
-        .values(agent_id=None)
-    )

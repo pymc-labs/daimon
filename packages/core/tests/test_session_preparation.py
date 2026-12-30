@@ -5393,6 +5393,7 @@ async def test_a_conversations_model_choice_is_frozen_kept_and_dropped_by_replac
         platform="discord",
         thread_id="thread-1",
         choice="opus",
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
     )
     second = await _prepare(deps, await admitted(), tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)

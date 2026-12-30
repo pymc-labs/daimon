@@ -235,7 +235,10 @@ async def test_space_agent_rename_is_counted_in_preview_and_moved_in_the_policy(
                 "spaces": {
                     "outside": SpaceSpec(
                         "outside", guest_roles=("710000000000000001",), agent="Support"
-                    ).to_json()
+                    ).to_json(),
+                    "other": SpaceSpec(
+                        "other", guest_roles=("710000000000000002",), agent="support"
+                    ).to_json(),
                 }
             },
         )
@@ -245,7 +248,7 @@ async def test_space_agent_rename_is_counted_in_preview_and_moved_in_the_policy(
     counts = await count_agent_references(
         db_session, tenant_id=tenant.id, old="support", new="help"
     )
-    assert counts["policy.spaces.agent"] == 1
+    assert counts["policy.spaces.agent"] == 2
     assert await policy_keys_to_move(
         db_session, tenant_id=tenant.id, old="support", new="help"
     ) == ["spaces"]
@@ -258,6 +261,7 @@ async def test_space_agent_rename_is_counted_in_preview_and_moved_in_the_policy(
     )
     assert policy is not None
     assert policy["spaces"]["outside"]["agent"] == "help"
+    assert policy["spaces"]["other"]["agent"] == "help"
 
 
 @pytest.mark.parametrize(
@@ -346,10 +350,10 @@ _AGENT_LIKE = re.compile(r"agent|responder|helper|target")
 # Every stored policy key or nested field that identifies an agent. The columns
 # above form the other half of the same inventory; schema walks check both.
 _POLICY_AGENT_INVENTORY = {
-    "agent_rules": "moved name key",
-    "agent_channel_pins": "moved legacy name key",
-    "spaces[*].agent": "moved name value",
-    "agent_approvals": "kept id key",
+    "agent_rules": ("moved name key", "cleared on archive"),
+    "agent_channel_pins": ("moved legacy name key", "cleared after legacy conversion"),
+    "spaces[*].agent": ("moved name value", "archive refused while named"),
+    "agent_approvals": ("kept id key", "kept id key"),
 }
 
 
@@ -384,11 +388,13 @@ def test_stored_policy_agent_name_inventory_matches_rename_lists_and_schema() ->
         f"{collection}[*].{field}" for collection, field in _POLICY_AGENT_VALUE_PATHS
     }
     kept = {
-        name for name, decision in _POLICY_AGENT_INVENTORY.items() if decision.startswith("kept")
+        name for name, decision in _POLICY_AGENT_INVENTORY.items() if decision[0].startswith("kept")
     }
     assert moved | kept == fields, (
         f"rename or keep each policy agent field: {fields - moved - kept}"
     )
+    assert all(archive for _rename, archive in _POLICY_AGENT_INVENTORY.values())
+    assert _POLICY_AGENT_INVENTORY["spaces[*].agent"][1] == "archive refused while named"
 
 
 # JSON payloads that could hold an agent name, with why none is moved.

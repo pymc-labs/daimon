@@ -2484,6 +2484,7 @@ class DirectMessageCog(commands.Cog):
                         "answer_identity",
                         DmAnswerIdentity(
                             conversation.tenant_id,
+                            "discord",
                             conversation.channel_id,
                             conversation.scope_id,
                             name,

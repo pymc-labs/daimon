@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
+from daimon.core.agent_names import same_configured_agent
 from pydantic import BaseModel, ConfigDict
 
 ConfigField = Literal["agent_name", "environment_name"]
@@ -228,14 +229,21 @@ def is_agent_reachable(
     through the channel/tenant/deployment cascade, nothing about what the
     agent is or who created it.
     """
-    if any(row.mode == "agent" and row.agent_name == agent_name for row in channels):
+    if any(
+        row.mode == "agent" and same_configured_agent(row.agent_name, agent_name)
+        for row in channels
+    ):
         return True
-    if tenant is not None and tenant.mode == "agent" and tenant.agent_name == agent_name:
+    if (
+        tenant is not None
+        and tenant.mode == "agent"
+        and same_configured_agent(tenant.agent_name, agent_name)
+    ):
         return True
     tenant_consumes_fallthrough = (
         tenant is not None and tenant.mode == "agent" and bool(tenant.agent_name)
     )
-    return default.agent_name == agent_name and not tenant_consumes_fallthrough
+    return same_configured_agent(default.agent_name, agent_name) and not tenant_consumes_fallthrough
 
 
 class AnsweringPlace(BaseModel):
@@ -274,17 +282,21 @@ def answering_places(
     places = [
         AnsweringPlace(tier="channel", channel_id=row.channel_id)
         for row in sorted(channels, key=lambda row: row.channel_id)
-        if row.mode == "agent" and row.agent_name and row.agent_name == agent_name
+        if row.mode == "agent"
+        and row.agent_name
+        and same_configured_agent(row.agent_name, agent_name)
     ]
     tenant_names_target = (
-        tenant is not None and tenant.mode == "agent" and tenant.agent_name == agent_name
+        tenant is not None
+        and tenant.mode == "agent"
+        and same_configured_agent(tenant.agent_name, agent_name)
     )
     tenant_consumes_fallthrough = (
         tenant is not None and tenant.mode == "agent" and bool(tenant.agent_name)
     )
     if tenant_names_target:
         places.append(AnsweringPlace(tier="tenant"))
-    if default.agent_name == agent_name and not tenant_consumes_fallthrough:
+    if same_configured_agent(default.agent_name, agent_name) and not tenant_consumes_fallthrough:
         places.append(AnsweringPlace(tier="deployment"))
     return tuple(places)
 

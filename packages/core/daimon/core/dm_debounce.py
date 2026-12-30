@@ -43,6 +43,7 @@ type React[T] = Callable[[T, bool], Awaitable[None]]
 @dataclass(frozen=True)
 class DmAnswerIdentity:
     tenant_id: uuid.UUID
+    platform: str
     channel_id: str
     scope_id: str
     agent_name: str
@@ -61,7 +62,7 @@ async def current_dm_answer_name(
     return await current_answer_name(
         sessions,
         tenant_id=identity.tenant_id,
-        platform="discord",
+        platform=identity.platform,
         channel_id=identity.channel_id,
         thread_id=identity.scope_id,
         user_id=user_id,
@@ -264,8 +265,8 @@ class DmBurst[T]:
             current=lambda: self.reply is reply,
             answer=answer,
             matches=lambda name: (
-                identity is None
-                or (
+                identity is not None
+                and (
                     name is not None
                     and normalize_agent_name(identity.agent_name) == normalize_agent_name(name)
                 )

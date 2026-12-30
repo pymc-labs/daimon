@@ -90,7 +90,7 @@ async def test_a_legacy_choice_reads_as_claude_and_clearing_drops_the_run(switch
     service, agent, actor, sessions, _, _ = switching
     where = {"tenant_id": agent.tenant_id, "platform": "discord", "thread_id": "thread"}
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, model="claude-haiku-5-5")
+        await set_thread_model(db, **where, model="claude-haiku-5-5", agent_id=agent.agent_id)
         assert await get_thread_choice(db, **where) == ModelRef(
             provider="anthropic", id="claude-haiku-5-5"
         ), "a legacy row is a Claude model"
@@ -198,10 +198,10 @@ async def test_a_conversations_effort_runs_on_openai_as_its_own_revision(switchi
     plain = await _thread(sessions, agent)
     assert plain is not None and plain.consent is not None
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, effort="max")
+        await set_thread_model(db, **where, effort="max", agent_id=agent.agent_id)
     assert await _thread(sessions, agent) == plain, "an effort OpenAI does not take is ignored"
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, effort="high")
+        await set_thread_model(db, **where, effort="high", agent_id=agent.agent_id)
     thread = await _thread(sessions, agent)
     assert thread is not None and thread.consent is not None
     assert (thread.consent.effort, thread.consent.model) == ("high", plain.consent.model)

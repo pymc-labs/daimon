@@ -113,6 +113,7 @@ async def _pick_in(
         thread_id=conversation,
         model="m",
         provider=backend,
+        agent_id=agent_id,
     )
     await put_thread_consent(
         session,

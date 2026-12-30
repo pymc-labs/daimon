@@ -567,6 +567,66 @@ async def test_messages_sent_during_a_turn_are_answered_together_by_the_next(
     assert client.chat_postMessage.await_count == 2, "each turn posts its answer"
 
 
+@pytest.mark.parametrize(("next_name", "turns"), [("DAIMON", 1), ("other-agent", 2)])
+async def test_private_ingress_steers_only_to_the_running_answer_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    next_name: str,
+    turns: int,
+) -> None:
+    """The ingress uses the answer callback's name, including during a rename."""
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.turn import steering
+
+    runtime, _client, reply = await _burst_setup(db_session_factory, monkeypatch, 3)
+    runtime.deployment_default = DeploymentDefault(agent_name="daimon")
+    entered, release = asyncio.Event(), asyncio.Event()
+    offered: list[str] = []
+
+    async def steer(text: str, _key: str, _media: Any) -> str:
+        offered.append(text)
+        return "processed"
+
+    async def end() -> None:
+        pass
+
+    async def answering(*_args: Any, **kwargs: Any) -> SimpleNamespace:
+        await kwargs["on_agent"]("daimon")
+        current = steering.bind("U1", "session")
+        assert current is not None
+        current.open("session", steer, end)
+        if reply.await_count == 1:
+            entered.set()
+            await release.wait()
+        await steering.settle(current)
+        return _said("done")
+
+    reply.side_effect = answering
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        first = asyncio.create_task(
+            dm_module.handle_direct_message(runtime, _dm("yes", "12.1"), team_id=_TEAM)
+        )
+        await clock.finish(entered.wait())
+        runtime.deployment_default = DeploymentDefault(agent_name=next_name)
+        running = runtime.dm_bursts._open[(_TEAM, "D_BURST", "U1")]  # pyright: ignore[reportPrivateUsage]
+        assert running.answer_identity is not None
+        observed = await dm_module.current_dm_answer_name(
+            runtime.sessionmaker,
+            running.answer_identity,
+            user_id="U1",
+            default=runtime.deployment_default,
+        )
+        assert observed == next_name
+        await clock.finish(
+            dm_module.handle_direct_message(runtime, _dm("two", "12.2"), team_id=_TEAM)
+        )
+        release.set()
+        await clock.advance(4)
+        await clock.finish(first)
+    assert reply.await_count == turns
+    assert offered == (["two"] if turns == 1 else [])
+
+
 async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -298,6 +298,7 @@ async def test_a_replaced_web_session_receives_its_history_once(
                 platform="web",
                 thread_id=thread_key(thread.id),
                 model=next_model,
+                agent_id=ws.tenant_id,
             )
     for question in ("next question", "continue once", "continue twice"):
         async with db_session_factory.begin() as session:

@@ -55,6 +55,11 @@ from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
+from daimon.core.agent_names import (
+    AgentNameResolutionError,
+    catalog_agent_spelling,
+    same_configured_agent,
+)
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
@@ -665,7 +670,7 @@ def _agent_effects(
         roles = tuple(dict.fromkeys((*space.member_roles, *space.guest_roles)))
         old_roles: frozenset[str] = (
             frozenset((*old.member_roles, *old.guest_roles))
-            if old is not None and old.agent == space.agent
+            if old is not None and same_configured_agent(old.agent, space.agent)
             else frozenset()
         )
         gained = [role for role in roles if role not in old_roles]
@@ -674,14 +679,20 @@ def _agent_effects(
                 f'The Space "{space.name}" will let agent "{space.agent}" answer outside '
                 f"people with roles {', '.join(gained)} in rooms and DMs, when access allows."
             )
-        restrictions = agent_invoker_roles(policy, (space.agent,))
+        try:
+            rule_name = catalog_agent_spelling(space.agent, policy.agent_rules)
+        except AgentNameResolutionError as err:
+            if err.reason != "not found":
+                raise SpacesRefused(str(err)) from err
+            rule_name = None
+        restrictions = agent_invoker_roles(policy, (rule_name,))
         refused = [role for role in roles if any(role not in allowed for allowed in restrictions)]
         if refused:
             lines.append(
                 f'Agent "{space.agent}" does not admit a person with only '
                 f"roles {', '.join(refused)}."
             )
-        rule = policy.agent_rules.get(space.agent)
+        rule = policy.agent_rules.get(rule_name) if rule_name is not None else None
         if rule is not None and rule.runs_in is not None:
             rooms = ", ".join(rule.runs_in) if rule.runs_in else "no rooms"
             lines.append(f'Agent "{space.agent}" answers these people only in {rooms} and in a DM.')
@@ -700,7 +711,7 @@ async def _agent_holdings(
     lines: list[str] = []
     for agent in agents:
         name = agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
-        if name not in wanted:
+        if not any(same_configured_agent(name, configured) for configured in wanted):
             continue
         agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
         keys = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
@@ -725,6 +736,26 @@ async def _plan(
     repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
     current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
     checked, part, policy = filed_policy(doc, current, repos)
+    if agents is not None:
+        catalog = tuple(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in agents)
+        entries = cast("dict[str, dict[str, Any]]", part[_SPACES_KEY])
+        canonical: dict[str, dict[str, Any]] = {}
+        for space_name, entry in entries.items():
+            configured = entry.get("agent")
+            if not isinstance(configured, str):
+                canonical[space_name] = entry
+                continue
+            try:
+                spelling = catalog_agent_spelling(configured, catalog)
+            except AgentNameResolutionError as err:
+                if err.reason != "not found":
+                    raise SpacesRefused(str(err)) from err
+                spelling = configured
+            canonical[space_name] = {**entry, "agent": spelling}
+        part = {**part, _SPACES_KEY: canonical}
+        policy = TenantAccessPolicy.model_validate(
+            {**policy.model_dump(mode="json"), _SPACES_KEY: canonical}
+        )
     stored = _stored_part(current, part)
     before, after = spaces_of(stored), spaces_of(part)
     names = _Names(_room_names(raw), {str(r): n for n, r in repos.items()})
@@ -748,7 +779,8 @@ async def _plan(
         problems += [
             f'The Space "{space.name}" names an agent "{space.agent}" that does not exist.'
             for space in after.values()
-            if space.agent is not None and space.agent not in agent_names
+            if space.agent is not None
+            and not any(same_configured_agent(space.agent, known) for known in agent_names)
         ]
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)

@@ -22,7 +22,11 @@ from daimon.core.turn.admission import admit_impl
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
-from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session
+from daimon.core.turn.prepare import (
+    ProviderPreparationRequest,
+    _shared_thread,  # pyright: ignore[reportPrivateUsage]
+    bind_session,
+)
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.factories import (
@@ -1161,6 +1165,30 @@ async def test_a_shared_thread_with_a_new_room_agent_leaves_the_first_agents_rev
     assert again.admission.agent.id == other.id and again.session_ref == changed.session_ref, (
         "B's next turn keeps its own session instead of selecting afresh each time"
     )
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+async def test_space_member_keeps_the_room_agents_shared_slot_across_name_spelling(
+    selector_host,
+) -> None:
+    host = selector_host
+    if isinstance(host.store, MemoryStateStore):
+        pytest.skip("shared bindings are written to Postgres only")
+    service, agent, actor = preference_for(host)
+    await service.set_backend(
+        agent, "anthropic", 0, actor, settings=AgentSettings(thread_mode="shared")
+    )
+    admission = await host.admit("thread")
+    space_answer = replace(
+        admission,
+        config=admission.config.model_copy(
+            update={"agent_name": "ＴＥＳＴ-ＡＧＥＮＴ", "answer_source": "space"}
+        ),
+    )
+    shared = await _shared_thread(
+        host.deps, space_answer, tenant_id=TENANT, platform="slack", thread_id="thread"
+    )
+    assert shared is not None, "the Space chose the same configured room agent"
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)

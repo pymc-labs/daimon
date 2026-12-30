@@ -1397,7 +1397,8 @@ async def _shared_thread(
     async with deps.sessionmaker() as session:
         # A Space may choose the room agent or a different one. Only the room
         # agent may acquire its shared slot, including on the first turn.
-        if admission.config.agent_name_tier == "space":
+        if admission.config.answer_source == "space":
+            from daimon.core.agent_names import same_configured_agent
             from daimon.core.scope import ScopeContext
             from daimon.core.stores.scoped_config_read import resolve as resolve_config
 
@@ -1406,7 +1407,7 @@ async def _shared_thread(
                 context=ScopeContext(tenant_id=tenant_id, platform=platform, channel_id=channel_id),
                 default=deps.deployment_default,
             )
-            if room_config.agent_name != admission.config.agent_name:
+            if not same_configured_agent(room_config.agent_name, admission.config.agent_name):
                 return None
         try:
             shared = await resolve_shared_thread(

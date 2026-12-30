@@ -141,6 +141,15 @@ def test_every_no_answer_reason_has_a_turn_outcome() -> None:
             Place("room", "discord", "room-a"),
             Person(False, frozenset({"outside"})),
             (
+                SpaceSpec("two", guest_roles=("outside",), agent="support"),
+                SpaceSpec("one", guest_roles=("outside",), agent="Support"),
+            ),
+            Answers("Support", 1),
+        ),
+        (
+            Place("room", "discord", "room-a"),
+            Person(False, frozenset({"outside"})),
+            (
                 SpaceSpec("one", rooms=("room-a",), guest_roles=("outside",), agent="agent-a"),
                 SpaceSpec("two", guest_roles=("outside",), agent="agent-b"),
             ),
@@ -314,7 +323,7 @@ async def test_dm_steering_reads_the_real_conversations_binding_not_the_discord_
         kind="handoff",
     )
     await db_session.commit()
-    identity = DmAnswerIdentity(tenant.id, "dm:account", "dm:account", "private-agent")
+    identity = DmAnswerIdentity(tenant.id, "discord", "dm:account", "dm:account", "private-agent")
     assert (
         await current_dm_answer_name(
             db_session_factory,

@@ -542,8 +542,14 @@ async def test_missing_configured_web_agent_does_not_fall_through_to_the_workspa
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locked", [True, False])
 @pytest.mark.parametrize("live_resolver", [True, False])
+@pytest.mark.parametrize("namesake", [True, False])
 async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding(
-    schema_sessionmaker, db_nullpool_engine, db_preflight, locked: bool, live_resolver: bool
+    schema_sessionmaker,
+    db_nullpool_engine,
+    db_preflight,
+    locked: bool,
+    live_resolver: bool,
+    namesake: bool,
 ) -> None:
     sessions = schema_sessionmaker
     async with sessions.begin() as session:
@@ -597,7 +603,8 @@ async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding
             kind="handoff",
         )
     agents = [
-        ma_agent(id=f"ag_{name}", tenant_id=tenant.id, name=name) for name in ("alpha", "beta")
+        ma_agent(id="ag_new" if namesake else "ag_alpha", tenant_id=tenant.id, name="alpha"),
+        ma_agent(id="ag_beta", tenant_id=tenant.id, name="beta"),
     ]
     router = MARouter()
     router.add_agent_list(*agents)
@@ -626,7 +633,11 @@ async def test_dm_preview_uses_the_new_chooser_and_preserves_an_existing_binding
         )
     assert 'New DM: agent "beta" answers.' in result
     assert (
-        "Existing DM: access refused." if locked else 'Existing DM: agent "alpha" answers.'
+        "Existing DM: its bound agent is unavailable."
+        if namesake
+        else "Existing DM: access refused."
+        if locked
+        else 'Existing DM: agent "alpha" answers.'
     ) in result
     if not live_resolver:
         assert "A live check decides at send time." in result

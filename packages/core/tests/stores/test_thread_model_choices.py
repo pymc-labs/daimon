@@ -22,11 +22,14 @@ async def test_choices_for_a_page_match_one_by_one(db_session: AsyncSession) -> 
         thread_id="a",
         model="gpt-6-luna",
         provider="openai",
+        agent_id=t,
     )
     await set_thread_model(
-        db_session, tenant_id=t, platform="web", thread_id="b", model="claude-opus-5-5"
+        db_session, tenant_id=t, platform="web", thread_id="b", model="claude-opus-5-5", agent_id=t
     )
-    await set_thread_model(db_session, tenant_id=t, platform="web", thread_id="c", effort="low")
+    await set_thread_model(
+        db_session, tenant_id=t, platform="web", thread_id="c", effort="low", agent_id=t
+    )
 
     got = await get_thread_choices(
         db_session, tenant_id=t, platform="web", thread_ids=["a", "b", "c", "d"]

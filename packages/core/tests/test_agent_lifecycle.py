@@ -28,7 +28,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_SOURCE,
 )
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.mux_backend import resource_scope
@@ -205,19 +205,48 @@ async def test_archive_drops_its_rules_and_scope_rows(
         assert await get_scope(s, scope=ma_scope) is None, "under each of its own names"
 
 
+async def test_archive_refuses_an_agent_named_by_any_stored_space(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    from daimon.core.spaces import from_yaml_spaces
+
+    tenant = await make_tenant(db_session)
+    policy = TenantAccessPolicy.model_validate(
+        from_yaml_spaces(
+            {
+                "clients": {"guest_roles": ["456"], "agent": "ＳＵＰＰＯＲＴ"},
+                "partners": {"guest_roles": ["789"], "agent": "Support"},
+            },
+            strict_ids=False,
+        )
+    )
+    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await db_session.commit()
+    agent = ma_agent(id="ag_support", name="support", tenant_id=tenant.id)
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+
+    with pytest.raises(UserFacingError, match="support answers for clients, partners"):
+        await _archive_with_fake_provider(
+            sessions, tenant_id=tenant.id, name="support", agent=agent
+        )
+
+    async with sessions() as session:
+        kept = await load_access_policy(session, tenant_id=tenant.id)
+    assert kept == policy
+
+
 async def _busy(*_args: object, **_kwargs: object) -> None:
     raise PolicyBusyError()
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "busy"])
-async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
+async def test_archive_refuses_when_the_policy_cannot_be_checked(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """The agent is archived already; a policy that can't be read or locked
-    must not leave channels resolving to it. The rule is left for an operator."""
+    """The archive cannot clear an agent until it can rule out a Space naming it."""
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
@@ -231,10 +260,12 @@ async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
         monkeypatch.setattr(agent_lifecycle, "lock_policy_writes_exclusive_retrying", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+    with pytest.raises(AccessPolicyUnreadable if failure == "unreadable" else PolicyBusyError):
+        await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+    monkeypatch.undo()
 
     async with sessions() as s:
-        assert await get_scope(s, scope=scope) is None
+        assert await get_scope(s, scope=scope) is not None
         assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
 
 

@@ -96,6 +96,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         # Unsent framing follows its responder, or a same-agent recovery would
         # silently discard it after the agent's id changes.
         ("pending_carry_overs", "agent_id"),
+        ("thread_model_settings", "agent_id"),
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),
@@ -142,9 +143,6 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("selfhosted_setups", "agent_id"): "the harness's own agent record, not a Daimon agent",
     ("agent_drafts", "agent_id"): "drafts were made against the old version",
     ("thread_model_consents", "agent_id"): "consent covered the old revision; dropped at the move",
-    ("thread_model_settings", "agent_id"): (
-        "the existing model was chosen for the old agent; a converted agent uses its own model"
-    ),
     ("agent_tool_rule_history", "agent_id"): "history",
     ("long_job_policy_history", "agent_id"): "history",
     ("long_job", "agent_id"): "history; running jobs block the move",

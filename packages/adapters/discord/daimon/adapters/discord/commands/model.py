@@ -442,11 +442,14 @@ class ModelCog(commands.Cog):
         if legacy:
             provider = agent_model = None
             pick = None
+            if (choice is not None and word != "default") or effort is not None:
+                admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
+                pick = await _pick_in(interaction, place, admin=admin)
+                if pick is None:
+                    raise UserFacingError(NO_AGENT)
             if effort is not None and channel_backend.backend_selection_enabled(
                 runtime.settings.turn
             ):
-                admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
-                pick = await _pick_in(interaction, place, admin=admin)
                 provider = await _agent_provider(pick) if pick is not None else None
                 if pick is not None and provider is not None and open_models(provider):
                     revision = await pick.service.current(pick.agent)
@@ -460,7 +463,7 @@ class ModelCog(commands.Cog):
                 effort=effort,
                 agent_provider=provider,
                 agent_model=agent_model,
-                agent_id=pick.agent.agent_id if effort is not None and pick is not None else None,
+                agent_id=pick.agent.agent_id if pick is not None else None,
             )
             return change.note
         assert choice is not None
@@ -497,6 +500,7 @@ class ModelCog(commands.Cog):
                 platform="discord",
                 thread_id=place.conversation_id,
                 effort=effort,
+                agent_id=pick.agent.agent_id,
             )
         except ThreadModelRefused as refused:
             return f"{text} The effort was not set: {refused}"

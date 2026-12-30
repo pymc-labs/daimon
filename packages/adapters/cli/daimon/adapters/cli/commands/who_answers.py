@@ -283,26 +283,34 @@ async def inspect_answer(
                 existing_dm = "Existing DM: its bound agent is unavailable."
             else:
                 bound = next(
-                    (agent for agent in agents if agent.name == binding.responder_name), None
+                    (
+                        agent
+                        for agent in agents
+                        if agent.ma_agent_id == binding.responder_ma_agent_id
+                    ),
+                    None,
                 )
-                sealed = source_is_sealed(policy, conversation)
-                allowed = bound is not None and await permits_dm(
-                    session,
-                    settings,
-                    policy,
-                    tenant_id=tenant_id,
-                    platform="discord",
-                    agent=bound,
-                    subject=subject,
-                    groups=frozenset(subject.role_ids)
-                    if subject.verified_membership is True
-                    else None,
-                    admin_exempt=not conversation.is_cold,
-                )
-                if sealed or not allowed:
-                    existing_dm = "Existing DM: access refused."
+                if bound is None:
+                    existing_dm = "Existing DM: its bound agent is unavailable."
                 else:
-                    existing_dm = f'Existing DM: agent "{binding.responder_name}" answers.'
+                    sealed = source_is_sealed(policy, conversation)
+                    allowed = await permits_dm(
+                        session,
+                        settings,
+                        policy,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        agent=bound,
+                        subject=subject,
+                        groups=frozenset(subject.role_ids)
+                        if subject.verified_membership is True
+                        else None,
+                        admin_exempt=not conversation.is_cold,
+                    )
+                    if sealed or not allowed:
+                        existing_dm = "Existing DM: access refused."
+                    else:
+                        existing_dm = f'Existing DM: agent "{bound.name}" answers.'
             live_check = " A live check decides at send time." if stored_dm_preview else ""
             return f"{evidence}{new_dm} {existing_dm}{live_check}"
         answer = await answering(
