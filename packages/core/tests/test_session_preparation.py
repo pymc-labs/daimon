@@ -127,7 +127,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
-from sqlalchemy import Connection, event, select, text
+from sqlalchemy import Connection, event, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -1939,7 +1939,10 @@ async def test_a_move_back_to_claude_carries_the_earlier_provider_on_both_create
     # A thread that ran on Claude, moved to OpenAI, and is now back: a fresh start.
     earlier = await _prepare(deps, admission, tenant=tenant, account=account, thread_id="t-2")
     assert isinstance(earlier, PreparedTurn), earlier
-    await _released_openai(store, slot("t-2"), at=datetime.now(UTC))
+    async with db_session_factory() as session:
+        # On the database's clock, as the sessions it falls between are recorded.
+        released = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    await _released_openai(store, slot("t-2"), at=released)
     row = await _live_row(db_session_factory, tenant=tenant, account=account, thread_id="t-2")
     assert row is not None, "the earlier Claude session is live"
     async with db_session_factory() as session, session.begin():
