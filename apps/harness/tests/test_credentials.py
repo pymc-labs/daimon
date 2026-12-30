@@ -485,6 +485,29 @@ def test_log_redaction_covers_other_turns_and_exception_tracebacks(caplog):
     assert "ValueError" in caplog.text and "[redacted]" in caplog.text
 
 
+def test_a_record_keeps_its_exception_once_no_secret_is_left_to_hide(monkeypatch):
+    import logging
+    import sys
+
+    from daimon_harness import credentials
+
+    monkeypatch.setattr(credentials, "_LOG_CREDENTIALS", {})  # A service another test left open.
+
+    def failed() -> logging.LogRecord:
+        try:
+            raise ValueError("first-secret")
+        except ValueError:
+            return logging.LogRecord("sdk", logging.ERROR, "", 0, "failed", (), sys.exc_info())
+
+    during, after = failed(), failed()
+    with credentials.credential_log_redaction({"a": "first-secret"}):
+        credentials.CredentialLogFilter().filter(during)
+    credentials.CredentialLogFilter().filter(after)
+
+    assert during.exc_info is None and "ValueError: [redacted]" in str(during.exc_text)
+    assert after.exc_info, "a formatter of its own reads it from the record"
+
+
 @pytest.mark.parametrize("auth_mode", ["key", "bearer"])
 async def test_sdk_debug_logs_keep_header_filters_and_hide_all_secrets(
     tmp_path, monkeypatch, caplog, auth_mode

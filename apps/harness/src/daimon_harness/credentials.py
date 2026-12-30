@@ -231,6 +231,9 @@ def _scrub_log_value(value: object) -> object:
 
 class CredentialLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        # It stays on the process's handlers after the last service here has closed.
+        if not _LOG_CREDENTIALS:
+            return True
         # Logger filters (notably the SDK's SensitiveHeadersFilter) have already
         # run. Preserve interpolation arguments for any later handler filters.
         record.msg = _scrub_log_text(str(record.msg))
