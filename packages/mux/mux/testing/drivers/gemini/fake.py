@@ -134,6 +134,8 @@ class FakeTransport:
         self.uploads: list[tuple[str, str, bool]] = []
         self.upload_errors: list[ProviderError] = []
         self.deleted_environments: list[str] = []
+        self.deleted_interactions: list[str] = []
+        self.delete_errors: dict[tuple[str, str], list[ProviderError]] = {}
 
     async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
         if "type" in config:  # observed 2026-12-25: only an interaction's inline one has a type
@@ -245,6 +247,8 @@ class FakeTransport:
 
     async def delete_environment(self, environment_id: str) -> None:
         self.deleted_environments.append(environment_id)
+        if errors := self.delete_errors.get(("environment", environment_id)):
+            raise errors.pop(0)
         if self.environment_files.pop(environment_id, None) is None:
             raise ProviderError("not_found", retryable=False)
 
@@ -271,6 +275,9 @@ class FakeTransport:
         return deepcopy(self.saved[interaction_id])
 
     async def delete_interaction(self, interaction_id: str) -> None:
+        self.deleted_interactions.append(interaction_id)
+        if errors := self.delete_errors.get(("interaction", interaction_id)):
+            raise errors.pop(0)
         if self.saved.pop(interaction_id, None) is None:
             raise ProviderError("not_found", retryable=False)
 

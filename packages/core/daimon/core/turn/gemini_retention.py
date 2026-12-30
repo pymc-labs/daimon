@@ -6,29 +6,161 @@ it, or stubbed (history dropped, `pruned` set) when one does, so that thread
 reads as lost and starts a new conversation.
 """
 
+import os
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Literal, cast
 from uuid import UUID
 
+import structlog
+from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.stores import gemini_pending_deletes as pending_store
 from daimon.core.stores import gemini_retention as store
 from daimon.core.stores.gemini_retention import ListedRow, Owner, RowId, SessionFacts, StoredRow
 from daimon.core.turn.gemini_state import dump_row, held_interactions, load_row
 from mux.contracts.resources import Agent
-from mux.drivers.gemini import CATALOG_MODE
+from mux.drivers.gemini import CATALOG_MODE, DeleteTransport
 from mux.drivers.gemini.storage import ACCOUNT, AccountRow, SessionRecord, SessionRow
+from mux.errors import ProviderError
 from mux.state.store import SESSION_REF, is_released
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Decision = Literal["keep", "stub", "delete"]
 BATCH = 200
+DELETE_BATCH = 500
+DeleteTransportFactory = Callable[[str], DeleteTransport]
+log = structlog.get_logger(__name__)
 
 Kept = dict[tuple[UUID, UUID, str, str, str], tuple[int, SessionFacts, frozenset[str]]]
 #: Session rows the last sweep kept, with the version, facts and holds it decided on.
 #: A row none of them changed for keeps its decision without being decoded again.
 _KEPT: Kept = {}
+
+
+def _delete_key(owner: Owner) -> str | None:
+    """The current key for exactly this owner's project; ambiguous rows never call out."""
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+    from daimon.core.turn.gemini_deployment import GeminiPlan
+    from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
+    from daimon.core.turn.runtime_manifest import ManifestUnreadable, manifest_rows
+    from mux.profiles import INLINE_REUSE
+
+    tenant, account, project = owner
+    try:
+        configured = [
+            row
+            for row in manifest_rows()
+            if row.get("tenant_id") == str(tenant) and row.get("profile") == INLINE_REUSE.profile_id
+        ]
+        plans = [GeminiPlan.model_validate(row) for row in configured]
+    except (ManifestUnreadable, ValidationError):
+        return None
+    if plans:
+        matching = [
+            row for row in plans if row.account_id in ("*", str(account)) and row.project == project
+        ]
+        names = {row.api_key_env for row in matching}
+        if len(names) != 1:
+            return None
+        (name,) = names
+        # A key configured under two project names does not prove which project owns an id.
+        if any(row.api_key_env == name and row.project != project for row in plans):
+            return None
+    elif project == DEFAULT_PROJECT:
+        name = DEFAULT_KEY_ENV[INLINE_REUSE.provider]
+    else:
+        return None
+    secret = os.environ.get(name)
+    return secret if secret and secret.strip() else None
+
+
+def _delete_transport(key: str) -> DeleteTransport:
+    from mux.drivers.gemini import configured_transport
+
+    return cast(DeleteTransport, configured_transport(api_key=key))
+
+
+def _retry_after(attempts: int) -> timedelta:
+    return timedelta(hours=min(2 ** min(attempts, 5), 24))
+
+
+async def retry_pending_deletes(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    transport_factory: DeleteTransportFactory = _delete_transport,
+) -> dict[str, int]:
+    """Try one bounded due page. Called first, under the retention single-runner lock."""
+    counts: Counter[str] = Counter()
+    keys: dict[Owner, str | None] = {}
+    for row in await pending_store.due(sessions, now=now, limit=DELETE_BATCH):
+        until = now + _retry_after(row.attempts)
+        if row.kind == "environment":
+            # The provider_environment_id column arrives with claims. Without it,
+            # older session rows cannot prove that no other conversation uses this id.
+            await pending_store.defer(sessions, row, until=until)
+            counts["pending_waiting"] += 1
+            continue
+        if row.owner not in keys:
+            keys[row.owner] = _delete_key(row.owner)
+        key = keys[row.owner]
+        if key is None:
+            await pending_store.defer(sessions, row, until=until)
+            counts["pending_waiting"] += 1
+            continue
+        try:
+            transport = transport_factory(key)
+        except Exception as error:
+            log.warning(
+                "provider.delete_transport_unavailable",
+                tenant_id=str(row.owner[0]),
+                account_id=str(row.owner[1]),
+                project=row.owner[2],
+                kind=row.kind,
+                provider_id=row.provider_id,
+                error_class=type(error).__name__,
+            )
+            await pending_store.defer(sessions, row, until=until)
+            counts["pending_waiting"] += 1
+            continue
+        try:
+            await transport.delete_interaction(row.provider_id)
+        except ProviderError as error:
+            if error.category != "not_found":
+                if error.category in ("auth", "permission"):
+                    status = "401" if error.category == "auth" else "403"
+                    report_ops_event(
+                        sessions,
+                        OpsEvent(
+                            "provider.delete_refused",
+                            row.owner[0],
+                            reason=status,
+                            account_id=row.owner[1],
+                            subject_key=f"{row.owner[2]}:{row.kind}:{row.provider_id}",
+                        ),
+                    )
+                await pending_store.defer(sessions, row, until=until)
+                counts["pending_waiting"] += 1
+                continue
+        except Exception as error:
+            log.warning(
+                "provider.delete_failed",
+                tenant_id=str(row.owner[0]),
+                account_id=str(row.owner[1]),
+                project=row.owner[2],
+                kind=row.kind,
+                provider_id=row.provider_id,
+                error_class=type(error).__name__,
+            )
+            await pending_store.defer(sessions, row, until=until)
+            counts["pending_waiting"] += 1
+            continue
+        if await pending_store.complete(sessions, row):
+            counts["pending_deleted"] += 1
+    return dict(counts)
 
 
 @dataclass(frozen=True)
@@ -174,8 +306,6 @@ async def _session(
     if decision == "keep":
         kept[listed.key] = decided
         return "kept"
-    # Seam: Gemini offers no delete for stored interactions. Once the driver has
-    # one, delete `record.interactions` provider-side here, before their ids go.
     doomed = await store.session_artifacts(sessions, row.owner, row.id)
     writes: dict[RowId, str] = {}
     if decision == "stub":
@@ -199,7 +329,11 @@ async def _session(
 
 
 async def prune_idle_records(
-    sessions: async_sessionmaker[AsyncSession], *, now: datetime, window: timedelta
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    now: datetime,
+    window: timedelta,
+    transport_factory: DeleteTransportFactory = _delete_transport,
 ) -> dict[str, int]:
     """One sweep over every account; counts by outcome. Another runner: nothing."""
     cutoff = now - window
@@ -207,6 +341,9 @@ async def prune_idle_records(
     async with store.single_runner(sessions) as mine:
         if not mine:
             return {}
+        counts.update(
+            await retry_pending_deletes(sessions, now=now, transport_factory=transport_factory)
+        )
         holds: dict[Owner, frozenset[str]] = {}
         kept: Kept = {}
         after = None

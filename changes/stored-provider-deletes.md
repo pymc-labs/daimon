@@ -1,1 +1,1 @@
-- **Stored provider runs can be deleted by id.** Daimon has the transport call and an empty pending-delete table for stored runs and environments. No requests enter the queue yet.
+- **Provider deletes can be retried from saved ids.** Daimon has a pending-delete table and a bounded retry scan for stored runs. Environment deletes wait until Daimon can prove that no conversation still uses them. Nothing enters the queue yet.
