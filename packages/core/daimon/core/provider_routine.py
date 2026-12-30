@@ -274,9 +274,9 @@ async def with_routine_sandbox(
             else False
         )
         opted_in = opted_in and provider_pin_allows_tools(
-            sandbox.pin, revision.backend, guardrail_on
+            sandbox.pin, revision.backend, admission.agent.id, guardrail_on
         )
-    profile = routine_sandbox_profile_for_provider(revision.backend, revision, None)
+    profile = routine_sandbox_profile_for_provider(None, revision, None)
     require_routine_sandbox(profile, opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 
@@ -295,11 +295,14 @@ def routine_sandbox_needs_opt_in(profile_id: str) -> bool:
 
 
 def routine_sandbox_profile_for_provider(
-    provider: Provider,
+    provider: Provider | None,
     planned: ResolvedBackend | None,
     current: ResolvedBackend | None,
 ) -> str:
-    """The fire's profile, including a retained provider from before an agent switch."""
+    """Read an admitted profile, or the saved profile for a provider after a switch."""
+    if provider is None and planned is not None:
+        return planned.profile
+    assert provider is not None
     if planned is not None and planned.backend == provider:
         return planned.profile
     if current is not None and current.backend == provider:

@@ -86,6 +86,7 @@ __all__ = [
     "pinned_opt_in",
     "provider_run_matches_pin",
     "provider_pin_matches_provider",
+    "provider_pin_matches_run_agent",
     "provider_pin_allows_tools",
     "routine_place",
     "routine_sandbox",
@@ -295,7 +296,9 @@ async def provider_run_matches_pin(
     """`run_matches_pin` for an OpenAI or Gemini fire: the pin names the fire's provider,
     and its admitted agent and environment are the pinned ones."""
     revision = admission.backend_revision
-    if revision is None or not provider_pin_matches_provider(pin, revision.backend):
+    if revision is None or not provider_pin_matches_run_agent(
+        pin, revision.backend, admission.agent.id
+    ):
         return False
     return await _matches(
         client,
@@ -313,11 +316,20 @@ def provider_pin_matches_provider(pin: AnySandboxPin, provider: str) -> bool:
     return pin.provider == provider
 
 
+def provider_pin_matches_run_agent(pin: AnySandboxPin, provider: str, agent_id: str) -> bool:
+    """The pin must name both the fire's provider and its admitted agent."""
+    return provider_pin_matches_provider(pin, provider) and pin.agent_id == agent_id
+
+
 def provider_pin_allows_tools(
-    pin: AnySandboxPin | None, provider: str, guardrail_on: bool | None
+    pin: AnySandboxPin | None, provider: str, agent_id: str, guardrail_on: bool | None
 ) -> bool:
-    """The provider and unattended guardrail part of a fire's sandbox opt-in."""
-    return pin is not None and provider_pin_matches_provider(pin, provider) and guardrail_on is True
+    """The known pin identity and guardrail part of a fire's sandbox opt-in."""
+    return (
+        pin is not None
+        and provider_pin_matches_run_agent(pin, provider, agent_id)
+        and guardrail_on is True
+    )
 
 
 async def _matches(

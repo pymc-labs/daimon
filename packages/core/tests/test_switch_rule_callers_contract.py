@@ -88,6 +88,10 @@ SWITCH_EXPORTS = {
     ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
+        "provider_pin_matches_run_agent",
+    ),
+    (CORE + "routine_sandbox.py", "provider_pin_matches_run_agent"): (
+        CORE + "routine_sandbox.py",
         "provider_run_matches_pin",
     ),
     (CORE + "routine_sandbox.py", "provider_pin_allows_tools"): (

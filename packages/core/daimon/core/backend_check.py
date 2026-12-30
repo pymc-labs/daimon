@@ -13,7 +13,12 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
-from daimon.core.channel_backend import revision_selection
+from daimon.core.channel_backend import (
+    AgentBackendRefused,
+    BackendUnsupported,
+    revision_selection,
+    stored_revision_selection,
+)
 from daimon.core.config import Settings
 from daimon.core.continuity.timers import timer_dispatch_scope
 from daimon.core.fire.subject import routine_subject
@@ -34,7 +39,7 @@ from daimon.core.routine_sandbox import (
     opted_in_by_many,
     pinned_opt_in,
     provider_pin_allows_tools,
-    provider_pin_matches_provider,
+    provider_pin_matches_run_agent,
 )
 from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.stores.agent_backends import revision_view
@@ -68,6 +73,7 @@ from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.errors import InvalidConfig, UnsupportedCapability
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -96,7 +102,7 @@ SECTIONS: tuple[Section, ...] = (
         "private_job_save_allowed / provider_dm_binding_enabled / require_routine_sandbox",
     ),
     Section("private_job_creation", "stored agent identity", "agent_may_hold_private_job"),
-    Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_provider"),
+    Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_run_agent"),
     Section("pins_and_picks", "channel pins, bindings, explicit models", None),
     Section("pending_wakes", "stored continuations", "wake_profile_supported"),
     Section("watches", "watch activity", "watch_report_supported"),
@@ -229,7 +235,15 @@ async def read_backend_inventory(
     rows: list[CheckItem] = []
     try:
         await check_backend(session, context, tenant_id=tenant_id, target=target, rows=rows)
-    except (SQLAlchemyError, ValidationError) as error:
+    except (
+        SQLAlchemyError,
+        ValidationError,
+        AgentBackendRefused,
+        BackendUnsupported,
+        InvalidConfig,
+        UnsupportedCapability,
+        AdmissionDenied,
+    ) as error:
         completed = {item.section for item in rows}
         if target == ((context.current.backend if context.current else None) or DEFAULT_BACKEND):
             completed.add("storage")
@@ -279,7 +293,7 @@ async def check_backend(
     now = context.now or datetime.now(UTC)
     proposed = context.planned
     selection = revision_selection(proposed)
-    current_selection = revision_selection(context.current)
+    current_selection = stored_revision_selection(context.current)
     items = rows if rows is not None else []
     items.extend(target_rows(context, target))
     current_provider = current_selection.backend if current_selection else DEFAULT_BACKEND
@@ -429,14 +443,25 @@ async def check_backend(
                         )
                     )
                     continue
-                if provider_pin_matches_provider(pin, after):
+                if provider_pin_matches_run_agent(pin, after, identity.agent_id):
+                    if context.settings is None:
+                        jobs.append(
+                            row(
+                                "jobs",
+                                "routine",
+                                str(routine.id),
+                                "unknown",
+                                "Tool setting is unreadable.",
+                            )
+                        )
+                        continue
                     try:
                         guardrail_on = await builtins_allowed(
                             None,
                             context.settings,
                             tenant_id,
                             workspace.platform,
-                            routine.agent_id,
+                            identity.agent_id,
                             session=session,
                         )
                     except SQLAlchemyError:
@@ -450,7 +475,7 @@ async def check_backend(
                             )
                         )
                         continue
-            opted_in = provider_pin_allows_tools(pin, after, guardrail_on)
+            opted_in = provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)
             try:
                 require_routine_sandbox(profile, opted_in=opted_in)
             except AdmissionDenied as error:
@@ -622,7 +647,9 @@ async def check_backend(
             )
             continue
         word: Word = (
-            "listed" if provider_pin_matches_provider(pin, value_provider_after) else "changes"
+            "listed"
+            if provider_pin_matches_run_agent(pin, value_provider_after, identity.agent_id)
+            else "changes"
         )
         opt_ins.append(
             row(
@@ -708,7 +735,7 @@ async def check_backend(
             continue
         word = (
             "listed"
-            if provider_pin_matches_provider(deciding_pin, job_provider_after)
+            if provider_pin_matches_run_agent(deciding_pin, job_provider_after, identity.agent_id)
             else "changes"
         )
         opt_ins.append(

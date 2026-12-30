@@ -51,7 +51,11 @@ from daimon.core.provider_switch_rules import (
     watch_report_supported,
 )
 from daimon.core.routine_provider import routine_fire_provider
-from daimon.core.routine_sandbox import RoutineSandbox, pinned_opt_in, provider_pin_matches_provider
+from daimon.core.routine_sandbox import (
+    RoutineSandbox,
+    pinned_opt_in,
+    provider_pin_matches_run_agent,
+)
 from daimon.core.rule_views import is_routine_parent_unknown
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.signed_server_access import list_refusal
@@ -126,6 +130,7 @@ class SavedState:
     inventory: bool = False
     pin_provider: str | None = None
     guardrail_off: bool = False
+    recreated: bool = False
 
 
 def emitted_row_kinds(source: str) -> set[str]:
@@ -272,6 +277,15 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             pin_provider="openai",
             guardrail_off=True,
         ),
+        SavedState(
+            "recreated agent with old pin",
+            None,
+            "openai",
+            "routine",
+            "follow",
+            pin_provider="openai",
+            recreated=True,
+        ),
         SavedState("job needs a sandbox", None, "openai", None, "follow"),
         SavedState("job uses provider tools", None, "gemini", None, "follow"),
         SavedState("pinned channel job", None, "gemini", None, "pinned"),
@@ -316,6 +330,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         tenant = await make_tenant(db_session)
         account = await make_account(db_session, tenant=tenant)
         source_id = "agent-one"
+        routine_agent_id = "retired-agent" if state.recreated else source_id
         name = "Agent One"
         agent = BackendAgent(
             tenant_id=tenant.id,
@@ -349,7 +364,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 db_session,
                 tenant_id=tenant.id,
                 created_by_user_id="1001",
-                agent_id=source_id,
+                agent_id=routine_agent_id,
                 agent_name=name,
                 cron_expr="0 9 * * *",
                 timezone_="UTC",
@@ -412,11 +427,13 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
             if state.pin_tier is not None:
                 pin = (
                     AgentSandboxPin(
-                        source_id, "Workspace", provider=state.pin_provider or DEFAULT_BACKEND
+                        routine_agent_id,
+                        "Workspace",
+                        provider=state.pin_provider or DEFAULT_BACKEND,
                     )
                     if state.pin_tier == "agent"
                     else SandboxPin(
-                        source_id,
+                        routine_agent_id,
                         1,
                         "environment",
                         datetime(2026, 1, 1, tzinfo=UTC),
@@ -428,7 +445,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     tenant_id=tenant.id,
                     target=FeatureTarget(
                         state.pin_tier,
-                        agent_id=source_id if state.pin_tier == "agent" else None,
+                        agent_id=routine_agent_id if state.pin_tier == "agent" else None,
                         routine_id=routine.id if state.pin_tier == "routine" else None,
                     ),
                     key="routine_sandbox_tools",
@@ -789,7 +806,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                         tenant_id=tenant.id,
                         target=FeatureTarget(
                             state.pin_tier,
-                            agent_id=source_id if state.pin_tier == "agent" else None,
+                            agent_id=routine_agent_id if state.pin_tier == "agent" else None,
                             routine_id=routine.id if state.pin_tier == "routine" else None,
                         ),
                         key="routine_sandbox_tools",
@@ -816,7 +833,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     assert chosen is not None
                     chosen_pin = stored_pin(chosen)
                     assert chosen_pin is not None
-                    after_matches = provider_pin_matches_provider(chosen_pin, after_provider)
+                    after_matches = provider_pin_matches_run_agent(
+                        chosen_pin, after_provider, source_id
+                    )
                     expected_word = "listed" if after_matches else "changes"
                 if shown.verdict != expected_word:
                     mismatches.append(
@@ -835,7 +854,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     provider = saved.backend if state.pin_tier == "agent" else after_provider
                     value_expected = (
                         "listed"
-                        if provider_pin_matches_provider(stored_provider, provider)
+                        if provider_pin_matches_run_agent(stored_provider, provider, source_id)
                         else "changes"
                     )
                 if value_row.verdict != value_expected:

@@ -18,8 +18,8 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "provider_dm_binding_enabled": ("provider", "settings", "profile"),
     "wake_profile_supported": ("profile", "reason"),
     "watch_report_supported": ("profile",),
-    "provider_pin_matches_provider": ("pin", "provider"),
-    "provider_pin_allows_tools": ("pin", "provider", "guardrail_on"),
+    "provider_pin_matches_run_agent": ("pin", "provider", "agent_id"),
+    "provider_pin_allows_tools": ("pin", "provider", "agent_id", "guardrail_on"),
     "builtins_allowed": (
         "session_factory",
         "settings",
@@ -33,6 +33,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
     "opted_in_by_many": ("session", "rows", "platform"),
     "pinned_opt_in": ("session", "row", "platform"),
     "revision_selection": ("revision",),
+    "stored_revision_selection": ("revision",),
     "require_routine_sandbox": ("profile_id", "opted_in", "refusal"),
     "require_agent_shared_thread": ("profile",),
     "plan_revision": (
@@ -70,6 +71,7 @@ READ_PRODUCERS = frozenset(
         "current_backend_revision",
         "plan_revision",
         "revision_selection",
+        "stored_revision_selection",
         "routine_subject",
         "routine_fire_provider",
         "stored_pin",
@@ -219,7 +221,7 @@ def test_check_decision_arguments_are_read_values() -> None:
     assert argument_violations(cli_source, function="agents_backend_check_command") == []
     assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
     assert {"builtins_allowed": frozenset({"session_factory"})} == BUILT_INPUTS
-    assert "provider_pin_allows_tools(pin, after, guardrail_on)" in core_source
+    assert "provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)" in core_source
     assert (
         "routine_sandbox_profile_for_provider(after, selection, current_selection)" in core_source
     )
@@ -241,12 +243,12 @@ def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> Non
     assert len(sandbox) == len(shared) == 1
     assert [ast.unparse(arg) for arg in sandbox[0].args] == ["profile"]
     assert {kw.arg: ast.unparse(kw.value) for kw in sandbox[0].keywords} == {"opted_in": "opted_in"}
-    assert "provider_pin_allows_tools(pin, after, guardrail_on)" in source
+    assert "provider_pin_allows_tools(pin, after, identity.agent_id, guardrail_on)" in source
     assert "if opted_in and routine_sandbox_needs_opt_in(profile):" in source
     assert [ast.unparse(arg) for arg in shared[0].args] == ["profile"]
     assert shared[0].keywords == []
     assert "selection = revision_selection(proposed)" in source
-    assert "current_selection = revision_selection(context.current)" in source
+    assert "current_selection = stored_revision_selection(context.current)" in source
     live = (ROOT / "packages/core/daimon/core/turn/prepare.py").read_text()
     assert (
         'admission.shared_owner is not None and admission.backend_revision_origin == "agent"'

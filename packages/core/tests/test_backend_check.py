@@ -161,11 +161,20 @@ async def test_saved_job_asks_the_live_sandbox_rule(
         assert check_blocks(accepted_items([job], {"routine"}))
 
 
-@pytest.mark.parametrize(("guardrail_off", "expected"), [(True, "breaks"), (False, "unknown")])
+@pytest.mark.parametrize(
+    ("guardrail_off", "settings_present", "expected", "reason"),
+    [
+        (True, True, "breaks", "backend_unsupported"),
+        (False, True, "unknown", "environment is unconfirmed"),
+        (True, False, "unknown", "Tool setting is unreadable"),
+    ],
+)
 async def test_job_pin_on_target_follows_the_unattended_tool_guardrail(
     db_session: AsyncSession,
     guardrail_off: bool,
+    settings_present: bool,
     expected: str,
+    reason: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     routine = await make_routine(
@@ -193,13 +202,23 @@ async def test_job_pin_on_target_follows_the_unattended_tool_guardrail(
         )
     items = await check_backend(
         db_session,
-        _context(tenant.id, platform="discord", agent_id="agent-1", planned_backend="openai"),
+        _context(
+            tenant.id,
+            platform="discord",
+            agent_id="agent-1",
+            planned_backend="openai",
+            settings=Settings.model_validate(
+                {"database": {"url": "postgresql+asyncpg://postgres:postgres@localhost/test"}}
+            )
+            if settings_present
+            else None,
+        ),
         tenant_id=tenant.id,
         target="openai",
     )
     job = next(item for item in items if item.section == "jobs" and item.ref == str(routine.id))
     assert job.verdict == expected
-    assert ("backend_unsupported" if guardrail_off else "environment is unconfirmed") in job.reason
+    assert reason in job.reason
     assert check_blocks([job])
 
 

@@ -26,13 +26,14 @@ from daimon.core.channel_backend import NO_CAPTURE, BackendAgent, make_backend_s
 from daimon.core.config import TurnSettings
 from daimon.core.db import read_only_session_factory
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores import workflows
+from daimon.core.stores import agent_backends, workflows
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.selfhosted_offer import offer_hosted_agent, offer_hosted_models
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
+from mux.profiles import PERSISTENT_WORKSPACE, offered_models
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -116,7 +117,7 @@ def test_check_command_uses_only_read_only_sessions() -> None:
         "async with readonly() as session:\n                current ="
     )
     assert "_require_offered_backend_model(target, model)" in source
-    assert "except channel_backend.BackendUnsupported as error:" in source
+    assert "channel_backend.BackendUnsupported," in source
     assert "target_refusal=refusal" in source
     assert "service.enabled" not in source
     assert "feature_disabled" not in source
@@ -683,6 +684,75 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         )["sections"]
         assert capability_rows["target"][0]["verdict"] == "breaks"
         assert "multiagent" in capability_rows["target"][0]["reason"]
+        assert "gpt-5.5" not in offered_models("openai")
+        async with sessions.begin() as db:
+            saved_identity = (
+                await db.execute(
+                    text(
+                        "SELECT agent_id FROM agent_backend_revision "
+                        "WHERE tenant_id = :tenant AND agent_name = 'Research' "
+                        "ORDER BY local DESC LIMIT 1"
+                    ),
+                    {"tenant": tenant.id},
+                )
+            ).scalar_one()
+            saved = await agent_backends.current(db, tenant.id, saved_identity)
+            assert saved is not None
+            await agent_backends.put_revision(
+                db,
+                tenant_id=tenant.id,
+                agent_id=saved_identity,
+                local=saved.local + 1,
+                backend="openai",
+                model="gpt-5.5",
+                profile=PERSISTENT_WORKSPACE.profile_id,
+                digest="old-model",
+                previous_local=saved.local,
+                agent_name="Research",
+                preview_digest="old-model",
+            )
+        historical_model = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--json",
+            ],
+        )
+        assert '{\n  "sections"' in historical_model.output, (
+            historical_model.output,
+            historical_model.exception,
+        )
+        historical_rows = json.loads(
+            historical_model.output[historical_model.output.index('{\n  "sections"') :]
+        )["sections"]
+        assert historical_rows["target"][0]["verdict"] == "listed"
+        assert "gpt-5.5" in historical_rows["backend"][0]["reason"]
+        historical_switch = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "set",
+                "Research",
+                "anthropic",
+                "--dry-run",
+            ],
+        )
+        assert historical_switch.exit_code == 0, (
+            historical_switch.output,
+            historical_switch.exception,
+        )
         assert remote_calls and all(method == "GET" for method, _ in remote_calls)
         assert all(path.startswith(("/v1/agents", "/v1/environments")) for _, path in remote_calls)
     finally:

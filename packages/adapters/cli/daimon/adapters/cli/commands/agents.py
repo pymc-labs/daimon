@@ -97,6 +97,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
+from mux.errors import InvalidConfig, UnsupportedCapability
 from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1204,7 +1205,12 @@ def agents_backend_check_command(
                 preview = await service.preview(agent, target, model)
             except channel_backend.AgentBackendRefused as error:
                 refusal = error.reason
-            except (channel_backend.BackendUnsupported, typer.BadParameter) as error:
+            except (
+                channel_backend.BackendUnsupported,
+                typer.BadParameter,
+                InvalidConfig,
+                UnsupportedCapability,
+            ) as error:
                 refusal = str(error)
             async with readonly() as session:
                 current = await current_backend_revision(session, tenant_id, agent.agent_id)
@@ -1222,7 +1228,11 @@ def agents_backend_check_command(
                         )
                     except channel_backend.AgentBackendRefused as error:
                         refusal = error.reason
-                    except channel_backend.BackendUnsupported as error:
+                    except (
+                        channel_backend.BackendUnsupported,
+                        InvalidConfig,
+                        UnsupportedCapability,
+                    ) as error:
                         refusal = str(error)
                 signed_pairs = ()
                 signed_error = None

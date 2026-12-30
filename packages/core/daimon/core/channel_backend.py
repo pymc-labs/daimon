@@ -2650,6 +2650,26 @@ def revision_selection(revision: AgentBackendRevision | None) -> ResolvedBackend
     return agent_selection(revision.backend or DEFAULT_BACKEND, revision.model, settings)
 
 
+def stored_revision_selection(revision: AgentBackendRevision | None) -> ResolvedBackend | None:
+    """Read a saved selection without applying today's model-pick list to its old model."""
+    if revision is None:
+        return None
+    settings = AgentSettings.of(revision)
+    if revision.backend is None and settings.is_default() and revision.model is None:
+        return None
+    selected = backend_selection(revision.backend or DEFAULT_BACKEND, revision.model)
+    values = selected.model_dump()
+    if settings.profile is not None:
+        values["profile"] = settings.profile
+    if settings.requires:
+        values["requires"] = dict(settings.requires)
+    if settings.thread_mode is not None:
+        values["thread_mode"] = settings.thread_mode
+    if settings.effort is not None:
+        values["effort"] = settings.effort
+    return ResolvedBackend.model_validate(values)
+
+
 def require_pin_meets_agent(pin: ConfigRevision, setting: AgentBackendRevision | None) -> None:
     """A channel pin may tighten an agent's settings, never drop a capability it requires.
 
