@@ -7,6 +7,7 @@ from decimal import Decimal
 import pytest
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_turn_cost import LateTurnCosts
+from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation
@@ -70,6 +71,28 @@ async def test_a_footer_past_its_rereads_takes_no_debit() -> None:
     _settle(costs, _reading(2, final=True))
     await costs.wait()
     assert shown == [], shown
+
+
+@pytest.mark.parametrize("ending", ["still waiting", "expired", "later turn in the thread"])
+async def test_a_helpers_late_usage_is_counted_only_while_its_askers_footer_can_take_it(
+    ending: str,
+) -> None:
+    now, told = [0.0], list[str]()
+    costs = LateTurnCosts(max_age_s=10.0, clock=lambda: now[0])
+    asker = TurnObservation(None, None, "discord", thread_id="asker")
+    helper = TurnObservation(None, None, "discord", thread_id="helper")
+    price = provider_prices(PERSISTENT_WORKSPACE.profile_id)[("openai", "gpt-6-luna")]
+    helper.note_usage(
+        _reading(1), metered=True, provider_price=price, infrastructure_usd=Decimal(0)
+    )
+    costs.watch(helper, asker, lambda: told.append("changed"))
+    if ending == "expired":
+        now[0] = 10.0
+    if ending == "later turn in the thread":
+        costs.release(None, "discord", "asker")  # the asker's thread, not the helper's
+    _settle(costs, _reading(2, final=True))
+    counted = helper.billed_cost(Decimal(1)) is not None
+    assert (told, counted) == ((["changed"], True) if ending == "still waiting" else ([], False))
 
 
 async def _yield() -> None:

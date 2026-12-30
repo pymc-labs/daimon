@@ -37,12 +37,14 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import record_born_backend
-from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.confirmation import AskedBy, ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.helper_folder import one_file
 from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.pricing import provider_prices
+from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.scope import ScopeContext, TenantScopeRef
 from daimon.core.stores import (
     agent_owners,
@@ -82,8 +84,10 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import FakeServer
 from daimon.testing.shared_connections import tool as listed_tool
 from fastmcp.exceptions import ToolError
-from mux.contracts.ids import ModelRef, Provider
+from mux.contracts.ids import ModelRef, Provider, ResourceRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
+from mux.contracts.usage import UsageObservation
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG, ma_model_usage
 from mux.testing.fake_model_server import say
@@ -210,6 +214,8 @@ class Turn:
 
     async def ask(self, helper: str, message: str = "Do the job", **given: Any) -> Any:
         given.setdefault("wait", True)
+        if helper == "new":
+            given.setdefault("title", "A job")
         return await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
             self.runtime,
             self.auth,
@@ -671,6 +677,22 @@ async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
         assert not await turn.read(helper_asks.list_asks, origin_id=turn.origin.id)
 
 
+async def test_a_new_helper_asked_without_a_title_is_refused_but_asked_again_needs_none(
+    team: Team,
+) -> None:
+    async with _asking(team) as turn:
+        for title in (None, "  "):
+            with pytest.raises(ToolError, match="Give a new helper a title"):
+                await turn.ask("new", title=title)
+        assert not await turn.read(helper_asks.list_asks, origin_id=turn.origin.id), (
+            "the refused ask left nothing behind"
+        )
+        first = await turn.ask("new", title="Check prices")
+        assert first.status == "done", first.reply
+        again = await turn.ask(first.ask_id, "Go on")
+        assert again.status == "done", "asked again by its ask id keeps its title"
+
+
 async def test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper(
     team: Team,
 ) -> None:
@@ -786,6 +808,41 @@ async def test_a_cost_openai_never_tells_counts_a_fixed_amount_and_stops_nobody(
         spending = await turn.ask("new", "SPEND", wait=False)
         for stopped in await turn.wait(waiting, spending):
             assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
+
+
+async def test_a_helpers_late_usage_reaches_the_turn_that_asked(team: Team) -> None:
+    """OpenAI reports after the helper's turn ended, in a read nothing of the turn holds."""
+    team.moves.openai.usage = None
+    async with _asking(team) as turn:
+        assert (await turn.ask("new", model="Astra")).status == "done"
+        [(key, side)] = turn.card.side_costs.items()
+        assert side.usd is None
+        [ref] = side.refs
+        late = UsageObservation(
+            id=ref["event_id"],
+            revision=2,
+            session=ResourceRef(
+                id=ref["session_id"], kind="session", provider="openai",
+                account_scope_id="daimon-deployment", tenant_id=str(team.moves.e2e.tenant_id),
+            ),
+            model={"provider": "openai", "id": "gpt-6.3-astra"},
+            turn_id="turn-1",
+            grain="turn",
+            basis="cumulative",
+            input_tokens=100,
+            input_cached_tokens=10,
+            output_tokens=20,
+            completeness="measured",
+            observed_at=datetime.now(UTC),
+            final=True,
+        )  # fmt: skip
+        LATE_TURN_COSTS.settle(
+            late,
+            price=provider_prices(PERSISTENT_WORKSPACE.profile_id).get(("openai", "gpt-6.3-astra")),
+            infrastructure_usd=Decimal(0),
+            markup=Decimal(1),
+        )
+        assert turn.card.side_costs[key].usd == Decimal("0.001524")
 
 
 def _leads_itself(team: Team) -> None:
@@ -1575,6 +1632,7 @@ async def test_a_helper_with_daimons_tools_can_ask_the_person_to_approve_a_write
 
     [prompt] = prompts
     assert prompt.requester_platform_user_id == PERSON
+    assert prompt.asked_by == AskedBy(title="A job"), "the card says which helper asked"
     assert gaps == [None], "Daimon's own tool must see that this session shows the card"
     with_tools, without = team.moves.claude.prompts
     assert "origin_context_id" in with_tools

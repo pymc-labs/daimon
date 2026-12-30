@@ -52,6 +52,14 @@ describe("approval card", () => {
     expect(screen.getByText("Not now", { selector: "span" })).toBeInTheDocument()
   })
 
+  it("says which helper asked, before and after the answer", () => {
+    const asked = { id: "hcc:6", kind: "approval", title: "Add the row?", always_allowed: false, details: [], note: "Asked by a helper, Data agent: Check the sums" } satisfies Omit<Extract<Card, { kind: "approval" }>, "state">
+    view({ ...asked, state: "pending" })
+    expect(screen.getAllByText("Asked by a helper, Data agent: Check the sums")).toHaveLength(1)
+    view({ ...asked, state: "approved" })
+    expect(screen.getAllByText("Asked by a helper, Data agent: Check the sums")).toHaveLength(2)
+  })
+
   it("says why a card nobody answered ended", () => {
     view({ id: "hcc:5", kind: "approval", state: "denied", title: "Echo on Tracker?", always_allowed: false, details: [], footer: "Ended without an answer" })
     expect(screen.getByText("Ended without an answer")).toBeInTheDocument()

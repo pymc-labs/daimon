@@ -2,8 +2,7 @@
   "description": [
     "Stop a helper: its running ask and any waiting for it end, and its work stops.",
     "",
-    "What it already wrote in the folder stays. Ask it again with its `ask_id` to go on",
-    "in the same conversation."
+    "Ask it again with its `ask_id` as `helper` to go on in the same conversation."
   ],
   "parameters": {
     "additionalProperties": false,

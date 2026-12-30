@@ -92,6 +92,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, fit_notice, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.side_costs import shown_cost
 from daimon.core.turn.slots import QUEUE_TIMED_OUT_TEXT
 from daimon.core.turn.state import (
     ToolUseBlock,
@@ -481,24 +482,26 @@ class SlackTurnLifecycle(OutputGate):
         Price the short and long prompt request totals at their respective rates.
         An unpriced model omits the cost from the summary line.
         """
-        t = state.usage_totals
+        t, estimated = state.usage_totals, False
         if self._provider_draft is not None or isinstance(t, ProviderUsageTotals):
             # Compatibility counters never become an MA meter: priced from the observations.
             cost = LATE_TURN_COSTS.turn_debit(t, markup=self._markup, show=self._show_late_debit)
             estimated = LATE_TURN_COSTS.estimated(t)
-            self._state = dataclasses.replace(
-                self._state, cost_str=format_cost(cost, estimated=estimated)
+        else:
+            cost = cost_of_totals(
+                state.usage_totals,
+                state.long_prompt_usage_totals,
+                MODEL_PRICING.get(self._model_id),
             )
-            return
-        cost = cost_of_totals(
-            state.usage_totals,
-            state.long_prompt_usage_totals,
-            MODEL_PRICING.get(self._model_id),
+            if cost is not None:
+                # What the tenant is debited, markup included, so `used` matches `left`.
+                cost = float(debit_amount(cost, markup=self._markup))
+        cost, estimated = shown_cost(
+            cost, markup=self._markup, estimated=estimated, show=self._show_late_debit
         )
-        if cost is not None:
-            # What the tenant is debited, markup included, so `used` matches `left`.
-            cost = float(debit_amount(cost, markup=self._markup))
-        self._state = dataclasses.replace(self._state, cost_str=format_cost(cost))
+        self._state = dataclasses.replace(
+            self._state, cost_str=format_cost(cost, estimated=estimated)
+        )
 
     async def _post_or_update(self, blocks: list[dict[str, Any]], text: str) -> None:
         """Post the status message the first time, or update it in place after.
@@ -729,8 +732,9 @@ class SlackTurnLifecycle(OutputGate):
 
     async def _show_late_debit(self, debit: float, *, estimated: bool = False) -> bool:
         """Edit a debit priced after the turn ended into each summary line the turn posted."""
+        shown, estimated = shown_cost(debit, markup=self._markup, estimated=estimated)
         self._state = dataclasses.replace(
-            self._state, cost_str=format_cost(debit, estimated=estimated)
+            self._state, cost_str=format_cost(shown, estimated=estimated)
         )
         await self._apply_balance()
         if self._state.footer_hidden or not self._summary_posts:

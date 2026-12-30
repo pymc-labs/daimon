@@ -126,6 +126,13 @@ async def list_states(session: AsyncSession, *, origin_id: uuid.UUID) -> list[He
     return [HelperAskState.model_validate(row, from_attributes=True) for row in rows]
 
 
+async def asker_agent(session: AsyncSession, *, origin_id: uuid.UUID) -> str | None:
+    """The agent whose turn made the asks of `origin_id`."""
+    return await session.scalar(
+        select(TurnOrigin.responder_ma_agent_id).where(TurnOrigin.id == origin_id)
+    )
+
+
 async def claim_queued(
     session: AsyncSession,
     *,

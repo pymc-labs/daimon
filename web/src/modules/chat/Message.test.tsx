@@ -55,6 +55,13 @@ describe("AssistantMessage", () => {
     expect(screen.queryByText("Helpers")).toBeNull()
   })
 
+  it("draws a stopped helper with a square and a failed one with the alert sign", () => {
+    const helpers: Msg["helpers"] = [{ name: "Astra", status: "stopped" }, { name: "Copy", status: "failed" }]
+    const { container } = view(reply({ streaming: true, content: "", helpers }))
+    expect(container.querySelectorAll(".lucide-square")).toHaveLength(1)
+    expect(container.querySelectorAll(".lucide-circle-alert")).toHaveLength(1)
+  })
+
   it("shows a reply saved without the list as before", () => {
     view(reply({ id: "m1", files }))
     expect(screen.getByText("a.csv")).toBeInTheDocument()

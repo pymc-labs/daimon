@@ -535,8 +535,32 @@ def test_a_helper_line_is_its_icon_its_name_and_its_title() -> None:
         "⏳ DeepSeek: second opinion on pricing",
         "☐ Data agent: last month's numbers",
         "🚫 Copy",
-        "🚫 Other",
-    ), "a name alone when there is no title"
+        "⏹️ Other",
+    ), "a name alone when there is no title; a stopped helper has a calmer sign than a failed one"
+
+
+def test_helper_lines_that_would_read_the_same_are_numbered_in_the_order_asked() -> None:
+    asked = [
+        _helper("Copy", "running"),
+        _helper("Copy", "queued"),
+        _helper("Astra", "running", "pricing"),
+        _helper("Astra", "running", "naming"),
+        _helper("Copy", "queued", "pricing"),
+        _helper("Copy", "done", "pricing"),
+    ]
+    expected = (
+        "⏳ Copy 1",
+        "☐ Copy 2",
+        "⏳ Astra: pricing",
+        "⏳ Astra: naming",
+        "☐ Copy 1: pricing",
+        "☑️ Copy 2: pricing",
+    )
+    assert format_helper_lines(asked) == expected, "only lines that read the same get a number"
+    done = [_helper(h.name, "done", h.title) for h in asked]
+    assert [line.split(" ", 1)[1] for line in format_helper_lines(done)] == [
+        line.split(" ", 1)[1] for line in expected
+    ], "a number does not move when the statuses change"
 
 
 def test_a_helper_name_and_title_are_one_short_printable_line() -> None:

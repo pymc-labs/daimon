@@ -2279,6 +2279,8 @@ class WebApprovalCard(BaseModel):
     always_allowed: bool = False
     # What the two buttons say, yes first, where not the usual words.
     buttons: tuple[str, str] | None = None
+    # Who asked, when a helper's tool call raised it.
+    note: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WebRefusalCard(BaseModel):
@@ -2328,6 +2330,8 @@ class WebMessageBlocks(BaseModel):
     notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
+    # Part of the cost was not known when the reply ended (`web_chat.priced` prices it again).
+    cost_estimated: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 WebMessageStatus = Literal["running", "done", "stopped", "interrupted"]

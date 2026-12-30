@@ -11,6 +11,7 @@ from typing import Any, cast
 import anthropic
 import httpx
 import pytest
+from daimon.core.confirmation import AskedBy
 from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.helpers import (
     _in_thread,  # pyright: ignore[reportPrivateUsage]
@@ -186,12 +187,13 @@ async def test_a_helpers_provider_prompts_go_to_the_asking_thread() -> None:
 
     requester = ProviderActionRequester("slack", helper_thread_key("1.2", "ag_argon"), "U1")
     context = ProviderActionContext(cast(Any, None), cast(Any, None), "root", requester, NOW)
-    placed = _in_thread(hook, "1.2")
+    placed = _in_thread(hook, "1.2", lambda: AskedBy(name="Data agent"))
 
-    assert placed is not None and _in_thread(None, "1.2") is None
+    assert placed is not None and _in_thread(None, "1.2", lambda: None) is None
     await placed(ProviderActionPrompt(cast(Any, None), context, cast(Any, None)))
     [prompt] = seen
     assert prompt.context.requester == ProviderActionRequester("slack", "1.2", "U1")
+    assert prompt.asked_by == AskedBy(name="Data agent"), "the card says which helper asked"
 
 
 def test_a_hostile_file_name_cannot_inject_into_the_helpers_curl_line() -> None:

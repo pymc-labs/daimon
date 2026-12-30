@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.self_helpers import TURN_BUDGET_USD
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
@@ -1532,7 +1533,10 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         tiers=("deployment", "workspace", "agent", "channel"),
         binds="turn",
-        doc="Agents may also ask temporary helpers.",
+        doc=(
+            "Agents may ask temporary helpers, on any model you may pick. They use only the tools "
+            f"the agent has, and are not saved. Up to ${TURN_BUDGET_USD} a message."
+        ),
         platforms=EVERY_PLATFORM,
         authority=_ADMIN_NOT_OWNER,
         page="helpers.md#ask-other-agents",

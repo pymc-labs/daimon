@@ -17,7 +17,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import structlog
 from daimon.core.evals.eval_tenant import is_eval_tenant
@@ -145,7 +145,7 @@ def headline_words(text: str) -> str:
 
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
-    from daimon.core.confirmation import exact_json
+    from daimon.core.confirmation import AskedBy, asked_by_line, exact_json
     from daimon.core.posted_controls import CardButton, PostedCard
     from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
 
@@ -158,6 +158,9 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
     # A note that says all the call does stands alone: nothing it leaves out may take effect.
     shown = args if row.reference.get("values", True) else {}
     values = exact_json(shown)
+    helper = asked_by_line(
+        AskedBy.model_validate(row.reference[HELPER]) if HELPER in row.reference else None
+    )
     facts = (
         (
             f"Page: {one_line(str(row.reference.get('page_name') or 'page'))}",
@@ -178,7 +181,7 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
             if page
             else title or f"🔧 {row.agent_name} wants to run {row.tool_name}"
         ),
-        facts=facts,
+        facts=(*((helper,) if helper else ()), *facts),
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")
@@ -250,6 +253,17 @@ ASKED_AT: Final[str] = "asked_at"
 
 #: On a card: the person's own message began the turn that asked (`agent_use.own_turn`).
 OWN_TURN: Final[str] = "own_turn"
+
+#: On a card: the helper that asked, when a helper's turn did.
+HELPER: Final[str] = "helper"
+
+
+async def helper_reference(session: AsyncSession, origin: TurnOriginRow) -> dict[str, Any]:
+    """What a card's `reference` says of the helper whose turn `origin` is; none for any other."""
+    from daimon.core.helpers import asking_helper  # runs helper turns through this package
+
+    helper = await asking_helper(session, origin)
+    return {} if helper is None else {HELPER: helper.model_dump()}
 
 
 async def card_behind(

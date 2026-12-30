@@ -19,6 +19,7 @@ query, the web page's host name, the file's base name (`_DETAILS`).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -59,6 +60,8 @@ SUMMARY_GAP = "\u2003\u2003"
 # vanish on a dark theme.
 _DONE_ICON = "☑️"
 _FAILED_ICON = "🚫"
+# A stopped helper was asked to end: calmer than a failed one.
+_STOPPED_ICON = "⏹️"
 _WRITE_ICON = "⏳"
 _LIST_ICON = "📜"
 _LOOKUP_ICON = "🔍"
@@ -77,7 +80,7 @@ _HELPER_ICONS: Mapping[HelperAskStatus, str] = {
     "running": _WRITE_ICON,
     "done": _DONE_ICON,
     "failed": _FAILED_ICON,
-    "stopped": _FAILED_ICON,
+    "stopped": _STOPPED_ICON,
 }
 # What stays in view when there are too many helpers: running first, then queued.
 _HELPER_KEEP_ORDER: Mapping[HelperAskStatus, int] = {"running": 0, "queued": 1}
@@ -85,6 +88,7 @@ _HELPER_KEEP_ORDER: Mapping[HelperAskStatus, int] = {"running": 0, "queued": 1}
 LINE_STARTS: tuple[str, ...] = (
     _DONE_ICON,
     _FAILED_ICON,
+    _STOPPED_ICON,
     _WRITE_ICON,
     _LIST_ICON,
     _LOOKUP_ICON,
@@ -477,12 +481,13 @@ def format_plan_lines(content: Sequence[ContentBlock]) -> tuple[str, ...]:
     return tuple(line.replace("`", "'") for line in lines)
 
 
-def shown_helpers(helpers: Sequence[HelperLine]) -> tuple[tuple[HelperLine, ...], int]:
-    """The helpers a card draws, first asked first, and how many more there are.
+def labelled_helpers(helpers: Sequence[HelperLine]) -> tuple[HelperLine, ...]:
+    """The helpers as every card words them, first asked first.
 
-    At most ``MAX_HELPER_LINES``, the last of them the count of the rest, so running
-    helpers stay in view, then queued ones. A name and a title are other people's words:
-    each becomes one short line of printable characters, and each adapter escapes its own markup.
+    A name and a title are other people's words: each becomes one short line of printable
+    characters, and each adapter escapes its own markup. Lines that would read the same get
+    a number in the order asked (``Copy 1``, ``Copy 2``), which never changes while the turn
+    runs.
     """
     clean = [
         HelperLine(
@@ -492,8 +497,26 @@ def shown_helpers(helpers: Sequence[HelperLine]) -> tuple[tuple[HelperLine, ...]
         )
         for helper in helpers
     ]
+    same = Counter((helper.name, helper.title) for helper in clean)
+    seen: Counter[tuple[str, str | None]] = Counter()
+    labelled: list[HelperLine] = []
+    for helper in clean:
+        key = (helper.name, helper.title)
+        seen[key] += 1
+        name = f"{helper.name} {seen[key]}" if same[key] > 1 else helper.name
+        labelled.append(HelperLine(name, helper.title, helper.status))
+    return tuple(labelled)
+
+
+def shown_helpers(helpers: Sequence[HelperLine]) -> tuple[tuple[HelperLine, ...], int]:
+    """The helpers a card draws (`labelled_helpers`), and how many more there are.
+
+    At most ``MAX_HELPER_LINES``, the last of them the count of the rest, so running
+    helpers stay in view, then queued ones.
+    """
+    clean = labelled_helpers(helpers)
     if len(clean) <= MAX_HELPER_LINES:
-        return tuple(clean), 0
+        return clean, 0
     room = MAX_HELPER_LINES - 1
     ranked = sorted(
         range(len(clean)), key=lambda i: (_HELPER_KEEP_ORDER.get(clean[i].status, 2), i)

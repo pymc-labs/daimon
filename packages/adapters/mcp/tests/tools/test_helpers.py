@@ -746,7 +746,10 @@ async def test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_
     async with committing_sessionmaker() as session:
         held = {f.path for f in await helper_folder.list_files(session, origin_id=origin.id)}
     assert held == {"pics/cat.png", "data.csv"}, "the uploaded file now lives in the folder"
-    with pytest.raises(ToolError, match="No file nope.png in the folder"):
+    with pytest.raises(
+        ToolError,
+        match=r"No file nope.png in the folder.*Put it in the folder first: curl -sS -T <file> \"\S+/helper-folder/\S+/<path>\"",
+    ):
         await _ask(runtime, auth, origin, "argon", files=["nope.png"])
 
 

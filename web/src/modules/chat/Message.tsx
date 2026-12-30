@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Check, ChevronRight, Circle, CircleAlert, Download, FileSpreadsheet, FileText, Loader2, Paperclip, ThumbsDown, ThumbsUp } from "lucide-react"
+import { Check, ChevronRight, Circle, CircleAlert, Download, FileSpreadsheet, FileText, Loader2, Paperclip, Square, ThumbsDown, ThumbsUp } from "lucide-react"
 import { useState } from "react"
 import ReactMarkdown from "react-markdown"
 import { Link } from "react-router"
@@ -106,7 +106,8 @@ function Helpers({ rows, more }: { rows: HelperRow[]; more: number }) {
             {h.status === "running" ? <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
               : h.status === "queued" ? <Circle className="size-3.5 shrink-0 text-faint" />
                 : h.status === "done" ? <Check className="size-3.5 shrink-0 text-success" />
-                  : <CircleAlert className="size-3.5 shrink-0 text-destructive" />}
+                  : h.status === "stopped" ? <span className="grid size-3.5 shrink-0 place-items-center text-muted-foreground"><Square className="size-3 fill-current" /></span>
+                    : <CircleAlert className="size-3.5 shrink-0 text-destructive" />}
             <span className={cn("shrink-0 font-medium", h.status === "running" ? "shimmer" : "text-foreground/80")}>{h.name}</span>
             {h.title && <span className="min-w-0 truncate text-faint">{h.title}</span>}
           </div>

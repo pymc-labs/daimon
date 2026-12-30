@@ -10,6 +10,7 @@ from typing import TypedDict
 
 import structlog
 from daimon.adapters.discord.press import tell_presser
+from daimon.core.confirmation import asked_by_line
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
@@ -27,6 +28,11 @@ log = structlog.get_logger(__name__)
 _RETIRE_S = 2.0
 #: The status of a card nobody answered, in a direct message.
 NOT_ANSWERED = "Not answered in time."
+
+
+def _literal(text: str) -> str:
+    """A helper's name is its own words: keep markdown and mentions in it literal."""
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(text))
 
 
 def _words(
@@ -70,8 +76,10 @@ class ProviderActionView(discord.ui.LayoutView):
         container.add_item(discord.ui.TextDisplay(f"**{status or title}**"))
         if status is not None:
             container.add_item(discord.ui.TextDisplay(title))
-            if direct and status == NOT_ANSWERED:
-                container.add_item(discord.ui.TextDisplay("-# Ask again if it still matters."))
+        if line := asked_by_line(prompt.asked_by):
+            container.add_item(discord.ui.TextDisplay(f"-# {_literal(line)}"))
+        if status is not None and direct and status == NOT_ANSWERED:
+            container.add_item(discord.ui.TextDisplay("-# Ask again if it still matters."))
         if answer is not None:
             row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
             token = secrets.token_urlsafe(12)

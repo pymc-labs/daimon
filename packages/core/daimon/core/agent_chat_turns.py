@@ -42,7 +42,7 @@ from daimon.core.output_delivery import (
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.provider_turn_cost import LATE_TURN_COSTS, ShowDebit
 from daimon.core.session_seal import format_seal_ids
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import file_uploads, mux_state
@@ -61,9 +61,11 @@ from daimon.core.turn.notices import (
     admission_refusal_text,
     ai_service_copy,
 )
+from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.side_costs import shown_cost
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import is_provider_turn, require_explicit_execution
 from daimon.core.turn_hold import RequesterOrg
@@ -686,7 +688,7 @@ class AgentChats:
                                 role_ids=sender.role_ids,
                                 sender=_sender_of(sender),
                             )
-                cost = None if state is None else self._cost(state, row, runner.turn_id)
+                cost = None if state is None else self._cost(state, row, runner.turn_id, admission)
                 async with self._deps.sessionmaker.begin() as db:
                     following = await conversations.finish_turn(
                         db,
@@ -833,27 +835,40 @@ class AgentChats:
             )
 
     def _cost(
-        self, state: TurnState, row: AgentChatConversationRow, turn_id: str
+        self, state: TurnState, row: AgentChatConversationRow, turn_id: str, admission: Admission
     ) -> Decimal | None:
-        """The turn's raw provider cost, before markup, as Claude's is; a cost settled after
-        the turn ended is written then, while no later turn started."""
+        """The turn's raw provider cost, before markup, as Claude's is, with what its helpers
+        used; a cost settled after the turn ended is written then, while no later turn started.
+        Not priced while a helper's cost is not known."""
         markup = self._deps.markup
+        turn = admission.observation or TurnObservation(
+            self._deps.sessionmaker, row.tenant_id, row.platform
+        )
 
-        def raw(debit: float) -> Decimal:
-            return (Decimal(str(debit)) / markup).quantize(_CENTS)
+        def priced(debit: float, show: ShowDebit | None = None) -> Decimal | None:
+            with turn.activate():  # the one sum every footer shows
+                total, _ = shown_cost(debit, markup=markup, show=show)
+            return (
+                (Decimal(str(total)) / markup).quantize(_CENTS)
+                if turn.side_cost(markup)[1]
+                else None
+            )
 
         async def show(debit: float, *, estimated: bool = False) -> bool:
+            if (cost := priced(debit)) is None:  # a helper has not reported: nothing to write yet
+                return True
             async with self._deps.sessionmaker.begin() as db:
                 return await conversations.set_cost(
                     db,
                     tenant_id=row.tenant_id,
                     conversation_id=row.id,
                     turn_id=turn_id,
-                    cost_usd=raw(debit),
+                    cost_usd=cost,
                 )
 
-        debit = LATE_TURN_COSTS.turn_debit(state.usage_totals, markup=markup, show=show)
-        return None if debit is None else raw(debit)
+        with turn.activate():
+            debit = LATE_TURN_COSTS.turn_debit(state.usage_totals, markup=markup, show=show)
+        return None if debit is None else priced(debit, show)
 
     async def _beat(self, row: AgentChatConversationRow, runner: _Runner) -> None:
         while True:

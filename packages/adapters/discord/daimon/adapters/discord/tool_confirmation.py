@@ -38,6 +38,7 @@ from daimon.core.confirmation import (
     ConfirmationAnswer,
     ConfirmationHook,
     ConfirmationPrompt,
+    asked_by_line,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.membership import Membership
@@ -105,6 +106,8 @@ type LeadDetailsCheck = Callable[[ConfirmationPrompt, str], Awaitable[tuple[str,
 
 def _body(card: ConfirmationCard) -> list[str]:
     lines = [f"**{_safe_text(card.headline)}**"]
+    if line := asked_by_line(card.asked_by):
+        lines.append(f"-# {_safe_text(line)}")
     if card.body:
         lines.append(_safe_text(card.body))
     if card.consequence:

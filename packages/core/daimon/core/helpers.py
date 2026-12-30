@@ -57,7 +57,13 @@ from daimon.core.channel_backend import (
     make_backend_service,
 )
 from daimon.core.config import load_turn_settings
-from daimon.core.confirmation import ConfirmationHook
+from daimon.core.confirmation import (
+    ApprovedConfirmation,
+    AskedBy,
+    ConfirmationAnswer,
+    ConfirmationHook,
+    ConfirmationPrompt,
+)
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.helper_folder import (
@@ -139,6 +145,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionHook,
     ProviderActionPrompt,
 )
+from daimon.core.turn.side_costs import count_helper_cost, follow_helper
 from daimon.core.turn.state import (
     TextBlock,
     TurnState,
@@ -146,6 +153,7 @@ from daimon.core.turn.state import (
     extract_final_response,
     last_tool_index,
 )
+from daimon.core.turn.status_lines import labelled_helpers
 from daimon.core.turn_origin import current_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -159,6 +167,8 @@ MAX_REPLY_CHARS = 20_000
 MAX_LISTED = 20
 #: What a copy of the asking agent is called on the card and in the folder.
 COPY_NAME = "Copy"
+#: What a temporary helper is called with no model named.
+TEMPORARY_NAME = "Helper"
 #: Longest name of a helper's directory in the folder.
 MAX_DIR_CHARS = 60
 #: How often the asking turn's process looks for new asks while one runs, and while
@@ -453,6 +463,12 @@ class _Desk:
     lanes: dict[str, PreparedTurn] = field(default_factory=dict[str, PreparedTurn])
     # What the asking agent has, for the agents it makes; read on the first ask of one.
     maker: HelperMaker | None = None
+    # Each ask's own turn record, which says what it cost (`_count_costs`).
+    turns: dict[uuid.UUID, TurnObservation] = field(
+        default_factory=dict[uuid.UUID, TurnObservation]
+    )
+    # What the card calls each helper, by conversation, for the approvals it asks for.
+    labels: dict[str, AskedBy] = field(default_factory=dict[str, AskedBy])
 
     def is_copy(self, ask: HelperAskRow | HelperAskState) -> bool:
         return _is_copy(ask.lane, ask.helper_agent_id, self.self_id)
@@ -479,6 +495,7 @@ class _Desk:
                 log.warning("helpers.poll_failed", err_type=type(error).__name__, exc_info=error)
             else:
                 self._show(states)
+                self._count_costs(states)
                 await self._follow(states)
                 for ask in claimed:
                     await self._start(ask, states)
@@ -498,13 +515,19 @@ class _Desk:
 
     def _show(self, states: list[HelperAskState]) -> None:
         """The card's lines: one per conversation, first asked first, as its latest ask stands."""
+        lines = helper_lines(states, self.self_id)
+        self.labels = asked_by_helpers(lines)
+        if self.observation is not None:
+            self.observation.helpers = tuple(lines.values())
+
+    def _count_costs(self, states: list[HelperAskState]) -> None:
+        """What each ask's turn used so far goes on the asking turn's record, which the cost
+        shown for the reply reads. Each poll reads it again: a provider may report late."""
         if self.observation is None:
             return
-        lines: dict[str, HelperLine] = {}
         for state in states:
-            name = COPY_NAME if self.is_copy(state) else state.helper_name
-            lines[state.conversation] = HelperLine(name, state.title, state.status)
-        self.observation.helpers = tuple(lines.values())
+            if (turn := self.turns.get(state.id)) is not None:
+                count_helper_cost(self.observation, str(state.id), turn, status=state.status)
 
     async def _follow(self, states: list[HelperAskState]) -> None:
         """Stop the helpers whose asks were stopped, and close an ask no task is serving."""
@@ -555,6 +578,8 @@ class _Desk:
                 await helper_asks.stop_open_asks(
                     session, origin_id=self.origin.id, now=datetime.now(UTC)
                 )
+                states = await helper_asks.list_states(session, origin_id=self.origin.id)
+            self._count_costs(states)
         finally:
             for key in self.picked:
                 # One left behind must not keep the others, nor end the asking turn.
@@ -856,6 +881,10 @@ class _Desk:
             money=self.budget.left(),
         )
         admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
+        if admission.observation is not None:
+            self.turns[ask.id] = admission.observation
+            if self.observation is not None:
+                follow_helper(admission.observation, self.observation, str(ask.id))
         if ask.lane is None and admission.limits is not None:
             self.made.add(ask.conversation)
         price: HelperPrice | None = None
@@ -999,6 +1028,10 @@ class _Desk:
                 return counted()
 
             ended_in = prepared.ma_session_id
+
+            def label() -> AskedBy | None:
+                return self.labels.get(ask.conversation)
+
             try:
                 outcome = await run_prepared_turn(
                     deps,
@@ -1019,8 +1052,8 @@ class _Desk:
                     origin="helper",
                     attended=True,
                     deadline=self.deadline,
-                    confirm_write=self.confirm_write,
-                    provider_action=_in_thread(self.provider_action, asking.thread_id),
+                    confirm_write=_asked_by(self.confirm_write, label),
+                    provider_action=_in_thread(self.provider_action, asking.thread_id, label),
                 )
                 # Some providers report what a turn used only after its last render.
                 runs[-1].see(outcome.state)
@@ -1051,15 +1084,78 @@ class _Desk:
         return "done", f"{notes}\n\n{reply}" if notes else reply
 
 
-def _in_thread(hook: ProviderActionHook | None, thread_id: str) -> ProviderActionHook | None:
-    """``hook`` with prompts placed in the asking thread: the helper's session runs under
-    its own key, but the person answers where they asked."""
+def helper_lines(states: Sequence[HelperAskState], self_id: str | None) -> dict[str, HelperLine]:
+    """One line per conversation, first asked first, as its latest ask stands."""
+    lines: dict[str, HelperLine] = {}
+    for state in states:
+        name = (
+            COPY_NAME if _is_copy(state.lane, state.helper_agent_id, self_id) else state.helper_name
+        )
+        lines[state.conversation] = HelperLine(name, state.title, state.status)
+    return lines
+
+
+def asked_by_helpers(lines: dict[str, HelperLine]) -> dict[str, AskedBy]:
+    """What an approval card says of each conversation's helper, numbered as its progress
+    line is."""
+    return {
+        conversation: AskedBy(
+            name=None if line.name == TEMPORARY_NAME else line.name, title=line.title
+        )
+        for conversation, line in zip(lines, labelled_helpers(tuple(lines.values())), strict=True)
+    }
+
+
+async def asking_helper(session: AsyncSession, origin: TurnOriginRow) -> AskedBy | None:
+    """The helper whose turn `origin` is, as its progress line names it, for an approval card
+    that turn raised; None when `origin` is no helper's."""
+    if origin.helper_of is None:
+        return None
+    states = await helper_asks.list_states(session, origin_id=origin.helper_of)
+    asker = await helper_asks.asker_agent(session, origin_id=origin.helper_of)
+    mine = next(
+        (
+            state.conversation
+            for state in states
+            if origin.session_thread_id
+            == helper_thread_key(
+                origin.thread_id,
+                state.conversation,
+                turn=None if state.lane is None else origin.helper_of,
+            )
+        ),
+        None,
+    )
+    if mine is None:  # its asks are gone: the card still goes out, as the helper's
+        return None
+    return asked_by_helpers(helper_lines(states, asker))[mine]
+
+
+def _asked_by(
+    hook: ConfirmationHook | None, label: Callable[[], AskedBy | None]
+) -> ConfirmationHook | None:
+    """``hook`` with each card saying which helper asked."""
+    if hook is None:
+        return None
+
+    async def asked(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
+        return await hook(prompt.model_copy(update={"asked_by": label()}))
+
+    return asked
+
+
+def _in_thread(
+    hook: ProviderActionHook | None, thread_id: str, label: Callable[[], AskedBy | None]
+) -> ProviderActionHook | None:
+    """``hook`` with prompts placed in the asking thread, and saying which helper asked: the
+    helper's session runs under its own key, but the person answers where they asked."""
     if hook is None:
         return None
 
     async def placed(prompt: ProviderActionPrompt) -> NativeActionResponse | None:
         requester = replace(prompt.context.requester, thread_id=thread_id)
-        return await hook(replace(prompt, context=replace(prompt.context, requester=requester)))
+        context = replace(prompt.context, requester=requester)
+        return await hook(replace(prompt, context=context, asked_by=label()))
 
     return placed
 

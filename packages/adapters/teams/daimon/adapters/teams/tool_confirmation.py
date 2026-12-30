@@ -36,6 +36,7 @@ from daimon.core.confirmation import (
     ConfirmationAnswer,
     ConfirmationHook,
     ConfirmationPrompt,
+    asked_by_line,
 )
 from daimon.core.membership import Membership
 from daimon.core.native_admins import GroupLookupFailed
@@ -172,6 +173,8 @@ def confirmation_adaptive_card(
     body: list[CardElement] = [
         RichTextBlock(inlines=[TextRun(text=card.headline, weight="Bolder", size="Medium")])
     ]
+    if line := asked_by_line(card.asked_by):
+        body.append(RichTextBlock(inlines=[TextRun(text=line, size="Small", is_subtle=True)]))
     if card.body:
         body.append(RichTextBlock(inlines=[TextRun(text=card.body)]))
     if card.consequence:

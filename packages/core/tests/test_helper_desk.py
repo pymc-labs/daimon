@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -24,6 +25,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.gemini_outputs import gemini_outputs
 from daimon.testing.session_outputs import SessionOutputs
 from daimon.testing.turn_fakes import deps_for
+from daimon.testing.usage_calls import MODEL_CALL_USD, model_call
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 LEAD = "ag_lead"
@@ -173,6 +175,53 @@ async def test_a_stopped_helper_is_cancelled_and_frees_its_place(
         await desk.stop()
 
 
+async def test_a_message_to_a_running_helper_waits_until_its_reply_ends(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm)
+    first_over = asyncio.Event()
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        if ask.message == "first":
+            await first_over.wait()
+        return "done", ask.message
+
+    await _ask(sm, origin, "first")
+    await _ask(sm, origin, "second")
+    desk = _desk(sm, origin, runner)
+    serving = asyncio.create_task(desk.serve())
+    try:
+        await _until(sm, origin, {"first": "running", "second": "queued"})
+        first_over.set()
+        await _until(sm, origin, {"first": "done", "second": "done"})
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await desk.stop()
+
+
+async def test_a_helper_still_running_when_its_turn_ends_is_stopped(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm)
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        await cancel.wait()
+        return "stopped", "stopped"
+
+    await _ask(sm, origin, "slow")
+    desk = _desk(sm, origin, runner)
+    serving = asyncio.create_task(desk.serve())
+    await _until(sm, origin, {"slow": "running"})
+    serving.cancel()
+    await asyncio.gather(serving, return_exceptions=True)
+    await desk.stop()
+
+    assert await _statuses(sm, origin) == {"slow": "stopped"}, "its work ends with the turn"
+
+
 async def test_a_helper_that_fails_frees_its_place_for_its_next_ask(
     db_committing_engine: AsyncEngine,
 ) -> None:
@@ -244,6 +293,51 @@ async def test_the_card_shows_each_conversation_once_first_asked_first(
         serving.cancel()
         await asyncio.gather(serving, return_exceptions=True)
         await desk.stop()
+
+
+async def test_what_each_asks_turn_used_goes_on_the_asking_turn_until_the_desk_stops(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm)
+    observation = TurnObservation(sm, origin.tenant_id, "slack")
+    turns: dict[str, TurnObservation] = {}
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        turn = turns[ask.message] = TurnObservation(
+            sm, origin.tenant_id, "slack", session_id="helper"
+        )
+        turn.note_usage(
+            model_call(origin.tenant_id, ask.message, session_id="helper"), metered=True
+        )
+        desk.turns[ask.id] = turn
+        return "done", "ok"
+
+    # One helper asked twice: each of its turns counts.
+    await _ask(sm, origin, "one", name="Ada")
+    await _ask(sm, origin, "two", name="Ada")
+    desk = _desk(sm, origin, runner, observation=observation)
+    serving = asyncio.create_task(desk.serve())
+    call = Decimal(MODEL_CALL_USD)
+
+    async def counted(usd: Decimal) -> bool:
+        return observation.side_cost(Decimal(1)) == (usd, True)
+
+    try:
+        assert await eventually(lambda: counted(2 * call)), (
+            f"both turns of one helper count: {observation.side_costs}"
+        )
+        # A provider that reports late: the next poll counts it.
+        turns["one"].note_usage(model_call(origin.tenant_id, "late", session_id="helper"))
+        assert await eventually(lambda: counted(3 * call)), (
+            f"a cost reported after the turn ended is counted: {observation.side_costs}"
+        )
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        turns["two"].note_usage(model_call(origin.tenant_id, "last", session_id="helper"))
+        await desk.stop()
+    assert observation.side_cost(Decimal(1)) == (4 * call, True), "stopping counts it once more"
 
 
 async def test_an_ask_from_the_previous_releases_tool_runs_as_a_fresh_copy(

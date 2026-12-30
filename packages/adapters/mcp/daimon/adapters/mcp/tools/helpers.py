@@ -40,7 +40,7 @@ from daimon.core.helper_folder import (
     folder_commands,
     one_file,
 )
-from daimon.core.helpers import MAX_REPLY_CHARS
+from daimon.core.helpers import MAX_REPLY_CHARS, TEMPORARY_NAME
 from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
 from daimon.core.stores import helper_asks, helper_folder
@@ -75,7 +75,7 @@ COPY_NAME = "Your copy"
 COPY_PURPOSE = "A fresh copy of you for part of the work."
 #: What the agent asks to set up a temporary helper, and what one is called with no model named.
 NEW = "new"
-NEW_NAME = "Helper"
+NEW_NAME = TEMPORARY_NAME
 NEW_PURPOSE = (
     "A temporary helper for one job, on any model the person may use here. Nothing is saved."
 )
@@ -381,8 +381,10 @@ async def _shown_files(
     }
     missing = [entry for entry in handles if entry not in landed]
     if missing:
+        push = folder_commands(_folder_base(runtime, origin) or "").push_file
         raise ToolError(
-            f"No file {', '.join(missing)} in the folder, and no uploaded file with that handle id."
+            f"No file {', '.join(missing)} in the folder, and no uploaded file with that handle "
+            f"id. Put it in the folder first: {push}"
         )
     shown: list[UploadedFile] = []
     for entry in entries:
@@ -487,6 +489,10 @@ async def _ask_helper_impl(
         raise ToolError("A copy can't be asked again in this message. Ask a new copy.")
     if not message.strip():
         raise ToolError("Say what the helper should do.")
+    if chosen.agent_id == NEW and earlier is None and not _title(title):
+        raise ToolError(
+            "Give a new helper a title: a few words on what it does. The person sees it."
+        )
     entries = list(dict.fromkeys(h.strip() for h in files or []))
     if len(entries) > helper_asks.MAX_FILES:
         raise ToolError(f"Give a helper at most {helper_asks.MAX_FILES} files per ask.")
@@ -564,7 +570,7 @@ async def _wait_for_helpers_impl(
     except ValueError as exc:
         raise ToolError("Use the ask ids ask_helper gave you for this message.") from exc
     if not ids:
-        raise ToolError("Name the asks to wait for.")
+        raise ToolError("Say which helpers to wait for: pass their ask ids.")
     return HelperAnswers(answers=await _wait(runtime, auth, origin, ids, first=first))
 
 
@@ -583,7 +589,9 @@ async def _stop_helper_impl(
             session, tenant_id=auth.tenant_id, origin_id=origin.id, ids=ids
         )
         if not found:
-            raise ToolError("No ask with that id in this message.")
+            raise ToolError(
+                "No ask with that id in this message. Use an ask id ask_helper gave you."
+            )
         await helper_asks.stop_open_asks(
             session, origin_id=origin.id, now=datetime.now(UTC), conversation=found[0].conversation
         )
@@ -599,15 +607,16 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context,
         origin_context_id: str,
     ) -> HelperList:
-        """The agents you may ask for help during this turn with `ask_helper`: id, name, purpose.
+        """Who you may ask for help in this turn, the helpers you have asked, and the shared folder.
 
-        These are the other agents the person may use here, `self` when you may ask copies
-        of yourself, and `new` when you may set up a temporary helper. If the person names
-        an agent that is not listed (by name or role, in any spelling), say so in your first
-        reply and ask whether to go on without it. A model they name ("ask Astra") is not a
-        missing agent: it is `new` on that model. Also returns the helpers you asked in this
-        message (`asks`: id, helper, title, status) and the commands for the folder you share
-        with them (`folder`).
+        `helpers` is who you may give to `ask_helper` (id, name, purpose): `self` is a copy of
+        you, `new` a temporary helper on any model the person may use here. `asks` is the
+        helpers you asked in this message (id, helper, title, status). `folder` holds the
+        commands for the folder you share with them.
+
+        If the person names an agent that is not listed, say so in your first reply and ask
+        whether to go on without it. A model they name ("ask Astra") is not a missing agent:
+        ask `new` on that model.
         """
         return await _list_helpers_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id
@@ -631,14 +640,14 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             Field(
                 description=(
                     "Everything the helper needs: the task, the facts and what to send back. "
-                    "It can't see this conversation's history or files you don't share."
+                    "It can't see this conversation or files you don't share."
                 ),
                 max_length=MAX_MESSAGE_CHARS,
             ),
         ],
         wait: Annotated[
             bool,
-            Field(description="False to start it and ask other helpers before waiting."),
+            Field(description="False to start it and go on, then call wait_for_helpers."),
         ] = True,
         files: Annotated[
             list[str] | None,
@@ -648,19 +657,14 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             str | None,
             Field(
                 description=(
-                    "What this helper is doing, in a few words, for the person. "
-                    f"Cut at {MAX_TITLE_CHARS} characters."
+                    "What this helper is doing, in a few words, for the person; required with "
+                    f"`new`. Cut at {MAX_TITLE_CHARS} characters."
                 )
             ),
         ] = None,
         model: Annotated[
             str | None,
-            Field(
-                description=(
-                    "Only with `new`: the model the person named, in their words. "
-                    "Leave it out to stay on your own."
-                )
-            ),
+            Field(description=("Only with `new`: the model the person named, in their words.")),
         ] = None,
         tools: Annotated[
             list[str] | None,
@@ -672,42 +676,38 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             ),
         ] = None,
     ) -> HelperAnswer:
-        """Ask another agent (`list_helpers`) to do part of this turn's work, on its own model, and get its reply.
+        """Ask another agent to do part of this turn's work, and get its reply.
 
-        It works for the same person in this conversation, with its own tools, keys and
-        rules; nothing it writes is posted, and a write skips its approval card only when
-        both your Approvals setting and its own allow writes. `self`, when listed, is a
-        fresh copy of you each time: ask it several times without waiting to work in
-        parallel. To message a helper again, pass its `ask_id` as `helper`: it goes on with
-        the same conversation, model and tools, a copy or temporary helper too. While
-        `status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`
-        (`first=true` to hear the first to finish); `stop_helper` ends one.
-        Helpers and the folder end with your turn, so wait for replies before you answer.
+        `helper` is a name from `list_helpers`, `self` for a copy of you (each ask starts a
+        new one), or `new` for a temporary helper. A temporary helper needs a `title`, and
+        nothing of it is saved. Name a `model` only when the person did, and `tools` only
+        for what the job needs, never more than you have. When the person wants another
+        model's answer or a second opinion ("ask Astra"), use `new` on that model, never an
+        agent made for another purpose, and never create or copy one.
 
-        `new` sets up a temporary helper for one job. `message` is all it is told. Without
-        `tools` it has an empty sandbox and the shared folder, nothing else. Hand it only what
-        the job needs: `web_search`, `web_fetch`, one of your connected servers, or
-        `daimon-mcp` (Daimon's own tools, with the person's connections); never more than you
-        have. Nothing of it is saved, and it ends with your turn.
+        The helper works for the same person. Its reply comes back to you, not to the
+        person. A write that needs the person's approval asks them on a card that names the
+        helper. Send each helper one job, and never ask the helper that built something to
+        review it.
 
-        When the person wants another model's answer or a second opinion ("ask Astra", "have
-        DeepSeek think about this"), use `new` with that `model`. Never use an agent made for
-        another purpose for it, and never create or copy one. Name a model only when the
-        person did.
-
-        A helper other than `self` and `new` runs one ask at a time; more asks to it wait
-        until it finishes. Copies, temporary helpers and agents made in this turn share one
-        spending limit; when it is used up, they stop. An agent made in this turn has only its
-        maker's tools and connections. Send each helper one job, and never ask the helper that
-        built something to review it.
+        To work in parallel, ask each helper with `wait=false`, then call `wait_for_helpers`
+        (`first=true` to take replies as they finish). A message to a helper that is still
+        working waits until its reply ends. To redirect it now, call `stop_helper`, then ask
+        again with its `ask_id` as `helper`: it goes on in the same conversation, with the
+        same model and tools. Copies, temporary helpers and agents made in this turn share
+        one spending limit, and stop when it is used up.
+        An agent made in this turn can use only what its maker has, until the person's next
+        message.
 
         You and your helpers share one folder for this message; `list_helpers` gives its
-        commands. Put files in it, and name their paths in `files` to show a helper images
-        or videos directly. Handle ids from `create_file_upload_url` still work in `files`:
-        the file is copied into the folder under its name. What a helper writes in the
-        folder comes back in the answer's `files` (`path`, `size`, `url`): download one with
-        `curl -sS -o <name> "<url>"`. Deliver one to the person as you would a file you made.
-        """  # noqa: E501
+        commands. Put files in it and list their paths in `files` to show them to a helper.
+        A handle id from `create_file_upload_url` works too: the file is copied in under its
+        name. What a helper writes in the folder comes back in the answer's `files` (`path`,
+        `size`, `url`): download one with `curl -sS -o <name> "<url>"`. Send one to the
+        person as you would a file you made.
+
+        Helpers and the folder end with your turn: wait for replies before you answer.
+        """
         return await _ask_helper_impl(
             runtime,
             await _auth(ctx),
@@ -736,11 +736,11 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             ),
         ] = False,
     ) -> HelperAnswers:
-        """Wait for helpers' replies; returns when all of them finish or after about a minute.
+        """Wait for helpers' replies: returns when all finish, or after under a minute.
 
         Call again for any still `queued` or `running`. Don't write your final answer while
-        one is still open: keep waiting. If you must stop, name the helper still running
-        and say its work stops with your turn; offer to ask it again in a new message.
+        one is still open: keep waiting. If you must stop, name the helper still running and
+        say its work stops with your turn; offer to ask it again in a new message.
         """
         return await _wait_for_helpers_impl(
             runtime,
@@ -758,8 +758,7 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperAnswer:
         """Stop a helper: its running ask and any waiting for it end, and its work stops.
 
-        What it already wrote in the folder stays. Ask it again with its `ask_id` to go on
-        in the same conversation.
+        Ask it again with its `ask_id` as `helper` to go on in the same conversation.
         """
         return await _stop_helper_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_id=ask_id

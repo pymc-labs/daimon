@@ -107,15 +107,16 @@ from daimon.core.stores import (
     connection_moves,
     connections,
     credential_requests,
+    helper_asks,
     mcp_oauth_flows,
 )
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
-from daimon.core.stores.domain import FeatureTarget, Role, TenantRow
+from daimon.core.stores.domain import FeatureTarget, Role, TenantRow, helper_thread_key
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token, revoke_mcp_token
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import create_origin, list_active_origins
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
@@ -639,6 +640,75 @@ async def test_always_ask_records_a_card_bound_to_the_relay_and_the_server(rig: 
     )
     assert card.args_digest == expected, "the digest binds the relay route and the server url"
     assert card.reference["server_key"] == _KEY, "the wake runs it through the same relay"
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "line"),
+    [
+        (None, "Researcher", "Asked by a helper, Researcher: Check the sums"),
+        ("self", "Researcher", "Asked by a helper, Copy: Check the sums"),
+        ("new", "Helper", "Asked by a helper: Check the sums"),
+    ],
+    ids=["saved agent", "copy", "temporary helper"],
+)
+async def test_a_card_a_helper_asks_for_says_which_helper_asked(
+    rig: Rig, kind: Literal["self", "new"] | None, name: str, line: str
+) -> None:
+    """Through the relay the card names the helper like its progress line does."""
+    now = dt.datetime.now(dt.UTC)
+    agent = _MA_AGENT if kind else "ag_data"  # a saved agent is another one than the asker
+    async with rig.sessions.begin() as session:
+        [asker] = await list_active_origins(
+            session,
+            tenant_id=rig.tenant_id,
+            account_id=rig.account_id,
+            platform="discord",
+            now=now,
+        )
+        ask = await helper_asks.create_ask(
+            session,
+            tenant_id=rig.tenant_id,
+            origin_id=asker.id,
+            helper_agent_id=agent,
+            helper_name=name,
+            message="Do the job",
+            now=now,
+            lane_kind=kind,
+            title="Check the sums",
+        )
+        grant = f"grant-{uuid.uuid4()}"
+        await create_origin(
+            session,
+            tenant_id=rig.tenant_id,
+            account_id=rig.account_id,
+            platform="discord",
+            parent_channel_id=asker.parent_channel_id,
+            thread_id=asker.thread_id,
+            responder_ma_agent_id=agent,
+            responder_name=name,
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=now + dt.timedelta(hours=1),
+            now=now,
+            sender_foreign=False,
+            shared_channel=False,
+            chat_session_id=grant,
+            attended=True,
+            helper_of=asker.id,
+            helper_key=None
+            if ask.lane is None
+            else helper_thread_key(asker.thread_id, ask.lane, turn=asker.id),
+        )
+    claims = rig.claims(
+        chat_session_id=grant,
+        chat_agent_id=str(derive_agent_uuid(tenant_id=rig.tenant_id, ma_agent_id=agent)),
+    )
+
+    await rig.send("tools/call", {"name": "write", "arguments": {"text": "hi"}}, claims=claims)
+
+    [card] = await _cards(rig)
+    assert host_calls.requested_call_card(card).facts[0] == line
 
 
 async def _approved_credential(
