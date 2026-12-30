@@ -55,6 +55,7 @@ from mux.drivers.gemini.storage import Records, Storage, session_keys
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
     NO_TOOLS_TOOL,
+    DeleteTransport,
     EnvironmentTransport,
     SDKTransport,
     SelfHostedTransport,
@@ -184,6 +185,7 @@ class GeminiManagedAgents:
 
 __all__ = [
     "BASE_AGENT",
+    "DeleteTransport",
     "EnvironmentTransport",
     "SelfHostedTransport",
     "self_hosted_id",
