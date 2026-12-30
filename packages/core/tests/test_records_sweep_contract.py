@@ -63,6 +63,8 @@ PORT_ALLOWED = {
     "core/daimon/core/session_preparation.py": SESSIONS,
     "core/daimon/core/turn/": SESSIONS,
     "core/daimon/core/headless_runner.py": SESSIONS,
+    "core/daimon/core/helper_mounts.py": "mounts files into Anthropic sessions only; a helper "
+    "elsewhere opens the shared folder",
     "core/daimon/core/long_jobs_ma.py": SESSIONS,
     "core/daimon/core/tenant_retirement.py": RETIRED,
     "core/daimon/core/pending_file_sweeper.py": SESSIONS,
