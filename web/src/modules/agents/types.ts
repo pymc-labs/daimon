@@ -262,10 +262,6 @@ export type EnvironmentInput = {
   allow_package_managers: boolean; allow_mcp_servers: boolean; packages: Partial<Record<Ecosystem, string[]>>
 }
 
-/** What an agent remembers: whether it has shared memory, and (admins) a store per channel. */
-export type MemoryPlace = { store: string; platform: string; name: string }
-export type KnowledgeStores = { shared: boolean; channels: MemoryPlace[] }
-
 /** An agent's own rule on one tool (`connection/tool`), for every channel; `revision` 0 is no rule yet. */
 export type AgentToolRule = { tool: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number; active: boolean }
 /** `active` is tool safety with agent rules; while it is off only rules for the connections' `connection_urls` can be kept.

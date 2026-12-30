@@ -175,7 +175,6 @@ DIRECT_GUARDS = {
     "core/daimon/core/channel_rules.py": "sealed_outside",
     "core/daimon/core/channel_backend.py": "sealed_outside",
     "core/daimon/core/agent_target.py": "sealed_outside",
-    "core/daimon/core/agent_knowledge.py": "sealed_outside",
     "core/daimon/core/approval_gate.py": "sealed_outside",
     "core/daimon/core/features/service.py": "sealed_outside",
     "adapters/mcp/daimon/adapters/mcp/tools/_pin_guard.py": "authorize",
@@ -273,41 +272,6 @@ async def test_a_member_keeps_a_feature_change_an_admin_outside_loses(
     await fs._require_inside(_sessions, actor(True, frozenset({"C_ACME"})), spec, "channel", place)  # pyright: ignore[reportPrivateUsage,reportArgumentType]
     with pytest.raises(Exception, match="private"):
         await fs._require_inside(_sessions, actor(True), spec, "channel", place)  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-
-
-@pytest.mark.asyncio
-async def test_memory_text_is_refused_by_the_stores_channel_not_the_agents_home(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A shared agent has no home, yet its store for a private channel stays inside-only."""
-    import uuid
-
-    from daimon.core import agent_knowledge as ak
-    from daimon.core.agent_editing import AgentActor, AgentEditError
-    from daimon.core.authz import Surface
-
-    async def load(*_a: object, **_k: object) -> TenantAccessPolicy:
-        return TenantAccessPolicy(channel_rules={"C_ACME": ChannelRule(readers="inside")})
-
-    async def store_id(*_a: object, **_k: object) -> str:
-        return "mem_1"
-
-    monkeypatch.setattr(ak, "load_access_policy", load)
-    monkeypatch.setattr(ak, "get_channel_memory_store_id", store_id)
-    # A Claude record keeps its memory on Anthropic; any client stand-in counts as keyed.
-    deps = type("D", (), {"session_factory": staticmethod(_sessions), "client": object()})()
-    record = type("A", (), {"id": "agent_claude"})()
-    target = type("T", (), {"agent_id": uuid.uuid4(), "agent": record})()
-    tenant = uuid.uuid4()
-
-    def actor(subject: Subject) -> AgentActor:
-        return AgentActor(tenant, uuid.uuid4(), subject, Surface.CONFIG)
-
-    with pytest.raises(AgentEditError, match="private"):
-        await ak._store(deps, target, actor(OUTSIDE), "discord/C_ACME")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-    for who, channel in ((INSIDE, "C_ACME"), (OUTSIDE, "C_OPEN")):
-        found = await ak._store(deps, target, actor(who), f"discord/{channel}")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-        assert getattr(found, "id", None) == "mem_1"
 
 
 def test_only_listed_read_only_functions_use_the_view_only_setup_property() -> None:
