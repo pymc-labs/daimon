@@ -8,8 +8,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0314_thread_model_agent"
-down_revision = "0313_workflow_message_trigger"
+revision = "0315_thread_model_agent"
+down_revision = "0314_gemini_pending_deletes"
 branch_labels = None
 depends_on = None
 
