@@ -51,7 +51,7 @@ from daimon.core.support import (
     parse_menu,
 )
 from daimon.testing.factories import make_account, make_tenant
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -618,7 +618,7 @@ async def test_every_docstring_example_is_valid_and_runs(
     committing_sessionmaker: Factory, own_channel: None
 ) -> None:
     """Each tool's documented example passes its schema, and the story of them works."""
-    mcp = MCPTestServer(name="t")
+    mcp = FastMCP(name="t")
     tools.register_support_tools(mcp, MagicMock())
     listed = {t.name: t for t in await mcp.list_tools()}
     assert set(listed) == {

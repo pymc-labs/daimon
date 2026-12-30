@@ -41,8 +41,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -100,7 +99,7 @@ class World:
 
     async def call(self, auth: AuthIdentity, tool: str, **arguments: Any) -> Any:
         arguments = {"origin_context_id": self.origin_id} | arguments
-        mcp = MCPTestServer(name="t")
+        mcp = FastMCP(name="t")
         mcp.add_middleware(_SeedAuthMiddleware(auth))
         register_skill_tools(mcp, self.runtime)
         agent_edits.register_agent_edit_tools(mcp, self.runtime)
@@ -1479,7 +1478,7 @@ def test_every_tool_that_changes_skills_asks_first_or_is_on_the_short_list() -> 
     import daimon.adapters.mcp.tools as tools
     from daimon.core.tool_safety import CARDED_TOOLS, CONFIRMED_DAIMON_TOOLS
 
-    mcp = MCPTestServer(name="all")
+    mcp = FastMCP(name="all")
     not_read: set[str] = set()
     for module_info in pkgutil.iter_modules(tools.__path__):
         module = importlib.import_module(f"{tools.__name__}.{module_info.name}")

@@ -9,14 +9,13 @@ from daimon.adapters.mcp.middleware.harness_call import (
     HarnessCallMiddleware,
     harness_call,
 )
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client, Context
+from fastmcp import Client, Context, FastMCP
 from fastmcp.tools import ToolResult
 from mux.drivers.selfhosted.wire import CALL_META
 
 
 async def test_a_request_is_the_harness_call_its_meta_names() -> None:
-    mcp = MCPTestServer("t")
+    mcp = FastMCP("t")
     mcp.add_middleware(HarnessCallMiddleware())
     seen: list[HarnessCall | None] = []
 

@@ -18,7 +18,7 @@ from daimon.core.compute_cloud_run import (
 from daimon.core.compute_models import ComputeResource, ComputeSession, MachineState
 from daimon.core.compute_provider import ComputeProviderError, app_name
 from daimon.core.config import ComputeProfile, ComputeSettings
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from google.auth import exceptions as google_exceptions
 from pydantic import SecretStr
 
@@ -358,7 +358,7 @@ class Routed(httpx.AsyncBaseTransport):
 
 async def test_call_sends_the_google_identity_beside_the_session_token():
     owned = session()
-    thin = MCPTestServer("thin-test")
+    thin = FastMCP("thin-test")
     admin_reads = 0
 
     @thin.tool

@@ -10,7 +10,6 @@ from contextlib import asynccontextmanager
 
 import httpx
 from daimon.testing.asgi import asgi_lifespan
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ToolAnnotations
@@ -28,7 +27,7 @@ async def resolve(host: str, port: int) -> str:
 def build_server() -> FastMCP:
     records = {"r1": "open", "r2": "closed"}
     resets: list[dict[str, object]] = []
-    server = MCPTestServer("eval-target")
+    server = FastMCP("eval-target")
 
     def caller() -> dict[str, str | None]:
         headers = get_http_headers(include={"authorization"})

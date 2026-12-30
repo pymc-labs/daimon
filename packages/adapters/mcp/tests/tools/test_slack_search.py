@@ -38,8 +38,7 @@ from daimon.core.stores.slack_user_tokens import upsert_slack_user_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.untrusted import UNTRUSTED_NOTE
 from daimon.testing import make_tenant
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -283,7 +282,7 @@ async def test_dispatch_slack_search_rejects_discord_only_filters(
     auth = _auth()
     await _seed_user_token(runtime, committing_sessionmaker)
     await _seed_turn_context(committing_sessionmaker, auth, channel_id="D9")
-    mcp = MCPTestServer(name="test")
+    mcp = FastMCP(name="test")
     mcp.add_middleware(_SeedAuthMiddleware(auth))
     register_channel_tools(mcp, runtime)
 

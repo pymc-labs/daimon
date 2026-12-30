@@ -21,7 +21,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.channels import register_channel_tools
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.scope import DeploymentDefault
-from daimon.testing.mcp_server import MCPTestServer
+from fastmcp import FastMCP
 from pydantic import SecretStr
 
 
@@ -68,7 +68,7 @@ async def test_rename_thread_tool_is_tagged_discord_only() -> None:
         settings=settings,
         deployment_default=DeploymentDefault(),
     )
-    mcp = MCPTestServer(name="parity")
+    mcp = FastMCP(name="parity")
     register_channel_tools(mcp, runtime)
 
     tools = {tool.name: tool for tool in await mcp.list_tools()}

@@ -33,8 +33,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -438,7 +437,7 @@ async def test_add_remembers_whether_the_server_serves_skills(
 async def test_tools_when_an_input_is_out_of_bounds_then_refused(
     runtime: McpRuntime, tool: str, args: dict[str, Any]
 ) -> None:
-    mcp = MCPTestServer("test")
+    mcp = FastMCP("test")
     tools.register_server_skill_tools(mcp, runtime)
     async with Client(mcp) as client:
         with pytest.raises(ToolError):
@@ -477,7 +476,7 @@ async def test_every_server_skill_tool_answers_an_unserved_workspace_as_unconfig
         monkeypatch.setattr(tools, name, never)
     monkeypatch.setattr(ServesCache, "serves", never)
 
-    mcp = MCPTestServer("test")
+    mcp = FastMCP("test")
     tools.register_server_skill_tools(mcp, runtime)
     async with Client(mcp) as client:
         registered = {t.name: t for t in await client.list_tools()}

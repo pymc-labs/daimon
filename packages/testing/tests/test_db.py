@@ -48,14 +48,32 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.ext.asyncio import session as async_session_module
 from sqlalchemy.pool import ConnectionPoolEntry, NullPool, QueuePool
 
 # A pid past this host's pid_max (4194304 on Linux) can never be alive.
 _DEAD_PID = 4194304
 
 
-async def test_package_drains_continue_after_one_fails(db_clean: None) -> None:
+async def test_package_drains_continue_after_one_fails(
+    db_clean: None, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ran: list[str] = []
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    session = AsyncSession(db_engine)
+    await session.execute(text("SELECT 1"))
+    original_spawn = async_session_module.greenlet_spawn
+
+    async def delayed_spawn(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn == session.sync_session.close:
+            close_started.set()
+            await release_close.wait()
+        return await original_spawn(fn, *args, **kwargs)
+
+    monkeypatch.setattr(async_session_module, "greenlet_spawn", delayed_spawn)
+    exit_task = asyncio.create_task(session.close())
+    await close_started.wait()
 
     async def failing() -> None:
         ran.append("failing")
@@ -66,13 +84,21 @@ async def test_package_drains_continue_after_one_fails(db_clean: None) -> None:
 
     db_fixtures.add_background_drain(failing)
     db_fixtures.add_background_drain(following)
+    drain_task = asyncio.create_task(_drain_background_tasks())
+    marker = asyncio.Event()
+    asyncio.get_running_loop().call_soon(marker.set)
     try:
-        with pytest.raises(RuntimeError, match="first drain failed"):
-            await _drain_background_tasks()
+        await marker.wait()
+        assert not drain_task.done(), "cleanup must await the SQLAlchemy exit after a drain error"
         assert ran == ["failing", "following"]
     finally:
+        release_close.set()
+        await exit_task
+        result = await asyncio.gather(drain_task, return_exceptions=True)
         db_fixtures._PACKAGE_DRAINS.remove(failing)  # pyright: ignore[reportPrivateUsage]
         db_fixtures._PACKAGE_DRAINS.remove(following)  # pyright: ignore[reportPrivateUsage]
+    assert len(result) == 1 and isinstance(result[0], RuntimeError)
+    assert str(result[0]) == "first drain failed"
 
 
 @pytest.mark.asyncio

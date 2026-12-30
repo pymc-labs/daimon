@@ -22,8 +22,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import set_funding_mode
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
-from daimon.testing.mcp_server import MCPTestServer
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -141,7 +140,7 @@ async def test_start_binds_approved_provider_identity_before_any_launch(
     router.add("GET", r"/v1/sessions/ses_parent/events$", lambda _r, _m: list_response(events))
     # No session-create route: any attempt to launch during registration fails.
     ma = build_fake_anthropic(router.dispatch)
-    mcp = MCPTestServer("long jobs")
+    mcp = FastMCP("long jobs")
     tools.register_long_job_tools(
         mcp,
         McpRuntime(
@@ -248,7 +247,7 @@ async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic
     monkeypatch.setattr(tools, "get_conversation_calls", AsyncMock(return_value=record))
     monkeypatch.setattr(tools, "approved_environment", AsyncMock(return_value=approved_at))
     ma = build_fake_anthropic(MARouter().dispatch)  # No routes: any Anthropic call fails.
-    mcp = MCPTestServer("self-hosted long jobs")
+    mcp = FastMCP("self-hosted long jobs")
     tools.register_long_job_tools(
         mcp,
         McpRuntime(
@@ -302,7 +301,7 @@ async def test_start_refuses_origins_without_completion_before_registration_or_s
     sm.begin.side_effect = AssertionError("Unsupported origins must not access job storage")
     router = MARouter()  # No routes: any provider call fails this test.
     ma = build_fake_anthropic(router.dispatch)
-    mcp = MCPTestServer("unsupported long jobs")
+    mcp = FastMCP("unsupported long jobs")
     tools.register_long_job_tools(
         mcp,
         McpRuntime(
@@ -351,7 +350,7 @@ async def test_start_refuses_a_daimon_owned_agent_before_any_read(monkeypatch):
     sm = MagicMock(spec=async_sessionmaker)
     sm.begin.side_effect = AssertionError("A refused agent must not access job storage")
     ma = build_fake_anthropic(MARouter().dispatch)
-    mcp = MCPTestServer("owned agent long jobs")
+    mcp = FastMCP("owned agent long jobs")
     tools.register_long_job_tools(
         mcp,
         McpRuntime(

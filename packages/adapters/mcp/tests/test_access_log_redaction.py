@@ -31,7 +31,6 @@ from daimon.core.config import (
 )
 from daimon.core.observability import install_log_redaction
 from daimon.core.slack_file_token import mint_file_token
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -180,12 +179,13 @@ def test_failing_tool_traceback_in_the_real_app_is_redacted_and_has_no_locals(
     from fastmcp import Client
 
     text_canary, local_canary = secrets.token_hex(12), secrets.token_hex(12)
+    from fastmcp import FastMCP
 
     # create_mcp_app installs the process-wide log redaction; a bare server on
     # the same fastmcp loggers exercises fastmcp's own tool-error logging
     # without the app's auth and middleware in the way.
     _production_mcp_app()
-    mcp = MCPTestServer("redaction-probe")
+    mcp = FastMCP("redaction-probe")
 
     @mcp.tool
     def explode() -> str:
@@ -213,10 +213,10 @@ def test_failing_tool_in_the_real_app_logs_one_json_line(
     exception, not rich's multi-line traceback."""
     import json
 
-    from fastmcp import Client
+    from fastmcp import Client, FastMCP
 
     _production_mcp_app()
-    mcp = MCPTestServer("one-line-probe")
+    mcp = FastMCP("one-line-probe")
 
     @mcp.tool
     def explode() -> str:

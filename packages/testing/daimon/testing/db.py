@@ -1117,30 +1117,40 @@ async def _drain_background_tasks() -> None:
     Forget cached names because the next wipe deletes them.
     """
     first_error: Exception | None = None
-    for drain in _PACKAGE_DRAINS:
+
+    async def finish(drain: Callable[[], Awaitable[object]]) -> object | None:
+        nonlocal first_error
         try:
-            await drain()
+            return await drain()
         except Exception as exc:
             if first_error is None:
                 first_error = exc
-    if first_error is not None:
-        raise first_error
-    await _end_card_polls()
+            return None
+
+    for drain in _PACKAGE_DRAINS:
+        await finish(drain)
+    await finish(_end_card_polls)
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.posted_controls.tool_rule_confirmation import drain_rule_saves
     from daimon.core.turn.outcomes import drain_outcomes
 
-    if remaining := await drain_rule_saves(0.1):
-        raise RuntimeError(f"{remaining} rule saves still own the test database")
-    await cancel_and_wait_pending_agent_faces()
-    await drain_outcomes()
-    await drain_ops_events()
-    await drain_budget_notices()
-    await platform_names.settle()
-    platform_names.forget_all()
-    await _wait_for_sqlalchemy_exits()
+    if (remaining := await finish(lambda: drain_rule_saves(0.1))) and first_error is None:
+        first_error = RuntimeError(f"{remaining} rule saves still own the test database")
+    await finish(cancel_and_wait_pending_agent_faces)
+    await finish(drain_outcomes)
+    await finish(drain_ops_events)
+    await finish(drain_budget_notices)
+    await finish(platform_names.settle)
+    try:
+        platform_names.forget_all()
+    except Exception as exc:
+        if first_error is None:
+            first_error = exc
+    await finish(_wait_for_sqlalchemy_exits)
+    if first_error is not None:
+        raise first_error
 
 
 _SQLALCHEMY_EXIT_COROUTINES = {

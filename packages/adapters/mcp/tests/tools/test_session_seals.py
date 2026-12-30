@@ -52,7 +52,6 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
-from daimon.testing.mcp_server import MCPTestServer
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -1070,7 +1069,7 @@ async def test_long_job_source_and_worker_remain_private_after_unseal(
 
     from daimon.adapters.mcp.tools import _long_job_access as access_tools
     from daimon.adapters.mcp.tools import long_jobs as tools
-    from fastmcp import Client
+    from fastmcp import Client, FastMCP
 
     await world.seal(_SEALED)
     stamps = dict(daimon_channel=_SEALED, daimon_thread="thread", daimon_sealed=_SEALED)
@@ -1085,7 +1084,7 @@ async def test_long_job_source_and_worker_remain_private_after_unseal(
         auth = replace(auth, account_id=uuid.uuid4(), role=Role.ADMIN)
     monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
     monkeypatch.setattr(access_tools, "fresh_admin", AsyncMock(return_value=admin))
-    mcp = MCPTestServer("source privacy regression")
+    mcp = FastMCP("source privacy regression")
     tools.register_long_job_tools(mcp, runtime)
     try:
         async with Client(mcp) as client:
@@ -1138,7 +1137,7 @@ async def test_long_job_act_read_invariant(
     from daimon.adapters.mcp.tools import long_jobs as tools
     from daimon.core.stores import long_jobs as store
     from daimon.testing.factories import make_account
-    from fastmcp import Client
+    from fastmcp import Client, FastMCP
 
     stamps = dict(daimon_channel=_SEALED, daimon_thread="thread")
     if sealed:
@@ -1191,7 +1190,7 @@ async def test_long_job_act_read_invariant(
     monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
     admin_lookup = AsyncMock(return_value=admin)
     monkeypatch.setattr(access_tools, "fresh_admin", admin_lookup)
-    mcp = MCPTestServer("long job act/read contract")
+    mcp = FastMCP("long job act/read contract")
     tools.register_long_job_tools(mcp, runtime)
     args = {"job_id": str(job.id)}
     list_args = {}
@@ -1276,7 +1275,7 @@ async def test_long_job_cancel_survives_unavailable_source_proof(world, monkeypa
 
     from daimon.adapters.mcp.tools import _long_job_access as access_tools
     from daimon.adapters.mcp.tools import long_jobs as tools
-    from fastmcp import Client
+    from fastmcp import Client, FastMCP
 
     job = await _register_long_job(world, daimon_channel=_SEALED, daimon_thread="thread")
     runtime = world.runtime()
@@ -1287,7 +1286,7 @@ async def test_long_job_cancel_survives_unavailable_source_proof(world, monkeypa
         "source_metadata_readable",
         AsyncMock(side_effect=failure),
     )
-    mcp = MCPTestServer("cancel without read")
+    mcp = FastMCP("cancel without read")
     tools.register_long_job_tools(mcp, runtime)
     try:
         async with Client(mcp) as client:

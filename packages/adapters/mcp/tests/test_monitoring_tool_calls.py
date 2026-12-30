@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import datetime as dt
+import gc
 import uuid
 from pathlib import Path
 from typing import cast
@@ -57,19 +58,25 @@ async def test_database_drain_waits_for_monitoring_after_server_is_dropped(
 
     middleware._queue_monitoring("tool", write)  # pyright: ignore[reportPrivateUsage]
     task = next(iter(middleware._monitoring_tasks))  # pyright: ignore[reportPrivateUsage]
+    server_ref = ref(server)
     middleware_ref = ref(middleware)
     del middleware, server
-    await started.wait()
-    assert middleware_ref() is not None
-    teardown = asyncio.create_task(db_fixtures._drain_background_tasks())  # pyright: ignore[reportPrivateUsage]
-    marker = asyncio.Event()
-    asyncio.get_running_loop().call_soon(marker.set)
+    teardown: asyncio.Task[None] | None = None
     try:
+        gc.collect()
+        assert server_ref() is None
+        await started.wait()
+        assert middleware_ref() is not None
+        teardown = asyncio.create_task(db_fixtures._drain_background_tasks())  # pyright: ignore[reportPrivateUsage]
+        marker = asyncio.Event()
+        asyncio.get_running_loop().call_soon(marker.set)
         await marker.wait()
         assert not teardown.done(), "database teardown must await the monitoring writer"
     finally:
         release.set()
-        await teardown
+        if teardown is not None:
+            await teardown
+        await task
     assert task.done()
 
 

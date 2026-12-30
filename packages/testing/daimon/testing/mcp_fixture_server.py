@@ -18,8 +18,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, cast
 
-from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.qa_mcp_gate import McpGate, RunBearer
+from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -152,7 +152,7 @@ def build_fixture_server(
             raise ValueError("an owner bearer must differ from the agent's")
     journal = CallJournal(journal_path)
     # The version in the recorded handshakes; unset, it would be the installed FastMCP's.
-    mcp = MCPTestServer("mcp-fixture", version="3.2.4")
+    mcp = FastMCP("mcp-fixture", version="3.2.4")
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))
     def lead_fixture_read(marker: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
