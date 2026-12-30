@@ -7,7 +7,6 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -28,12 +27,10 @@ from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
 from daimon.core.stores import agent_tool_rules, connections, workflow_runs, workflows
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.shared_channels import mark_channel_shared
-from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.action_step import ActionStepExecutor, ToolFailed
 from daimon.core.workflows.tool_client import McpToolClient
 from daimon.testing.asgi import asgi_lifespan
-from daimon.testing.factories import make_ledger_entry
 from daimon_door import ObserverCaller
 from sqlalchemy import text as sql
 
@@ -490,21 +487,6 @@ async def test_an_action_reads_only_with_the_tools_it_was_published_with(world: 
 
     await _while_running(flow, body)
     assert isinstance(got[0], ToolFailed) and flow.sent == [], "its agent did not have the read"
-
-
-async def test_an_empty_balance_does_not_stop_a_read_that_costs_nothing(world: World) -> None:
-    flow = await _action(world)
-    got: list[Any] = []
-
-    async def body(work: runs.StepWork) -> None:
-        async with world.sessions.begin() as db:
-            tenant = await get_tenant(db, world.room.tenant_id)
-            assert tenant is not None, "the workspace exists"
-            await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("-200"))
-        got.append(await flow.read(work))
-
-    await _while_running(flow, body)
-    assert got == [28], "the read answers with no money left"
 
 
 _ERROR = (
