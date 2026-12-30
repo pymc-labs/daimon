@@ -162,9 +162,9 @@ class OpenAIVaults:
     ) -> CredentialInfo:
         self._c.check(scope, vault, "vault")
         if expected is not None:
-            raise self._c.unsupported("vault_credential_conditional_update")
+            raise self._c.missing_capability_error("vault_credential_conditional_update")
         if credential.kind == "environment":
-            raise self._c.unsupported("environment_credential_destination_policy")
+            raise self._c.missing_capability_error("environment_credential_destination_policy")
         url = urlsplit(credential.mcp_server_url or "")
         if (
             url.scheme != "https"
@@ -173,12 +173,12 @@ class OpenAIVaults:
             or url.password
             or url.fragment
         ):
-            raise self._c.unsupported("credential_https_mcp_destination")
+            raise self._c.missing_capability_error("credential_https_mcp_destination")
         name = credential.name.strip()
         if not 1 <= len(name.encode()) <= 256:
             raise ValueError("invalid credential name")
         if self._secrets is None:
-            raise self._c.unsupported("host_secret_resolver")
+            raise self._c.missing_capability_error("host_secret_resolver")
         await self.retrieve(scope, vault)
         try:
             secret = await self._secrets(scope, credential.credential_ref)
@@ -220,7 +220,7 @@ class OpenAIVaults:
         """
         self._c.check(scope, vault, "vault")
         if self._secrets is None:
-            raise self._c.unsupported("host_secret_resolver")
+            raise self._c.missing_capability_error("host_secret_resolver")
         try:
             secret = await self._secrets(scope, credential_ref)
         except Exception:
@@ -277,4 +277,4 @@ class OpenAIVaults:
     @owned
     async def archive(self, scope: Scope, vault: ResourceRef, *, key: str) -> Operation:
         self._c.check(scope, vault, "vault")
-        raise self._c.unsupported("vault_archive")
+        raise self._c.missing_capability_error("vault_archive")
