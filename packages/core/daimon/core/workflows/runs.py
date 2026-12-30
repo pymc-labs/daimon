@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -22,7 +23,9 @@ from daimon.core import delivery as delivery_loop
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.connections.declared import declared_policy
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.content_free_logs import marked
+from daimon.core.lead_intake_execution import is_decide_step, lane_grant
+from daimon.core.observability import capture_exception_with_scope
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
     workflow_deliveries,
@@ -38,7 +41,15 @@ from daimon.core.stores.workflow_run_events import (
     step_events,
 )
 from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow, StepWrite
-from daimon.core.workflows import asks, board, callbacks, delivery, engine, run_views
+from daimon.core.workflows import (
+    asks,
+    board,
+    callbacks,
+    delivery,
+    engine,
+    mail_step_storage,
+    run_views,
+)
 from daimon.core.workflows.asks import Ask
 from daimon.core.workflows.clock import add_duration, run_times
 from daimon.core.workflows.endings import (
@@ -1016,6 +1027,7 @@ async def _resolve(
     before: Sequence[Event] = (),
 ) -> None:
     """An executed step's final outcome: a node visit follows its edges, an item its For each."""
+    outcome = mail_step_storage.outcome(node_of(loaded.spec, step), outcome)
     if step.item_index is not None:
         await _settle_item(session, loaded, step, outcome, now=now, before=before)
         return
@@ -1543,6 +1555,7 @@ class Claimed:
     run: RunRow
     step: StepRow
     attempt: int
+    content_free: bool
 
 
 async def claim(
@@ -1556,11 +1569,12 @@ async def claim(
             return None
         run, step, attempt = got
         started: dict[str, JsonValue] = {"attempt": attempt}
+        spec = await spec_of(session, run)
+        node = node_of(spec, step)
+        content_free = is_decide_step(node)
         if step.lane is not None:
             lane = await _take_lane(session, run, step, step.lane)
             step = step.model_copy(update={"lane": lane})
-            spec = await spec_of(session, run)
-            node = node_of(spec, step)
             assert isinstance(node, AgentNode), "only agent steps run in lanes"
             started |= {
                 "lane": lane,
@@ -1575,7 +1589,7 @@ async def claim(
             at=now,
         )
         await _notify(session, run_channel(run.tenant_id), str(run.id))
-    return Claimed(run, step, attempt)
+    return Claimed(run, step, attempt, content_free)
 
 
 async def _take_lane(session: AsyncSession, run: RunRow, step: StepRow, lane: str) -> str:
@@ -1598,6 +1612,18 @@ async def execute(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> None:
     """Run one claimed attempt: preflight, then the node kind's executor, then settle."""
+    with marked() if claimed.content_free else nullcontext():
+        await _execute(sm, settings, executors, claimed, clock=clock)
+
+
+async def _execute(
+    sm: Sessions,
+    settings: Settings,
+    executors: Mapping[str, StepExecutor],
+    claimed: Claimed,
+    *,
+    clock: Callable[[], datetime],
+) -> None:
     async with sm() as session:
         loaded = await _load(session, settings, claimed.run, clock())
         budget, spent = await workflow_runs.chain_budget(session, loaded.run)
@@ -1615,7 +1641,18 @@ async def execute(
     if isinstance(refusal, Refusal):
         _log_refused("workflow.step.refused", claimed.run, refusal.reason, step=claimed.step)
         if refusal.gate:
-            await _block(sm, settings, claimed, refusal, now=clock())
+            await _block(
+                sm,
+                settings,
+                claimed,
+                replace(
+                    refusal,
+                    message=mail_step_storage.stored(
+                        node, refusal.message, mail_step_storage.FIXED_FAILURE
+                    ),
+                ),
+                now=clock(),
+            )
             return
         outcome = engine.Failed(
             "fatal" if refusal.reason != "over_budget" else "gate",
@@ -1645,7 +1682,15 @@ async def execute(
         try:
             outcome = await executor(work)
         except Exception as err:  # an executor bug fails its step, never the loop
-            outcome = classify_step_error(err, site=f"workflow.runs.execute.{node.kind}")
+            outcome = classify_step_error(
+                err,
+                site=f"workflow.runs.execute.{node.kind}",
+                include_traceback=not is_decide_step(node),
+            )
+            if claimed.content_free:
+                capture_exception_with_scope(err)
+    if isinstance(outcome, engine.Succeeded | engine.Failed | engine.Unknown):
+        outcome = mail_step_storage.outcome(node, outcome)
     if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
         # A spend gate or provider cap the step met mid-way: it waits, as at preflight.
         await _block(sm, settings, claimed, Refusal(outcome.reason, outcome.message), now=clock())
@@ -1752,6 +1797,8 @@ async def settle(
         if held is None:
             return False
         run, step = held
+        node = node_of(await spec_of(session, run), step)
+        outcome = mail_step_storage.outcome(node, outcome)
         cap = settings.workflows.run_output_max_bytes
         if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
             size = len(json.dumps(outcome.output, default=str).encode())

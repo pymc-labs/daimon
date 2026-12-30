@@ -33,6 +33,8 @@ OpsCode = Literal[
     "connector.call_failed",
     "connector.reconnect_needed",
     "github.follow_limit",
+    "provider.delete_refused",
+    "provider.delete_key_changed",
 ]
 OpsArea = Literal["turn", "dm", "routine", "delivery", "watch", "wake", "bridge"]
 OpsSeverity = Literal["error", "warning"]
@@ -92,6 +94,12 @@ CATALOG: Final[Mapping[OpsCode, CodeSpec]] = {
     ),
     "github.follow_limit": CodeSpec(
         "delivery", "warning", "Agent has no room for new GitHub repos", "agent"
+    ),
+    "provider.delete_refused": CodeSpec(
+        "delivery", "error", "Stored copy could not be deleted", "server"
+    ),
+    "provider.delete_key_changed": CodeSpec(
+        "delivery", "warning", "Stored copies waiting after a key change", "server"
     ),
 }
 

@@ -205,7 +205,7 @@ class OpenAISessions:
         self._c.authorize(scope, "session")
         self._c.check(scope, spec.agent, "agent")
         if set(spec.extensions) - {"openai.vaults"}:
-            raise self._c.unsupported("session_extension")
+            raise self._c.missing_capability_error("session_extension")
         files = resources(scope, spec.resources, self._c)
         vaults = (
             vault_ids(scope, spec.extensions["openai.vaults"], self._c)
@@ -213,14 +213,14 @@ class OpenAISessions:
             else None
         )
         if spec.agent_revision.local != 0 or spec.agent_revision.native is not None:
-            raise self._c.unsupported("agent_revision_pin")
+            raise self._c.missing_capability_error("agent_revision_pin")
         if self._c.profile_id == "openai.conversation_only":
             if self._controls.container_size is not None:
-                raise self._c.unsupported("hosted_container_size")
+                raise self._c.missing_capability_error("hosted_container_size")
             if spec.environment is not None or spec.resources:
-                raise self._c.unsupported("thread_workspace_persistence")
+                raise self._c.missing_capability_error("thread_workspace_persistence")
             if spec.skills:
-                raise self._c.unsupported("skills_bundle")
+                raise self._c.missing_capability_error("skills_bundle")
             if initial is None or not initial.content:
                 raise ProviderError(
                     "invalid_request", retryable=False, native_code="initial_input_required"
@@ -229,7 +229,7 @@ class OpenAISessions:
         elif spec.environment is not None and spec.environment.id == SELF_HOSTED:
             self._c.check(scope, spec.environment, "environment")
             if self._controls.container_size is not None or spec.skills:
-                raise self._c.unsupported("self_hosted_environment")
+                raise self._c.missing_capability_error("self_hosted_environment")
             environment = {"type": "self_hosted", "workspace_directory": "/workspace"}
         else:
             environment = {"type": "openai_hosted"}
@@ -245,14 +245,14 @@ class OpenAISessions:
             raise ValueError("wrong session agent identity")
         self._c.record(scope, agent)
         if environment["type"] == "self_hosted" and not is_eval_agent(agent):
-            raise self._c.unsupported("self_hosted_environment")
+            raise self._c.missing_capability_error("self_hosted_environment")
         if any(pin.source is not None for pin in spec.skills):
-            raise self._c.unsupported("session_skill_source")
+            raise self._c.missing_capability_error("session_skill_source")
         pins = session_pins(decode(agent.get("metadata")), spec.skills)
         resolved = None
         if pins is not None:
             if self._c.profile_id == "openai.conversation_only" and pins:
-                raise self._c.unsupported("skills_bundle")
+                raise self._c.missing_capability_error("skills_bundle")
             resolved = await resolve_pins(pins, scope, self._c)
             if self._c.profile_id != "openai.conversation_only":
                 environment["skills"] = compile_pins(resolved, scope, self._c)
@@ -266,7 +266,7 @@ class OpenAISessions:
             undigested = tuple(pin.model_copy(update={"digest": None}) for pin in resolved)
             metadata.update(encode_metadata(undigested, self._c))
         if len(metadata) > 16:
-            raise self._c.unsupported("session_metadata_size")
+            raise self._c.missing_capability_error("session_metadata_size")
         body: Object = {"agent_id": spec.agent.id, "environment": environment, "metadata": metadata}
         if self._controls.model is not None:
             body["agent"] = {"model": self._controls.model}
@@ -290,7 +290,7 @@ class OpenAISessions:
             body["vault_ids"] = [value for value in vaults]
         if initial is not None:
             if initial.mode != "new_turn":
-                raise self._c.unsupported("initial_steer")
+                raise self._c.missing_capability_error("initial_steer")
             body["input"] = [
                 {"role": "user", "content": content(initial.content, self._c.profile_id)}
             ]
@@ -363,7 +363,7 @@ class OpenAISessions:
         if managed is None:
             return
         if self._mcp_secrets is None:
-            raise self._c.unsupported("host_mcp_secret_resolver")
+            raise self._c.missing_capability_error("host_mcp_secret_resolver")
         # The binding names the session's agent; the turn's own retrieve right after
         # this still checks the native session against it.
         agent_id = (binding.native_refs.get("agent") if binding is not None else None) or None
@@ -402,13 +402,13 @@ class OpenAISessions:
     ) -> Page[Session]:
         self._c.authorize(scope, "session")
         if not scope.is_platform:
-            raise self._c.unsupported("tenant_session_listing")
+            raise self._c.missing_capability_error("tenant_session_listing")
         params = query(page)
         if filters.agent is not None:
             self._c.check(scope, filters.agent, "agent")
             params["agent_id"] = filters.agent.id
         if filters.created_after is not None or filters.include_archived:
-            raise self._c.unsupported("session_filters")
+            raise self._c.missing_capability_error("session_filters")
         raw = await self._c.call("GET", "/agents/sessions", params=params)
         values = tuple([await self._decode(scope, item) for item in objects(raw["data"])])
         more = raw["has_more"]
@@ -434,7 +434,7 @@ class OpenAISessions:
         self, scope: Scope, plan: UpdatePlan, *, expected: Revision, key: str
     ) -> UpdateReceipt:
         self._c.check(scope, plan.session, "session")
-        raise self._c.unsupported("session_conditional_update")
+        raise self._c.missing_capability_error("session_conditional_update")
 
     def managed_vault(self, scope: Scope, ref: ResourceRef) -> session_mcp.SessionMCPVault | None:
         """The session's own MCP vault, when this driver created one."""
@@ -445,7 +445,7 @@ class OpenAISessions:
     @owned
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._c.check(scope, ref, "session")
-        raise self._c.unsupported("session_archive")
+        raise self._c.missing_capability_error("session_archive")
 
     @owned
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
@@ -529,7 +529,7 @@ class OpenAISessions:
         self, scope: Scope, ref: ResourceRef, *, requested: ExportRequirements, key: str
     ) -> SessionExport:
         self._c.check(scope, ref, "session")
-        raise self._c.unsupported("session_export")
+        raise self._c.missing_capability_error("session_export")
 
     @owned
     async def restore(
@@ -542,7 +542,7 @@ class OpenAISessions:
         key: str,
     ) -> RestoreReceipt:
         self._c.check(scope, export.source, "session")
-        raise self._c.unsupported("session_restore")
+        raise self._c.missing_capability_error("session_restore")
 
     @owned
     async def migrate(

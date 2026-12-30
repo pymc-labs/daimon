@@ -79,7 +79,7 @@ async def _watch_of(
     return watch
 
 
-async def _pause(
+async def _refuse_watch_dm_access(
     sessionmaker: async_sessionmaker[AsyncSession], watch: WatchRow, reason: str
 ) -> AdmissionDenied:
     async with sessionmaker.begin() as db:
@@ -115,7 +115,9 @@ async def deliver_dm_report(
         if tenant is None or tenant.archived_at is not None:
             raise AdmissionDenied(reason="invoker_not_allowed")
         if not enabled:
-            raise await _pause(sessionmaker, watch, "Watch paused: Daimon DMs are off here.")
+            raise await _refuse_watch_dm_access(
+                sessionmaker, watch, "Watch paused: Daimon DMs are off here."
+            )
         granted = await sender_admission(
             sessionmaker,
             tenant_id=watch.tenant_id,
@@ -134,7 +136,7 @@ async def deliver_dm_report(
             )
             raise AdmissionDenied(reason=reason)
         if not (dm_policy(watch.tenant_id).allows(owner) and granted):
-            raise await _pause(
+            raise await _refuse_watch_dm_access(
                 sessionmaker, watch, "Watch paused: you can no longer get DMs from Daimon here."
             )
         return int(tenant.external_id)
@@ -171,7 +173,7 @@ async def deliver_dm_report(
             posted.append(chunk)
     except discord.Forbidden:
         # The owner closed their DMs to Daimon: every later report would fail the same way.
-        raise await _pause(
+        raise await _refuse_watch_dm_access(
             sessionmaker, watch, "Watch paused: Discord does not let Daimon DM you."
         ) from None
     finally:

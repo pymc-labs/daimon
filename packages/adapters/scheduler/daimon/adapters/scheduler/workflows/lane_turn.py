@@ -67,7 +67,11 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
-from daimon.core.workflows.agent_step import LaneReply
+from daimon.core.workflows.agent_step import (
+    LaneReply,
+    content_free_path_refusal,
+    step_turn_path,
+)
 from daimon.core.workflows.code_step import CodeWorkerFailed
 from daimon.core.workflows.delivery import recipient
 from daimon.core.workflows.lanes import agent_of
@@ -102,6 +106,8 @@ _PIN: Final = TypeAdapter(SandboxPin)
 SANDBOX_PIN: Final = "sandbox"
 _NO_PIN: Final = "Can't read the step's agent or its environment, so its built-in tools can't run."
 _NO_TURN: Final = "The step's agent can't start a turn on its model provider here."
+
+
 #: A deliberate difference from Managed Agents: a provider turn a lost worker left can't be
 #: reattached, so its attempt fails `retryable` and the next one starts afresh.
 NO_REATTACH: Final = (
@@ -132,6 +138,8 @@ class ProviderLaneTurn:
         node, run, sm = work.node, work.run, self.deps.sessionmaker
         subject, admitted = place.subject, place.admitted
         assert isinstance(node, AgentNode) and subject is not None and admitted is not None
+        if refused := content_free_path_refusal(step.content_free, path="provider_lane"):
+            return refused
         assert subject.created_by_user_id is not None, "admission refused an unlinked run-as"
         if step.resume:
             raise Restart(NO_REATTACH)
@@ -397,6 +405,8 @@ class HeadlessLaneTurn:
     ) -> LaneReply | engine.Failed:
         node, run, settings = work.node, work.run, self.settings
         assert isinstance(node, AgentNode), "a lane runs agent steps"
+        if refused := content_free_path_refusal(step.content_free, path=step_turn_path(place)):
+            return refused
         if place.admitted is not None and place.admitted.native is not None:
             if self.provider is None:
                 return engine.Failed("gate", _NO_TURN, "backend_unsupported")

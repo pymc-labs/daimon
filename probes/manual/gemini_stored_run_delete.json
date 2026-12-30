@@ -1,0 +1,4 @@
+{
+  "delete responses": [200, 200, 200],
+  "reads after deletion": [404, 404, 404]
+}

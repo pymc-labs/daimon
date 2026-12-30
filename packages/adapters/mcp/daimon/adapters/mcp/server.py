@@ -36,6 +36,8 @@ from daimon.adapters.mcp.eval_mcp import (
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.content_free_request import ContentFreeRequest
+from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
 from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
 from daimon.adapters.mcp.middleware.eval_world import EvalWorldMiddleware
 from daimon.adapters.mcp.middleware.harness_call import HarnessCallMiddleware
@@ -203,7 +205,6 @@ from key_value.aio.stores.memory import MemoryStore
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -349,7 +350,7 @@ def create_mcp_app(
     anthropic: AsyncAnthropic | None = None,
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
-) -> Starlette:
+) -> ContentFreeRequest:
     """ASGI app factory.
 
     Production: all kwargs None → load_settings(), construct DaimonJWTVerifier
@@ -563,7 +564,7 @@ def create_mcp_app(
     # Session state is keyed per request (StripSessionIdMiddleware, below) and
     # kept a day: bound it. Nothing needs it past the request.
     state = MemoryStore(max_entries_per_collection=_MAX_STATE_ENTRIES)
-    mcp = FastMCP(
+    mcp = ContentFreeFastMCP(
         name="daimon", auth=effective_auth, lifespan=audit_lifespan, session_state_store=state
     )
     mcp.add_middleware(identity_middleware)
@@ -1223,4 +1224,7 @@ def create_mcp_app(
             methods=["POST"],
         )
 
-    return app
+    secret_value = effective_settings.mcp.jwt_secret
+    return ContentFreeRequest(
+        app, secret=secret_value.get_secret_value().encode() if secret_value is not None else None
+    )

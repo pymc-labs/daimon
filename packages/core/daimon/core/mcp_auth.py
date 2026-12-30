@@ -1019,6 +1019,7 @@ ISOLATED_CLAIM = "daimon_isolated"
 #: is the step, it may call only that step's tool, one of Daimon's own or a read of company
 #: data through `use_tool`, and it has no admin standing.
 ACTION_STEP_CLAIM = "workflow_action_step"
+CONTENT_FREE_CLAIM = "content_free"
 #: The routine's kind when this run began, signed on its provider credential.
 ROUTINE_STARTED_PRIVATE_CLAIM = "routine_started_private"
 
@@ -1074,6 +1075,10 @@ def registered_agent_claims_match(
             expected |= {"workflow_run_id", "execution_id"}
             if claims.get(ACTION_STEP_CLAIM) is True:
                 expected.add(ACTION_STEP_CLAIM)
+            # A workflow credential may carry this signed caller mark. Current
+            # worker tokens omit it.
+            if claims.get(CONTENT_FREE_CLAIM) is True:
+                expected.add(CONTENT_FREE_CLAIM)
         # A routine's fire: both or neither, and never beside a step.
         elif isinstance(claims.get("routine_id"), str):
             expected |= {"routine_id", "execution_id"}

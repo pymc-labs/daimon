@@ -14,7 +14,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.testing.factories import make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 
 pytestmark = pytest.mark.fresh_schema
 
@@ -176,7 +176,8 @@ async def test_mapped_import_requires_exact_confirmation_before_poll_claim(
             agent_id=row.agent_id,
             parent_channel_id=row.parent_channel_id,
             thread_id=row.thread_id,
-            now=datetime.now(UTC),
+            # On the database's clock, which decides below whether the poll is due.
+            now=(await db.execute(select(func.now()))).scalar_one(),
         )
         assert row.status == "active" and row.source_state["confirmed"] is True
         assert row.source_state["arguments"] == {"thread_id": "4343", "limit": 20}
