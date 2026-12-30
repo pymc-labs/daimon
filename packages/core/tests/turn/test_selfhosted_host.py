@@ -2516,11 +2516,15 @@ async def test_replay_records_a_taken_input_after_the_stream_is_lost(composed, f
     assert len([e for e in recorded.values() if e.type == "user.message"]) == (
         0 if fallback_lost else 1
     )
-    await io.replay()
+    replayed = await io.replay()
     taken = [e for e in recorded.values() if e.type == "user.message"]
     assert len(taken) == 1
+    assert len([e for e in recorded.values() if e.type == "native.daimon.steer_taken"]) == 1
     payload = UserMessagePayload.model_validate(taken[0].payload)
     assert [part.text for part in payload.content if isinstance(part, TextPart)] == ["also this"]
+    display = [event for event in replayed if event.type == "user.message"]
+    assert len(display) == 1
+    assert [part.text for part in display[0].content if part.type == "text"] == ["also this"]
     assert await steering.took("follow-up")
     assert not await steering.took("follow-up")
 

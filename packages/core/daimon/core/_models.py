@@ -9369,8 +9369,9 @@ class AgentChatConversation(Base):
     admitted for: the caller on `platform`, in `channel_id`, on `surface`.
 
     `turn_id` and `message` are the current turn, kept so a runner that stopped with its
-    process can be resumed; `next_turn_id` and `next_message` the follow-up queued behind
-    it. `session_id` is the provider session its turns run in, whose journal holds its
+    process can be resumed; `next_items` keeps each queued follow-up's offer key and
+    `next_turn_id` and `next_message` show their combined next turn. `session_id` is the
+    provider session its turns run in, whose journal holds its
     events. `cancel_requested` asks the runner, wherever it runs, to stop the turn.
     `runner_seen_at` is the runner's last sign of life. `cost_usd` is the current
     turn's raw provider cost, before markup; NULL until known. `turn_costs` keeps each turn's
@@ -9437,6 +9438,10 @@ class AgentChatConversation(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     archived_at: Mapped[datetime | None]
+    # Each queued message retains its own offer key across a runner restart.
+    next_items: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
 
 
 class AgentChatBundle(Base):

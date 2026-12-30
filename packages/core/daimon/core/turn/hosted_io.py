@@ -671,8 +671,7 @@ class HostedTurnIO:
                 )
             for value in values:
                 self._check_terminal(value)
-            for value in values:
-                await self._record_event(value)
+            values = [await self._record_event(value) for value in values]
             current = [
                 value
                 for value in values
@@ -1100,6 +1099,27 @@ class SelfHostedTurnIO(HostedTurnIO):
                 }
             )
             event = await super()._record_event(event)
+            # The receipt fallback can have won the user.message source key. Keep
+            # the harness's later proof separately so a restarted queue can tell
+            # a taken input from a merely queued receipt.
+            taken_id = "selfhosted:taken:" + key
+            await super()._record_event(
+                Event(
+                    type="native.daimon.steer_taken",
+                    payload={"key": key},
+                    id=taken_id,
+                    session_id=self._session.id,
+                    turn_id=event.turn_id,
+                    sequence=0,
+                    observed_at=event.observed_at,
+                    authority="record",
+                    native=NativeProvenance(
+                        provider="selfhosted",
+                        api_revision="daimon-steer-taken@1",
+                        event_id=taken_id,
+                    ),
+                )
+            )
             self._steers_recorded.add(key)
         if (reply := steering.current.get()) is not None:
             reply.confirm(key)

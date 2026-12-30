@@ -8,6 +8,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core._models import Base
+from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +22,7 @@ async def test_agent_chat_migration_down_up_matches_the_model(db_session: AsyncS
     assert spec is not None and spec.loader is not None, "the migration loads"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    offers = load_migration("agent_chat_offers")
     connection = await db_session.connection()
 
     def cycle(sync: Connection) -> None:
@@ -30,6 +32,7 @@ async def test_agent_chat_migration_down_up_matches_the_model(db_session: AsyncS
             names = inspect(sync).get_table_names(schema=here)
             assert not set(TABLES) & set(names), "the downgrade drops both tables"
             module.upgrade()
+            offers.upgrade()
             for table in TABLES:
                 columns = [c["name"] for c in inspect(sync).get_columns(table, schema=here)]
                 assert columns == list(Base.metadata.tables[table].columns.keys()), table

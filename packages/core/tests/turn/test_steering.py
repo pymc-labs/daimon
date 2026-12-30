@@ -1,7 +1,6 @@
 """A message sent while a reply runs is answered once: taken by that reply, or by the next."""
 
 import asyncio
-from itertools import permutations
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -12,6 +11,7 @@ from daimon.core.turn import selfhosted_state, steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.steering_orders import offer_orders
 from mux.contracts.actions import UserMessage
 from mux.contracts.events import Event, TextPart, UserMessagePayload
 from mux.contracts.ids import ResourceRef, Scope
@@ -58,26 +58,9 @@ def running(harness: Harness, person: str = "ann") -> steering.Reply:
     return reply
 
 
-def _offer_orders() -> list[tuple[str, bool, tuple[str, ...]]]:
-    orders = []
-    for route in ("stream", "replay", "none"):
-        for answer_lost in (False, True):
-            events = (
-                ("answer", "complete", "window")
-                if route == "none"
-                else ("answer", "taken", "complete", "window")
-            )
-            for order in permutations(events):
-                if order.index("complete") > order.index("window"):
-                    continue
-                if route != "none" and order.index("taken") > order.index("complete"):
-                    continue  # the turn's fence has ended; it cannot journal a new input
-                orders.append((route, answer_lost, order))
-    return orders
-
-
-@pytest.mark.parametrize(("route", "answer_lost", "order"), _offer_orders())
-async def test_generated_offer_orders_answer_once(route, answer_lost, order):
+@pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())
+@pytest.mark.parametrize("consumer", ["thread", "dm"])
+async def test_generated_offer_orders_answer_once(route, answer_lost, order, consumer):
     """Events use barriers; the reply's journal proof wins at every offer exit."""
     entered, answer_gate, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
     journal: dict[str, Event] = {}
@@ -125,10 +108,22 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order):
         nonlocal ended
         ended = True
 
-    reply = steering.begin()
+    held = HeldThreads[str]() if consumer == "thread" else None
+    if held is not None:
+        held.start_turn("s")
+    reply = steering.current.get() if held is not None else steering.begin()
+    assert reply is not None
     assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
     reply.open("s", send, end)
-    offer_task = asyncio.create_task(steering.offer(reply, "ann", "also this", "m1"))
+    queue = ThreadQueue[str, tuple[str, str]](set(), {}, start_turn=lambda _: None)
+    burst = DmBurst(("first", "first"), lambda item: item[1], lambda item: item[0])
+    if held is not None:
+        queue.enqueue("s", ("m1", "also this"))
+        offer_task = asyncio.create_task(held.offer("s", "ann", "also this", "m1"))
+    else:
+        burst.reply = reply
+        burst.add(("m1", "also this"))
+        offer_task = asyncio.create_task(burst.offer("ann", ("m1", "also this")))
     await entered.wait()
     settle_task = None
     for event in order:
@@ -136,7 +131,7 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order):
             answer_gate.set()
             if (settle_task is None or not settle_task.done()) and not offer_task.done():
                 await answered.wait()
-            if route == "none" and order.index("answer") < order.index("window"):
+            if route == "none" or order.index("answer") < order.index("taken"):
                 await offer_task
         elif event == "taken":
             if route == "stream":
@@ -160,7 +155,32 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order):
                 await asyncio.gather(settle_task, return_exceptions=True)
     assert settle_task is not None
     offered = await offer_task
-    taken = await steering.took("m1")
+    replies: list[tuple[str, str]] = []
+
+    async def run(item: tuple[str, str]) -> None:
+        replies.append(item)
+
+    async def finish(items: list[tuple[str, str]]) -> None:
+        pass
+
+    if held is not None:
+        await queue.drain(
+            "s",
+            initial=[("first", "first")],
+            compose=lambda items: items,
+            run=run,
+            steered=(lambda item: item[0], finish),
+        )
+    else:
+
+        async def answer_group(group: list[tuple[str, str]]) -> None:
+            replies.extend(group)
+
+        async def react(item: tuple[str, str], on: bool) -> None:
+            pass
+
+        await burst.answer(0, react, answer_group, finish)
+    taken = len(replies) == 1
     assert not await steering.took("m1")
     messages = [
         UserMessagePayload.model_validate(value.payload)
@@ -173,7 +193,8 @@ async def test_generated_offer_orders_answer_once(route, answer_lost, order):
             "also this"
         ]
     if route != "none":
-        assert offered and taken
+        assert taken
+        assert offered == (not answer_lost or order.index("taken") < order.index("answer"))
     elif answer_lost or order.index("answer") > order.index("window"):
         assert not offered and not taken
     else:

@@ -359,9 +359,6 @@ class _Runner:
     turn_id: str
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     reply: steering.Reply | None = None
-    offered: list[tuple[str, str, ChatCaller]] = field(
-        default_factory=list[tuple[str, str, ChatCaller]]
-    )
 
 
 def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
@@ -600,15 +597,31 @@ class AgentChats:
         turn_id = f"turn_{uuid.uuid4().hex}"
         runner = self._runners.get(row.id)
         person = row.external_user_id
-        if runner is not None and await steering.offer(runner.reply, person, message, turn_id):
-            runner.offered.append((turn_id, message, caller))
-            current = await self.get(row.tenant_id, row.id)
-            assert current is not None, "a conversation is never deleted while it runs"
-            return current
+        offer_key = turn_id if runner is not None else None
+        receipt_processed = False
+        if runner is not None:
+            reply = runner.reply
+            await steering.offer(reply, person, message, turn_id)
+            receipt_processed = reply is not None and reply.processed_receipt(turn_id)
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
         role, role_ids, sender = _role_of(caller), caller.role_ids, _sender_of(caller)
         for _ in range(3):  # a turn may end between the two writes
             async with self._deps.sessionmaker.begin() as db:
+                # The old turn may have finished between the offer and this write.
+                # An offer key is still checked before it can start a new reply.
+                current = await conversations.get_locked(db, **key)
+                if current is not None and current.status != "running" and offer_key is not None:
+                    session_id = current.session_id
+                    taken, _ = await steering.partition_followups(
+                        [turn_id],
+                        lambda value: value,
+                        receipt_processed=lambda _: receipt_processed,
+                        recorded=lambda value, session_id=session_id: conversations.recorded_taken(
+                            db, session_id, value
+                        ),
+                    )
+                    if taken:
+                        return current
                 began = await conversations.begin_turn(
                     db,
                     **key,
@@ -629,6 +642,8 @@ class AgentChats:
                         role=role,
                         role_ids=role_ids,
                         sender=sender,
+                        offer_key=offer_key,
+                        receipt_processed=receipt_processed,
                     )
                     if queued is not None:
                         return queued
@@ -669,23 +684,10 @@ class AgentChats:
         beat = asyncio.create_task(self._beat(row, runner))
         try:
             while True:
-                runner.reply, runner.offered = steering.begin(), []
+                runner.reply = steering.begin()
                 error, state = await self._turn(row, admission, lifecycle, runner)
                 if runner.cancel.is_set():
                     error = None
-                for offered, text, sender in runner.offered:
-                    if not await steering.took(offered):
-                        async with self._deps.sessionmaker.begin() as db:
-                            await conversations.queue_next(
-                                db,
-                                **key,
-                                turn_id=offered,
-                                message=text,
-                                now=self._clock(),
-                                role=_role_of(sender),
-                                role_ids=sender.role_ids,
-                                sender=_sender_of(sender),
-                            )
                 cost = None if state is None else self._cost(state, row, runner.turn_id)
                 async with self._deps.sessionmaker.begin() as db:
                     following = await conversations.finish_turn(

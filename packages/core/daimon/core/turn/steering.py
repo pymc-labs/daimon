@@ -98,6 +98,17 @@ class Reply:
         """One answer for every exit: the running reply's proof wins over the receipt."""
         return self.confirmed(key) or state in ("queued", "processed")
 
+    def processed_receipt(self, key: str) -> bool:
+        """The harness definitively accepted an offer, even without input events."""
+        task = self._offers.get(key)
+        return (
+            task is not None
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+            and task.result() == "processed"
+        )
+
     def open(self, session: str, steer: Steer, end: End) -> None:
         """The backend can take steered messages from now on; only the session of the turn
         that bound this reply opens it, never a helper's turn running inside it."""
@@ -313,6 +324,34 @@ async def took(key: str) -> bool:
             await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
         _unsettled.pop(key, None)
     return take_processed(key)
+
+
+async def partition_followups[T](
+    messages: Sequence[T],
+    key_of: Callable[[T], str | None],
+    *,
+    recorded: Callable[[str], Awaitable[bool]] | None = None,
+    receipt_processed: Callable[[T], bool] | None = None,
+) -> tuple[list[T], list[T]]:
+    """Keep each follow-up's identity until the next reply actually starts.
+
+    Return messages the running reply took and those the next reply must answer.
+    Durable queues pass a journal lookup so a restarted process sees the same proof.
+    Messages with no offer key are always kept.
+    """
+    taken: list[T] = []
+    waiting: list[T] = []
+    for message in messages:
+        key = key_of(message)
+        if key is not None and (
+            (receipt_processed is not None and receipt_processed(message))
+            or await took(key)
+            or (recorded is not None and await recorded(key))
+        ):
+            taken.append(message)
+        else:
+            waiting.append(message)
+    return taken, waiting
 
 
 def take_processed(key: str) -> bool:

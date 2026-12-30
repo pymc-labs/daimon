@@ -15,25 +15,31 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
+from daimon.core._models import Journal
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.mux_state import PostgresStateStore
-from daimon.core.turn import steering
+from daimon.core.turn import selfhosted_state, steering
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.hosted_io import SelfHostedTurnIO
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import SHELL_UNATTENDED
 from daimon.testing.coordination import wait_parked
 from daimon.testing.factories import make_account
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.session_outputs import SessionOutputs
+from daimon.testing.steering_orders import offer_orders
+from mux.contracts.actions import UserMessage
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
-from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.contracts.events import Event, TextPart, UserMessagePayload
+from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.state.lease import Slot
 from sqlalchemy import text
@@ -57,6 +63,9 @@ class Harness:
         self.ready: dict[str, asyncio.Event] = {}
         self.waiters: set[asyncio.Task[bool]] = set()
         self.take = True
+        self.lose_offer = False
+        self.offer_gate: asyncio.Event | None = None
+        self.offer_entered = asyncio.Event()
         self.steered: list[str] = []
         self.outputs: SessionOutputs | None = None
 
@@ -69,6 +78,11 @@ class Harness:
         reply = steering.bind(request.caller.external_user_id, "session-1")
 
         async def steer(text: str, key: str, media: object) -> str:
+            if self.offer_gate is not None:
+                self.offer_entered.set()
+                await self.offer_gate.wait()
+            if self.lose_offer:
+                raise ConnectionError("harness answer lost")
             if not self.take:
                 return "queued"
             self.steered.append(text)
@@ -533,13 +547,278 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) ->
     harness.take = False
     queued = await agent_chats.continue_(row.tenant_id, row.id, **key, message="later")
     assert harness.steered == ["steered"], "the running turn took the first"
-    assert queued.status == "running" and queued.next_message is None, "held by the reply"
+    assert queued.status == "running" and queued.next_message == "steered\n\nlater"
+    assert [item.text for item in queued.next_items] == ["steered", "later"]
+    assert all(item.offer_key == item.turn_id for item in queued.next_items)
+    assert [item.receipt_processed for item in queued.next_items] == [True, False]
     harness.release.set()
     await turns.join(agent_chats)
     messages = [request.message for request in harness.requests]
     assert messages == ["first", "later"], "the one it never took runs next"
     done = await agent_chats.get(row.tenant_id, row.id)
     assert done is not None and done.status == "idle", "then the conversation rests"
+
+
+async def test_a_late_taken_input_removes_only_its_mcp_follow_up(world, turns) -> None:
+    harness = Harness()
+    agent_chats = turns.process(harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="first")
+    await turns.ready(agent_chats, harness, row)
+    key = {"account_id": world.account.id}
+    harness.lose_offer = True
+    queued = await agent_chats.continue_(row.tenant_id, row.id, **key, message="taken late")
+    assert queued.next_message == "taken late"
+    assert queued.next_turn_id is not None
+    runner = agent_chats._runners[row.id]
+    assert runner.reply is not None
+    runner.reply.confirm(queued.next_turn_id)
+    harness.lose_offer = False
+    harness.take = False
+    await agent_chats.continue_(row.tenant_id, row.id, **key, message="still waiting")
+    harness.release.set()
+    await turns.join(agent_chats)
+    assert [request.message for request in harness.requests] == ["first", "still waiting"]
+
+
+async def test_mcp_keeps_the_receipt_of_the_reply_it_offered_to(world, turns) -> None:
+    harness = Harness()
+    harness.offer_gate = asyncio.Event()
+    agent_chats = turns.process(harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="first")
+    await turns.ready(agent_chats, harness, row)
+    sending = asyncio.create_task(
+        agent_chats.continue_(
+            row.tenant_id, row.id, account_id=world.account.id, message="processed late"
+        )
+    )
+    await harness.offer_entered.wait()
+    runner = agent_chats._runners[row.id]
+    reply = runner.reply
+    assert reply is not None
+    runner.reply = steering.begin()  # another turn may bind while the offer returns
+    harness.offer_gate.set()
+    queued = await sending
+    assert queued.next_items[0].receipt_processed
+    runner.reply = reply
+    harness.release.set()
+    await turns.join(agent_chats)
+    assert [request.message for request in harness.requests] == ["first"]
+
+
+@pytest.mark.parametrize("proof", ["event", "processed_receipt"])
+async def test_a_restarted_mcp_queue_reads_taken_proof_before_starting_a_reply(
+    world, db_session_factory, proof
+) -> None:
+    conversation_id = uuid.uuid4()
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": conversation_id}
+    session_id = "session-" + uuid.uuid4().hex
+    async with db_session_factory.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="revision",
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db, **key, turn_id="first", message="first", now=NOW)
+        await conversations.set_session(db, **key, session_id=session_id)
+        await conversations.queue_next(
+            db,
+            **key,
+            turn_id="taken",
+            message="taken late",
+            offer_key="taken",
+            receipt_processed=proof == "processed_receipt",
+            now=NOW,
+        )
+        await conversations.queue_next(
+            db, **key, turn_id="waiting", message="still waiting", now=NOW
+        )
+    channel = ChannelRef(tenant_id=str(world.account.tenant_id), platform="discord", channel_id="c")
+    await PostgresStateStore(db_session_factory).put_binding(
+        ProviderBinding(
+            id="binding-" + uuid.uuid4().hex,
+            thread=ThreadRef(channel=channel, thread_id=chats.agent_chat_scope(conversation_id)),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": session_id},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    assert not steering.take_processed("taken"), "the resumed process has no in-memory fact"
+    if proof == "event":
+        async with db_session_factory.begin() as db:
+            db.add(
+                Journal(
+                    session_id=session_id,
+                    sequence=0,
+                    tenant_id=world.account.tenant_id,
+                    source_key="selfhosted:taken:taken",
+                    revision=0,
+                    preview=False,
+                    event={"type": "native.daimon.steer_taken"},
+                )
+            )
+    async with db_session_factory.begin() as db:
+        following = await conversations.finish_turn(
+            db, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+        )
+    assert following is not None
+    assert (following.turn_id, following.message) == ("waiting", "still waiting")
+
+
+@pytest.mark.parametrize(("route", "answer_lost", "order"), offer_orders())
+async def test_generated_mcp_offer_orders_start_one_reply_per_message(
+    world, route, answer_lost, order
+) -> None:
+    """The send stores an uncertain offer before a later proof, then the store starts once."""
+    conversation_id = uuid.uuid4()
+    key = {"tenant_id": world.account.tenant_id, "conversation_id": conversation_id}
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.create(
+            db,
+            **key,
+            account_id=world.account.id,
+            external_user_id="ann",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="revision",
+            title=None,
+            now=NOW,
+        )
+        row = await conversations.begin_turn(db, **key, turn_id="first", message="first", now=NOW)
+        await conversations.set_session(db, **key, session_id="s")
+    assert row is not None
+    entered, answer_gate, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    ended = False
+    journal: dict[str, Event] = {}
+
+    async def send(text: str, offer_key: str, media: Any) -> str:
+        entered.set()
+        await answer_gate.wait()
+        answered.set()
+        if ended:
+            raise ConnectionError("turn ended")
+        if answer_lost:
+            raise ConnectionError("harness answer lost")
+        return "processed"
+
+    async def end() -> None:
+        nonlocal ended
+        ended = True
+
+    reply = steering.begin()
+    assert steering.bind("ann", "s", profile="selfhosted.loop") is reply
+    reply.open("s", send, end)
+    agent_chats = AgentChats(world.deps)
+    runner = chats._Runner("first", reply=reply)
+    agent_chats._runners[conversation_id] = runner
+    sending = asyncio.create_task(
+        agent_chats._send(
+            row, world.current["admission"], world.caller, "also this", lifecycle=None, wait=False
+        )
+    )
+    await entered.wait()
+    offer_key = next(iter(reply._offers))
+
+    class Events:
+        def steer_key(self, session: ResourceRef, input_id: str) -> str | None:
+            return offer_key if input_id == "selfhosted:message:" + offer_key else None
+
+    class JournalEdge:
+        async def record(self, session: ResourceRef, event: Event, *, source_key=None) -> None:
+            journal.setdefault(source_key, event)
+
+    session = ResourceRef(
+        id="s",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="t",
+        tenant_id="t",
+        account_id="a",
+    )
+    scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
+    io = SelfHostedTurnIO(
+        cast(
+            Any,
+            SimpleNamespace(
+                events=Events(),
+                capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop"),
+            ),
+        ),
+        scope,
+        session,
+        persistence=cast(Any, JournalEdge()),
+        root_turn_id="root",
+    )
+    io._steer_messages[offer_key] = UserMessage(content=(TextPart(text="also this"),), mode="steer")
+    input_event = selfhosted_state.message_event(
+        session, UserMessage(content=(), mode="steer"), offer_key, cursor=None
+    ).model_copy(update={"turn_id": "root"})
+    settling: asyncio.Task[None] | None = None
+    for event in order:
+        if event == "answer":
+            answer_gate.set()
+            if settling is None or not settling.done():
+                await answered.wait()
+            if route == "none" or order.index("answer") < order.index("taken"):
+                await sending  # the MCP caller has stored False before a late proof
+        elif event == "taken":
+            if route == "stream":
+                await io.accept_record(input_event)
+            else:
+                await io._record_event(input_event)
+        elif event == "complete":
+            started = asyncio.Event()
+
+            async def close(started: asyncio.Event = started) -> None:
+                started.set()
+                await reply.settle()
+
+            settling = asyncio.create_task(close())
+            await started.wait()
+        else:
+            assert settling is not None
+            if sending.done():
+                await settling
+            elif not settling.done():
+                settling.cancel()
+            async with hang_limit("MCP offer settlement window"):
+                await asyncio.gather(settling, return_exceptions=True)
+    queued = await sending
+    assert queued.next_items[0].offer_key == offer_key
+    async with world.deps.sessionmaker.begin() as db:
+        following = await conversations.finish_turn(
+            db, **key, turn_id="first", error=None, cost_usd=None, now=NOW
+        )
+    assert following is not None
+    taken = route != "none" or not answer_lost and order.index("answer") < order.index("window")
+    assert (following.status == "idle") == taken
+    assert len(following.turn_costs) == (1 if taken else 2), "only an untaken message starts again"
+    assert len([event for event in journal.values() if event.type == "user.message"]) == (
+        0 if route == "none" else 1
+    )
+    if route != "none":
+        message = next(event for event in journal.values() if event.type == "user.message")
+        assert [
+            part.text for part in UserMessagePayload.model_validate(message.payload).content
+        ] == ["also this"]
 
 
 async def test_each_message_is_admitted_with_its_own_senders_role(

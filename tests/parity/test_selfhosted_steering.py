@@ -82,12 +82,100 @@ def test_live_and_replayed_taken_inputs_use_one_journal_hook() -> None:
         assert _calls(method("HostedTurnIO", route), "_record_event")
         assert not _calls(method("HostedTurnIO", route), "record")
     assert not any(
-        isinstance(node, ast.AsyncFunctionDef) and node.name == "accept_record"
+        isinstance(node, ast.AsyncFunctionDef) and node.name in {"accept_record", "replay"}
         for node in classes["SelfHostedTurnIO"].body
     )
     hook = method("SelfHostedTurnIO", "_record_event")
     assert _calls(hook, "_record_event")
     assert not _calls(hook, "record")
+
+
+def test_every_offer_caller_keeps_a_key_until_the_next_reply_decision() -> None:
+    core = ROOT / "packages/core/daimon/core"
+    callers: set[tuple[str, str, str]] = set()
+
+    class OfferCallers(ast.NodeVisitor):
+        def __init__(self, path: str) -> None:
+            self.path = path
+            self.owner = ""
+            self.method = ""
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            previous, self.owner = self.owner, node.name
+            self.generic_visit(node)
+            self.owner = previous
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            previous, self.method = self.method, node.name
+            self.generic_visit(node)
+            self.method = previous
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            previous, self.method = self.method, node.name
+            self.generic_visit(node)
+            self.method = previous
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "offer"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "steering"
+            ):
+                callers.add((self.path, self.owner, self.method))
+            self.generic_visit(node)
+
+    for path in core.rglob("*.py"):
+        source = path.read_text()
+        if "steering.offer" in source:
+            OfferCallers(str(path.relative_to(core))).visit(ast.parse(source))
+    assert callers == {
+        ("turn/thread_queue.py", "HeldThreads", "offer"),
+        ("dm_debounce.py", "DmBurst", "offer"),
+        ("agent_chat_turns.py", "AgentChats", "_send"),
+    }
+    chats = next(
+        node
+        for node in _tree(core / "agent_chat_turns.py").body
+        if isinstance(node, ast.ClassDef) and node.name == "AgentChats"
+    )
+    send = next(
+        node
+        for node in chats.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_send"
+    )
+    assert any(
+        keyword.arg == "offer_key"
+        for call in _calls(send, "queue_next")
+        for keyword in call.keywords
+    ), "an uncertain MCP offer must keep its key in the durable queue"
+    for path, owner, methods in (
+        ("turn/thread_queue.py", "ThreadQueue", ("_pop",)),
+        ("dm_debounce.py", "DmBurst", ("answer", "ask_again")),
+        ("stores/agent_chat_conversations.py", None, ("_next_reply",)),
+    ):
+        tree = _tree(core / path)
+        nodes = (
+            ast.walk(tree)
+            if owner is None
+            else next(
+                node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner
+            ).body
+        )
+        for name in methods:
+            method = next(
+                node
+                for node in nodes
+                if isinstance(node, ast.AsyncFunctionDef) and node.name == name
+            )
+            assert _calls(method, "partition_followups"), (path, name)
+    store = _tree(core / "stores/agent_chat_conversations.py")
+    finish = next(
+        node
+        for node in store.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "finish_turn"
+    )
+    assert _calls(finish, "_next_reply"), "a queued MCP message needs reconciliation at start"
 
 
 @pytest.mark.parametrize(("source", "function"), ARRIVALS.items())

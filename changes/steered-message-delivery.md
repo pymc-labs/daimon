@@ -1,1 +1,1 @@
-- **Follow-up messages stay answered once.** When a running self-hosted reply takes a follow-up, Daimon keeps that result even if the reply finishes before the offer's answer returns.
+- **Follow-up messages stay answered once.** When a running self-hosted reply takes a follow-up, Daimon keeps that result even if its answer is lost or arrives after the message is queued for another reply.
