@@ -72,6 +72,16 @@ _CORE_RULES = {
         "writer checks the proposed profile and model before saving",
         writer_refusal=(CORE + "channel_backend.py", "check_backend"),
     ),
+    ("channel_backend.py", "decide_turn_backend"): ProviderRule(
+        "static",
+        "raises",
+        "a switch changes the agent choice; stored values and the provider profile decide the result",
+    ),
+    ("channel_backend.py", "record_turn_backend"): ProviderRule(
+        "runtime",
+        "raises",
+        "current revision lookup or allocation, with a second validation that can ask the provider",
+    ),
     ("channel_backend.py", "agent_native_choice"): ProviderRule(
         "static",
         "neither",
@@ -222,6 +232,11 @@ _CORE_RULES = {
         "raises",
         "writer checks the agent backend enablement before saving",
         writer_refusal=(CORE + "channel_backend.py", "AgentBackendService._require_enabled"),
+    ),
+    ("turn/admission.py", "admission_channel_pin"): ProviderRule(
+        "unchanged",
+        "neither",
+        "stored-records: saved channel pin, its origin and sharing history; an agent switch writes none",
     ),
     ("turn/admission.py", "carries_platform_skills"): ProviderRule(
         "static", "neither", "provider profile selects a skill attachment path"
