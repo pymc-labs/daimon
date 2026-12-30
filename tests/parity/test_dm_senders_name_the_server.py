@@ -47,6 +47,7 @@ COVERED = {
     f"{D}/feedback_reactions.py::FeedbackReactionCog._offer_support": "server",
     f"{D}/feedback_reactions.py::FeedbackReactionCog._send_feedback_prompt": "server",
     f"{D}/lead_notice.py::discord_lead_notifier.send": "server_of",
+    f"{D}/lead_notice.py::discord_named_hold_notifier.prepare": "server_of",
     f"{D}/routine_delivery.py::make_discord_poster._dm_fallback": "_server(",
     f"{D}/routine_delivery.py::make_discord_poster._post": "small_line",
     f"{D}/timer_delivery.py::deliver_dm_timer.owner_dm": "small_line",
