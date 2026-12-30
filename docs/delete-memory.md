@@ -32,26 +32,27 @@ uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-
 ```
 
 The inventory is an owner-only file of store IDs, own-memory file IDs, row
-keys, fetch results and deletion classes. Command output, including refusals,
-shows counts only; it never prints store or file IDs, names, paths or content.
+keys, fetch results and deletion classes. Printed output is counts per workspace
+id; it carries no store id, file id, name, path or content.
 Its in-use count covers known kinds only and never blocks deletion. Review the
 counts and entries before `--apply`.
 
 Apply can resume from the file after interruption. It deletes Daimon's own memory
-files before their store rows in the selected workspaces.
+files before their store rows in the selected workspaces. If a checkpoint cannot
+be saved after a delete, make a new inventory before another apply.
 
 A provider-refused in-use store and its pointer remain for a later run. Before
 each provider store, pointer row, own file or own store delete, the command
 checks the three locked-off switches and pending erasure or retirement work.
 It also checks that the inventory is at most 24 hours old. These checks are
-the last step before each delete, after
-its pacing or lock wait and sends a provider delete without automatic retries.
+the last step before each delete, after its pacing or lock wait. Provider
+deletes are sent without automatic retries.
 It cannot recheck a request already sent.
 
 If a check fails part-way, completed entries stay done and later deletions stop.
 Rerun the saved file after restoring the preconditions; an expired file needs a
-fresh inventory. An entry saved as confirmed gone can still clear its pointer
-without these preconditions. A
+fresh inventory. Only an entry whose provider delete this command made after
+passing the check can finish without these preconditions. A
 different provider key is refused. Stores without ownership proof remain for a
 person to review.
 

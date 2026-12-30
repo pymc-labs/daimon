@@ -80,7 +80,23 @@ def _selected(workspace_id: uuid.UUID | None, all_workspaces: bool) -> str | Non
     return str(workspace_id) if workspace_id is not None else None
 
 
-def _save(path: Path, data: dict[str, Any], *, new: bool = False) -> None:
+def _save(
+    path: Path, data: dict[str, Any], *, new: bool = False, after_delete: bool = False
+) -> None:
+    try:
+        _write_inventory(path, data, new=new)
+    except (OSError, PurgeRefused) as exc:
+        if after_delete:
+            raise PurgeRefused(
+                "A deletion happened, but its checkpoint was not saved; "
+                "make a new inventory before another apply."
+            ) from exc
+        if isinstance(exc, PurgeRefused):
+            raise
+        raise PurgeRefused("The inventory file could not be saved.") from exc
+
+
+def _write_inventory(path: Path, data: dict[str, Any], *, new: bool) -> None:
     if new and path.exists():
         raise PurgeRefused("The inventory file already exists; choose a new path.")
     if not new and (path.stat().st_mode & 0o077):
@@ -110,10 +126,20 @@ def _load(path: Path) -> dict[str, Any]:
         mode = path.stat().st_mode
     except FileNotFoundError as exc:
         raise PurgeRefused("The inventory file was not found.") from exc
+    except OSError as exc:
+        raise PurgeRefused("The inventory file could not be read.") from exc
     if mode & 0o077:
         raise PurgeRefused("The inventory file is accessible by other users.")
-    with path.open(encoding="utf-8") as source:
-        data: dict[str, Any] = json.load(source)
+    try:
+        with path.open(encoding="utf-8") as source:
+            loaded = json.load(source)
+    except (OSError, UnicodeError) as exc:
+        raise PurgeRefused("The inventory file could not be read.") from exc
+    except json.JSONDecodeError as exc:
+        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.") from exc
+    if not isinstance(loaded, dict):
+        raise PurgeRefused("The inventory file is not valid JSON; make a new inventory.")
+    data = cast(dict[str, Any], loaded)
     if data.get("version") != 1:
         raise PurgeRefused("The inventory file has an unsupported version.")
     own_entries = data.get("selfhosted_entries")
@@ -147,6 +173,66 @@ def _load(path: Path) -> dict[str, Any]:
             raise PurgeRefused(
                 "The inventory has invalid self-hosted IDs; make a new inventory."
             ) from exc
+        if not isinstance(entry.get("state"), str):
+            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+    raw_entries = data.get("entries")
+    if (
+        not isinstance(raw_entries, list)
+        or not isinstance(data.get("created_at"), str)
+        or not isinstance(data.get("key_fingerprint"), str)
+        or "selected_workspace" not in data
+        or not (
+            data.get("selected_workspace") is None or isinstance(data["selected_workspace"], str)
+        )
+    ):
+        raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+    try:
+        created_at = datetime.fromisoformat(data["created_at"])
+    except ValueError as exc:
+        raise PurgeRefused("The inventory file has an invalid date; make a new inventory.") from exc
+    if created_at.tzinfo is None:
+        raise PurgeRefused("The inventory file has an invalid date; make a new inventory.")
+    for raw_entry in cast(list[Any], raw_entries):
+        if not isinstance(raw_entry, dict):
+            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+        entry = cast(dict[str, Any], raw_entry)
+        keys = ("kind", "tenant_id", "store_id", "class", "state", "provider_workspace")
+        if (
+            any(key not in entry for key in keys)
+            or entry["kind"] not in ("agent", "personal", "room", "unbound")
+            or not isinstance(entry["store_id"], str)
+            or not isinstance(entry["class"], str)
+            or not (entry["tenant_id"] is None or isinstance(entry["tenant_id"], str))
+            or not (entry["state"] is None or isinstance(entry["state"], str))
+            or not (
+                entry["provider_workspace"] is None or isinstance(entry["provider_workspace"], str)
+            )
+        ):
+            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+        if entry["kind"] != "unbound" and any(key not in entry for key in _ROW_BINDING):
+            raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+        if entry["kind"] != "unbound":
+            if (
+                any(
+                    entry[key] is not None and not isinstance(entry[key], str)
+                    for key in ("account_id", "platform", "channel_id")
+                )
+                or (entry["kind"] == "personal" and entry["account_id"] is None)
+                or (
+                    entry["kind"] == "room"
+                    and (entry["platform"] is None or entry["channel_id"] is None)
+                )
+            ):
+                raise PurgeRefused("The inventory file is incomplete; make a new inventory.")
+            try:
+                uuid.UUID(entry["tenant_id"])
+                uuid.UUID(entry["agent_id"])
+                if entry["account_id"] is not None:
+                    uuid.UUID(entry["account_id"])
+            except (TypeError, ValueError) as exc:
+                raise PurgeRefused(
+                    "The inventory file has invalid row IDs; make a new inventory."
+                ) from exc
     return data
 
 
@@ -328,8 +414,12 @@ async def inventory(
 
 def _counts(data: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    local_ids = {entry["tenant_id"] for entry in data["entries"] if entry["kind"] != "unbound"}
+    if data["selected_workspace"] is not None:
+        local_ids.add(data["selected_workspace"])
     for entry in data["entries"]:
-        group = groups[(entry["tenant_id"] or "unknown", entry["kind"])]
+        workspace = entry["tenant_id"] if entry["tenant_id"] in local_ids else "unknown"
+        group = groups[(workspace, entry["kind"])]
         if entry["kind"] != "unbound":
             group["rows"] += 1
         group[entry["class"]] += 1
@@ -432,11 +522,11 @@ async def _may_delete_now(
 
 
 async def _clear_pointer_now(
-    rt: CliRuntime, data: dict[str, Any], entry: dict[str, Any], *, saved_gone: bool
+    rt: CliRuntime, data: dict[str, Any], entry: dict[str, Any], *, checked_delete: bool
 ) -> bool:
-    """A saved verified-gone checkpoint alone may clear without preconditions."""
+    """Only a saved checked provider delete may clear without preconditions."""
     async with rt.sessionmaker.begin() as session:
-        if not saved_gone:
+        if not checked_delete:
             await _may_delete_now(rt, data, session=session)
         return await clear_memory_store_if_matches(
             session,
@@ -467,7 +557,10 @@ async def apply(
     for action, entry in actions:
         if action.name in ("skip", "review"):
             continue
-        if action.may_delete_provider and delete_refusal is not None:
+        # This is a separate durable fact: an old verified_gone state, or one
+        # inferred from a missing provider store, never earns the exemption.
+        checked_delete = entry.get("checked_provider_delete") is True
+        if delete_refusal is not None and not checked_delete:
             failures += 1
             continue
         store_id = entry["store_id"]
@@ -477,15 +570,23 @@ async def apply(
             status, _ = await provider.fetch(store_id)
             if status == "error":
                 failures += 1
-                _save(path, data)
                 continue
             replacement = entry["kind"] != "unbound" and any(
                 all(row[key] == entry[key] for key in _ROW_BINDING[:-1]) for row in current_rows
             )
             if status == "found":
                 _record_entry_state(entry, "changed")
-            elif status == "not_found":
-                _record_entry_state(entry, "row_changed" if replacement else "done")
+            elif replacement:
+                _record_entry_state(entry, "row_changed")
+            else:
+                if not checked_delete:
+                    try:
+                        await _may_delete_now(rt, data)
+                    except PurgeRefused as exc:
+                        delete_refusal = exc
+                        failures += 1
+                        continue
+                _record_entry_state(entry, "done")
             failures += entry["state"] != "done"
             _save(path, data)
             continue
@@ -503,24 +604,19 @@ async def apply(
         status, found = await provider.fetch(store_id)
         if status == "error":
             failures += 1
-            _save(path, data)
             continue
-        if entry["class"] == "already_gone":
+        should_finish = False
+        if entry["class"] == "already_gone" or action.name == "finish":
             if status == "found":
                 _record_entry_state(entry, "changed")
                 failures += 1
-            elif status == "not_found":
-                _record_entry_state(entry, "verified_gone")
-        elif action.name == "finish":
-            # A prior run verified deletion and saved the checkpoint. Recheck
-            # before touching the database, including after an interruption.
-            if status != "not_found":
-                _record_entry_state(entry, "changed" if status == "found" else None)
-                failures += 1
+                _save(path, data)
+            else:
+                should_finish = True
         elif status == "not_found":
-            # A delete may have landed just before an interrupted process or
-            # an ambiguous response. This same key fetched it at inventory.
-            _record_entry_state(entry, "verified_gone")
+            # A missing store alone does not prove that this command checked
+            # a delete. Keep the saved entry untouched if the clear is refused.
+            should_finish = True
         elif status != "found" or found is None:
             failures += 1
         elif _metadata_workspace(found) != entry["provider_workspace"] or (
@@ -528,6 +624,7 @@ async def apply(
         ):
             _record_entry_state(entry, "changed")
             failures += 1
+            _save(path, data)
         else:
             if entry["class"] == "deletable_move":
                 still_moved = await move_store_id_exists(rt.sessionmaker, store_id)
@@ -541,50 +638,59 @@ async def apply(
             except PurgeRefused as exc:
                 delete_refusal = exc
                 failures += 1
-                _save(path, data)
                 continue
             except APIError as exc:
-                # Ambiguous mutation: fetch again on the next run. Never clear
-                # its pointer based on an error, even when the request may have landed.
-                _record_entry_state(entry, "in_use" if _delete_refused_in_use(exc) else None)
+                # An ambiguous response is not proof of a checked successful
+                # delete. A later not-found still needs the ordinary gate.
+                if _delete_refused_in_use(exc):
+                    _record_entry_state(entry, "in_use")
+                    _save(path, data)
                 failures += 1
-                _save(path, data)
                 continue
+            entry["checked_provider_delete"] = True
+            _save(path, data, after_delete=True)
+            checked_delete = True
             status, _ = await provider.fetch(store_id)
-            if status == "error":
+            if status == "error" or status != "not_found":
                 failures += 1
-                _save(path, data)
                 continue
-            if status != "not_found":
-                failures += 1
-            else:
-                _record_entry_state(entry, "verified_gone")
-        _save(path, data)
-        if _apply_action(entry).name == "finish":
-            if entry["class"] == "deletable_move":
-                _record_entry_state(entry, "done")
-            else:
+            _record_entry_state(entry, "verified_gone")
+            _save(path, data)
+            should_finish = True
+        if not should_finish:
+            continue
+        if entry["class"] == "deletable_move":
+            if not checked_delete:
                 try:
-                    cleared = await _clear_pointer_now(
-                        rt, data, entry, saved_gone=action.name == "finish"
-                    )
+                    await _may_delete_now(rt, data)
                 except PurgeRefused as exc:
                     delete_refusal = exc
                     failures += 1
-                    _save(path, data)
                     continue
-                _record_entry_state(entry, "done" if cleared else "row_changed")
-                failures += not cleared
+            _record_entry_state(entry, "done")
             _save(path, data)
+            continue
+        try:
+            cleared = await _clear_pointer_now(rt, data, entry, checked_delete=checked_delete)
+        except PurgeRefused as exc:
+            delete_refusal = exc
+            failures += 1
+            continue
+        _record_entry_state(entry, "done" if cleared else "row_changed")
+        failures += not cleared
+        _save(path, data, after_delete=cleared)
     for entry in own_entries:
         if entry["state"] != "pending":
             continue
         if delete_refusal is not None:
             failures += 1
             continue
+        own_delete_started = False
 
         async def before_own_delete(session: AsyncSession) -> None:
+            nonlocal own_delete_started
             await _may_delete_now(rt, data, session=session)
+            own_delete_started = True
 
         try:
             entry["state"] = await delete_selfhosted_entry(
@@ -597,10 +703,9 @@ async def apply(
         except PurgeRefused as exc:
             delete_refusal = exc
             failures += 1
-            _save(path, data)
             continue
         failures += entry["state"] != "done"
-        _save(path, data)
+        _save(path, data, after_delete=own_delete_started)
     incomplete = sum(_apply_action(entry).name != "skip" for entry in targets) + sum(
         entry["state"] != "done" for entry in own_entries
     )
@@ -699,7 +804,15 @@ async def verify(
         or retirements
         or incomplete
     ):
-        raise PurgeRefused(f"Verification failed: {json.dumps(result, sort_keys=True)}")
+        appeared_note = (
+            " Newly appeared store IDs were saved in the owner-only inventory file's "
+            "appeared_after_inventory_ids field."
+            if appeared_after_inventory
+            else ""
+        )
+        raise PurgeRefused(
+            f"Verification failed: {json.dumps(result, sort_keys=True)}{appeared_note}"
+        )
     return result
 
 

@@ -5,24 +5,29 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 import uuid
+from collections.abc import Coroutine
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
+import typer
 from daimon.adapters.cli.commands.memory_purge import (
     PurgeRefused,
     _load,
+    _save,
     apply,
     classify_row,
     inventory,
     print_counts,
     verify,
 )
+from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core._models import (
     AgentChannelMemoryStore,
@@ -102,6 +107,116 @@ def test_missing_inventory_file_is_an_operator_refusal(tmp_path: Path) -> None:
     )
     with pytest.raises(PurgeRefused, match="invalid self-hosted IDs"):
         _load(incomplete)
+
+
+def test_inventory_file_errors_have_fixed_cli_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "PLANTED-PRIVATE-PATH"
+    path = tmp_path / marker
+
+    def output_for(operation: Coroutine[Any, Any, None]) -> str:
+        console = Console(record=True, width=300)
+        with pytest.raises(typer.Exit) as failure:
+            run_cli(operation, console=console)
+        assert failure.value.exit_code == 1
+        output = console.export_text()
+        assert marker not in output
+        assert str(path) not in output
+        return output
+
+    async def read_file() -> None:
+        _load(path)
+
+    path.mkdir(mode=0o700)
+    assert "could not be read" in output_for(read_file())
+    path.rmdir()
+    path.write_text("{not JSON")
+    path.chmod(0o600)
+    assert "not valid JSON" in output_for(read_file())
+    path.write_text("[]")
+    assert "not valid JSON" in output_for(read_file())
+    path.write_text('{"version":1,"selfhosted_entries":[]}')
+    assert "incomplete" in output_for(read_file())
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "selfhosted_entries": [],
+                "entries": [],
+                "created_at": datetime.now(UTC).isoformat(),
+                "key_fingerprint": "test",
+            }
+        )
+    )
+    assert "incomplete" in output_for(read_file())
+    path.write_text("{}")
+    original_open = Path.open
+
+    def denied_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            raise PermissionError(marker)
+        return original_open(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", denied_open)
+        assert "could not be read" in output_for(read_file())
+
+    async def save_file(*, after_delete: bool) -> None:
+        _save(path, {"version": 1}, after_delete=after_delete)
+
+    path.chmod(0o644)
+    assert "A deletion happened" in output_for(save_file(after_delete=True))
+    path.chmod(0o600)
+
+    def unwritable_directory(**_kwargs: object) -> tuple[int, str]:
+        raise PermissionError(marker)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkstemp", unwritable_directory)
+        assert "could not be saved" in output_for(save_file(after_delete=False))
+
+    def disk_error(*_args: object, **_kwargs: object) -> None:
+        raise OSError(marker)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", disk_error)
+        assert "could not be saved" in output_for(save_file(after_delete=False))
+        after = output_for(save_file(after_delete=True))
+        assert "A deletion happened" in after
+        assert "checkpoint was not saved" in after
+        assert "make a new inventory" in after
+
+
+async def test_checkpoint_save_error_after_provider_delete_reports_the_lost_mark(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="save-after-delete")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="save-mark", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    db_session.add(
+        AgentMemoryStore(tenant_id=tenant.id, agent_id=uuid.uuid4(), memory_store_id=store.id)
+    )
+    await db_session.commit()
+    path = tmp_path / "PLANTED-SAVE-PATH.json"
+    await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+
+    def disk_error(*_args: object, **_kwargs: object) -> None:
+        raise OSError("PLANTED-SAVE-PATH")
+
+    monkeypatch.setattr(os, "replace", disk_error)
+    with pytest.raises(PurgeRefused, match="A deletion happened") as failure:
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    assert "PLANTED-SAVE-PATH" not in str(failure.value)
+    assert "checkpoint was not saved" in str(failure.value)
+    assert store.id not in state.stores
+    assert "checked_provider_delete" not in path.read_text()
 
 
 @pytest.fixture(autouse=True)
@@ -296,14 +411,19 @@ async def test_inventory_and_apply_one_workspace(
     }
     console = Console(record=True, width=300)
     print_counts(console, data, as_json=False)
-    assert "deletable_row" in console.export_text()
-    assert "PLANTED" not in console.export_text()
+    text_output = console.export_text()
+    assert "deletable_row" in text_output
+    assert "PLANTED" not in text_output
+    assert str(tenant) in text_output
+    assert str(other) not in text_output
+    assert state.stores[ids["unknown_only"]]["metadata"]["daimon_tenant"] not in text_output
     json_console = Console(record=True, width=300)
     print_counts(json_console, data, as_json=True)
     json_output = json_console.export_text()
     assert "PLANTED" not in json_output
     parsed = json.loads(json_output)
     assert parsed["in_use"]["label"] == "known kinds only"
+    assert {row["workspace_id"] for row in parsed["stores"]} == {str(tenant), "unknown", "TOTAL"}
     table = {(row["workspace_id"], row["kind"]): row for row in parsed["stores"]}
     assert table[(str(tenant), "agent")]["rows"] == 3
     assert table[(str(tenant), "agent")]["already_gone"] == 1
@@ -751,6 +871,7 @@ async def test_in_use_retry_requires_delete_preconditions_while_verified_gone_fi
     by_id = {entry["store_id"]: entry for entry in saved["entries"]}
     by_id[stores[0].id]["state"] = "in_use"
     by_id[stores[1].id]["state"] = "verified_gone"
+    by_id[stores[1].id]["checked_provider_delete"] = True
     await rt.anthropic.beta.memory_stores.delete(stores[1].id)
     if blocker in ("switch_on", "switch_unlocked"):
         rt.settings.features["memory_shared"] = "on" if blocker == "switch_on" else "off"
@@ -871,41 +992,105 @@ async def test_every_saved_action_and_class_uses_the_delete_gate(
     try:
         for entry_class, sample in samples.items():
             for saved_state in _APPLY_ACTION:
-                entry = dict(sample, **{"class": entry_class, "state": saved_state})
-                if saved_state == "verified_gone":
-                    provider_state.stores.pop(entry["store_id"], None)
-                else:
+                for provider_absent in (False, True):
+                    if entry_class == "already_gone" and not provider_absent:
+                        continue
+                    if saved_state == "verified_gone" and not provider_absent:
+                        # A reappeared store is a changed-class finding, not a
+                        # refused attempt to clear a missing-store pointer.
+                        continue
+                    entry = dict(sample, **{"class": entry_class, "state": saved_state})
                     provider_state.stores.update(original_stores)
-                source["entries"] = [entry]
-                path.write_text(json.dumps(source))
-                before_provider = len(provider_state.delete_calls)
-                sql_deletes.clear()
-                try:
+                    if provider_absent:
+                        provider_state.stores.pop(entry["store_id"], None)
+                    source["entries"] = [entry]
+                    path.write_text(json.dumps(source))
+                    before_bytes = path.read_bytes()
+                    before_provider = len(provider_state.delete_calls)
+                    sql_deletes.clear()
+                    for _ in range(2):
+                        try:
+                            await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+                        except PurgeRefused as refusal:
+                            message = str(refusal)
+                            assert entry["store_id"] not in message
+                            for file_id in source["selfhosted_entries"][0]["file_ids"]:
+                                assert file_id not in message
+                            assert "GATE-PATH" not in message
+                            assert "GATE-CONTENT" not in message
+                            assert str(path) not in message
+                        assert path.read_bytes() == before_bytes
+                        assert provider_state.delete_calls[before_provider:] == []
+                        assert not sql_deletes, (
+                            entry_class,
+                            saved_state,
+                            blocker,
+                            provider_absent,
+                            sql_deletes,
+                        )
+                    if _APPLY_ACTION[saved_state].name in ("skip", "review"):
+                        continue  # These states require a person or a new inventory.
+                    candidate = json.loads(path.read_text())
+                    if blocker == "age":
+                        candidate["created_at"] = datetime.now(UTC).isoformat()
+                    elif blocker in ("switch_on", "switch_unlocked"):
+                        rt.settings.features["memory_shared"] = "off:locked"
+                    else:
+                        async with rt.sessionmaker.begin() as session:
+                            await session.execute(
+                                delete(ErasureWork if blocker == "erasure" else TenantRetirement)
+                            )
+                    path.write_text(json.dumps(candidate))
                     await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-                except PurgeRefused as refusal:
-                    message = str(refusal)
-                    assert entry["store_id"] not in message
-                    for file_id in source["selfhosted_entries"][0]["file_ids"]:
-                        assert file_id not in message
-                    assert "GATE-PATH" not in message
-                    assert "GATE-CONTENT" not in message
-                    assert str(path) not in message
-                assert provider_state.delete_calls[before_provider:] == []
-                pointer_deletes = [sql for sql in sql_deletes if "agent_memory_store" in sql]
-                assert not sql_deletes or (
-                    saved_state == "verified_gone"
-                    and entry_class != "deletable_move"
-                    and len(pointer_deletes) == len(sql_deletes) == 1
-                ), (entry_class, saved_state, blocker, sql_deletes)
-                if pointer_deletes:
+                    completed = json.loads(path.read_text())
+                    assert completed["entries"][0]["state"] == "done"
+                    assert completed["selfhosted_entries"][0]["state"] == "done"
+                    if entry_class != "deletable_move":
+                        async with rt.sessionmaker.begin() as session:
+                            session.add(
+                                AgentMemoryStore(
+                                    tenant_id=tenant,
+                                    agent_id=uuid.UUID(entry["agent_id"]),
+                                    memory_store_id=entry["store_id"],
+                                )
+                            )
                     async with rt.sessionmaker.begin() as session:
                         session.add(
-                            AgentMemoryStore(
-                                tenant_id=tenant,
-                                agent_id=uuid.UUID(entry["agent_id"]),
-                                memory_store_id=entry["store_id"],
+                            SelfHostedMemoryStore(
+                                id=own.id, tenant_id=tenant, agent_id=own.agent_id, scope="shared"
                             )
                         )
+                        await session.flush()
+                        session.add(
+                            SelfHostedMemory(
+                                id=uuid.UUID(source["selfhosted_entries"][0]["file_ids"][0]),
+                                store_id=own.id,
+                                tenant_id=tenant,
+                                path="/GATE-PATH",
+                                content="GATE-CONTENT",
+                                content_sha256=content_sha256("GATE-CONTENT"),
+                            )
+                        )
+                    if blocker in ("switch_on", "switch_unlocked"):
+                        rt.settings.features["memory_shared"] = (
+                            "on" if blocker == "switch_on" else "off"
+                        )
+                    elif blocker in ("erasure", "retirement"):
+                        async with rt.sessionmaker.begin() as session:
+                            if blocker == "erasure":
+                                session.add(
+                                    ErasureWork(
+                                        request_id=uuid.uuid4(),
+                                        account_id=uuid.uuid4(),
+                                        workspace="test",
+                                        server="test",
+                                        issuer="test",
+                                        origin="test",
+                                        op="erase",
+                                    )
+                                )
+                            else:
+                                session.add(TenantRetirement(tenant_id=tenant, pending={}))
     finally:
         event.remove(connection, "before_cursor_execute", observe)
 
@@ -995,11 +1180,15 @@ async def test_provider_delete_request_has_no_automatic_retry(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rt, state, tenant, _, ids = await _plant(db_session, db_session_factory)
     path = tmp_path / "one-attempt.json"
     await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
-    state.delete_failures.add(ids["agent"])
+    # The stand-in's in-use response is HTTP 409, which the SDK retries by
+    # default. A zero timing constant keeps a broken version fast too.
+    monkeypatch.setattr("anthropic._base_client.INITIAL_RETRY_DELAY", 0)
+    state.delete_in_use.add(ids["agent"])
     with pytest.raises(PurgeRefused, match="incomplete"):
         await apply(rt, path, workspace_id=tenant, all_workspaces=False)
     assert state.delete_calls.count(ids["agent"]) == 1
@@ -1237,11 +1426,7 @@ async def test_each_delete_rechecks_preconditions_between_entries(
         saved["created_at"] = (started - timedelta(hours=24) + timedelta(seconds=1)).isoformat()
 
         class MovingDatetime(datetime):
-            ticks = iter(
-                (started, started, started + timedelta(seconds=2))
-                if surface == "provider"
-                else (started, started + timedelta(seconds=2))
-            )
+            ticks = iter((started, started + timedelta(seconds=2)))
 
             @classmethod
             def now(cls, tz: object = None) -> datetime:
@@ -1389,12 +1574,15 @@ async def test_verify_reports_store_created_after_inventory_for_local_workspace(
     )
     with pytest.raises(PurgeRefused, match="Verification failed") as failure:
         await verify(rt, path, workspace_id=selected, all_workspaces=all_workspaces)
-    report = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    report = json.loads(
+        str(failure.value).removeprefix("Verification failed: ").split(" Newly appeared", 1)[0]
+    )
     assert report["appeared_after_inventory"] == 1
     assert new.id not in str(failure.value)
     assert "new" not in str(failure.value)
     assert str(path) not in str(failure.value)
     assert "appeared_after_inventory_ids" not in report
+    assert "owner-only inventory file's appeared_after_inventory_ids field" in str(failure.value)
     assert json.loads(path.read_text())["appeared_after_inventory_ids"] == [new.id]
     assert new.id in state.stores
 
@@ -1435,8 +1623,11 @@ async def test_verify_reports_new_move_record_store_without_metadata(
         session.add(WorkspaceMoveMap(kind="memory_store", old_id="memstore_prior", new_id=new.id))
     with pytest.raises(PurgeRefused, match="Verification failed") as failure:
         await verify(rt, path, workspace_id=None, all_workspaces=True)
-    report = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    report = json.loads(
+        str(failure.value).removeprefix("Verification failed: ").split(" Newly appeared", 1)[0]
+    )
     assert report["appeared_after_inventory"] == 1
+    assert "owner-only inventory file's appeared_after_inventory_ids field" in str(failure.value)
     assert new.id not in str(failure.value)
     assert json.loads(path.read_text())["appeared_after_inventory_ids"] == [new.id]
     assert report["no_owner_evidence"] == 0
@@ -1769,6 +1960,8 @@ async def test_old_inventory_finishes_verified_gone_but_refuses_a_new_deletion(
         event.remove(connection, "before_cursor_execute", interrupt_clear)
     saved = json.loads(path.read_text())
     assert [entry["state"] for entry in saved["entries"]] == ["verified_gone", "pending"]
+    assert saved["entries"][0]["checked_provider_delete"] is True
+    assert "checked_provider_delete" not in saved["entries"][1]
     saved["created_at"] = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
     path.write_text(json.dumps(saved))
     with pytest.raises(PurgeRefused, match="older than 24 hours"):
