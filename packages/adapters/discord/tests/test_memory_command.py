@@ -6,15 +6,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import httpx
-from daimon.adapters.discord.commands.memory import VIEWS_GONE, MemoryCog
+from daimon.adapters.discord.commands.memory import VIEWS_GONE, MemoryCog, _resolve_agent
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.stores.agent_memory_stores import insert_memory_store
+from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import bare_settings
 from discord.ext import commands
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -195,6 +201,50 @@ async def test_forget_mine_clears_only_the_invokers_notes_without_displaying_the
             )
             == mine
         )
+
+
+async def test_self_hosted_agent_resolves_its_own_store_for_forgetting(
+    db_session, db_session_factory
+) -> None:
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    await make_tenant(db_session, workspace_id=str(GUILD_ID))
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant_id, platform="discord", external_id="777"
+    )
+    await db_session.commit()
+    record = await create_owned_record(
+        db_session_factory,
+        RecordAgentSpec(name="daimon", model=ModelRef(provider="selfhosted", id="test-model")),
+        scope=owned_scope(tenant_id, None),
+        tenant_id=tenant_id,
+    )
+    store = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(record.id)),
+        scope=personal_scope(principal.account_id),
+        create=True,
+        account_id=principal.account_id,
+    )
+    assert store is not None and await store.create("/mine.md", "private")
+    runtime = MagicMock(spec=DiscordRuntime)
+    runtime.anthropic = build_fake_anthropic(make_fake_ma_handler())
+    runtime.sessionmaker = db_session_factory
+    runtime.settings = bare_settings()
+    runtime.turn_deps = MagicMock(membership_resolver=None)
+    from daimon.core.scope import DeploymentDefault
+
+    runtime.deployment_default = DeploymentDefault(agent_name="daimon", environment_name="default")
+    resolved = await _resolve_agent(runtime, _interaction(runtime))
+    assert resolved is not None and resolved.daimon_memory
+    asked = await _say(runtime, user_id=777, path="forget-mine")
+    import re
+
+    code = re.search(r"forget-mine ([0-9a-f]{6})", asked)
+    assert code is not None and [row.path for row in await store.records()] == ["/mine.md"]
+    done = await _say(runtime, user_id=777, path=f"forget-mine {code.group(1)}")
+    assert "Deleted 1 file" in done
+    assert await store.records() == []
 
 
 async def test_forget_mine_in_a_shared_channel_keeps_personal_notes(

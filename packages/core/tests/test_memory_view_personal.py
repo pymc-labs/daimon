@@ -8,6 +8,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import AnthropicMemoryStore, selfhosted_store
@@ -23,11 +24,18 @@ from daimon.core.memory_view import (
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.agent_memory_stores import insert_personal_memory_store
+from daimon.core.stores.identity import (
+    find_platform_principal,
+    get_or_create_platform_principal,
+    mark_principal_foreign,
+)
 from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.testing.factories import make_account, make_tenant
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -233,6 +241,20 @@ async def test_forget_mine_in_a_shared_channel_never_opens_the_personal_store(
 ) -> None:
     tenant = await make_tenant(db_session, platform="slack")
     client = await _channel_agent_client(tenant.id)
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="slack", external_id="U1"
+    )
+    record = [agent async for agent in client.beta.agents.list()][0]
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=str(record.id))
+    personal = await client.beta.memory_stores.create(name="personal", description="test")
+    await client.beta.memory_stores.memories.create(personal.id, path="/mine.md", content="private")
+    await insert_personal_memory_store(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        account_id=principal.account_id,
+        memory_store_id=personal.id,
+    )
     await mark_channel_shared(
         db_session, tenant_id=tenant.id, platform="slack", channel_id="C1", source="platform"
     )
@@ -250,6 +272,21 @@ async def test_forget_mine_in_a_shared_channel_never_opens_the_personal_store(
     )
     assert agent is not None and agent.hold == TurnHold("slack", "C1", client=False)
     assert await get_own_personal_memory_store(db_session_factory, client, agent) is None
+    unheld = await resolve_channel_agent(
+        db_session_factory,
+        client,
+        tenant_id=tenant.id,
+        platform="slack",
+        user_id="U1",
+        channel_id="C9",
+        default=DEFAULT,
+        requester_org=RequesterOrg.HOST,
+        channel_shared=False,
+    )
+    assert unheld is not None and unheld.hold is None
+    own = await get_own_personal_memory_store(db_session_factory, client, unheld)
+    assert own is not None and own.id == personal.id
+    assert [row.path for row in await own.records()] == ["/mine.md"]
     for request in (MemoryRequest("forget_ask"), MemoryRequest("forget_confirm", "abcdef")):
         reply = await personal_memory_reply(
             await get_own_personal_memory_store(db_session_factory, client, agent),
@@ -259,13 +296,46 @@ async def test_forget_mine_in_a_shared_channel_never_opens_the_personal_store(
             held=True,
         )
         assert reply.title == "Personal notes aren't used in this channel."
-    async with db_session_factory() as session:
-        assert (
-            await find_platform_principal(
-                session, tenant_id=tenant.id, platform="slack", external_id="U1"
-            )
-            is None
-        )
+
+
+async def test_recorded_foreign_member_is_held_despite_a_live_host_signal(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="slack")
+    client = await _channel_agent_client(tenant.id)
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="slack", external_id="U1"
+    )
+    record = [agent async for agent in client.beta.agents.list()][0]
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=str(record.id))
+    personal = await client.beta.memory_stores.create(name="personal", description="test")
+    await client.beta.memory_stores.memories.create(personal.id, path="/mine.md", content="private")
+    await insert_personal_memory_store(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        account_id=principal.account_id,
+        memory_store_id=personal.id,
+    )
+    await mark_principal_foreign(db_session, principal_id=principal.id, home_id="outside")
+    await db_session.commit()
+    agent = await resolve_channel_agent(
+        db_session_factory,
+        client,
+        tenant_id=tenant.id,
+        platform="slack",
+        user_id="U1",
+        channel_id="C1",
+        default=DEFAULT,
+        requester_org=RequesterOrg.HOST,
+        channel_shared=False,
+    )
+    assert agent is not None and agent.hold == TurnHold("slack", "C1", client=True)
+    assert await get_own_personal_memory_store(db_session_factory, client, agent) is None
+    assert [
+        row.path
+        async for row in await client.beta.memory_stores.memories.list(personal.id, path_prefix="/")
+    ] == ["/mine.md"]
 
 
 @pytest.mark.parametrize(
@@ -339,25 +409,48 @@ async def test_forget_mine_clears_a_daimon_owned_store_and_no_one_elses(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session, platform="slack")
-    me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    me = (
+        await get_or_create_platform_principal(
+            db_session, tenant_id=tenant.id, platform="slack", external_id="U1"
+        )
+    ).account_id
+    other = await make_account(db_session, tenant=tenant)
     await db_session.commit()
-    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    record = await create_owned_record(
+        db_session_factory,
+        RecordAgentSpec(name="daimon", model=ModelRef(provider="selfhosted", id="test-model")),
+        scope=owned_scope(tenant.id, None),
+        tenant_id=tenant.id,
+    )
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=str(record.id))
     stores = []
-    for account, path in ((me, "/mine.md"), (other, "/theirs.md")):
+    for account_id, path in ((me, "/mine.md"), (other.id, "/theirs.md")):
         store = await selfhosted_store(
             db_session_factory,
             tenant_id=tenant.id,
             agent_id=agent_id,
-            scope=personal_scope(account.id),
+            scope=personal_scope(account_id),
             create=True,
-            account_id=account.id,
+            account_id=account_id,
         )
         assert store is not None and await store.create(path, "private")
         stores.append(store)
     client = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
-    agent = ChannelAgent("daimon", tenant.id, agent_id, me.id, daimon_memory=True)
+    agent = await resolve_channel_agent(
+        db_session_factory,
+        client,
+        tenant_id=tenant.id,
+        platform="slack",
+        user_id="U1",
+        channel_id="C1",
+        default=DEFAULT,
+        requester_org=RequesterOrg.HOST,
+        channel_shared=False,
+    )
+    assert agent is not None and agent.agent_id == agent_id and agent.daimon_memory
+    assert agent.hold is None
     provider = build_fake_anthropic(make_fake_memory_store_handler(FakeMemoryStoreState()))
-    claude_record = ChannelAgent("daimon", tenant.id, agent_id, me.id)
+    claude_record = ChannelAgent("daimon", tenant.id, agent_id, me)
     assert await get_own_personal_memory_store(db_session_factory, provider, claude_record) is None
     assert [row.path for row in await stores[0].records()] == ["/mine.md"]
     own = await get_own_personal_memory_store(db_session_factory, client, agent)

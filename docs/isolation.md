@@ -139,7 +139,7 @@ People can clear their own stored notes in chat:
 
 | Command | Effect |
 | --- | --- |
-| `/memory forget-mine` (Discord, Slack), `memory forget-mine` (Teams) | confirm clearing all your notes with the agent here |
+| `/memory forget-mine` (Discord, Slack), `memory forget-mine` (Teams) | get a code to confirm clearing all your notes with the agent here |
 | `/memory forget-mine <code>` | clear those notes if they have not changed |
 
 A place held for outside members or a shared channel does not use personal notes.

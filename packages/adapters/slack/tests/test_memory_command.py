@@ -181,6 +181,29 @@ async def test_forget_mine_in_a_shared_channel_does_not_read_or_clear_personal_n
     assert [row.path async for row in records] == ["/mine.md"]
 
 
+async def test_failed_channel_lookup_in_an_unshared_channel_still_allows_forgetting(
+    db_session, db_session_factory
+) -> None:
+    import re
+
+    runtime, web = await _setup(db_session, db_session_factory, seed={})
+    mine = await _seed_personal(db_session, runtime, user_id="U1", files={"/mine.md": "private"})
+    theirs = await _seed_personal(db_session, runtime, user_id="U2", files={"/theirs.md": "other"})
+    web.conversations_info.side_effect = SlackApiError(
+        "lookup failed", {"ok": False, "error": "ratelimited"}
+    )
+    await handle_memory_command(runtime, _payload("forget-mine"), web)
+    asked = shown_text(web.chat_postEphemeral.call_args.kwargs)
+    code = re.search(r"forget-mine ([0-9a-f]{6})", asked)
+    assert code is not None
+    await handle_memory_command(runtime, _payload(f"forget-mine {code.group(1)}"), web)
+    assert "Deleted 1 file" in shown_text(web.chat_postEphemeral.call_args.kwargs)
+    mine_rows = await runtime.anthropic.beta.memory_stores.memories.list(mine, path_prefix="/")
+    other_rows = await runtime.anthropic.beta.memory_stores.memories.list(theirs, path_prefix="/")
+    assert [row.path async for row in mine_rows] == []
+    assert [row.path async for row in other_rows] == ["/theirs.md"]
+
+
 async def test_missing_agent_for_forget_mine_keeps_error_styling(
     db_session, db_session_factory
 ) -> None:

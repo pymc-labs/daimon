@@ -112,11 +112,12 @@ async def test_erasable_agents_are_the_union_of_only_own_live_pointer_rows(
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord")
     me, other = [await make_account(db_session, tenant=tenant) for _ in range(2)]
-    shared, provider_only, archived, other_only = [uuid.uuid4() for _ in range(4)]
+    shared, provider_only, archived, other_only, other_provider = [uuid.uuid4() for _ in range(5)]
     for agent_id, account_id in (
         (shared, me.id),
         (provider_only, me.id),
         (archived, me.id),
+        (other_provider, other.id),
     ):
         await insert_personal_memory_store(
             db_session,
