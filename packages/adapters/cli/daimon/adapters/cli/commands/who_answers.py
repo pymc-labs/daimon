@@ -281,6 +281,9 @@ async def inspect_answer(
                     platform="discord",
                     agent=bound,
                     subject=subject,
+                    groups=frozenset(subject.role_ids)
+                    if subject.verified_membership is True
+                    else None,
                     admin_exempt=not conversation.is_cold,
                 )
                 if sealed or not allowed:
