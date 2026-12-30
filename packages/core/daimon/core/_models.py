@@ -5874,8 +5874,11 @@ class GeminiPendingDelete(Base):
     project: Mapped[str]
     kind: Mapped[str]
     provider_id: Mapped[str]
+    key_digest: Mapped[str]
+    created_at: Mapped[TsNow]
     attempts: Mapped[int] = mapped_column(server_default=text("0"))
     next_attempt_at: Mapped[TsNow]
+    left_to_retention_at: Mapped[datetime | None]
 
 
 class Watch(Base):

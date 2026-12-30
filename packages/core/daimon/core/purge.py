@@ -39,7 +39,7 @@ Deliberate carve-outs:
 - Sessions at other model providers: an OpenAI session an account's private slot named is
   saved in the account's work item in the erasing transaction, and the scheduler deletes it
   through the driver until it is gone (`daimon.core.provider_purge`). Gemini stored
-  interactions have no delete there and stay for Google's retention.
+  runs are not yet queued for provider deletion on account erasure.
 - Provider-neutral (mux) state: a person's private slots, with their binding generations,
   journal, leases, operations and release requests, are erased with the account, and the
   account is fenced so no retained scope or lease writes again (`stores.mux_erasure`).

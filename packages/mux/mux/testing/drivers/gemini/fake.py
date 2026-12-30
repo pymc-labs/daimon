@@ -275,6 +275,8 @@ class FakeTransport:
         return deepcopy(self.saved[interaction_id])
 
     async def delete_interaction(self, interaction_id: str) -> None:
+        if not interaction_id or interaction_id in (".", ".."):
+            raise ValueError("a stored run id is required")
         self.deleted_interactions.append(interaction_id)
         if errors := self.delete_errors.get(("interaction", interaction_id)):
             raise errors.pop(0)

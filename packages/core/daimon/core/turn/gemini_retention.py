@@ -12,16 +12,20 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from time import monotonic
 from typing import Literal, cast
 from uuid import UUID
 
 import structlog
+from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.constants import PENDING_DELETE_RETENTION_DAYS_DEFAULT
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.stores import gemini_pending_deletes as pending_store
 from daimon.core.stores import gemini_retention as store
 from daimon.core.stores.gemini_retention import ListedRow, Owner, RowId, SessionFacts, StoredRow
 from daimon.core.turn.gemini_state import dump_row, held_interactions, load_row
 from mux.contracts.resources import Agent
+from mux.drivers.clients import key_digest
 from mux.drivers.gemini import CATALOG_MODE, DeleteTransport
 from mux.drivers.gemini.storage import ACCOUNT, AccountRow, SessionRecord, SessionRow
 from mux.errors import ProviderError
@@ -33,6 +37,7 @@ Decision = Literal["keep", "stub", "delete"]
 BATCH = 200
 DELETE_BATCH = 500
 DELETE_DEADLINE_S = 30.0
+DELETE_PASS_BUDGET_S = 600.0
 DeleteTransportFactory = Callable[[str], DeleteTransport]
 log = structlog.get_logger(__name__)
 
@@ -57,29 +62,26 @@ def _delete_key(owner: Owner) -> str | None:
     tenant, account, project = owner
     try:
         all_rows = manifest_rows()
-        configured = [
+        account_rows = [
             row
             for row in all_rows
-            if row.get("tenant_id") == str(tenant) and row.get("profile") == INLINE_REUSE.profile_id
+            if row.get("tenant_id") == str(tenant)
+            and row.get("profile") == INLINE_REUSE.profile_id
+            and row.get("account_id") in ("*", str(account))
         ]
-        plans = [GeminiPlan.model_validate(row) for row in configured]
+        plans = [
+            GeminiPlan.model_validate(row) for row in account_rows if row.get("project") == project
+        ]
     except (ManifestUnreadable, ProviderRuntimeConfigurationError, ValidationError):
         return None
     if plans:
-        matching = [
-            row for row in plans if row.account_id in ("*", str(account)) and row.project == project
-        ]
-        names = {row.api_key_env for row in matching}
+        names = {row.api_key_env for row in plans}
         if len(names) != 1:
             return None
         (name,) = names
-    elif project == DEFAULT_PROJECT:
+    elif not account_rows and project == DEFAULT_PROJECT:
         name = DEFAULT_KEY_ENV[INLINE_REUSE.provider]
     else:
-        return None
-    # A name assigned to another project anywhere in the current manifest cannot
-    # establish ownership, including when this owner uses the deployment default.
-    if any(row.get("api_key_env") == name and row.get("project") != project for row in all_rows):
         return None
     secret = os.environ.get(name)
     return secret if secret and secret.strip() else None
@@ -101,11 +103,24 @@ async def retry_pending_deletes(
     now: datetime,
     transport_factory: DeleteTransportFactory = _delete_transport,
     delete_deadline_s: float = DELETE_DEADLINE_S,
+    pass_budget_s: float = DELETE_PASS_BUDGET_S,
+    pending_retention_days: int = PENDING_DELETE_RETENTION_DAYS_DEFAULT,
+    clock: Callable[[], float] = monotonic,
 ) -> dict[str, int]:
     """Try one bounded due page. Called first, under the retention single-runner lock."""
     counts: Counter[str] = Counter()
     keys: dict[Owner, str | None] = {}
+    changed: Counter[tuple[UUID, str, str]] = Counter()
+    changed_causes: dict[tuple[UUID, str, str], list[dict[str, object]]] = {}
+    stop_at = clock() + pass_budget_s
     for row in await pending_store.due(sessions, now=now, limit=DELETE_BATCH):
+        if clock() >= stop_at:
+            counts["pending_budget_exhausted"] += 1
+            break
+        if now > row.created_at + timedelta(days=pending_retention_days):
+            if await pending_store.leave_to_retention(sessions, row, at=now):
+                counts["pending_left_to_retention"] += 1
+            continue
         until = now + _retry_after(row.attempts)
         if row.kind == "environment":
             # The provider_environment_id column arrives with claims. Without it,
@@ -124,7 +139,7 @@ async def retry_pending_deletes(
                     project=row.owner[2],
                     kind=row.kind,
                     provider_id=row.provider_id,
-                    error_class=type(error).__name__,
+                    causes=backend_refusal_causes(error),
                 )
                 keys[row.owner] = None
         key = keys[row.owner]
@@ -142,7 +157,7 @@ async def retry_pending_deletes(
                 project=row.owner[2],
                 kind=row.kind,
                 provider_id=row.provider_id,
-                error_class=type(error).__name__,
+                causes=backend_refusal_causes(error),
             )
             await pending_store.defer(sessions, row, until=until)
             counts["pending_waiting"] += 1
@@ -152,7 +167,16 @@ async def retry_pending_deletes(
                 transport.delete_interaction(row.provider_id), timeout=delete_deadline_s
             )
         except ProviderError as error:
-            if error.category != "not_found":
+            if error.category == "not_found":
+                # Assume a stored run id is unique across provider projects; this is unverified.
+                if key_digest(key) != row.key_digest:
+                    await pending_store.defer(sessions, row, until=until)
+                    counts["pending_waiting"] += 1
+                    issue = (row.owner[0], row.owner[2], row.kind)
+                    changed[issue] += 1
+                    changed_causes.setdefault(issue, backend_refusal_causes(error))
+                    continue
+            else:
                 if error.category in ("auth", "permission"):
                     status = "401" if error.category == "auth" else "403"
                     log.warning(
@@ -163,6 +187,7 @@ async def retry_pending_deletes(
                         kind=row.kind,
                         provider_id=row.provider_id,
                         status=status,
+                        causes=backend_refusal_causes(error),
                     )
                     report_ops_event(
                         sessions,
@@ -185,13 +210,34 @@ async def retry_pending_deletes(
                 project=row.owner[2],
                 kind=row.kind,
                 provider_id=row.provider_id,
-                error_class=type(error).__name__,
+                causes=backend_refusal_causes(error),
             )
             await pending_store.defer(sessions, row, until=until)
             counts["pending_waiting"] += 1
             continue
         if await pending_store.complete(sessions, row):
             counts["pending_deleted"] += 1
+    for (tenant, project, kind), count in changed.items():
+        log.warning(
+            "provider.delete_key_changed",
+            tenant_id=str(tenant),
+            project=project,
+            kind=kind,
+            count=count,
+            status="404",
+            causes=changed_causes[(tenant, project, kind)],
+        )
+        for _ in range(count):
+            report_ops_event(
+                sessions,
+                OpsEvent(
+                    "provider.delete_key_changed",
+                    tenant,
+                    reason="404",
+                    subject_key=f"{project}:{kind}",
+                ),
+                logged=False,
+            )
     return dict(counts)
 
 
@@ -367,6 +413,9 @@ async def prune_idle_records(
     window: timedelta,
     transport_factory: DeleteTransportFactory = _delete_transport,
     delete_deadline_s: float = DELETE_DEADLINE_S,
+    pass_budget_s: float = DELETE_PASS_BUDGET_S,
+    pending_retention_days: int = PENDING_DELETE_RETENTION_DAYS_DEFAULT,
+    clock: Callable[[], float] = monotonic,
 ) -> dict[str, int]:
     """One sweep over every account; counts by outcome. Another runner: nothing."""
     cutoff = now - window
@@ -380,6 +429,9 @@ async def prune_idle_records(
                 now=now,
                 transport_factory=transport_factory,
                 delete_deadline_s=delete_deadline_s,
+                pass_budget_s=pass_budget_s,
+                pending_retention_days=pending_retention_days,
+                clock=clock,
             )
         )
         holds: dict[Owner, frozenset[str]] = {}

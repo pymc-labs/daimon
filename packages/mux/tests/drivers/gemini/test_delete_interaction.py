@@ -11,6 +11,10 @@ from mux.testing.drivers.gemini.fake import FakeTransport
 
 async def test_a_stored_run_can_be_deleted_by_id() -> None:
     transport = FakeTransport()
+    for invalid in ("", ".", ".."):
+        with pytest.raises(ValueError, match="stored run id"):
+            await transport.delete_interaction(invalid)
+    assert transport.deleted_interactions == []
     transport.saved["run-one"] = {"id": "run-one"}
     await transport.delete_interaction("run-one")
     with pytest.raises(ProviderError) as gone:

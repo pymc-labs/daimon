@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from daimon.core._models import GeminiPendingDelete
@@ -16,8 +17,32 @@ class PendingDelete:
     owner: Owner
     kind: str
     provider_id: str
+    key_digest: str
+    created_at: datetime
     attempts: int
     next_attempt_at: datetime
+
+
+def enqueue(
+    session: AsyncSession,
+    *,
+    owner: Owner,
+    kind: Literal["interaction", "environment"],
+    provider_id: str,
+    key_digest: str,
+) -> None:
+    """Save the id with the digest of the key used when it was created."""
+    tenant, account, project = owner
+    session.add(
+        GeminiPendingDelete(
+            tenant_id=tenant,
+            account_id=account,
+            project=project,
+            kind=kind,
+            provider_id=provider_id,
+            key_digest=key_digest,
+        )
+    )
 
 
 def _key(row: PendingDelete):
@@ -40,7 +65,10 @@ async def due(
     async with sessions() as db:
         found = await db.scalars(
             select(GeminiPendingDelete)
-            .where(GeminiPendingDelete.next_attempt_at <= now)
+            .where(
+                GeminiPendingDelete.next_attempt_at <= now,
+                GeminiPendingDelete.left_to_retention_at.is_(None),
+            )
             .order_by(
                 GeminiPendingDelete.next_attempt_at,
                 case((GeminiPendingDelete.kind == "interaction", 0), else_=1),
@@ -56,6 +84,8 @@ async def due(
                 (r.tenant_id, r.account_id, r.project),
                 r.kind,
                 r.provider_id,
+                r.key_digest,
+                r.created_at,
                 r.attempts,
                 r.next_attempt_at,
             )
@@ -82,3 +112,17 @@ async def defer(
             .returning(GeminiPendingDelete.provider_id)
         )
         return delayed is not None
+
+
+async def leave_to_retention(
+    sessions: async_sessionmaker[AsyncSession], row: PendingDelete, *, at: datetime
+) -> bool:
+    """Close an aged row while retaining its distinct terminal disposition."""
+    async with sessions.begin() as db:
+        closed = await db.scalar(
+            update(GeminiPendingDelete)
+            .where(*_key(row), GeminiPendingDelete.left_to_retention_at.is_(None))
+            .values(left_to_retention_at=at)
+            .returning(GeminiPendingDelete.provider_id)
+        )
+        return closed is not None

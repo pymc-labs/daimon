@@ -36,11 +36,18 @@ async def test_pending_deletes_migration_up_and_down(db_session: AsyncSession) -
     await db_session.execute(
         text(
             "INSERT INTO gemini_pending_deletes "
-            "(tenant_id, account_id, project, kind, provider_id) "
-            "VALUES (:tenant, :account, 'project', 'interaction', 'run')"
+            "(tenant_id, account_id, project, kind, provider_id, key_digest) "
+            "VALUES (:tenant, :account, 'project', 'interaction', 'run', 'saved-digest')"
         ),
         {"tenant": tenant.id, "account": uuid4()},
     )
+    row = (
+        await db_session.execute(
+            text("SELECT key_digest, created_at, left_to_retention_at FROM gemini_pending_deletes")
+        )
+    ).one()
+    assert row.key_digest == "saved-digest"
+    assert row.created_at is not None and row.left_to_retention_at is None
     with pytest.raises(RuntimeError, match="must not be discarded"):
         await connection.run_sync(_run("downgrade"))
     assert await db_session.scalar(exists)
