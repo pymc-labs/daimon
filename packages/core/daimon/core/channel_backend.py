@@ -376,20 +376,22 @@ async def answering_agent(
     from daimon.core.defaults.owned import owned_scope
     from daimon.core.ma_resolver import named_record
     from daimon.core.scope import ScopeContext
-    from daimon.core.stores.answering import person_for_request
+    from daimon.core.stores.answering import resolve_asking_person
     from daimon.core.stores.scoped_config_read import resolve
     from daimon.core.stores.thread_models import named_thread_consent
 
     async with sessionmaker() as session:
         person = (
-            await person_for_request(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=channel_id,
-                user_id=caller_id,
-                event_role_ids=event_role_ids,
-            )
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=caller_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
             if caller_id is not None
             else None
         )

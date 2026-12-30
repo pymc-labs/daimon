@@ -1231,12 +1231,16 @@ async def _replace_dead_session_locked(
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
                 adopted_origin = (
-                    Origin(agent=dead_row.ma_agent_id, space=recorded_space)
-                    if dead_row is not None and dead_row.ma_agent_id is not None
-                    else Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                    dead_origin or Origin(agent=prepared.admission.agent.id, space=recorded_space)
+                    if dead_row is not None and dead_row.ma_session_id == dead_session_id
+                    else None
                 )
                 clean_start = not may_carry(
-                    adopted_origin, Origin(agent=current.agent.id, space=live_space)
+                    adopted_origin,
+                    Origin(
+                        agent=current.agent.id,
+                        space=live_space if live_space is not None else current_space,
+                    ),
                 )
                 writable = snapshot is None or not snapshot.memory_read_only
                 if (
@@ -1263,7 +1267,7 @@ async def _replace_dead_session_locked(
                         pending_reasons=("seal",),
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
-                if live.ma_agent_id is not None and live.ma_agent_id != admission.agent.id:
+                if live.ma_agent_id is not None and live.ma_agent_id != current.agent.id:
                     raise SessionRetired(
                         "This conversation moved to another agent. Continue there."
                     )

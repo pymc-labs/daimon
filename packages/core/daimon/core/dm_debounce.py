@@ -15,10 +15,12 @@ import contextlib
 import math
 import uuid
 from collections.abc import Awaitable, Callable, Hashable, Sequence
+from dataclasses import dataclass
 from time import monotonic
 
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.pending_skill_adds import is_affirmative
 from daimon.core.turn import steering
 
@@ -35,6 +37,35 @@ RECHECK_S = 2.0
 
 type React[T] = Callable[[T, bool], Awaitable[None]]
 """Add (True) or remove (False) the mark that says a message is held."""
+
+
+@dataclass(frozen=True)
+class DmAnswerIdentity:
+    tenant_id: uuid.UUID
+    channel_id: str
+    scope_id: str
+    agent_name: str
+
+
+async def current_dm_answer_name(
+    sessions: Sessions,
+    identity: DmAnswerIdentity,
+    *,
+    user_id: str,
+    default: DeploymentDefault,
+) -> str | None:
+    """Steer against the conversation's routed channel, not the platform DM id."""
+    from daimon.core.stores.answering import current_answer_name
+
+    return await current_answer_name(
+        sessions,
+        tenant_id=identity.tenant_id,
+        platform="discord",
+        channel_id=identity.channel_id,
+        thread_id=identity.scope_id,
+        user_id=user_id,
+        default=default,
+    )
 
 
 async def debounce_seconds(
@@ -73,7 +104,7 @@ class DmBurst[T]:
         self.unanswered: list[T] = [first]
         self.closed = False
         self.reply: steering.Reply | None = None
-        self.answer_identity: tuple[uuid.UUID, str, str] | None = None
+        self.answer_identity: DmAnswerIdentity | None = None
         self._text_of = text_of
         self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
@@ -234,7 +265,8 @@ class DmBurst[T]:
             current=lambda: self.reply is reply,
             answer=answer,
             matches=lambda name: (
-                identity is None or (name is not None and not starts_over(identity[2], name))
+                identity is None
+                or (name is not None and not starts_over(identity.agent_name, name))
             ),
             person=person,
             text=self._text_of(item),

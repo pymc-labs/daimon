@@ -8,12 +8,12 @@ from pathlib import Path
 
 PACKAGES = Path(__file__).resolve().parents[2]
 
-# The scope read rebuilds admission's person from its carried fields. All other
-# conversions from roles belong to the pure reader in stores/answering.py.
+# Evidence becomes a Person only in the shared reader. The second allowed site
+# restores a Person from fields the reader already settled for a scoped read.
 PERSON_CALLS = Counter(
     {
-        ("core/daimon/core/stores/answering.py", "person_of"): 3,
-        ("core/daimon/core/stores/scoped_config_read.py", "resolve"): 1,
+        ("core/daimon/core/stores/answering.py", "_person_of"): 3,
+        ("core/daimon/core/stores/answering.py", "person_from_fields"): 1,
     }
 )
 
@@ -144,3 +144,58 @@ def test_scan_detects_new_person_and_role_read() -> None:
         "    return answers.Person(None, None)\n",
     )
     assert people == Counter({("adapters/mcp/daimon/adapters/mcp/new.py", "start"): 1})
+
+
+def low_level_answer_builders(path: str, source: str) -> list[tuple[str, int]]:
+    """Find direct and aliased low-level answer-person builders outside their owner."""
+    tree = ast.parse(source)
+    builders = {"_person_of", "person_of", "person_for_request", "person_from_fields"}
+    direct = {
+        alias.asname or alias.name: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "daimon.core.stores.answering"
+        for alias in node.names
+        if alias.name in builders
+    }
+    module_aliases = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "daimon.core.stores.answering"
+    }
+    found: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = direct.get(node.func.id) if isinstance(node.func, ast.Name) else None
+        if (
+            name is None
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in builders
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in module_aliases
+        ):
+            name = node.func.attr
+        if name is not None:
+            found.append((name, node.lineno))
+    return found
+
+
+def test_only_the_shared_reader_builds_answer_people() -> None:
+    found: list[tuple[str, str, int]] = []
+    for file in PACKAGES.rglob("*.py"):
+        if "tests" in file.relative_to(PACKAGES).parts:
+            continue
+        path = file.relative_to(PACKAGES).as_posix()
+        found.extend(
+            (path, name, line) for name, line in low_level_answer_builders(path, file.read_text())
+        )
+    assert [(path, name) for path, name, _ in found] == [
+        ("core/daimon/core/stores/scoped_config_read.py", "person_from_fields")
+    ], "scoped_config_read only restores the reader's already-settled fields"
+    assert low_level_answer_builders(
+        "synthetic.py",
+        "from daimon.core.stores.answering import person_for_request as hidden\n"
+        "def route(): return hidden()\n",
+    )

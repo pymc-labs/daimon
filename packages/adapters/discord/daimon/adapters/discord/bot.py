@@ -5457,6 +5457,7 @@ class DaimonBot(commands.Bot):
 
         # Watches and long-job completions require fresh REST-only owner access.
         # Other continuations retain their existing requester-role resolution.
+        verified_membership: bool | None = None
         if row.reason in ("watch_fired", "watch_report", "job_finished"):
             access = await require_watch_thread_access(self.runtime.sessionmaker, row, self)
             member = access.member
@@ -5467,12 +5468,14 @@ class DaimonBot(commands.Bot):
             )
             _role_ids = member_role_ids(member)
             event_role_ids = tuple(_role_ids)
+            verified_membership = True
             category_id, category_unresolved = access.category_id, False
         else:
             membership = await requester_membership(thread.guild, row.requester_external_user_id)
             role = Role.ADMIN if membership.is_admin else Role.USER
             _role_ids = list(membership.role_ids)
-            event_role_ids = None if membership.is_member is None else tuple(_role_ids)
+            event_role_ids = tuple(_role_ids) if membership.is_member is True else None
+            verified_membership = membership.is_member
             post_state = await _channel_protection_state(
                 self.runtime.sessionmaker, tenant_id=tenant_id, channel=thread
             )
@@ -5493,9 +5496,7 @@ class DaimonBot(commands.Bot):
             thread_id=row.thread_id,
             role=role,
             role_ids=tuple(_role_ids),
-            verified_membership=True
-            if row.reason in ("watch_fired", "watch_report", "job_finished")
-            else None,
+            verified_membership=verified_membership,
             origin=row.reason,
             attended=continuation_attended(row),
             now=datetime.now(UTC),

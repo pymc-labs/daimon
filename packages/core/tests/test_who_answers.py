@@ -7,11 +7,15 @@ from datetime import UTC, datetime
 import pytest
 from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.dm_debounce import DmAnswerIdentity, current_dm_answer_name
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spaces import SpaceSpec, from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.answering import current_answer_name, person_for_request
+from daimon.core.stores.answering import current_answer_name, resolve_asking_person
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.who_answers import (
     Answers,
@@ -237,6 +241,134 @@ async def test_steering_reads_the_current_answer_for_the_queued_writer(
     assert changed == "agent-b"
 
 
+async def test_dm_steering_reads_the_real_conversations_binding_not_the_discord_dm_channel(
+    db_session: AsyncSession, db_session_factory
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="workspace-dm")
+    await create_binding(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        parent_channel_id="dm:account",
+        thread_id="dm:account",
+        responder_ma_agent_id="ag_private",
+        responder_name="private-agent",
+        kind="handoff",
+    )
+    await db_session.commit()
+    identity = DmAnswerIdentity(tenant.id, "dm:account", "dm:account", "private-agent")
+    assert (
+        await current_dm_answer_name(
+            db_session_factory,
+            identity,
+            user_id="person",
+            default=DeploymentDefault(agent_name="default"),
+        )
+        == "private-agent"
+    )
+    assert (
+        await current_answer_name(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="physical-dm-channel",
+            thread_id="dm:account",
+            user_id="person",
+            default=DeploymentDefault(agent_name="default"),
+        )
+        == "default"
+    )
+
+
+@pytest.mark.parametrize(
+    ("event", "live", "mirror", "foreign", "expected", "verified", "source", "fetches"),
+    [
+        (
+            ("guest",),
+            ("internal",),
+            ("internal",),
+            False,
+            Person(False, frozenset({"guest"})),
+            True,
+            "event",
+            0,
+        ),
+        (
+            None,
+            ("guest",),
+            ("internal",),
+            False,
+            Person(False, frozenset({"guest"})),
+            True,
+            "live",
+            1,
+        ),
+        (None, None, ("guest",), False, Person(False, frozenset({"guest"})), True, "mirror", 0),
+        (
+            None,
+            ("internal", "guest"),
+            None,
+            True,
+            Person(False, frozenset({"internal", "guest"})),
+            True,
+            "live",
+            1,
+        ),
+        (None, (), ("guest",), False, Person(False, frozenset()), True, "live", 1),
+        (None, False, ("guest",), False, Person(None, None), False, "non_member", 1),
+        (None, "failed", ("guest",), False, Person(None, None), None, "unknown", 1),
+    ],
+)
+async def test_one_person_reader_orders_event_live_and_mirror_without_losing_unknown(
+    db_session: AsyncSession, event, live, mirror, foreign, expected, verified, source, fetches
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="reader-workspace")
+    if mirror is not None:
+        await upsert_member(
+            db_session,
+            tenant_id=tenant.id,
+            platform_user_id="person",
+            is_admin=False,
+            role_ids=mirror,
+            now=datetime.now(UTC),
+        )
+    if foreign:
+        principal = await get_or_create_platform_principal(
+            db_session, tenant_id=tenant.id, platform="discord", external_id="person"
+        )
+        await mark_principal_foreign(db_session, principal_id=principal.id, home_id="other-org")
+    calls = 0
+
+    async def lookup(*_args, **_kwargs) -> Membership:
+        nonlocal calls
+        calls += 1
+        return (
+            Membership()
+            if live == "failed"
+            else Membership(is_member=False)
+            if live is False
+            else Membership(is_member=True, role_ids=live)
+        )
+
+    evidence = await resolve_asking_person(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="room",
+        user_id="person",
+        event_role_ids=event,
+        resolver=CachedMembershipResolver(lookup) if live is not None else None,
+        mode="on",
+        internal_role_ids=("internal",),
+    )
+    assert (evidence.person, evidence.verified_membership, evidence.source) == (
+        expected,
+        verified,
+        source,
+    )
+    assert calls == fetches
+
+
 async def test_unknown_requester_keeps_the_room_answer_unless_roles_can_choose_an_agent(
     db_session: AsyncSession,
 ) -> None:
@@ -306,6 +438,12 @@ async def test_requester_reader_gets_roles_and_outside_standing(db_session: Asyn
         now=datetime.now(UTC),
     )
     await db_session.commit()
-    assert await person_for_request(
-        db_session, tenant_id=tenant.id, platform="discord", channel_id="room", user_id="person-a"
-    ) == Person(False, frozenset({role}))
+    assert (
+        await resolve_asking_person(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="room",
+            user_id="person-a",
+        )
+    ).person == Person(False, frozenset({role}))

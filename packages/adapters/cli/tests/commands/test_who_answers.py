@@ -9,7 +9,11 @@ from pathlib import Path
 
 import pytest
 import typer
-from daimon.adapters.cli.commands.who_answers import inspect_answer, who_answers_command
+from daimon.adapters.cli.commands.who_answers import (
+    all_role_cases,
+    inspect_answer,
+    who_answers_command,
+)
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import Place
 from daimon.core.config import Settings
@@ -21,6 +25,7 @@ from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.web_workspace_settings import save_settings
 from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn.admission import StandingRequest, admit
@@ -32,6 +37,10 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 pytestmark = pytest.mark.no_cli_local_seed
+
+
+def test_all_roles_excludes_the_server_everyone_role() -> None:
+    assert all_role_cases({"456", "1004", "123"}, everyone_id="1004") == [("123",), ("456",)]
 
 
 def test_preview_accounts_for_every_turn_place_field() -> None:
@@ -137,6 +146,46 @@ def test_user_and_role_cannot_be_combined() -> None:
             False,
             'Row 1: agent "space-agent" answers.',
         ),
+        (
+            "room",
+            (),
+            "unmirrored-guest",
+            "on",
+            True,
+            None,
+            "guest",
+            'Row 1: agent "space-agent" answers.',
+        ),
+        (
+            "room",
+            ("999", "456"),
+            "foreign-person",
+            "on",
+            True,
+            None,
+            False,
+            'Row 1: agent "space-agent" answers.',
+        ),
+        (
+            "room",
+            ("456",),
+            "foreign-guest",
+            "on",
+            True,
+            None,
+            False,
+            'Row 1: agent "space-agent" answers.',
+        ),
+        (
+            "room",
+            (),
+            "foreign-unmirrored",
+            "on",
+            True,
+            None,
+            "guest",
+            'Row 1: agent "space-agent" answers.',
+        ),
     ],
 )
 async def test_preview_agrees_with_admission_turn_start_table(
@@ -173,7 +222,9 @@ async def test_preview_agrees_with_admission_turn_start_table(
             "invoker_role_ids": ("123",)
             if kind == "room" and user != "unknown-person" and not space_agent
             else (),
-            "internal_role_ids": ("999",) if kind != "room" else (),
+            "internal_role_ids": ("999",)
+            if kind != "room" or (user is not None and user.startswith("foreign"))
+            else (),
             "protected_channel_ids": ("2004",) if protection == "room" else (),
             "protected_category_ids": ("cat-1",)
             if protection in {"category", "unresolved"}
@@ -187,15 +238,20 @@ async def test_preview_agrees_with_admission_turn_start_table(
         )
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
         await set_access_policy(session, tenant_id=tenant.id, policy=policy)
-        if user == "actual-person":
+        if user == "actual-person" or user in {"foreign-person", "foreign-guest"}:
             await upsert_member(
                 session,
                 tenant_id=tenant.id,
-                platform_user_id="actual-person",
+                platform_user_id=user,
                 is_admin=False,
                 role_ids=roles,
                 now=datetime.now(UTC),
             )
+        if user is not None and user.startswith("foreign"):
+            principal = await get_or_create_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=user
+            )
+            await mark_principal_foreign(session, principal_id=principal.id, home_id="other-org")
         if hold == "on":
             await set_feature_value(
                 session,
@@ -260,10 +316,14 @@ async def test_preview_agrees_with_admission_turn_start_table(
     room = "2004" if kind == "room" else None
     async with build_fake_anthropic(router.dispatch) as anthropic:
 
-        async def unknown_membership(*_args, **_kwargs) -> Membership:
-            return Membership()
+        async def membership(*_args, **_kwargs) -> Membership:
+            return (
+                Membership(is_member=True, role_ids=("456",))
+                if resolver == "guest"
+                else Membership()
+            )
 
-        membership_resolver = CachedMembershipResolver(unknown_membership) if resolver else None
+        membership_resolver = CachedMembershipResolver(membership) if resolver else None
         deps = plain_turn_deps(
             anthropic,
             sessions,
@@ -313,10 +373,12 @@ async def test_preview_agrees_with_admission_turn_start_table(
     evidence = (
         "For a member with these roles. "
         if user is None and roles
+        else "From a live membership check. "
+        if resolver == "guest" and user is not None
         else "A real DM asks Discord at that moment; this is the stored record. "
         if user is not None and kind == "dm"
         else "From the stored member record. "
-        if user == "actual-person"
+        if user in {"actual-person", "foreign-person", "foreign-guest"}
         else "No stored record for this person: membership is not known. "
     )
     live_check = (

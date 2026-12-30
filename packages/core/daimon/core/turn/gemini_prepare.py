@@ -403,7 +403,10 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         else ReplaceSession(reasons=("agent_identity",))
         if answer_changed
         else binding_decision(
-            replace(recorded_facts(prior), environment=prior.native_refs.get(SETUP_REF, "")),
+            replace(
+                recorded_facts(prior, source=source),
+                environment=prior.native_refs.get(SETUP_REF, ""),
+            ),
             # Gemini records no model or scope ref: those follow config_revision. Its plan
             # is the skills it loads, so a changed set replaces it.
             BindingFacts(

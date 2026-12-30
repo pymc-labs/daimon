@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core.dm_debounce import DmBurst
+from daimon.core.dm_debounce import DmAnswerIdentity, DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.turn import steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
@@ -276,7 +276,7 @@ async def test_a_thread_lookup_cannot_offer_to_the_next_turn(platform: str) -> N
 @pytest.mark.parametrize("platform", ["discord", "slack"])
 async def test_a_dm_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
     burst = DmBurst("m0", str, str)
-    burst.answer_identity = (uuid.UUID(int=1), platform, "agent-a")
+    burst.answer_identity = DmAnswerIdentity(uuid.UUID(int=1), platform, "dm-thread", "agent-a")
     burst.reply = running(Harness("processed"))
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -308,7 +308,9 @@ async def test_a_dm_burst_drops_what_its_reply_took():
         assert reply is not None
         reply.open("s", harness, harness.end)
         if len(answered) == 1:
-            burst.answer_identity = (uuid.UUID(int=1), "dm-thread", "agent-a")
+            burst.answer_identity = DmAnswerIdentity(
+                uuid.UUID(int=1), "dm-channel", "dm-thread", "agent-a"
+            )
             burst.add("changed")
             assert not await burst.offer("ann", "changed", answer_name="agent-b")
             for item in ("m1", "m2"):

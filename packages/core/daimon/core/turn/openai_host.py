@@ -701,7 +701,7 @@ async def _prepare_with_runtime(
         else ReplaceSession(reasons=("agent_identity",))
         if answer_changed
         else binding_decision(
-            recorded_facts(binding),
+            recorded_facts(binding, source=source),
             desired,
             reuse_existing=request.reuse_existing and request.transfer is None,
         )

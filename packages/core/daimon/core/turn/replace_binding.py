@@ -110,7 +110,9 @@ class BindingFacts:
     space_binding: str | None = None
 
 
-def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> BindingFacts:
+def recorded_facts(
+    binding: ProviderBinding, *, source: Origin | None, environment: bool = False
+) -> BindingFacts:
     """What `binding` was created with; `environment` reads its environment ref too."""
     refs = binding.native_refs
     return BindingFacts(
@@ -123,7 +125,7 @@ def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> Bi
         model=refs.get("model", ""),
         plan_digest=refs.get("plan_digest", ""),
         env_sha256=refs.get(ENV_REF, ""),
-        space_binding=refs.get("space_binding"),
+        space_binding=source.space if source is not None else None,
     )
 
 

@@ -41,8 +41,8 @@ async def resolve(
     default: DeploymentDefault,
 ) -> ResolvedConfig:
     from daimon.core.session_seal import is_private_conversation
-    from daimon.core.stores.answering import answering
-    from daimon.core.who_answers import Answers, Person, Place
+    from daimon.core.stores.answering import answering, person_from_fields
+    from daimon.core.who_answers import Answers, Place
 
     channel_row: ChannelConfigRow | None = None
     if context.channel_id is not None:
@@ -55,17 +55,10 @@ async def resolve(
     tenant_row = await _fetch_tenant(session, tenant_id=context.tenant_id)
     config = merge(channel=channel_row, tenant=tenant_row, default=default)
     if context.platform is not None and context.channel_id is not None:
-        person = (
-            Person(
-                internal=context.requester_internal,
-                role_ids=(
-                    None
-                    if context.requester_role_ids is None
-                    else frozenset(context.requester_role_ids)
-                ),
-            )
-            if context.requester_present
-            else None
+        person = person_from_fields(
+            present=context.requester_present,
+            internal=context.requester_internal,
+            role_ids=context.requester_role_ids,
         )
         answer = await answering(
             session,

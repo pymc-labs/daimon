@@ -503,17 +503,19 @@ async def load_here_card(
     """Load the current routing and credential names for one caller's place. `web` is
     offered where `web_awareness` is On for the answering agent here (`links_at`)."""
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    from daimon.core.stores.answering import person_for_request
+    from daimon.core.stores.answering import resolve_asking_person
 
     requester = (
-        await person_for_request(
-            session,
-            tenant_id=tenant_id,
-            platform=platform,
-            channel_id=channel_id,
-            user_id=requester_id,
-            event_role_ids=event_role_ids,
-        )
+        (
+            await resolve_asking_person(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                user_id=requester_id,
+                event_role_ids=event_role_ids,
+            )
+        ).person
         if requester_id is not None
         else None
     )

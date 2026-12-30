@@ -1269,7 +1269,7 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
     async def person(
         tenant_row: TenantRow, linked: str | None, org: RequesterOrg = RequesterOrg.HOST
     ) -> tuple[str, str | None, tuple[str, ...] | None]:
-        return await _turn_person(
+        mode, standing, evidence = await _turn_person(
             db_session,
             deps,
             tenant_id=tenant_row.id,
@@ -1281,6 +1281,7 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
             mode="off",
             event_role_ids=None,
         )
+        return mode, standing, evidence.role_ids
 
     assert await person(tenant, "discord") == ("shadow", "not_internal", ("1",))
     assert await person(tenant, "web") == ("shadow", "not_internal", None), "not linked: no member"

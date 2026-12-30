@@ -157,16 +157,18 @@ async def load_roster(
     answering_tier: ConfigTier | None = None
     if channel_id is not None:
         if person is None and requester_id is not None:
-            from daimon.core.stores.answering import person_for_request
+            from daimon.core.stores.answering import resolve_asking_person
 
-            person = await person_for_request(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=channel_id,
-                user_id=requester_id,
-                event_role_ids=event_role_ids,
-            )
+            person = (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=requester_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
         config = await scoped_config_read.resolve(
             session,
             context=ScopeContext(

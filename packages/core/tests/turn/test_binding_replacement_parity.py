@@ -269,21 +269,29 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
 def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) -> None:
     recorded = _facts(profile)
     binding = _binding(recorded)
-    assert recorded_facts(binding).space_binding is None
+    origin = Origin(agent="agent-1", space=None)
+    assert recorded_facts(binding, source=origin).space_binding is None
     assert (
-        binding_decision(recorded_facts(binding), replace(recorded, space_binding="north"))
+        binding_decision(
+            recorded_facts(binding, source=origin), replace(recorded, space_binding="north")
+        )
         == ReuseAsIs()
     )
     north = binding.model_copy(
         update={"native_refs": {**binding.native_refs, "space_binding": "north"}}
     )
-    assert recorded_facts(north).space_binding == "north"
+    north_origin = Origin(agent="agent-1", space="north")
+    assert recorded_facts(north, source=north_origin).space_binding == "north"
     assert isinstance(
-        binding_decision(recorded_facts(north), replace(recorded, space_binding="south")),
+        binding_decision(
+            recorded_facts(north, source=north_origin), replace(recorded, space_binding="south")
+        ),
         ReplaceSession,
     )
     assert isinstance(
-        binding_decision(recorded_facts(north), replace(recorded, space_binding="")),
+        binding_decision(
+            recorded_facts(north, source=north_origin), replace(recorded, space_binding="")
+        ),
         ReplaceSession,
     )
 
@@ -295,7 +303,7 @@ async def test_every_binding_field_change_continues_without_raising(
 ) -> None:
     recorded = _facts(profile)
     old = _binding(recorded)
-    assert recorded_facts(old) == recorded
+    assert recorded_facts(old, source=Origin(agent="agent-1", space=None)) == recorded
     decision = binding_decision(recorded, _changed(recorded, name), updatable=_updatable(profile))
     if name in _updatable(profile):
         assert isinstance(decision, UpdateInPlace)

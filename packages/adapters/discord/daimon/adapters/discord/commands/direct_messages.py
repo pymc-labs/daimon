@@ -93,7 +93,13 @@ from daimon.core.dm_access import (
     list_dm_agents,
     list_routable_dm_agents,
 )
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import (
+    DmAnswerIdentity,
+    DmBurst,
+    DmBursts,
+    current_dm_answer_name,
+    debounce_seconds,
+)
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_reminder import reminder_due
 from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
@@ -1592,17 +1598,12 @@ class DirectMessageCog(commands.Cog):
             # The turn waiting or running here answers this message too; a running one
             # may take it at once, files and all (`daimon.core.turn.steering`).
             if burst.answer_identity is not None:
-                from daimon.core.stores.answering import current_answer_name
-
-                tenant_id, scope_id, _ = burst.answer_identity
+                identity = burst.answer_identity
 
                 async def answer_name() -> str | None:
-                    return await current_answer_name(
+                    return await current_dm_answer_name(
                         self.bot.runtime.sessionmaker,
-                        tenant_id=tenant_id,
-                        platform="discord",
-                        channel_id=str(message.channel.id),
-                        thread_id=scope_id,
+                        identity,
                         user_id=str(message.author.id),
                         default=self.bot.runtime.deployment_default,
                     )
@@ -2072,7 +2073,12 @@ class DirectMessageCog(commands.Cog):
                     else lambda name, conversation=conversation: setattr(
                         burst,
                         "answer_identity",
-                        (conversation.tenant_id, conversation.scope_id, name),
+                        DmAnswerIdentity(
+                            conversation.tenant_id,
+                            conversation.channel_id,
+                            conversation.scope_id,
+                            name,
+                        ),
                     )
                 ),
             )

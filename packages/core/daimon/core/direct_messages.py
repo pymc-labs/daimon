@@ -1057,7 +1057,7 @@ async def reply_to_dm_result(
             await _require_source_still_unsealed(deps, conversation)
             admission = await admit(
                 deps,
-                event_role_ids=None,
+                event_role_ids=role_ids if verified_membership is True else None,
                 tenant_id=conversation.tenant_id,
                 requester_org=requester_org,
                 platform=platform,

@@ -456,18 +456,20 @@ async def is_thread_turn_refused(
     None reads Daimon's own agent records only, as for a self-hosted thread.
     """
     async with sessionmaker() as session:
-        from daimon.core.stores.answering import person_for_request
+        from daimon.core.stores.answering import resolve_asking_person
 
         policy = await load_access_policy(session, tenant_id=tenant_id)
         person = (
-            await person_for_request(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=channel_id,
-                user_id=caller_id,
-                event_role_ids=event_role_ids,
-            )
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=caller_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
             if caller_id is not None
             else None
         )

@@ -51,6 +51,7 @@ RosterStatus = Literal["answers_here", "server_default", "unrouted", "routed_els
 _TIER_HINTS: Final[Mapping[ConfigTier, str]] = {
     "thread": "this thread",
     "channel": "channel setting",
+    "space": "Space setting",
     "tenant": "server default",
     "deployment": "Daimon-wide default",
 }

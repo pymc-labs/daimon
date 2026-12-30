@@ -352,6 +352,50 @@ async def _current(factory: async_sessionmaker[AsyncSession]) -> DirectMessageRo
     return row
 
 
+async def test_dm_follow_up_uses_new_verified_roles_instead_of_the_old_member_record(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant, deps = await _private_world(db_session, db_session_factory, tmp_path, [])
+    first = await _admit_private(deps, tenant, private=False)
+    conversation = await start_cold_dm(
+        deps,
+        first,
+        tenant_id=tenant.id,
+        workspace_id=tenant.external_id,
+        route_key=DM_ROUTE,
+        external_user_id=USER,
+    )
+    assert conversation is not None
+    prepared: list[PreparedTurn] = []
+    real_bind = direct_messages.bind_session
+
+    async def bind(*args: Any, **kwargs: Any) -> PreparedTurn:
+        turn = await real_bind(*args, **kwargs)
+        prepared.append(turn)
+        return turn
+
+    monkeypatch.setattr(direct_messages, "bind_session", bind)
+    reply = await reply_to_dm_result(
+        deps,
+        platform="discord",
+        route_key=DM_ROUTE,
+        external_user_id=USER,
+        message_id="new-role",
+        expected_scope_id=conversation.scope_id,
+        text="follow-up",
+        role=Role.USER,
+        role_ids=(OTHER,),
+        verified_membership=True,
+    )
+    assert reply is not None
+    assert len(prepared) == 1
+    assert prepared[0].admission.person == "not_internal"
+    assert prepared[0].admission.github.answer == "withhold"
+
+
 async def test_a_private_answer_and_its_follow_up_run_with_no_source(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

@@ -204,6 +204,31 @@ def test_carried_material_scan_detects_a_synthetic_new_reader(guarded: bool) -> 
 
 def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
     """Find reads that bypass the profile-aware binding origin reader."""
+    aliases: set[str] = set()
+    assignments = [node for node in ast.walk(tree) if isinstance(node, (ast.Assign, ast.AnnAssign))]
+    for _ in range(len(assignments) + 1):
+        before = len(aliases)
+        for node in assignments:
+            value = node.value
+            if value is None or not (
+                isinstance(value, ast.Attribute)
+                and value.attr == "native_refs"
+                or isinstance(value, ast.Name)
+                and value.id in aliases
+            ):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            aliases.update(target.id for target in targets if isinstance(target, ast.Name))
+        if len(aliases) == before:
+            break
+
+    def native_refs(value: ast.expr) -> bool:
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "native_refs"
+            or (isinstance(value, ast.Name) and value.id in aliases)
+        )
+
     found: list[int] = []
     for node in ast.walk(tree):
         if (
@@ -211,8 +236,7 @@ def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
             and isinstance(node.func, ast.Attribute)
             and (
                 node.func.attr == "get"
-                and isinstance(node.func.value, ast.Attribute)
-                and node.func.value.attr == "native_refs"
+                and native_refs(node.func.value)
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
                 and node.args[0].value in {"answers", "space_binding"}
@@ -220,8 +244,7 @@ def direct_binding_origin_reads(tree: ast.Module) -> list[int]:
         ):
             found.append(node.lineno)
         if isinstance(node, ast.Subscript) and (
-            isinstance(node.value, ast.Attribute)
-            and node.value.attr == "native_refs"
+            native_refs(node.value)
             and isinstance(node.slice, ast.Constant)
             and node.slice.value in {"answers", "space_binding"}
         ):
@@ -245,6 +268,12 @@ def test_binding_origin_has_one_reader_for_every_provider() -> None:
     )
     assert direct_binding_origin_reads(
         ast.parse('def bypass(binding):\n    return binding.native_refs["space_binding"]')
+    )
+    assert direct_binding_origin_reads(
+        ast.parse(
+            "def bypass(binding):\n    refs = binding.native_refs\n    copy = refs\n"
+            '    return copy.get("space_binding")'
+        )
     )
 
 

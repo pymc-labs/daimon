@@ -903,7 +903,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         else ReplaceSession(reasons=("agent_identity",))
         if answer_changed
         else binding_decision(
-            recorded_facts(binding, environment=True),
+            recorded_facts(binding, source=source, environment=True),
             BindingFacts(
                 profile=PROFILE,
                 provider="selfhosted",

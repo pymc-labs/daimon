@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -30,7 +31,6 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.dm_access import dm_agent_of, permits_dm
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.membership import MembershipResolver
-from daimon.core.membership_subject import resolve_subject_authority
 from daimon.core.permissions import any_writers_none
 from daimon.core.scope import (
     ChannelConfigRow,
@@ -39,12 +39,11 @@ from daimon.core.scope import (
     TenantScopeRef,
 )
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.answering import answering, person_for_request
+from daimon.core.stores.answering import answering, resolve_asking_person
 from daimon.core.stores.direct_messages import get_dm_agent_name
 from daimon.core.stores.discord_raw_facts import raw_facts_in, read_raw_facts
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.web_workspace_settings import get_settings
-from daimon.core.stores.workspace_members import member_role_ids
 from daimon.core.turn.admission import (
     requester_is_client,
     require_known_answer,
@@ -55,6 +54,11 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.who_answers import Answers, Place, describe_no_answer
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def all_role_cases(role_ids: Collection[str], *, everyone_id: str) -> list[tuple[str]]:
+    """The server's everyone pseudo-role is never a member's preview role."""
+    return [(role_id,) for role_id in sorted(role_ids) if role_id != everyone_id]
 
 
 async def inspect_answer(
@@ -88,42 +92,37 @@ async def inspect_answer(
         channel = channel_row if isinstance(channel_row, ChannelConfigRow) else None
         tenant = tenant if isinstance(tenant, TenantConfigRow) else None
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", room))
-        recorded_roles: tuple[str, ...] | None = None
-        if user is not None:
-            person = await person_for_request(
+        evidence_read = (
+            await resolve_asking_person(
                 session,
                 tenant_id=tenant_id,
                 platform="discord",
                 channel_id=room,
-                user_id=user,
+                user_id=user or "role-preview",
+                event_role_ids=roles if user is None and roles else None,
+                resolver=membership_resolver if user is not None else None,
                 mode=mode,
             )
-            recorded_roles = await member_role_ids(session, tenant_id=tenant_id, user_id=user)
-        elif roles:
-            person = await person_for_request(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                channel_id=room,
-                user_id="role-preview",
-                event_role_ids=roles,
-                mode=mode,
-            )
-        else:
-            person = None
-        evidence = (
-            "For a member with these roles. "
-            if user is None and roles
-            else "A real DM asks Discord at that moment; this is the stored record. "
-            if user is not None and kind == "dm"
-            else "From the stored member record. "
-            if user is not None and recorded_roles is not None
-            else "No stored record for this person: membership is not known. "
-            if user is not None
-            else ""
+            if user is not None or roles
+            else None
         )
+        person = evidence_read.person if evidence_read is not None else None
+        evidence = ""
+        if user is None and roles:
+            evidence = "For a member with these roles. "
+        elif user is not None and evidence_read is not None:
+            if evidence_read.source == "live":
+                evidence = "From a live membership check. "
+            elif evidence_read.source == "non_member":
+                evidence = "This person is not a member. "
+            elif kind == "dm":
+                evidence = "A real DM asks Discord at that moment; this is the stored record. "
+            elif evidence_read.source == "mirror":
+                evidence = "From the stored member record. "
+            else:
+                evidence = "No stored record for this person: membership is not known. "
         verified_membership = (
-            True if (user is None and roles) or recorded_roles is not None else None
+            evidence_read.verified_membership if evidence_read is not None else None
         )
         requester_org = await requester_standing(
             session,
@@ -131,7 +130,13 @@ async def inspect_answer(
             user_id=user or "role-preview",
             channel_id=room,
             is_dm=kind == "dm",
-            event_role_ids=roles if user is None else None,
+            known=(
+                "unknown"
+                if person is None or person.internal is None
+                else "internal"
+                if person.internal
+                else "not_internal"
+            ),
             mode=mode,
         )
         client = requester_is_client(requester_org)
@@ -140,18 +145,11 @@ async def inspect_answer(
             client=client,
             # A role preview is a hypothetical member, never a live identity.
             platform_user_id=user or ("role-preview" if roles else None),
-            role_ids=tuple(person.role_ids or ()) if person else (),
+            role_ids=evidence_read.role_ids or () if evidence_read is not None else (),
             verified_membership=verified_membership,
         )
-        if membership_resolver is not None and user is not None and verified_membership is None:
-            subject, _ = await resolve_subject_authority(
-                sessions,
-                membership_resolver,
-                tenant_id=tenant_id,
-                user_id=user,
-                session=session,
-            )
-            subject = replace(subject, is_admin=False, client=client)
+        if evidence_read is not None and evidence_read.lookup_failed:
+            subject = replace(subject, membership_lookup_failed=True)
         category_id = None
         category_unresolved = kind == "room" and any_writers_none(policy, categories_only=True)
         if kind == "room" and room is not None:
@@ -309,7 +307,7 @@ def who_answers_command(
                     raise typer.BadParameter(
                         "Current server roles are unavailable for this workspace."
                     )
-                role_cases = [(role_id,) for role_id in sorted(raw.facts.roles)]
+                role_cases = all_role_cases(raw.facts.roles, everyone_id=raw.facts.guild_id)
             async with read_only_snapshot(rt.sessionmaker) as snapshot:
                 for case in role_cases:
                     result = await inspect_answer(

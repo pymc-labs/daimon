@@ -68,7 +68,6 @@ from daimon.core.channel_audience import (
     channel_has_outsiders,
     log_shadow,
     mode_of,
-    person_standing,
     requester_standing,
 )
 from daimon.core.channel_backend import (
@@ -264,7 +263,7 @@ __all__ = [
 
 
 if TYPE_CHECKING:
-    pass
+    from daimon.core.stores.answering import AskingPerson
 
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
@@ -1241,7 +1240,7 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
-        github_mode, person, standing_roles = await _turn_person(
+        github_mode, person, asking_evidence = await _turn_person(
             session,
             deps,
             tenant_id=tenant_id,
@@ -1251,11 +1250,17 @@ async def _admit_gates(
             requester_org=requester_org,
             foreign=foreign,
             mode=mode,
-            event_role_ids=None if standing is None else standing.event_role_ids,
+            event_role_ids=(
+                event_role_ids
+                if event_role_ids is not None
+                else standing.event_role_ids
+                if standing is not None
+                else None
+            ),
+            verified_membership=verified_membership,
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
-            requester_roles: list[tuple[str, ...]] = []
             requester_org = await requester_standing(
                 session,
                 tenant_id=tenant_id,
@@ -1265,12 +1270,9 @@ async def _admit_gates(
                 event_role_ids=standing.event_role_ids,
                 resolver=deps.membership_resolver,
                 mode=mode,
-                # The same sources, already read; a helper's standing is its asker's.
-                known=person if helper is None and not foreign else None,
-                roles_read=requester_roles,
+                # The ordered answer evidence already settled this person's standing.
+                known=person,
             )
-            if standing_roles is None and requester_roles:
-                standing_roles = requester_roles[0]
         client = requester_is_client(requester_org, foreign=foreign)
         # Web combines the account role with workspace grants and chat membership.
         # Writing that result back would make a grant survive revocation.
@@ -1362,12 +1364,12 @@ async def _admit_gates(
             is_admin=admin and hold is None,
             client=client,
             platform_user_id=external_user_id,
-            role_ids=role_ids,
-            verified_membership=verified_membership,
+            role_ids=(asking_evidence.role_ids or ()) if platform == "discord" else role_ids,
+            verified_membership=asking_evidence.verified_membership,
         )
         if (
             platform == "discord"
-            and (is_dm or verified_membership is None)
+            and (is_dm or asking_evidence.verified_membership is None)
             and (is_dm or policy.invoker_role_ids or deps.membership_resolver is not None)
         ):
             subject, platform_admin = await resolve_subject_authority(
@@ -1407,7 +1409,7 @@ async def _admit_gates(
             hold,
             platform=platform,
             is_dm=is_dm,
-            verified_membership=verified_membership,
+            verified_membership=asking_evidence.verified_membership,
             resolver_available=deps.membership_resolver is not None,
         )
         mark("start_policy")
@@ -1415,21 +1417,7 @@ async def _admit_gates(
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
-        from daimon.core.stores.answering import person_of
-        from daimon.core.stores.workspace_members import member_role_ids
-
-        asking_roles = event_role_ids if event_role_ids is not None else standing_roles
-        if asking_roles is None:
-            stored_roles = await member_role_ids(
-                session, tenant_id=tenant_id, user_id=external_user_id
-            )
-            asking_roles = None if stored_roles is None else tuple(stored_roles)
-        asking = person_of(
-            asking_roles,
-            platform=platform,
-            mode=mode,
-            internal_role_ids=policy.internal_role_ids,
-        )
+        asking = asking_evidence.person
         scope = ScopeContext(
             account_id=account_id,
             tenant_id=tenant_id,
@@ -2654,8 +2642,9 @@ async def _turn_person(
     foreign: bool,
     mode: AudienceMode,
     event_role_ids: tuple[str, ...] | None,
+    verified_membership: bool | None = None,
     helper_person: Standing | None = None,
-) -> tuple[AudienceMode, Standing | None, tuple[str, ...] | None]:
+) -> tuple[AudienceMode, Standing | None, AskingPerson]:
     """The mode the room rule reads a turn under, and the standing of the person it is for.
 
     A Discord turn reads its server's mode; a web chat of a Discord server reads that
@@ -2664,38 +2653,49 @@ async def _turn_person(
     Report only too, so its log sees what `on` would do (`daimon.core.outside_access`). A
     helper's turn takes the standing its asking turn read (`helper_person`).
     """
+    from daimon.core.stores.answering import resolve_asking_person
+
+    membership_platform = platform
     if platform == "web":
         from daimon.core.stores.tenants import get_tenant
 
         tenant = await get_tenant(session, tenant_id)
         if tenant is None or tenant.platform != "discord":
-            return "off", None, None
-        mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
+            mode = "off"
+        else:
+            mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
+            membership_platform = "discord"
     elif platform != "discord":
-        return "off", None, None
-    if mode == "off":
-        return "off", None, None
-    if foreign:
-        return mode, "not_internal", None
-    if platform == "web" and (
+        mode = "off"
+    unlinked_web = platform == "web" and (
         requester_org is RequesterOrg.OTHER or (principal_platform or platform) != "discord"
-    ):
-        # A visitor, or a person with no linked Discord account: no member of the server.
-        return mode, "not_internal", None
-    if helper_person is not None:
-        return mode, helper_person, None
-    # Read from the person's own role sources, never from the organisation the caller
-    # passed in, so nobody the sources cannot place counts as "not internal".
-    roles_read: list[tuple[str, ...]] = []
-    person = await person_standing(
+    )
+    evidence = await resolve_asking_person(
         session,
         tenant_id=tenant_id,
+        platform=membership_platform,
+        channel_id=None,
         user_id=external_user_id,
         event_role_ids=event_role_ids,
-        resolver=deps.membership_resolver,
-        roles_read=roles_read,
+        verified_membership=False if unlinked_web else verified_membership,
+        resolver=None if unlinked_web else deps.membership_resolver,
+        foreign=foreign or unlinked_web,
+        mode=mode,
     )
-    return mode, person, roles_read[0] if roles_read else None
+    person = (
+        helper_person
+        if helper_person is not None
+        else None
+        if mode == "off"
+        else "not_internal"
+        if foreign or unlinked_web
+        else "unknown"
+        if evidence.person.internal is None
+        else "internal"
+        if evidence.person.internal
+        else "not_internal"
+    )
+    return mode, person, evidence
 
 
 def _room_rule(
@@ -2797,6 +2797,8 @@ def require_turn_start(
     resolver_available: bool = False,
 ) -> None:
     """Membership, protection, then invoker allowlist; any denial refuses the turn."""
+    if platform == "discord" and subject.verified_membership is False:
+        raise AdmissionDenied(reason=membership_refusal(subject))
     if (
         platform == "discord"
         and (

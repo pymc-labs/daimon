@@ -66,7 +66,7 @@ from daimon.core.scope import (
     merge,
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
-from daimon.core.stores.answering import answering, person_for_request
+from daimon.core.stores.answering import answering, resolve_asking_person
 from daimon.core.stores.channel_changes import write_workspace_default
 from daimon.core.stores.domain import CHAT_PLATFORMS, ThreadAgentBindingRow
 from daimon.core.stores.github_connected_repos import agent_repo_summary
@@ -475,14 +475,16 @@ async def _explain_agent_resolution_impl(
         channel_cfg = channel_row if isinstance(channel_row, ChannelConfigRow) else None
         tenant_cfg = tenant_row if isinstance(tenant_row, TenantConfigRow) else None
         person = (
-            await person_for_request(
-                session,
-                tenant_id=tenant_id,
-                platform=auth.platform,
-                channel_id=channel_id,
-                user_id=auth.platform_user_id,
-                event_role_ids=auth.answer_role_ids,
-            )
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=auth.platform,
+                    channel_id=channel_id,
+                    user_id=auth.platform_user_id,
+                    event_role_ids=auth.answer_role_ids,
+                )
+            ).person
             if auth.platform is not None
             and auth.platform_user_id is not None
             and (auth.signed_in_person or auth.is_chat_execution)
