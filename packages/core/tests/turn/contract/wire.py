@@ -83,6 +83,8 @@ class Progress:
         for _ in range(20):
             await asyncio.sleep(0)
         if self.script.stop_on_send == "unanswered":
+            if self.script.quiet_entered is not None:
+                self.script.quiet_entered.set()
             await asyncio.Event().wait()
 
     def mark_quiet(self) -> None:

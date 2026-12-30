@@ -266,13 +266,14 @@ async def test_a_stop_while_the_message_is_never_answered(
 ) -> None:
     """The reply never comes: the Stop gives it its bound, tells the service to stop
     and ends."""
-    script = Script(stop_on_send="unanswered", stuck=True, deadline_s=60)
+    held = asyncio.Event()
+    script = Script(stop_on_send="unanswered", quiet_entered=held, stuck=True, deadline_s=60)
     with stopped_clock() as clock:
         turn = asyncio.create_task(backend.run(monkeypatch, script))
+        await clock.finish(wait_parked(held, turn, "unanswered message"))
         await clock.advance(ORPHAN_INTERRUPT_TIMEOUT_S - 1)
         assert not turn.done(), "the message still has time to be answered"
-        for _ in range(8):
-            await clock.advance(0.5)
+        await clock.advance(1)
         result = await clock.finish(turn)
     assert result.facts["interrupts"] == 1
     assert result.state.termination == TerminationReason.INTERRUPTED
