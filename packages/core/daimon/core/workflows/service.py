@@ -18,11 +18,13 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.admin_steps import admin_only_step, may_run_admin_step
 from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.declared import declared_policy
 from daimon.core.cursor import Cursor, Page
+from daimon.core.daimon_actions import COMPANY_EMAILS_TOOL
 from daimon.core.routine_files import RoutineFile
 from daimon.core.stores import accounts, identity, security_audit, web_people, workflow_waits
 from daimon.core.stores import workflow_publish_requests as publish_requests
@@ -84,7 +86,7 @@ from daimon.core.workflows.spec import (
     slug,
     spec_hash,
 )
-from daimon.core.workflows.taint import Catalog, data_tools, named_tools
+from daimon.core.workflows.taint import Catalog, data_tools, named_tools, tool_label
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
@@ -328,6 +330,7 @@ _UNKNOWABLE: Final = frozenset(
         "provider_not_configured",
         "code_unavailable",
         "member_read_unverified",
+        "admin_unverified",
     }
 )
 
@@ -447,6 +450,7 @@ async def publish_checks(
     async with env.sm() as session:
         errors += await provider_refusals(session, env.settings, place, tenant.platform)
         errors += await _publisher_refusals(session, tenant.platform, spec, by)
+        errors += await _admin_step_refusals(env, spec, by)
         errors += await _approver_refusals(session, tenant, spec)
         errors += await _children_refusals(env, session, spec, by, probe=probe)
         errors += await _admission_refusals(env, session, place, tenant.platform, probe=probe)
@@ -632,15 +636,23 @@ async def _access_warnings(
     )
     known = data_tools(catalog).keys()
     steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
-    using = [
-        k
+    shown = {
+        k: "company data this step reads"
         for k, n in steps.items()
         if isinstance(n, AgentNode | ActionNode) and not known.isdisjoint(named_tools(n))
-    ]
-    if using and shared:
-        message = "Everyone who can open this workflow can see the company data this step reads"
-        message += ", and anyone who can run it uses your access." if runs else "."
-        return [Refusal("data_shown", message, k) for k in using]
+    } | {
+        k: "work emails this step lists"
+        for k, n in steps.items()
+        if isinstance(n, ActionNode) and n.tool == COMPANY_EMAILS_TOOL
+    }
+    if shown and shared:
+        tail = ", and anyone who can run it uses your access." if runs else "."
+        return [
+            Refusal(
+                "data_shown", f"Everyone who can open this workflow can see the {what}{tail}", k
+            )
+            for k, what in shown.items()
+        ]
     return [Refusal("runs_as_you", "Anyone who can run it uses your access.")] if runs else []
 
 
@@ -706,6 +718,41 @@ async def _publisher_refusals(
             f"Its scheduled and automatic runs act as whoever publishes it, and you have no "
             f"{platform.capitalize()} account here. Ask someone with one to publish it.",
         )
+    ]
+
+
+async def _admin_step_refusals(env: Env, spec: Spec, publisher: uuid.UUID) -> list[Refusal]:
+    """Runs act as the publisher, so a step only an admin may run needs a publisher who is
+    one now (`admin_steps`). A platform that cannot answer is a warning: each run asks again."""
+    steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
+    found = {
+        k: n.tool for k, n in steps.items() if isinstance(n, ActionNode) and admin_only_step(n.tool)
+    }
+    if not found:
+        return []
+    answer = await may_run_admin_step(
+        env.sm, env.settings, tenant_id=env.who.tenant_id, account_id=publisher
+    )
+    if answer == "allowed":
+        return []
+    if answer == "unknown":
+        return [
+            Refusal(
+                "admin_unverified",
+                f"Step {k}: Daimon couldn't check just now whether you are an admin, which "
+                f"{tool_label(tool)} needs. {EACH_RUN}",
+                k,
+            )
+            for k, tool in found.items()
+        ]
+    return [
+        Refusal(
+            "admin_only_step",
+            f"Step {k}: only an admin can use {tool_label(tool)}, and you are not one. "
+            f"Ask an admin to publish this workflow.",
+            k,
+        )
+        for k, tool in found.items()
     ]
 
 

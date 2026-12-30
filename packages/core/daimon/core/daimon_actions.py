@@ -18,6 +18,8 @@ from typing import Final, Literal
 
 #: The reserved server name an Action's tool key uses for a Daimon action.
 DAIMON_ACTIONS_SERVER: Final = "daimon-actions"
+#: The action that lists the team's work emails; whoever can open its workflow sees them.
+COMPANY_EMAILS_TOOL: Final = f"{DAIMON_ACTIONS_SERVER}/company_emails"
 
 
 @dataclass(frozen=True)
