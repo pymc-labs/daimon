@@ -575,13 +575,7 @@ async def place_guardrail(
     try:
         floor = deployment_value(settings, FEATURES[key])
         if floor is not None and floor.value == strictest:
-            return ResolvedFeature(
-                key,
-                strictest,
-                "deployment",
-                floor.locked,
-                locked_tier="deployment" if floor.locked else None,
-            )
+            return ResolvedFeature(key, strictest, "deployment", floor.locked)
         return (await resolve_features(sessions, settings, place, keys=(key,))).get(key)
     except Exception:
         log.warning("features.guardrail_read_failed", key=key, exc_info=True)

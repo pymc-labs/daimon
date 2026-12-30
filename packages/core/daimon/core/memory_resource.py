@@ -40,6 +40,9 @@ from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
+from daimon.core.errors import StoreError
+from daimon.core.features.deployment import deployment_value
+from daimon.core.features.registry import FEATURES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
 from daimon.core.stores import selfhosted_memory
@@ -172,20 +175,25 @@ async def _ensure_store(
     scope: Scope,
     read_binding: Callable[[AsyncSession], Awaitable[str | None]],
     insert_binding: Callable[[AsyncSession, str], Awaitable[str]],
+    feature_key: str,
     name: str,
     description: str,
     metadata: dict[str, str],
-) -> str:
+) -> str | None:
     """The bound store id, creating the store and its binding on first use.
 
-    Warm path: one DB read, zero API calls. Cold path: one
-    memory_stores.create + race-safe insert; on a lost race the just-created
-    orphan store is deleted and the winner's id is used.
+    Warm path: one DB read, zero API calls, even while creation is locked off.
+    Cold path: a deployment lock returns no store; otherwise one create and
+    race-safe insert. On a lost race the orphan is deleted and the winner's id used.
     """
     async with session_factory() as session:
         store_id = await read_binding(session)
     if store_id is not None:
         return store_id
+
+    setting = deployment_value(None, FEATURES[feature_key])
+    if setting is not None and setting.value == "off" and setting.locked:
+        return None
 
     created = await create_memory_store(
         anthropic,
@@ -301,6 +309,7 @@ async def ensure_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        feature_key="memory_shared",
         name=f"daimon {agent_name} {tenant_id}",
         description=_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -308,6 +317,8 @@ async def ensure_memory_store_and_mount(
             MA_METADATA_KEY_AGENT: str(agent_id),
         },
     )
+    if store_id is None:
+        raise StoreError("memory store creation is locked off")
     return memory_mount(
         store_id,
         read_only=read_only,
@@ -354,6 +365,7 @@ async def ensure_personal_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        feature_key="memory_personal",
         name=f"personal {account_id}",
         description=_PERSONAL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -362,6 +374,8 @@ async def ensure_personal_memory_store_and_mount(
             MA_METADATA_KEY_ACCOUNT: str(account_id),
         },
     )
+    if store_id is None:
+        raise StoreError("memory store creation is locked off")
     return {
         "type": "memory_store",
         "memory_store_id": store_id,
@@ -415,6 +429,7 @@ async def ensure_channel_memory_store_and_mount(
         scope=resource_scope(tenant_id=str(tenant_id)),
         read_binding=read,
         insert_binding=insert,
+        feature_key="memory_channel",
         name=f"channel {platform} {channel_id[:64]}",
         description=_CHANNEL_STORE_DESCRIPTION.format(agent_name=agent_name),
         metadata={
@@ -424,6 +439,8 @@ async def ensure_channel_memory_store_and_mount(
             MA_METADATA_KEY_CHANNEL: channel_id[:256],
         },
     )
+    if store_id is None:
+        raise StoreError("memory store creation is locked off")
     return {
         "type": "memory_store",
         "memory_store_id": store_id,

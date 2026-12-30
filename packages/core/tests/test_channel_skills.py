@@ -1057,7 +1057,6 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
             )
             admission = SimpleNamespace(
                 identity=SessionIdentity.of(features),
-                features=features,
                 recorded_identity=None,
                 shared_owner=None,
                 account_id=uuid.uuid4(),

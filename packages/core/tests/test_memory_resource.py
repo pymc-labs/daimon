@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 import anthropic
 import httpx
 import pytest
+from daimon.core.features.deployment import env_features
 from daimon.core.memory_resource import (
     CHANNEL_MEMORY_INSTRUCTIONS,
     MEMORY_INSTRUCTIONS,
@@ -23,6 +24,7 @@ from daimon.core.memory_resource import (
     ensure_memory_store_and_mount,
     ensure_personal_memory_store_and_mount,
 )
+from daimon.core.mux_backend import resource_scope
 from daimon.core.stores.agent_memory_stores import (
     get_memory_store_id,
     get_personal_memory_store_id,
@@ -92,8 +94,13 @@ async def test_cold_path_creates_store_and_binding(
     assert bound == mount["memory_store_id"]
 
 
+@pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "deployment-locked-off"])
 async def test_warm_path_makes_no_api_calls(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    locked: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
@@ -101,6 +108,10 @@ async def test_warm_path_makes_no_api_calls(
         db_session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id="memstore_X"
     )
     await db_session.commit()
+    if locked:
+        monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+        env_features.cache_clear()
+        request.addfinalizer(env_features.cache_clear)
 
     def refuse(request):  # any API call is a test failure
         raise AssertionError(f"warm path must not call the API: {request.url}")
@@ -114,6 +125,56 @@ async def test_warm_path_makes_no_api_calls(
         agent_name="daimon",
     )
     assert mount["memory_store_id"] == "memstore_X"
+
+
+async def test_cold_path_locked_off_returns_no_store_without_a_provider_call(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    from daimon.core.memory_resource import _ensure_store  # pyright: ignore[reportPrivateUsage]
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    monkeypatch.setenv("DAIMON_FEATURES__MEMORY_SHARED", "off:locked")
+    env_features.cache_clear()
+    request.addfinalizer(env_features.cache_clear)
+    state = FakeMemoryStoreState()
+    handler = make_fake_memory_store_handler(state)
+    creates: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if (request.method, request.url.path) == ("POST", "/v1/memory_stores"):
+            creates.append(request.url.path)
+        return handler(request)
+
+    client = build_fake_anthropic(record)
+
+    async def read(session: AsyncSession) -> str | None:
+        return await get_memory_store_id(session, tenant_id=tenant.id, agent_id=agent_id)
+
+    async def insert(session: AsyncSession, store_id: str) -> str:
+        return await insert_memory_store(
+            session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id=store_id
+        )
+
+    found = await _ensure_store(
+        client,
+        db_session_factory,
+        scope=resource_scope(tenant_id=str(tenant.id)),
+        read_binding=read,
+        insert_binding=insert,
+        feature_key="memory_shared",
+        name="daimon",
+        description="shared",
+        metadata={},
+    )
+    assert found is None
+    assert creates == []
+    assert state.stores == {}
+    assert await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=agent_id) is None
 
 
 async def test_lost_race_deletes_orphan_store(

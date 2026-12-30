@@ -377,7 +377,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
 )
 
 
-_KEPT = "Conversations keep their settings until /new, unless locked everywhere."
+_KEPT = "A conversation keeps what it started with until /new."
 _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
     FeatureSpec(
         key="platform_prompt",

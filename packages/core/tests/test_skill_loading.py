@@ -122,12 +122,7 @@ def test_the_loader_is_looked_for_only_by_the_values_a_session_uses(
 
     monkeypatch.setattr(skill_loading, "loader_reaches", reaches)
     fields = dict(
-        shared_owner=None,
-        account_id=None,
-        agent=None,
-        toolset=None,
-        daimon_rule_tools=(),
-        features=None,
+        shared_owner=None, account_id=None, agent=None, toolset=None, daimon_rule_tools=()
     )
 
     def admission(value: str) -> Admission:

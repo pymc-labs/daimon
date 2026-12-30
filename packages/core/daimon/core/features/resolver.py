@@ -32,7 +32,6 @@ class TierValue:
 @dataclass(frozen=True)
 class ResolvedFeature:
     """`value` is what applies; `tier` decided it ("default" when nothing was set).
-    `locked_tier` names the tier that locked it, which may differ from `tier`.
     `unavailable` names why the feature cannot apply here, and then `value` is Off."""
 
     key: str
@@ -40,7 +39,6 @@ class ResolvedFeature:
     tier: Decider
     locked: bool = False
     unavailable: Unavailable | None = None
-    locked_tier: Tier | None = None
 
     @property
     def on(self) -> bool:
@@ -97,27 +95,12 @@ def resolve_feature(
         if setting is None or not spec.accepts(setting.value, tier):
             continue
         if _wins(spec, effective, setting.value, tier):
-            effective = ResolvedFeature(
-                spec.key,
-                setting.value,
-                tier,
-                setting.locked,
-                locked_tier=tier if setting.locked else None,
-            )
+            effective = ResolvedFeature(spec.key, setting.value, tier, setting.locked)
         elif setting.locked:
-            effective = ResolvedFeature(
-                spec.key, effective.value, effective.tier, True, locked_tier=tier
-            )
+            effective = ResolvedFeature(spec.key, effective.value, effective.tier, True)
     if unavailable is not None:
         off = fixed or spec.off or spec.default
-        return ResolvedFeature(
-            spec.key,
-            off,
-            effective.tier,
-            effective.locked,
-            unavailable,
-            effective.locked_tier,
-        )
+        return ResolvedFeature(spec.key, off, effective.tier, effective.locked, unavailable)
     return effective
 
 

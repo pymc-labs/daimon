@@ -127,18 +127,13 @@ def session_identity(
     admission: Admission, mcp: McpSettings | None, recorded: SessionIdentity | None = None
 ) -> SessionIdentity:
     """What a chat session for `admission` is built with, the loader included: created now,
-    or live with what it `recorded` (`identity_features`, `recorded_identity`), except
-    where a deployment lock decides the current value. With nothing Dynamic in those
-    the loader is not looked for: `loader_reaches` reads every tool."""
+    or live with what it `recorded` (`identity_features`, `recorded_identity`). With nothing
+    Dynamic in those the loader is not looked for: `loader_reaches` reads every tool."""
     identity = admission.identity
     if recorded is not None:
-        values = dict(recorded.values)
-        if admission.features is not None:
-            for key in identity.values:
-                current = admission.features.features.get(key)
-                if current is not None and current.locked_tier == "deployment":
-                    values[key] = current.value
-        identity = replace(identity, values=values, carries_platform=recorded.carries_platform)
+        identity = replace(
+            identity, values=recorded.values, carries_platform=recorded.carries_platform
+        )
     if not identity.dynamic_skills and DYNAMIC not in identity.values.values():
         return identity
     return replace(identity, loads_skills=admission_reaches_loader(admission, mcp))

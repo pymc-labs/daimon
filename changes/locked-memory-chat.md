@@ -1,1 +1,1 @@
-- **Server locks reach existing chats.** A switch locked by the deployment applies when an existing chat gets its next message. If the lock changes the chat's setup, Daimon starts a fresh conversation in the same place.
+- **Deleted memory stays deleted.** With memory locked off for everyone, Daimon creates no new store after the old one is deleted.
