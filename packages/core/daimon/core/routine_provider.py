@@ -3,12 +3,12 @@ from local facts only."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from daimon.core.channel_backend import (
-    agent_native_provider,
+    agent_native_choice,
     channel_ref,
     current_backend,
     kept_thread_backend,
@@ -17,8 +17,9 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.routine_delivery import delivery_target
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores import mux_state
+from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.turn_origins import read_execution_origin
-from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +33,19 @@ def routine_uses_dm_fire(row: RoutineFacts) -> bool:
     return row.destination_kind == "dm" or row.private
 
 
+@dataclass(frozen=True)
+class PlaceResolution:
+    provider: Provider
+    revision: ConfigRevision | AgentBackendRevision | None
+
+
+async def _agent_resolution(session: AsyncSession, row: RoutineFacts) -> PlaceResolution:
+    provider, revision = await agent_native_choice(
+        session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
+    )
+    return PlaceResolution(provider or DEFAULT_BACKEND, revision)
+
+
 async def routine_fire_provider(
     session: AsyncSession,
     row: RoutineFacts,
@@ -40,17 +54,27 @@ async def routine_fire_provider(
     home: str | None = None,
 ) -> Provider:
     """Resolve the actual fire path's provider, including a fresh DM scope."""
+    return (await routine_fire_resolution(session, row, platform=platform, home=home)).provider
+
+
+async def routine_fire_resolution(
+    session: AsyncSession, row: RoutineFacts, *, platform: str, home: str | None = None
+) -> PlaceResolution:
+    """The provider fire uses and the saved revision when its route exposes one."""
     if routine_uses_dm_fire(row):
-        provider = await agent_native_provider(
-            session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
-        )
-        return provider or DEFAULT_BACKEND
-    return await place_provider(session, row, platform=platform, home=home)
+        return await _agent_resolution(session, row)
+    return await place_resolution(session, row, platform=platform, home=home)
 
 
 async def place_provider(
     session: AsyncSession, row: RoutineFacts, *, platform: str, home: str | None = None
 ) -> Provider:
+    return (await place_resolution(session, row, platform=platform, home=home)).provider
+
+
+async def place_resolution(
+    session: AsyncSession, row: RoutineFacts, *, platform: str, home: str | None = None
+) -> PlaceResolution:
     """The place's thread's retained provider, else its channel's, else its agent's.
 
     A routine's place is its destination, else its channel; an agent step's its `at`, else
@@ -78,7 +102,7 @@ async def place_provider(
             else None,
         )
     ):
-        return kept
+        return PlaceResolution(kept, None)
     else:
         place = channel_ref(row.tenant_id, platform, channel)
         pinned = await current_backend(session, place)
@@ -86,12 +110,12 @@ async def place_provider(
         cleared = pinned is not None and (
             await mux_state.config_origin(session, place, pinned.local) == "channel_clear"
         )
-        provider = pinned.backend if pinned is not None and not cleared else None
+        if pinned is not None and not cleared:
+            return PlaceResolution(pinned.backend, pinned)
+        provider = None
     if provider is None:
-        provider = await agent_native_provider(
-            session, tenant_id=row.tenant_id, agent_id=row.agent_id, agent_name=row.agent_name
-        )
-    return provider or DEFAULT_BACKEND
+        return await _agent_resolution(session, row)
+    return PlaceResolution(provider, None)
 
 
 async def live_turn_ends(

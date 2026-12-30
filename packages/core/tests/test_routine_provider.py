@@ -5,9 +5,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from daimon.core.channel_backend import set_channel_backend
+from daimon.core.channel_backend import clear_channel_backend, set_channel_backend
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.routine_provider import place_provider, routine_fire_provider
+from daimon.core.provider_routine import routine_sandbox_profile
+from daimon.core.routine_provider import (
+    place_provider,
+    place_resolution,
+    routine_fire_provider,
+    routine_fire_resolution,
+)
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.agent_backends import revision_view, save_revision
 from daimon.core.stores.domain import AgentBackendRevision
@@ -62,6 +68,8 @@ async def test_a_thread_that_kept_claude_keeps_its_routine_on_claude(
     )
     provider = await place_provider(db_session, row, platform="discord")
     assert provider == DEFAULT_BACKEND, f"the thread's kept Claude wins: {provider}"
+    kept = await place_resolution(db_session, row, platform="discord")
+    assert kept.provider == provider and kept.revision is None
 
 
 @pytest.mark.parametrize("kind,private", [("dm", False), ("channel", True)])
@@ -98,6 +106,10 @@ async def test_dm_fire_uses_the_agent_when_its_budget_room_is_pinned(
         BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-6-luna"),
     )
     assert await place_provider(db_session, row, platform="discord") == "openai"
+    channel_choice = await place_resolution(db_session, row, platform="discord")
+    assert channel_choice.provider == "openai"
+    assert channel_choice.revision is not None
+    assert routine_sandbox_profile(channel_choice.revision) == "openai.persistent_workspace"
     proposed_row = AgentBackendRevision(
         tenant_id=tenant.id,
         agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=row.agent_id),
@@ -115,4 +127,15 @@ async def test_dm_fire_uses_the_agent_when_its_budget_room_is_pinned(
         proposed = await routine_fire_provider(db_session, row, platform="discord")
     await save_revision(db_session, proposed_row)
     assert proposed == await routine_fire_provider(db_session, row, platform="discord") == provider
+    dm_choice = await routine_fire_resolution(db_session, row, platform="discord")
+    assert dm_choice.provider == provider
+    assert dm_choice.revision is not None
+    assert routine_sandbox_profile(dm_choice.revision) == profile
     assert await place_provider(db_session, row, platform="discord") == "openai"
+    await clear_channel_backend(
+        db_session, ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="budget")
+    )
+    cleared_choice = await place_resolution(db_session, row, platform="discord")
+    assert cleared_choice.provider == provider
+    assert cleared_choice.revision is not None
+    assert routine_sandbox_profile(cleared_choice.revision) == profile

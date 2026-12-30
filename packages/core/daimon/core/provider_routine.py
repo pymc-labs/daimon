@@ -29,7 +29,7 @@ from daimon.core.routine_sandbox import (
     provider_run_matches_pin,
 )
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import AgentBackendRevision, Role
 from daimon.core.stores.turn_origins import delete_scope_origins
 from daimon.core.turn.admission import Admission, admit, counterpart_pin
 from daimon.core.turn.ceiling import turn_deadline
@@ -42,8 +42,7 @@ from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from mux.contracts.config import ResolvedBackend
-from mux.contracts.ids import Provider
+from mux.contracts.config import DEFAULT_BACKEND, ResolvedBackend
 from mux.profiles import backend_profile
 
 if TYPE_CHECKING:
@@ -276,7 +275,7 @@ async def with_routine_sandbox(
         opted_in = opted_in and provider_pin_allows_tools(
             sandbox.pin, revision.backend, admission.agent.id, guardrail_on
         )
-    profile = routine_sandbox_profile_for_provider(None, revision, None)
+    profile = routine_sandbox_profile(revision)
     require_routine_sandbox(profile, opted_in=opted_in, refusal=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 
@@ -294,20 +293,9 @@ def routine_sandbox_needs_opt_in(profile_id: str) -> bool:
     return shell_always_on(profile_id)
 
 
-def routine_sandbox_profile_for_provider(
-    provider: Provider | None,
-    planned: ResolvedBackend | None,
-    current: ResolvedBackend | None,
-) -> str:
-    """Read an admitted profile, or the saved profile for a provider after a switch."""
-    if provider is None and planned is not None:
-        return planned.profile
-    assert provider is not None
-    if planned is not None and planned.backend == provider:
-        return planned.profile
-    if current is not None and current.backend == provider:
-        return current.profile
-    return backend_profile(provider)
+def routine_sandbox_profile(revision: ResolvedBackend | AgentBackendRevision) -> str:
+    """The saved revision's profile, with that revision's provider default if unset."""
+    return revision.profile or backend_profile(revision.backend or DEFAULT_BACKEND)
 
 
 async def run_provider_routine(
