@@ -489,6 +489,11 @@ async def _watch_authority(
         return run.channel_id == wake.parent_channel_id
     if run.channel_id is None:
         return False
+    if active.watch.delivery == "dm":
+        from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
+
+        if run.channel_id != f"{DM_SCOPE_PREFIX}{wake.idempotency_key}":
+            return False
     origin = await get_session_origin(
         session,
         tenant_id=run.tenant_id,
@@ -625,6 +630,8 @@ async def _row_allows(
         channel_id=run.channel_id,
         require_consent=require_consent,
         require_connection=require_connection,
+        run_kind=run.kind,
+        run_id=run.id,
     ):
         return False
     if safety.enabled and safety.agent_rules:

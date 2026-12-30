@@ -13,6 +13,7 @@ from daimon.core._models import (
 )
 from daimon.core.stores.connection_consents import ConsentKey, held
 from daimon.core.stores.connections import list_connections
+from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import TaskContinuationRow
 from mux.contracts.resources import AgentSpec
 from sqlalchemy import select
@@ -69,7 +70,12 @@ async def connector_allows(
     channel_id: str | None,
     require_consent: bool,
     require_connection: bool,
+    run_kind: str,
+    run_id: uuid.UUID,
 ) -> bool:
+    from daimon.core.call_place import CallPlace, of_bound_key, of_personal
+    from daimon.core.connections.agent_use import room_of, works_in
+
     connections = [
         row
         for row in await list_connections(session, tenant_id=tenant_id)
@@ -83,6 +89,22 @@ async def connector_allows(
     if prepared_url is not None and connection.url != prepared_url:
         return False
     if connection.paused or connection.withdrawn:
+        return False
+    if channel_id is not None and channel_id.startswith(DM_SCOPE_PREFIX):
+        place = of_personal(tenant_id, person=account_id)
+    elif channel_id is not None and platform is not None:
+        room_id = channel_id
+        if run_kind == "watch_report":
+            wake = await watch_row(session, tenant_id=tenant_id, watch_id=run_id)
+            if wake is None:
+                return False
+            room_id = wake.parent_channel_id
+        place = of_bound_key(
+            tenant_id, platform=platform, person=account_id, room=room_id, held=None
+        )
+    else:
+        place = CallPlace.unknown(tenant_id, platform or "")
+    if not works_in(connection, place, room_of(place, None, None, {})):
         return False
     if require_consent and not await _has_consent(
         session,

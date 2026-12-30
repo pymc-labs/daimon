@@ -5,8 +5,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from daimon.core._models import AgentToolRuleRecord, Connection, SelfHostedAgentRecord
+from daimon.core._models import (
+    AgentToolRuleRecord,
+    Connection,
+    SelfHostedAgentRecord,
+    TaskContinuation,
+    Watch,
+    WatchFiring,
+)
 from daimon.core.agent_record_ids import is_record
+from daimon.core.call_place import of_bound_key, of_personal
+from daimon.core.connections.agent_use import room_of, works_in
 from daimon.core.connections.definitions import is_record as live_is_record
 from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
@@ -26,15 +35,22 @@ from daimon.core.contained_run import (
     parse_contained_claim,
 )
 from daimon.core.routine_approval import revision_now
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import connection_consents
 from daimon.core.stores.connection_consents import ConsentKey
-from daimon.core.stores.connections import create_connection
+from daimon.core.stores.connections import create_connection, list_connections, set_only_in
+from daimon.core.stores.contained_run import connector_allows
+from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.watches import set_watch_control
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import agent_rule_lookup
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import door_settings
+from daimon.testing.watch_fixtures import install_poll_ports
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from sqlalchemy import delete
@@ -312,6 +328,270 @@ async def test_a_watch_read_switched_off_after_preparation_is_refused(
     assert after is not None and not _contains(after, "records", "get_summary")
 
 
+@pytest.mark.parametrize("delivery", ["dm", "new_thread", "thread"])
+@pytest.mark.parametrize("right_place", [False, True], ids=["same_owner_other_place", "run_place"])
+async def test_watch_authority_binds_each_delivery_place(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, delivery: str, right_place: bool
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    now = datetime.now(UTC)
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform=tenant.platform, external_id="42", tenant=tenant, account=account
+    )
+    await install_poll_ports(db_session)
+    await set_watch_control(db_session, scope="global", enabled=True)
+    key = uuid.uuid4()
+    made_in = "dm:source" if delivery == "dm" else "4242"
+    parent = "dm:source" if delivery == "dm" else "4241"
+    expected_place = (
+        f"dm:{key}" if delivery == "dm" else "9001" if delivery == "new_thread" else made_in
+    )
+    actual_place = expected_place if right_place else "dm:another-scope"
+    session_id = "sess-bound" if delivery == "thread" else "sess-new"
+    watch = Watch(
+        tenant_id=tenant.id,
+        owner_account_id=account.id,
+        owner_external_id="42",
+        platform=tenant.platform,
+        parent_channel_id=parent,
+        thread_id=made_in,
+        agent_id="agent_bound",
+        agent_name="bound",
+        session_id=session_id if delivery == "thread" else None,
+        delivery=delivery,
+        instructions="Report changes.",
+        producer=f"poll:{uuid.uuid4()}",
+        page_id=uuid.uuid4(),
+        source="poll",
+        source_state={"tool": "read_thread", "arguments": {"thread_id": "other"}},
+        rule={"projection": ".rows", "kind": "change"},
+        expires_at=now + timedelta(minutes=5),
+    )
+    db_session.add(watch)
+    await db_session.flush()
+    wake = TaskContinuation(
+        tenant_id=tenant.id,
+        attended=False,
+        platform=tenant.platform,
+        parent_channel_id=parent,
+        thread_id="9001" if delivery == "new_thread" else made_in,
+        requester_account_id=account.id,
+        requester_external_user_id="42",
+        target_ma_agent_id="agent_bound",
+        target_name="bound",
+        requested_work=None,
+        reason="watch_fired" if delivery == "thread" else "watch_report",
+        idempotency_key=key,
+    )
+    db_session.add(wake)
+    await db_session.flush()
+    db_session.add(
+        WatchFiring(
+            wake_key=key,
+            watch_id=watch.id,
+            revision=1,
+            generation=0,
+            events=[],
+            omitted=0,
+            delivery_thread_id="9001" if delivery == "new_thread" else None,
+            delivery_session_id=session_id if delivery == "dm" else None,
+        )
+    )
+    await db_session.flush()
+    if delivery == "thread" and not right_place:
+        await create_thread_session(
+            db_session,
+            tenant_id=tenant.id,
+            platform=tenant.platform,
+            thread_id=made_in,
+            account_id=account.id,
+            ma_session_id=session_id,
+            ma_agent_id="agent_bound",
+            channel_id=parent,
+        )
+    live_parent = actual_place if delivery == "dm" else parent
+    snapshot = SessionSnapshot(
+        ma_agent_id="agent_bound",
+        model_id="claude-sonnet-5",
+        system_sha256="sys",
+        skills_sha256="skills",
+        environment_id="env",
+        repo_url=None,
+        repo_branch=None,
+        memory_store_id="memory",
+        vault_id="vault",
+        tools_sha256="tools",
+        mcp_servers_sha256="mcp",
+        env_sha256="env",
+        env_file_id="file",
+        env_resource_id="resource",
+        agent_version=1,
+        agent_name="bound",
+        chat_session_id=session_id,
+    )
+    await create_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        thread_id=actual_place,
+        account_id=account.id,
+        ma_session_id=session_id,
+        ma_agent_id="agent_bound",
+        channel_id=live_parent,
+        effective_config=snapshot,
+    )
+    await create_origin(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform=tenant.platform,
+        parent_channel_id=live_parent,
+        thread_id=actual_place,
+        responder_ma_agent_id="agent_bound",
+        responder_name="bound",
+        configuration_target_ma_agent_id=None,
+        configuration_target_name=None,
+        role=Role.USER,
+        expires_at=now + timedelta(minutes=5),
+        now=now,
+        sender_foreign=False,
+        shared_channel=False,
+        attended=False,
+        chat_session_id=session_id,
+    )
+    await db_session.flush()
+    run = RunIdentity(
+        "watch_report", wake.id, tenant.id, account.id, "agent_bound", actual_place, tenant.platform
+    )
+    assert (
+        await authority(db_session, door_settings("records"), run, session_id=session_id)
+        is right_place
+    )
+
+
+@pytest.mark.parametrize(
+    "case,channels,channel,live_allowed,contained_allowed",
+    [
+        ("channel_here", ("channel-1",), "channel-1", True, True),
+        ("channel_elsewhere", ("channel-2",), "channel-1", False, False),
+        ("channel_nowhere", (), "channel-1", False, False),
+        ("dm_private", (), "dm:scope", True, True),
+        ("no_channel_other_place", (), None, True, False),
+    ],
+)
+async def test_contained_channel_limit_matches_live_except_unreadable_place(
+    db_session: AsyncSession,
+    case: str,
+    channels: tuple[str, ...],
+    channel: str | None,
+    live_allowed: bool,
+    contained_allowed: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    connection = await create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="records",
+        name="Records",
+        url="https://records.example.test/mcp",
+        sign_in="signed",
+        signed_server="records",
+        added_by=account.id,
+        preapproved=True,
+    )
+    assert await set_only_in(
+        db_session, tenant_id=tenant.id, connection_id=connection.id, channels=channels
+    )
+    [live] = await list_connections(db_session, tenant_id=tenant.id)
+    place = (
+        of_bound_key(
+            tenant.id, platform=tenant.platform, person=account.id, room=channel, held=None
+        )
+        if channel is not None and not channel.startswith("dm:")
+        else of_personal(tenant.id, person=account.id)
+    )
+    assert works_in(live, place, room_of(place, None, None, {})) is live_allowed, case
+    assert (
+        await connector_allows(
+            db_session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            server="records",
+            tool="summary",
+            prepared_url=connection.url,
+            agent_id="agent_one",
+            platform=tenant.platform,
+            channel_id=channel,
+            require_consent=False,
+            require_connection=True,
+            run_kind="private_job",
+            run_id=uuid.uuid4(),
+        )
+        is contained_allowed
+    ), case
+    if case == "no_channel_other_place":
+        assert live_allowed and not contained_allowed, "the one ruled narrower place"
+
+
+async def test_watch_connection_limit_uses_the_live_parent_channel(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    connection = await create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="records",
+        name="Records",
+        url="https://records.example.test/mcp",
+        sign_in="signed",
+        signed_server="records",
+        added_by=account.id,
+        preapproved=True,
+    )
+    wake = TaskContinuation(
+        tenant_id=tenant.id,
+        attended=False,
+        platform=tenant.platform,
+        parent_channel_id="channel-1",
+        thread_id="thread-1",
+        requester_account_id=account.id,
+        requester_external_user_id="42",
+        target_ma_agent_id="agent_one",
+        target_name="one",
+        requested_work=None,
+        reason="watch_report",
+        idempotency_key=uuid.uuid4(),
+    )
+    db_session.add(wake)
+    await db_session.flush()
+    for channel, expected in (("channel-1", True), ("thread-1", False)):
+        assert await set_only_in(
+            db_session, tenant_id=tenant.id, connection_id=connection.id, channels=(channel,)
+        )
+        assert (
+            await connector_allows(
+                db_session,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                server="records",
+                tool="summary",
+                prepared_url=connection.url,
+                agent_id="agent_one",
+                platform=tenant.platform,
+                channel_id="thread-1",
+                require_consent=False,
+                require_connection=True,
+                run_kind="watch_report",
+                run_id=wake.id,
+            )
+            is expected
+        )
+
+
 async def test_a_removed_place_consent_narrows_a_prepared_read(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -329,9 +609,25 @@ async def test_a_removed_place_consent_narrows_a_prepared_read(db_session: Async
         added_by=account.id,
         preapproved=True,
     )
+    wake = TaskContinuation(
+        tenant_id=tenant.id,
+        attended=False,
+        platform=tenant.platform,
+        parent_channel_id="channel-1",
+        thread_id="channel-1",
+        requester_account_id=account.id,
+        requester_external_user_id="42",
+        target_ma_agent_id="agent_exact",
+        target_name="exact",
+        requested_work=None,
+        reason="watch_report",
+        idempotency_key=uuid.uuid4(),
+    )
+    db_session.add(wake)
+    await db_session.flush()
     run = RunIdentity(
         "watch_report",
-        uuid.uuid4(),
+        wake.id,
         tenant.id,
         account.id,
         "agent_exact",
@@ -407,6 +703,7 @@ async def test_private_authority_rechecks_the_fire_without_its_session_proof(
         "private_job", execution, tenant.id, account.id, "agent_one", "dm:private", tenant.platform
     )
     assert await authority(db_session, None, run)
+    assert await authority(db_session, None, replace(run, channel_id="dm:another-scope"))
     assert not await authority(db_session, None, replace(run, account_id=uuid.uuid4()))
     assert not await authority(db_session, None, replace(run, channel_id="not-a-dm"))
     await set_routine_private(db_session, routine.id, private=False)
