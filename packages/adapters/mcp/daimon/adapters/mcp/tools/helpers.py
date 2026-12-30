@@ -382,9 +382,10 @@ async def _shown_files(
     missing = [entry for entry in handles if entry not in landed]
     if missing:
         push = folder_commands(_folder_base(runtime, origin) or "").push_file
+        instead = _blocked_note(runtime, origin) or f"Put it in the folder first: {push}"
         raise ToolError(
             f"No file {', '.join(missing)} in the folder, and no uploaded file with that handle "
-            f"id. Put it in the folder first: {push}"
+            f"id. {instead}"
         )
     shown: list[UploadedFile] = []
     for entry in entries:
@@ -612,7 +613,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         `helpers` is who you may give to `ask_helper` (id, name, purpose): `self` is a copy of
         you, `new` a temporary helper on any model the person may use here. `asks` is the
         helpers you asked in this message (id, helper, title, status). `folder` holds the
-        commands for the folder you share with them.
+        commands to get, put back and delete files in the folder you share with them. If your
+        sandbox can't open that folder, `folder_note` says what to do instead.
 
         If the person names an agent that is not listed, say so in your first reply and ask
         whether to go on without it. A model they name ("ask Astra") is not a missing agent:
@@ -703,8 +705,8 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         commands. Put files in it and list their paths in `files` to show them to a helper.
         A handle id from `create_file_upload_url` works too: the file is copied in under its
         name. What a helper writes in the folder comes back in the answer's `files` (`path`,
-        `size`, `url`): download one with `curl -sS -o <name> "<url>"`. Send one to the
-        person as you would a file you made.
+        `size`, `url`): download one with `curl -sS -o <name> "<url>"`, or follow `folder_note`
+        when it has no `url`. Send one to the person as you would a file you made.
 
         Helpers and the folder end with your turn: wait for replies before you answer.
         """

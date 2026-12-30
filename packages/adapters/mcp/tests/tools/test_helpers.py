@@ -970,7 +970,11 @@ async def test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_c
         runtime, auth, origin_context_id=str(origin.id), ask_ids=[made.ask_id]
     )
     shown = await _ask(runtime, auth, origin, "other", files=["argon/a.txt"])
+    with pytest.raises(ToolError) as refused:
+        await _ask(runtime, auth, origin, "other", files=["nope.txt"])
 
+    assert "No file nope.txt" in str(refused.value) and "curl" not in str(refused.value)
+    assert (listed.folder_note or "-") in str(refused.value), "what it can do instead"
     assert listed.folder is None, "its commands would fail there"
     assert listed.folder_note is not None and f"allowing {host}" in listed.folder_note
     [answer] = waited.answers

@@ -20,6 +20,7 @@ from fastmcp import FastMCP
 
 _ROOT = Path(__file__).resolve().parents[5]
 _ASK = "packages/adapters/mcp/tests/tools/test_helpers.py"
+_FOLDER = "packages/adapters/mcp/tests/test_helper_folder_route.py"
 _DESK = "packages/core/tests/test_helper_desk.py"
 _TEMPORARY = "tests/parity/test_asking_temporary_helpers.py"
 
@@ -29,7 +30,8 @@ CLAIMS: dict[str, str] = {
     "`self` is a copy of you": f"{_ASK}::test_new_is_offered_exactly_where_other_agents_may_be_asked",
     "`new` a temporary helper on any model": f"{_ASK}::test_new_is_offered_exactly_where_other_agents_may_be_asked",
     "`asks` is the helpers you asked": f"{_ASK}::test_the_list_gives_this_turns_asks_and_the_folder_commands",
-    "`folder` holds the commands": f"{_ASK}::test_the_list_gives_this_turns_asks_and_the_folder_commands",
+    "commands to get, put back and delete files": f"{_FOLDER}::test_the_commands_the_helpers_are_given_work_with_real_tar_and_curl",
+    "`folder_note` says what to do instead": f"{_ASK}::test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_commands",
     # ask_helper
     "Ask another agent to do part": f"{_ASK}::test_an_ask_waits_for_the_helpers_reply",
     "`helper` is a name from `list_helpers`": f"{_ASK}::test_an_ask_is_refused_outside_a_serving_turn_or_the_roster",
@@ -57,6 +59,7 @@ CLAIMS: dict[str, str] = {
     "Cut at 60 characters": f"{_ASK}::test_a_title_is_one_line_cut_at_sixty_characters",
     "Only with `new`: the model": f"{_ASK}::test_new_is_offered_exactly_where_other_agents_may_be_asked",
     "Only with `new`: what the job needs": f"{_TEMPORARY}::test_a_tool_the_agent_lacks_and_a_provider_that_is_down_stop_only_that_helper",
+    "or follow `folder_note` when it has no `url`": f"{_ASK}::test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_commands",
     # wait_for_helpers
     "returns when all finish": f"{_ASK}::test_an_ask_waits_for_the_helpers_reply",
     "its work stops with your turn": f"{_DESK}::test_a_helper_still_running_when_its_turn_ends_is_stopped",
