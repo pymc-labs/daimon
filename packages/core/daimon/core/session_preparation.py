@@ -60,6 +60,7 @@ from daimon.core.mux_compat import legacy_call
 from daimon.core.relay_scope import relay_memory_is_on
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
+    ISOLATING_REASONS,
     ChangeReason,
     MaCapabilities,
     RemirrorVaultCredentials,
@@ -1112,9 +1113,12 @@ async def _prepare_session_for_turn_locked(
             # stamp. A new budget channel needs a new stamped session.
             decision = ReplaceSession(reasons=("budget_channel",))
         elif recorded is None:
-            # A restricted turn must get a new read-only session when the
-            # previous mount cannot be established, never reuse unknown access.
-            decision = ReplaceSession(reasons=("memory_access",))
+            # A restricted turn must get a new session when the previous access cannot be
+            # established, never reuse unknown access. For a held turn that access may be
+            # another credential hold's.
+            decision = ReplaceSession(
+                reasons=("memory_access",) if admission.hold is None else ("credential_hold",)
+            )
         else:
             assert recorded is not None, "a readable row always has a recorded snapshot here"
             has_app_tokens = recorded.github_mode == "app" and bool(
@@ -1212,16 +1216,16 @@ async def _prepare_session_for_turn_locked(
         if (
             isinstance(decision, ReplaceSession)
             and (
-                "agent_identity" in decision.reasons
-                or "budget_channel" in decision.reasons
-                or "space_binding" in decision.reasons
+                recorded is None
+                or ISOLATING_REASONS.intersection(decision.reasons)
                 or tightening_memory
                 or leaving_memory
             )
             and await turn_is_active(row, now=moment, sessionmaker=deps.sessionmaker)
         ):
-            # A changed billing channel, responder or memory restriction
-            # cannot run against the old session while replacement is deferred.
+            # A changed billing channel, responder, Space, credential hold or memory
+            # restriction cannot run against the old session while replacement is deferred.
+            # An unknown record may differ in any of them.
             log.info(
                 "session_preparation.busy",
                 mapping_id=str(row.id),
@@ -1283,7 +1287,7 @@ async def _prepare_session_for_turn_locked(
                     )
             if observed is not None and observed.status not in ("idle", "terminated"):
                 raise SessionBusyError(
-                    pending_reasons=("session_active",),
+                    pending_reasons=(*decision.reasons, "session_active"),
                     retry_after=moment + dt.timedelta(seconds=BUSY_RETRY_S),
                 )
             # A fresh start may be a move here from another provider: carry that over.

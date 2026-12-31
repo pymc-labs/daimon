@@ -122,6 +122,8 @@ from daimon.core.continuity.continuation import (
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.messages import (
+    access_changed,
+    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
@@ -2100,12 +2102,17 @@ class TeamsApp:
         *,
         direct_chat: bool,
         tenant_id: uuid.UUID,
+        queued: bool = False,
     ) -> tuple[str, tuple[ExecuteAction, ...]]:
-        """The notice for a refused bind, and the Hand over button when the agent changed."""
+        """The notice for a refused bind, and the Hand over button when the agent changed.
+
+        `queued` work is tried again by its dispatcher, so it is never told to send again."""
         name = agent.name
         if isinstance(error, SessionPreparationFailed):
             return render_preparation_failed(name), ()
         if isinstance(error, SessionBusyError):
+            if access_changed(error.pending_reasons) and not queued:
+                return render_access_changed_try_again(), ()
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
         with contextlib.suppress(
@@ -2170,6 +2177,7 @@ class TeamsApp:
                 admission.agent,
                 direct_chat=inbound.kind == "dm",
                 tenant_id=tenant_id,
+                queued=continuation is not None,
             )
             await lifecycle.close_with_notice(
                 text, actions=actions, error=isinstance(error, SessionPreparationFailed)

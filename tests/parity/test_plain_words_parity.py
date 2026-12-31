@@ -6,7 +6,9 @@ another), so this is the guard that they stay word for word the same.
 
 from __future__ import annotations
 
+import ast
 import uuid
+from pathlib import Path
 
 import anthropic
 import httpx
@@ -262,3 +264,69 @@ def test_slack_and_discord_word_a_provider_failure_alike(
     assert slack_error_text(error, request_id="") == "\n\n".join(lines)
     for raised in (error, TurnError(kind="upstream", cause=error)):
         assert ai_failure_copy(raised) == lines
+
+
+def _reads_reasons_itself(tree: ast.Module) -> list[int]:
+    """The lines that read a refusal's `pending_reasons` for anything but `access_changed`."""
+    asked = {
+        id(argument)
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "access_changed"
+        for argument in call.args
+    }
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "pending_reasons"
+        and id(node) not in asked
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "lines"),
+    [
+        pytest.param("refusal = busy\nsealed = 'seal' in refusal.pending_reasons", [2], id="alias"),
+        pytest.param(
+            "def sealed(busy):\n    return 'seal' in busy.pending_reasons", [2], id="helper"
+        ),
+        pytest.param("show_busy_copy(busy.pending_reasons)", [1], id="other-caller"),
+    ],
+)
+def test_busy_copy_scan_rejects_reasons_read_outside_the_shared_rule(
+    source: str, lines: list[int]
+) -> None:
+    assert _reads_reasons_itself(ast.parse(source)) == lines
+
+
+def test_every_chat_app_asks_the_one_rule_whether_access_changed() -> None:
+    """A busy refusal names a takeover or asks to send again by `access_changed` alone. Each
+    app's own tests hold the words (`test_continuity_orchestration`, `test_continuity_copy`,
+    `test_thread_handoff`)."""
+    adapters = Path(__file__).parents[2] / "packages" / "adapters"
+    trees = {
+        path.relative_to(adapters).as_posix(): ast.parse(source)
+        for path in sorted(adapters.glob("*/daimon/**/*.py"))
+        if "pending_reasons" in (source := path.read_text())
+        or "render_current_work_must_finish" in source
+    }
+    asking = {
+        name
+        for name, tree in trees.items()
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "access_changed"
+            for node in ast.walk(tree)
+        )
+    }
+    assert asking == {
+        "discord/daimon/adapters/discord/bot.py",
+        "slack/daimon/adapters/slack/app.py",
+        "teams/daimon/adapters/teams/app.py",
+    }
+    assert {
+        name: lines for name, tree in trees.items() if (lines := _reads_reasons_itself(tree))
+    } == {}

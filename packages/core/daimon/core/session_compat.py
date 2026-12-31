@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -67,6 +67,12 @@ type ChangeReason = Literal[
     "delivery_unknown",
     "provider_turn_paused",
 ]
+
+#: A turn never runs on a conversation that differs from it in one of these, not even while
+#: the replacement waits. Memory has its own two tests: tightening it and leaving a store.
+ISOLATING_REASONS: Final[frozenset[ChangeReason]] = frozenset(
+    {"agent_identity", "budget_channel", "space_binding", "credential_hold"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,14 +197,16 @@ def has_writable_shared_memory(recorded: SessionSnapshot | None) -> bool:
     )
 
 
-def adoptable_memory(recorded: SessionSnapshot | None, *, scope: str | None) -> bool:
+def adoptable(recorded: SessionSnapshot | None, *, scope: str | None, hold: str | None) -> bool:
     """Whether a turn may take over a conversation another turn made, without preparing it:
-    only one that holds no store, in the turn's own memory scope. An unknown record may hold one."""
+    only one that holds no store, in the turn's own memory scope and under its own credential
+    hold. An unknown record may differ in any of them."""
     return (
         recorded is not None
         and recorded.memory_store_id is None
         and recorded.personal_memory_store_id is None
         and recorded.memory_scope == scope
+        and recorded.mcp_hold == hold
     )
 
 

@@ -284,6 +284,8 @@ from daimon.core.continuity.continuation import (
     load_asking_agent_id,
 )
 from daimon.core.continuity.messages import (
+    access_changed,
+    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
@@ -3107,15 +3109,20 @@ class SlackApp:
                 else:
                     await lifecycle.post_notice(explanation, error=True)
                 return
-            except SessionBusyError:
+            except SessionBusyError as busy:
                 # Nothing failed and nothing is misconfigured: the previous
                 # turn in this thread is simply still running, and the session
                 # it is running in belongs to the OUTGOING responder. Making
                 # the change around it would answer as one agent inside
                 # another agent's workspace, so no turn runs here -- the
                 # person is told the in-flight message finishes first and the
-                # switch takes effect at their next message.
-                busy_text = render_current_work_must_finish(admission.agent.name, handoff=True)
+                # switch takes effect at their next message. Changed access has
+                # no switch to announce: the person is asked to send again.
+                busy_text = (
+                    render_access_changed_try_again()
+                    if access_changed(busy.pending_reasons)
+                    else render_current_work_must_finish(admission.agent.name, handoff=True)
+                )
                 if lifecycle.status_ts is not None:
                     await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
                         channel=channel,

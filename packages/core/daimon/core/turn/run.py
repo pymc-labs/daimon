@@ -52,6 +52,7 @@ from daimon.core.handoff_context import (
 )
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_tool_annotations import (
     agent_mcp_token_for,
     mcp_annotation_lookup,
@@ -83,7 +84,7 @@ from daimon.core.repo_memory import (
     with_memory_prefix,
 )
 from daimon.core.session_compat import (
-    adoptable_memory,
+    adoptable,
     resolve_space_label,
     space_binding_changed,
 )
@@ -1226,10 +1227,12 @@ async def _replace_dead_session_locked(
                 # this turn's posts at the output check (`audience_output_check`), when the
                 # replacement records its Space, and the next turn's preparation replaces the
                 # conversation.
-                # A pin raises `AdmissionDenied`; a seal added since, or a replacement
-                # that holds a memory store or belongs to another memory scope, refuses
-                # this turn. Preparation alone decides memory, so the next turn goes
-                # through it.
+                # A pin raises `AdmissionDenied`; a seal added since refuses this turn,
+                # and so does a replacement that preparation would not run it on: one in
+                # another Space, one that holds a memory store or was made for another
+                # memory scope, credential hold or billing channel, or any for a relay
+                # agent's channel turn. Preparation alone decides these, so the next turn
+                # goes through it.
                 current, current_space = await decide_in_room(
                     deps,
                     admission,
@@ -1264,11 +1267,25 @@ async def _replace_dead_session_locked(
                         space=live_space if live_space is not None else current_space,
                     ),
                 )
-                if current.origin_seal_ids != admission.origin_seal_ids or not adoptable_memory(
-                    snapshot, scope=memory_scope(current.hold)
-                ):
+                scope = memory_scope(current.hold)
+                # A shared thread's session mounts no caller credential, so no hold.
+                hold = hold_key(current.hold) if current.shared_owner is None else None
+                pending: tuple[str, ...] | None = None
+                if current.origin_seal_ids != admission.origin_seal_ids:
+                    pending = ("seal",)
+                elif not adoptable(snapshot, scope=scope, hold=hold):
+                    only_hold = snapshot is not None and adoptable(
+                        snapshot, scope=scope, hold=snapshot.mcp_hold
+                    )
+                    pending = ("credential_hold",) if only_hold else ("seal",)
+                elif live.budget_channel_id not in ("", current.budget_channel_id):
+                    pending = ("budget_channel",)
+                elif current.relay_scoped and current.hold is not None:
+                    # Preparation starts every such turn fresh (`relay_fresh`).
+                    pending = ()
+                if pending is not None:
                     raise SessionBusyError(
-                        pending_reasons=("seal",),
+                        pending_reasons=pending,
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
                 if live.ma_agent_id is not None and live.ma_agent_id != current.agent.id:

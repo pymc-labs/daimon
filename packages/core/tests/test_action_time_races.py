@@ -1,6 +1,7 @@
 """Regression: a policy change during a wait after a re-check applies before the effect."""
 
 import asyncio
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -14,13 +15,18 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
+from daimon.core.continuity.messages import access_changed
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.mcp_hold import hold_key
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.session_compat import ISOLATING_REASONS
+from daimon.core.session_mutation import SessionRetired
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
@@ -39,6 +45,8 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _install_audience_gate, _replace_dead_session
+from daimon.core.turn_hold import TurnHold
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from sqlalchemy import event, text
@@ -310,6 +318,13 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
         await asyncio.wait_for(entered.wait(), 5)
         await policy(change)
         assert not task.done()
+        if change == "seal":
+            # Each failed try for the lock decides the turn again before the next try. The
+            # second try from here belongs to an attempt that began after the seal.
+            for _ in range(2):
+                entered.clear()
+                async with hang_limit("the next try for the preparation lock"):
+                    await entered.wait()
     if change == "seal" and not stored:
         adopted = await task
         assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
@@ -421,17 +436,55 @@ async def _put_in_space(factory, tenant, space, *, fresh_until=None, team_by_mar
         )
 
 
-async def _raced_turns(db_session, db_committing_engine, *, space=None):
+_MEMBER, _CLIENT = "discord:vault:member", "discord:vault:client"
+_RELAY = f"{_MEMBER}:relay"
+
+
+def _by(admission, who):
+    """What admission records of this requester and agent; `reauthorize` makes the hold.
+
+    `client`: no standing could be verified for this one turn, so nothing is stored.
+    `relay`: the agent has a signed-identity server, which only admission can see.
+    """
+    grant = admission.grant
+    if who == "client":
+        grant = replace(grant, subject=replace(grant.subject, client=True))
+    elif who == "relay":
+        grant = replace(grant, hold=TurnHold("discord", grant.channel_id, client=False, relay=True))
+    return replace(admission, grant=grant, relay_scoped=who == "relay")
+
+
+async def _raced_turns(
+    db_session, db_committing_engine, *, space=None, held=False, made="member", turn="member"
+):
     """A turn still bound to `first` after another turn replaced it with `second`."""
     tenant, account, factory, transport, deps, admitted, bind, _ = await setup(
         db_session, db_committing_engine, room="vault" if space is None else _SPACE_ROOM
     )
     if space is not None:
         await _put_in_space(factory, tenant, space)
-    first = await bind(admitted())
+    if held:
+        await _mark_shared(factory, tenant, "vault" if space is None else _SPACE_ROOM)
+    first = await bind(_by(admitted(), turn))
     moved = _agent(model_id="claude-opus-4-6")
     _register(transport.state, moved)
-    second = await bind(admitted(moved))
+    other = _by(admitted(moved), made)
+    if made == "relay":
+        # Preparation retires what it replaces for a relay agent, so nobody recovers onto
+        # that. Another turn's recovery is what leaves its conversation to adopt.
+        second = await _replace_dead_session(
+            deps,
+            replace(first, admission=other),
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            dead_session_id=first.ma_session_id,
+            dead_mapping_id=first.mapping_id,
+        )
+        assert not second.adopted
+    else:
+        second = await bind(other)
+    assert second.ma_session_id != first.ma_session_id
     async with factory.begin() as session:
         await mark_turn_active(
             session, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW
@@ -472,6 +525,15 @@ async def _mark_shared(factory, tenant, room="vault"):
         await mark_channel_shared(
             session, tenant_id=tenant.id, platform="discord", channel_id=room, source="client"
         )
+
+
+async def _mark_foreign(factory, tenant):
+    """The requester is verified to belong to another organisation."""
+    async with factory.begin() as session:
+        principal = await get_or_create_platform_principal(
+            session, tenant_id=tenant.id, platform="discord", external_id="user-1"
+        )
+        await mark_principal_foreign(session, principal_id=principal.id, home_id="elsewhere")
 
 
 def _in_dm(admission):
@@ -557,24 +619,35 @@ async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
     assert before[0].active_turn_message_id == "card-1"
 
 
-async def test_recovery_refuses_a_room_marked_shared_before_it_decides_again(
-    db_session, db_committing_engine
+@pytest.mark.parametrize(
+    ("held", "mark", "recorded", "pending"),
+    [
+        pytest.param(False, _mark_shared, (None, None), ("seal",), id="room-marked-shared"),
+        pytest.param(
+            True,
+            _mark_foreign,
+            (_SCOPE, _MEMBER),
+            ("credential_hold",),
+            id="requester-marked-foreign",
+        ),
+    ],
+)
+async def test_recovery_refuses_a_turn_tightened_before_it_decides_again(
+    db_session, db_committing_engine, held, mark, recorded, pending
 ):
     """There is no opposite case: a hold is never relaxed."""
     tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
-        db_session, db_committing_engine
+        db_session, db_committing_engine, held=held
     )
-    assert first.admission.hold is None and second.snapshot.memory_scope is None
+    assert hold_key(first.admission.hold) == recorded[1]
+    assert (second.snapshot.memory_scope, second.snapshot.mcp_hold) == recorded
     assert second.snapshot.memory_store_id is second.snapshot.personal_memory_store_id is None
     before, calls = await rows(), len(transport.calls)
 
-    async def mark():
-        await _mark_shared(factory, tenant)
-
     with pytest.raises(SessionBusyError) as busy:
-        await recover(first.admission, before_reading=mark)
+        await recover(first.admission, before_reading=lambda: mark(factory, tenant))
 
-    assert busy.value.pending_reasons == ("seal",)
+    assert busy.value.pending_reasons == pending
     assert transport.calls[calls:] == []
     assert await rows() == before
     assert before[0].active_turn_message_id == "card-1"
@@ -922,7 +995,7 @@ async def test_recovery_adopts_a_replacement_without_memory_in_its_own_scope(
                 {
                     "id": second.mapping_id,
                     "config": second.snapshot.model_copy(
-                        update={"memory_scope": _SCOPE}
+                        update={"memory_scope": _SCOPE, "mcp_hold": _MEMBER}
                     ).model_dump_json(),
                 },
             )
@@ -944,6 +1017,242 @@ async def test_recovery_adopts_a_replacement_without_memory_in_its_own_scope(
     old, live = await rows()
     assert old.active_turn_message_id is None
     assert live.active_turn_message_id == "card-1"
+
+
+async def _rewrite(factory, second, **columns) -> None:
+    """Record the replacement differently: row columns, or `config` fields of its snapshot."""
+    config = columns.pop("config", {})
+    columns["effective_config"] = second.snapshot.model_copy(update=config).model_dump_json()
+    names = ", ".join(
+        f"{name} = CAST(:{name} AS jsonb)" if name == "effective_config" else f"{name} = :{name}"
+        for name in columns
+    )
+    async with factory.begin() as session:
+        await session.execute(
+            text(f"UPDATE thread_sessions SET {names} WHERE id = :id"),
+            {"id": second.mapping_id, **columns},
+        )
+
+
+async def _assert_left_alone(recover, rows, transport, admission, pending) -> None:
+    before, calls = await rows(), len(transport.calls)
+    with pytest.raises(SessionBusyError) as busy:
+        await recover(admission)
+    assert busy.value.pending_reasons == pending
+    assert transport.calls[calls:] == [], "the replacement is neither updated nor sent to"
+    assert await rows() == before, "the turn's marker and both rows stay as they were"
+
+
+@pytest.mark.parametrize(
+    ("made", "turn", "holds"),
+    [
+        pytest.param("member", "foreign", (_MEMBER, _CLIENT), id="member-made-client-turn"),
+        pytest.param("client", "member", (_CLIENT, _MEMBER), id="client-made-member-turn"),
+        pytest.param("member", "relay", (_MEMBER, _RELAY), id="plain-made-relay-turn"),
+        pytest.param("relay", "member", (_RELAY, _MEMBER), id="relay-made-plain-turn"),
+    ],
+)
+async def test_recovery_leaves_a_replacement_made_under_another_hold(
+    db_session, db_committing_engine, made, turn, holds
+):
+    """Two holds of one channel share its memory scope; only the credential differs."""
+    tenant, _, factory, transport, deps, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, held=True, made=made, turn=turn
+    )
+    if turn == "foreign":
+        await _mark_foreign(factory, tenant)
+    current = await reauthorize(deps, first.admission)
+    assert (second.snapshot.mcp_hold, hold_key(current.hold)) == holds
+    assert second.snapshot.memory_scope == first.snapshot.memory_scope == _SCOPE
+    await _assert_left_alone(recover, rows, transport, first.admission, ("credential_hold",))
+
+
+@pytest.mark.parametrize(
+    ("recorded", "shared", "adopted"),
+    [
+        pytest.param(_MEMBER, False, True, id="same-hold"),
+        pytest.param(None, False, False, id="recorded-none-held-turn"),
+        pytest.param(None, True, True, id="shared-thread"),
+        pytest.param(_MEMBER, True, False, id="recorded-hold-shared-thread"),
+    ],
+)
+async def test_recovery_compares_the_hold_preparation_would_record(
+    db_session, db_committing_engine, recorded, shared, adopted
+):
+    """A shared thread's session mounts no caller credential, so it records no hold."""
+    _, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, held=True
+    )
+    await _rewrite(factory, second, config={"mcp_hold": recorded})
+    admission = replace(first.admission, shared_owner=uuid.uuid4() if shared else None)
+    if not adopted:
+        await _assert_left_alone(recover, rows, transport, admission, ("credential_hold",))
+        return
+    replacement = await recover(admission)
+    assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+@pytest.mark.parametrize(
+    ("recorded", "adopted"),
+    [("channel-a", True), ("", True), ("channel-b", False), (None, False)],
+    ids=["same", "never-recorded", "another", "none"],
+)
+async def test_recovery_leaves_a_replacement_billed_to_another_channel(
+    db_session, db_committing_engine, recorded, adopted
+):
+    _, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine
+    )
+    await _rewrite(factory, second, budget_channel_id=recorded)
+    admission = replace(first.admission, budget_channel_id="channel-a")
+    if not adopted:
+        await _assert_left_alone(recover, rows, transport, admission, ("budget_channel",))
+        return
+    replacement = await recover(admission)
+    assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+@pytest.mark.parametrize("place", ["channel", "dm"])
+async def test_a_relay_agents_channel_turn_never_adopts(db_session, db_committing_engine, place):
+    """Preparation starts each one fresh, so not even a replacement under its own hold."""
+    who = "relay" if place == "channel" else "member"
+    *_, transport, deps, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, made=who, turn=who
+    )
+    if place == "channel":
+        current = await reauthorize(deps, first.admission)
+        assert hold_key(current.hold) == second.snapshot.mcp_hold == _RELAY
+        await _assert_left_alone(recover, rows, transport, first.admission, ())
+        return
+    # A private chat reaches one reader: admission records the agent but no hold.
+    replacement = await recover(replace(_in_dm(first.admission), relay_scoped=True))
+    assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+#: How a replacement differs from the adopting turn in one respect only, and the refusal.
+_DIFFERS = {
+    "agent_identity": ({"ma_agent_id": "ag_other"}, None),
+    "budget_channel": ({"budget_channel_id": "elsewhere"}, ("budget_channel",)),
+    "credential_hold": (
+        {"config": {"mcp_hold": f"discord:{_SPACE_ROOM}:client"}},
+        ("credential_hold",),
+    ),
+    "memory": ({"config": _SHARED}, ("seal",)),
+    "space_binding": ({"config": {"space_binding": "south"}}, ("space_binding",)),
+}
+
+
+def test_every_isolating_reason_has_an_adoption_row():
+    assert set(_DIFFERS) == ISOLATING_REASONS | {"memory"}
+
+
+@pytest.mark.parametrize("respect", sorted(ISOLATING_REASONS | {"memory"}))
+async def test_recovery_never_adopts_across_an_isolating_reason(
+    db_session, db_committing_engine, respect
+):
+    """What preparation never runs a turn on, recovery never adopts."""
+    _, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="team", held=True
+    )
+    columns, pending = _DIFFERS[respect]
+    assert second.snapshot.space_binding == "team"
+    # As the other turn's recovery leaves it: dead, not superseded.
+    async with factory.begin() as session:
+        await session.execute(
+            text("UPDATE thread_sessions SET status = 'dead' WHERE id = :id"),
+            {"id": first.mapping_id},
+        )
+
+    await _rewrite(factory, second, **columns)
+    if pending is None:
+        before = await rows()
+        with pytest.raises(SessionRetired, match="moved to another agent"):
+            await recover(first.admission)
+        assert await rows() == before
+    else:
+        await _assert_left_alone(recover, rows, transport, first.admission, pending)
+
+    # Without that one difference the same replacement is adopted.
+    await _rewrite(
+        factory,
+        second,
+        ma_agent_id=first.admission.agent.id,
+        budget_channel_id=first.admission.budget_channel_id,
+    )
+    replacement = await recover(first.admission)
+    assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+async def test_a_hold_changed_after_the_conversation_was_chosen_asks_to_send_again(
+    db_session, db_committing_engine
+):
+    """The requester is marked foreign after preparation read the hold under its lock and
+    before the reuse is authorized."""
+    tenant, _, factory, transport, _, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    await _mark_shared(factory, tenant)
+    first = await bind(admitted())
+    assert hold_key(first.admission.hold) == _MEMBER
+    seen = []
+
+    def mark(_conn, _cursor, statement, *_rest):
+        if "advisory_xact_lock(" in statement and not seen:
+            seen.append("locked")
+        elif "FROM shared_channels" in statement and seen == ["locked"]:
+            seen.append("hold read")
+        elif "FROM thread_sessions" in statement and seen == ["locked", "hold read"]:
+            seen.append("marked")
+            await_only(_mark_foreign(factory, tenant))  # commits on its own connection
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", mark)
+    try:
+        with pytest.raises(SessionBusyError) as busy:
+            await bind(admitted())
+    finally:
+        event.remove(engine, "before_cursor_execute", mark)
+
+    assert seen == ["locked", "hold read", "marked"]
+    assert busy.value.pending_reasons == ("audience",)
+    assert access_changed(busy.value.pending_reasons), "the person is asked to send again"
+    assert transport.creates == 1
+
+
+@pytest.mark.parametrize(
+    ("running", "arriving", "pending"),
+    [
+        ("member", "foreign", ("credential_hold",)),
+        ("client", "member", ("credential_hold",)),
+        # A relay agent's channel turn starts fresh whatever differs, so no reason is named.
+        ("member", "relay", ()),
+        ("relay", "member", ("credential_hold",)),
+    ],
+    ids=["member-client", "client-member", "plain-relay", "relay-plain"],
+)
+async def test_a_turn_under_another_hold_waits_and_never_reaches_recovery(
+    db_session, db_committing_engine, running, arriving, pending
+):
+    """Deferred onto the running conversation, it could make the replacement the other adopts."""
+    tenant, _, factory, transport, _, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    await _mark_shared(factory, tenant)
+    first = await bind(_by(admitted(), running))
+    async with factory.begin() as session:
+        await mark_turn_active(
+            session,
+            id=first.mapping_id,
+            active_turn_message_id="card-1",
+            now=datetime.now(UTC),
+        )
+    if arriving == "foreign":
+        await _mark_foreign(factory, tenant)
+    creates = transport.creates
+    with pytest.raises(SessionBusyError) as busy:
+        await bind(_by(admitted(), arriving))
+    assert busy.value.pending_reasons == pending
+    assert transport.creates == creates
 
 
 async def test_a_turn_refused_adoption_runs_on_that_conversation_once_prepared(

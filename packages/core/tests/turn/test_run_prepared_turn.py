@@ -4911,11 +4911,15 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 channel_id="mapping-channel",
                 effective_config=session_snapshot("session-recovered", "recovery-grant").model_copy(
                     update={
-                        # Another turn of the held room made it, so it records the room's scope.
-                        "memory_scope": "channel:discord:C1"
-                        if kind in ("superseded-shared-channel", "superseded-client-hold")
-                        else None
+                        # Another turn of the held room made it, so it records the room's
+                        # scope and the hold.
+                        "memory_scope": "channel:discord:C1",
+                        "mcp_hold": "discord:C1:client"
+                        if kind == "superseded-client-hold"
+                        else "discord:C1:member",
                     }
+                    if kind in ("superseded-shared-channel", "superseded-client-hold")
+                    else {}
                 ),
             )
 
@@ -7084,6 +7088,7 @@ async def test_an_attached_data_server_pauses_on_the_session_that_runs(
             ma_agent_id=agent.id,
             effective_config=frozen,
             seal_ids=frozenset(),
+            budget_channel_id=parent,
             place=SessionPlace("discord", parent, thread, True),
         )
 

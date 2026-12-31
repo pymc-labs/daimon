@@ -17,6 +17,7 @@ from daimon.adapters.teams.thread_handoff import VERB
 from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicUnconfigured
+from daimon.core.continuity.messages import ACCESS_CHANGED_REASONS
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
@@ -25,7 +26,7 @@ from daimon.core.stores.agent_notices import take_agent_notices
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.thread_handoff import handover_seed
-from daimon.core.turn.errors import SessionAgentMismatch
+from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
@@ -254,6 +255,65 @@ async def test_a_previous_agent_whose_record_is_gone_still_gets_the_notice(
         )
     assert "the previous agent" in text
     assert len(actions) == 1
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "agent_identity",
+            "Agent takes over from your next message here.\n"
+            "The message I'm working on now finishes with me.",
+        ),
+        *(
+            (
+                reason,
+                "This channel's access settings changed while I was getting ready.\n"
+                "Send your message again and I'll answer under the new settings.",
+            )
+            for reason in sorted(ACCESS_CHANGED_REASONS)
+        ),
+    ],
+    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+)
+async def test_a_busy_refusal_names_a_takeover_only_when_the_agent_changes(
+    db_session_factory: async_sessionmaker[AsyncSession], reason: str, expected: str
+) -> None:
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    busy = SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC))
+    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+        busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT
+    )
+    assert text == expected
+    assert actions == ()
+
+
+@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
+async def test_queued_work_refused_for_changed_access_is_not_told_to_send_again(
+    db_session_factory: async_sessionmaker[AsyncSession], reason: str
+) -> None:
+    """Its dispatcher tries queued work again: a second copy from the person would be answered
+    too."""
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    busy = SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC))
+    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+        busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT, queued=True
+    )
+    assert text == (
+        "Agent takes over from your next message here.\n"
+        "The message I'm working on now finishes with me."
+    )
+    assert actions == ()
 
 
 async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(
