@@ -1,7 +1,7 @@
 """Default the direct message conversation memory flag to false.
 
 downgrade: safe
-schema: expand
+schema: contract
 """
 
 import sqlalchemy as sa
