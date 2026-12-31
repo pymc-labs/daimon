@@ -119,36 +119,36 @@ diff --git a/gone.py b/gone.py
 @pytest.mark.parametrize(
     ("body", "kind"),
     [
-        ("@pymc-daimon review", "review"),
-        ("@pymc-daimon[bot] review this again please", "review"),
-        ("  @PyMC-Daimon, Please review.", "review"),
-        ("@pymc-daimon", "review"),
-        ("@pymc-daimon stop", "stop"),
-        ("@pymc-daimon why is sigma halved?", "question"),
-        ("@pymc-daimon review the priors only", "question"),
+        ("@example-daimon review", "review"),
+        ("@example-daimon[bot] review this again please", "review"),
+        ("  @Example-Daimon, Please review.", "review"),
+        ("@example-daimon", "review"),
+        ("@example-daimon stop", "stop"),
+        ("@example-daimon why is sigma halved?", "question"),
+        ("@example-daimon review the priors only", "question"),
     ],
 )
 def test_a_tag_that_opens_a_comment_is_an_ask(body: str, kind: str) -> None:
-    ask = read_ask("issue_comment", comment_event(body), slug="pymc-daimon")
+    ask = read_ask("issue_comment", comment_event(body), slug="example-daimon")
     assert ask is not None and ask.kind == kind, f"{body!r} should be a {kind}"
 
 
 @pytest.mark.parametrize(
     "payload",
     [
-        comment_event("thanks @pymc-daimon review"),
-        comment_event("> @pymc-daimon review"),
-        comment_event("@pymc-daimon-staging review"),
-        comment_event("@pymc-daimonic review"),
+        comment_event("thanks @example-daimon review"),
+        comment_event("> @example-daimon review"),
+        comment_event("@example-daimon-staging review"),
+        comment_event("@example-daimonic review"),
         comment_event(action="edited"),
         comment_event(issue={"number": 12}),
         comment_event(sender={"id": 5, "login": "x[bot]", "type": "Bot"}),
         comment_event(sender={"id": 6, "login": "eve", "type": "User"}),
-        comment_event(comment={"id": 77, "body": "@pymc-daimon", "user": None}),
+        comment_event(comment={"id": 77, "body": "@example-daimon", "user": None}),
         comment_event(
             comment={
                 "id": 77,
-                "body": "@pymc-daimon review",
+                "body": "@example-daimon review",
                 "user": {"id": 5, "login": "ana"},
                 "performed_via_github_app": {"id": 1},
             }
@@ -158,16 +158,16 @@ def test_a_tag_that_opens_a_comment_is_an_ask(body: str, kind: str) -> None:
     ],
 )
 def test_anything_else_is_no_ask(payload: dict[str, object]) -> None:
-    assert read_ask("issue_comment", payload, slug="pymc-daimon") is None, "no ask here"
+    assert read_ask("issue_comment", payload, slug="example-daimon") is None, "no ask here"
 
 
 def test_a_line_comment_answers_in_its_thread() -> None:
     kind = "pull_request_review_comment"
-    payload = comment_event("@pymc-daimon why?", event=kind)
-    first = read_ask(kind, payload, slug="pymc-daimon")
+    payload = comment_event("@example-daimon why?", event=kind)
+    first = read_ask(kind, payload, slug="example-daimon")
     assert first is not None and first.reply_to == 77, "the first comment starts the thread"
     payload["comment"]["in_reply_to_id"] = 70  # documented: GitHub's REST reference
-    ask = read_ask(kind, payload, slug="pymc-daimon")
+    ask = read_ask(kind, payload, slug="example-daimon")
     assert ask is not None and ask.reply_to == 70, (
         "the answer belongs to the thread's first comment"
     )

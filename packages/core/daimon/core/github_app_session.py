@@ -939,7 +939,7 @@ async def prepare_app_access(
 
 #: The sandbox holds at most one repo: the agent's working repo, chosen in setup.
 #: Every other granted repo is reachable through the vault tokens only and is
-#: cloned on demand (Derick, 2026-10-10). Mounting all grants made Managed Agents
+#: cloned on demand (2026-10-10). Mounting all grants made Managed Agents
 #: fail provisioning at 75 repos.
 MAX_MOUNTED_REPOS = 1
 

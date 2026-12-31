@@ -99,7 +99,7 @@ def _make_panel(
     base: dict[str, Any] = {
         "runtime": _make_runtime(),
         "user_id": USER_ID,
-        "user_name": "carlos",
+        "user_name": "example-user",
         "guild_id": GUILD_ID,
         "chosen": HeldAccount(account_id, tenant_id),
     }
@@ -119,7 +119,7 @@ def _make_press(
     it.client = client or MagicMock(spec=commands.Bot)
     it.user = MagicMock(spec=discord.User)
     it.user.id = user_id
-    it.user.name = "carlos"
+    it.user.name = "example-user"
     answers = {
         name: AsyncMock() for name in ("defer", "send_message", "edit_message", "send_modal")
     }

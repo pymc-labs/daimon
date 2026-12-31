@@ -110,7 +110,7 @@ async def test_personal_link_verifies_browser_and_discord_user(
                 },
             )
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 17, "login": "carlos"})
+            return httpx.Response(200, json={"id": 17, "login": "example-user"})
         raise AssertionError(f"unexpected API call {request.url}")
 
     def factory() -> httpx.AsyncClient:
@@ -167,7 +167,7 @@ async def test_personal_link_verifies_browser_and_discord_user(
                 assert await account_link_status(session, account_id=account.id) is None
             return
         assert linked.status_code == 200
-        assert "Linked as @carlos." in linked.text
+        assert "Linked as @example-user." in linked.text
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
@@ -192,8 +192,8 @@ async def test_personal_link_verifies_browser_and_discord_user(
         assert "This link expired. Ask again in chat." in expired.text
         assert "Get a new link" not in expired.text
     async with committing_sessionmaker() as session:
-        assert await account_link_status(session, account_id=account.id) == "carlos"
-        assert await account_link_status(session, account_id=second_account.id) == "carlos"
+        assert await account_link_status(session, account_id=account.id) == "example-user"
+        assert await account_link_status(session, account_id=second_account.id) == "example-user"
         for account_id in (account.id, second_account.id):
             identity = await resolve_github_identity(session, account_id=account_id)
             assert identity is not None
@@ -273,7 +273,7 @@ async def test_personal_link_signs_in_with_slack_before_github(
                 },
             )
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 17, "login": "carlos"})
+            return httpx.Response(200, json={"id": 17, "login": "example-user"})
         raise AssertionError(f"unexpected API call {request.url}")
 
     start, platform_callback, github_callback = build_personal_link_routes(
@@ -308,9 +308,9 @@ async def test_personal_link_signs_in_with_slack_before_github(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
         assert linked.status_code == 200
-        assert "Linked as @carlos." in linked.text
+        assert "Linked as @example-user." in linked.text
     async with committing_sessionmaker() as session:
-        assert await account_link_status(session, account_id=account.id) == "carlos"
+        assert await account_link_status(session, account_id=account.id) == "example-user"
         identity = await resolve_github_identity(session, account_id=account.id)
         assert identity is not None
         assert (identity.github_user_id, identity.route) == (17, "own_sign_in")

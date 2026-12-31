@@ -139,10 +139,10 @@ def test_modal_label_and_placeholder_both_show_expected_username() -> None:
 @pytest.mark.parametrize(
     "typed_value",
     [
-        "Carlos",  # case-different
+        "Example-User",  # case-different
         "someone_else",  # clearly different
         "",  # empty
-        "carlos extra",  # extra content
+        "example-user extra",  # extra content
     ],
     ids=["case_mismatch", "different_name", "empty", "trailing_content"],
 )
@@ -150,20 +150,20 @@ async def test_on_submit_with_mismatched_username_does_not_call_purge(
     typed_value: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-29-12: mismatch MUST NOT call purge_account."""
-    modal = _make_modal(user_name="carlos")
+    modal = _make_modal(user_name="example-user")
     _set_typed(modal, typed_value)
     purge_mock = AsyncMock()
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
     interaction = _make_press(modal.card)
     await modal.on_submit(interaction)
     assert purge_mock.await_count == 0, (
-        f"purge_account MUST NOT be called when typed value {typed_value!r} != user_name 'carlos'"
+        f"purge_account MUST NOT be called when typed value {typed_value!r} != user_name 'example-user'"
     )
     _assert_said(
         interaction,
         modal.card,
         "That isn't your username, so nothing was deleted.\n\n"
-        "To try again, press confirm and type `carlos`.",
+        "To try again, press confirm and type `example-user`.",
     )
 
 
@@ -171,8 +171,8 @@ async def test_on_submit_with_matching_username_calls_purge_account_with_anthrop
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Match branch: purge_account called with account_id AND anthropic=runtime.anthropic."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "carlos")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "example-user")
     purge_mock = AsyncMock(return_value=_make_purge_result(accounts=1))
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
     interaction = _make_press(modal.card)
@@ -198,8 +198,8 @@ async def test_on_submit_matching_username_with_leading_trailing_whitespace_stil
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Input is stripped before comparison; surrounding whitespace still matches."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "  carlos  ")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "  example-user  ")
     purge_mock = AsyncMock(return_value=_make_purge_result(accounts=1))
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge_mock)
     interaction = _make_press(modal.card)
@@ -340,8 +340,8 @@ async def test_on_submit_purge_failure_answers_on_the_preview_and_no_completion_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Error branch after defer: a line under the preview, no completed log."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "carlos")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "example-user")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(side_effect=DaimonError("db exploded")),
@@ -366,8 +366,8 @@ async def test_on_submit_success_edits_message_into_controls_less_post_delete_vi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Success branch re-renders a controls-less LayoutView (never view=None on V2)."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "carlos")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "example-user")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(return_value=_make_purge_result(accounts=1, platform_principals=1)),
@@ -390,8 +390,8 @@ async def test_on_submit_success_view_says_what_is_still_deleted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The post-delete view passed to edit_message says what Daimon still deletes."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "carlos")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "example-user")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(return_value=_make_purge_result(accounts=1, conversations_left=True)),
@@ -410,8 +410,8 @@ async def test_on_submit_logs_purge_completion_with_counts_and_without_pii(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """T-29-13 / D-AUDIT-02: log.info('privacy.delete.completed', ...) has counts, no PII."""
-    modal = _make_modal(user_name="carlos")
-    _set_typed(modal, "carlos")
+    modal = _make_modal(user_name="example-user")
+    _set_typed(modal, "example-user")
     monkeypatch.setattr(
         "daimon.adapters.discord.privacy_panel.modal.purge_account",
         AsyncMock(
@@ -472,7 +472,7 @@ async def test_on_submit_mismatch_does_not_emit_completion_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mismatch path: no purge, and crucially no privacy.delete.completed log line."""
-    modal = _make_modal(user_name="carlos")
+    modal = _make_modal(user_name="example-user")
     _set_typed(modal, "wrong")
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", AsyncMock())
     log_mock = MagicMock()

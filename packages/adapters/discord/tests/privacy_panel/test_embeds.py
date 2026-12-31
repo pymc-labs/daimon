@@ -111,7 +111,7 @@ def test_post_delete_container_no_pii_beyond_header() -> None:
     texts = _text_displays(container)
     # Skip the header TextDisplay; check remaining rows have no user_name
     checklist_texts = "\n".join(texts[1:]) if len(texts) > 1 else ""
-    assert "carlos" not in checklist_texts, (
+    assert "example-user" not in checklist_texts, (
         f"Checklist rows must not contain user_name (counts only, no PII); got {checklist_texts!r}"
     )
 
@@ -178,12 +178,12 @@ def test_post_delete_container_carveout_github_grant_always_present() -> None:
 
 
 def test_deleted_state_container_has_no_stripe() -> None:
-    container = build_deleted_state_container("carlos")
+    container = build_deleted_state_container("example-user")
     assert container.accent_colour is None, "a Daimon card draws no stripe"
 
 
 def test_deleted_state_container_has_no_account_copy() -> None:
-    container = build_deleted_state_container("carlos")
+    container = build_deleted_state_container("example-user")
     joined = _joined_text(container)
     assert "You have no daimon account." in joined
     assert "no data on file" not in joined
@@ -191,7 +191,7 @@ def test_deleted_state_container_has_no_account_copy() -> None:
 
 def test_deleted_state_container_header_no_warning_glyphs() -> None:
     """Deleted-state header must NOT use warning/error glyphs (D-COPY-02)."""
-    container = build_deleted_state_container("carlos")
+    container = build_deleted_state_container("example-user")
     texts = _text_displays(container)
     assert texts, "Container must have at least one TextDisplay"
     header_text = texts[0]
@@ -202,6 +202,6 @@ def test_deleted_state_container_header_no_warning_glyphs() -> None:
 
 def test_no_account_state_names_the_configured_bot() -> None:
     """The no-account line uses the configured bot name, like every other platform."""
-    container = build_deleted_state_container("carlos", bot_display_name="daimon-staging")
+    container = build_deleted_state_container("example-user", bot_display_name="daimon-staging")
     texts = [c.content for c in container.walk_children() if isinstance(c, discord.ui.TextDisplay)]
     assert "You have no daimon-staging account." in texts
