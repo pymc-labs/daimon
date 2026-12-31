@@ -1713,13 +1713,16 @@ async def test_policy_update_waits_for_a_shared_row_lock(decision_store: IntakeS
     store = decision_store
     async with asyncio.TaskGroup() as group, store.sessions.begin() as session:
         await session.execute(select(LeadIntakeConfig.policy).with_for_update(read=True))
+        holder = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert holder is not None
         task = group.create_task(
             store.update_policy(
                 lambda current: current.model_copy(update={"owner_user_ids": ("400",)})
             )
         )
-        done, _ = await asyncio.wait({task}, timeout=0.2)
-        assert done == set()
+        await wait_for_pg_blocker(
+            store.sessions, blocker=holder, work=task, boundary="policy edit waits for shared lock"
+        )
     assert task.result().owner_user_ids == ("400",)
 
 
@@ -1735,9 +1738,15 @@ async def test_named_decision_waits_for_a_policy_write(decision_store: IntakeSto
         await session.execute(
             update(LeadIntakeConfig).values(policy={"held_user_ids": {"legal": ["43"]}})
         )
+        holder = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert holder is not None
         task = group.create_task(service.decide_in_step(draft, "7", "legal"))
-        done, _ = await asyncio.wait({task}, timeout=0.2)
-        assert done == set()
+        await wait_for_pg_blocker(
+            store.sessions,
+            blocker=holder,
+            work=task,
+            boundary="named decision waits for policy write",
+        )
     assert isinstance(task.result(), NamedHoldReceipt)
     async with store.sessions() as session:
         assert list(await session.scalars(select(LeadNamedHold.recipient_ids))) == [["43"]]
@@ -1755,6 +1764,8 @@ async def test_overlapping_policy_edits_both_land(decision_store: IntakeStore) -
     store = decision_store
     async with asyncio.TaskGroup() as group, store.sessions.begin() as session:
         await session.execute(select(LeadIntakeConfig.policy).with_for_update())
+        holder = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert holder is not None
         first = group.create_task(
             store.update_policy(
                 lambda current: current.model_copy(update={"owner_user_ids": ("400",)})
@@ -1765,8 +1776,15 @@ async def test_overlapping_policy_edits_both_land(decision_store: IntakeStore) -
                 lambda current: current.model_copy(update={"held_user_ids": {"legal": ("42",)}})
             )
         )
-        done, _ = await asyncio.wait({first, second}, timeout=0.2)
-        assert done == set()
+        await wait_for_pg_blocker(
+            store.sessions, blocker=holder, work=first, boundary="owner edit waits for policy lock"
+        )
+        await wait_for_pg_blocker(
+            store.sessions,
+            blocker=holder,
+            work=second,
+            boundary="recipient edit waits for policy lock",
+        )
     policy = await store.policy()
     assert policy.owner_user_ids == ("400",)
     assert policy.held_user_ids == {"legal": ("42",)}
