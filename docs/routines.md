@@ -90,8 +90,7 @@ tool checks that:
 
 For the owner's DM, set `destination_kind="dm"` and leave out the id. Daimon
 uses the caller's own Discord id, so nobody can send another person's routine to
-their DM. Slack and Teams refuse it. A DM routine runs as a live DM turn, with
-the owner's personal memory, and needs the server's DMs on and the agent's
+their DM. Slack and Teams refuse it. A DM routine runs as a live DM turn and needs the server's DMs on and the agent's
 [DM grant](direct-messages.md#choose-who-may-dm-which-agent) for the owner.
 
 To make a destination mandatory, set
@@ -170,12 +169,9 @@ posts the final reply unless the agent does. If the destination is
 get unattended-run framing, which an agent can override with
 [`context_fragments.routine`](defaults.md#add-invocation-context-fragments).
 
-Routine sessions mount the agent's shared memory read-only. A routine with no
-destination or channel also mounts its owner's personal memory read-only. An
-owner-DM routine is skipped as `owner_busy` if the owner already has a DM turn
-running. A routine in a
-channel shared with another organisation runs held to that channel, with only
-that channel's memory and no DM fallback.
+An owner-DM routine is skipped as `owner_busy` if the owner already has a DM turn
+running. A routine in a channel shared with another organisation runs held to
+that channel, with no DM fallback.
 
 [Repository memory](context.md#what-it-holds) gives a routine the shared entries for its working
 repository, and its tools refuse routine calls.

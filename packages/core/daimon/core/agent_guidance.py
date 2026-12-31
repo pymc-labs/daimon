@@ -234,9 +234,9 @@ working files, the outputs directory and the repo checkout, never keys, hidden
 directories or toolchains), then reply with the command output; a one-line note
 alongside it is fine. A daimon-handoff-*.tar.gz is the one thing in the outputs
 directory that is never posted to the thread: output delivery skips that name,
-and daimon moves the file to your next workspace itself. Your memory store
-(/mnt/memory) and your keys and mounted files (/mnt/session/uploads) are not in
-the archive and do not need to be: daimon remounts them on the new workspace.
+and daimon moves the file to your next workspace itself. """
+    "Your keys and mounted files (/mnt/session/uploads) are not in\n"
+    """the archive and do not need to be: daimon remounts them on the new workspace.
 Keep working files in /root/work, so a move carries them. /mnt/session/outputs
 travels too, but it is only for files the person should receive: everything
 there is sent to them."""
@@ -291,32 +291,10 @@ def _with_new_tools(text: str) -> str:
 #: The guidance for an agent with the reshaped own tools: the same block, naming them.
 NEW_TOOLS_GUIDANCE_BLOCK = f"{_SENTINEL_START}\n{_with_new_tools(_GUIDANCE_BODY)}\n{_SENTINEL_END}"
 
-#: The one passage that names the memory store, and its words for an agent with none mounted.
-_MEMORY_PASSAGE: tuple[str, str] = (
-    "Your memory store\n(/mnt/memory) and your keys and mounted files",
-    "Your keys and mounted files",
-)
 
-
-def _without_memory(text: str) -> str:
-    older, newer = _MEMORY_PASSAGE
-    if older not in text:
-        raise AssertionError(f"guidance passage moved: {older[:40]!r}")
-    return text.replace(older, newer)
-
-
-#: The same two blocks for an agent with no memory store: they never name /mnt/memory.
-NO_MEMORY_GUIDANCE_BLOCK = f"{_SENTINEL_START}\n{_without_memory(_GUIDANCE_BODY)}\n{_SENTINEL_END}"
-NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK = (
-    f"{_SENTINEL_START}\n{_without_memory(_with_new_tools(_GUIDANCE_BODY))}\n{_SENTINEL_END}"
-)
-
-
-def guidance_block(*, new_tools: bool = False, memory: bool = True) -> str:
-    """The sentinel-wrapped guidance for an agent's tools and memory."""
-    if memory:
-        return NEW_TOOLS_GUIDANCE_BLOCK if new_tools else CREDENTIAL_GUIDANCE_BLOCK
-    return NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK if new_tools else NO_MEMORY_GUIDANCE_BLOCK
+def guidance_block(*, new_tools: bool = False) -> str:
+    """The sentinel-wrapped guidance for an agent's tools."""
+    return NEW_TOOLS_GUIDANCE_BLOCK if new_tools else CREDENTIAL_GUIDANCE_BLOCK
 
 
 def _strip_block(system: str, start_marker: str, end_marker: str) -> str:
@@ -343,7 +321,6 @@ def apply_credential_guidance(
     guidance: bool = True,
     isolated: bool = False,
     new_tools: bool = False,
-    memory: bool = True,
 ) -> str:
     """Assemble ``system`` with ``SAFETY_BLOCK`` first, followed by the agent's own
     persona and writing instructions, followed by the credential guidance block (when
@@ -357,10 +334,8 @@ def apply_credential_guidance(
     repeated reconciles and edits keep the agent's spec hash stable. Callers pass
     `features.model_input.guidance_applies` (`test_guidance_writers` holds them to it),
     and ``new_tools`` from the agent's own toolset (`has_new_own_tools_in`), so the block
-    names only the tools the agent can call. ``memory`` (`features.model_input.memory_applies`)
-    is whether the agent has a memory store mounted; without one the block does not name
-    ``/mnt/memory``. The block is written when the agent is saved or reconciled, so a later
-    switch of its memory shows at the next of those.
+    names only the tools the agent can call. The block is written when the agent
+    is saved or reconciled.
     """
     body = without_credential_guidance(system)
     prompt_body, marker, fragments = body.partition(FRAGMENT_MARKER)
@@ -369,7 +344,7 @@ def apply_credential_guidance(
     if prompt_body:
         parts.append(prompt_body)
     if guidance and not isolated:
-        parts.append(guidance_block(new_tools=new_tools, memory=memory))
+        parts.append(guidance_block(new_tools=new_tools))
     assembled = "\n\n".join(parts)
     return f"{assembled}{marker}{fragments}" if marker else assembled
 

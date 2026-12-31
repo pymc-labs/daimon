@@ -184,7 +184,6 @@ and threads, sends no DMs, and has no admin tools or long-term memory. Its
 sessions are sealed to the channel.
 
 Set `channel_scoped: false` when the server checks the asker and place on every call.
-When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
 Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
 [Stricter rules](outside-people.md#signed-servers-on-other-providers) apply to agents

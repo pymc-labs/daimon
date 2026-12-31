@@ -617,10 +617,7 @@ def handover_seed(text: str | None, *, agent_name: str) -> str:
 
 
 def render_switched(name: str) -> str:
-    return (
-        f"Your latest message is being sent to {name}. "
-        f"{name} uses its own keys, connections and memory."
-    )
+    return f"Your latest message is being sent to {name}. {name} uses its own keys and connections."
 
 
 async def switch_dm_groups(

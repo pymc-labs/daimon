@@ -414,9 +414,7 @@ class NeutralResourceHost:
     ) -> HostAgentCopy:
         from daimon.core.agent_guidance import apply_credential_guidance
         from daimon.core.features.model_input import (
-            MEMORY_KEYS,
             guidance_applies,
-            memory_applies,
         )
         from daimon.core.features.snapshot import resolve_agent_features
 
@@ -543,14 +541,13 @@ class NeutralResourceHost:
             None,
             tenant_id=uuid.UUID(self.scope.tenant_id),
             agent_id=source_id,
-            keys=("guidance", *MEMORY_KEYS),
+            keys=("guidance",),
         )
         isolated = (original.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
         system = apply_credential_guidance(
             original.system or "",
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
-            memory=memory_applies(features),
         )
         spec = original.model_copy(
             update={
