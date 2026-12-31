@@ -5614,6 +5614,24 @@ class DiscordWorkerHeartbeat(Base):
     lease_aware: Mapped[FalseFlag]
 
 
+class MessageWorker(Base):
+    """A process that admits chat messages: whether it only reads or also writes how they end.
+
+    `last_seen_at` is its heartbeat; NULL means it stopped cleanly. Private to
+    `daimon.core.stores.message_workers` and `worker_ownership`.
+    """
+
+    __tablename__ = "message_workers"
+    __table_args__ = (
+        CheckConstraint("mode IN ('reader', 'writer')", name="ck_message_workers_mode"),
+    )
+    owner_key: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    platform: Mapped[str]
+    mode: Mapped[str]
+    started_at: Mapped[TsNow]
+    last_seen_at: Mapped[datetime | None]
+
+
 class DiscordGatewayLease(Base):
     """The last process to hold the Discord gateway lease, and whether it let go cleanly."""
 
