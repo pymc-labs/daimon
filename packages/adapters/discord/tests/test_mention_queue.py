@@ -23,7 +23,6 @@ from daimon.adapters.discord.bot import (  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.discord.context import compose_queued_content
 from daimon.adapters.discord.reactions import QUEUED
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core._models import DiscordMessageAdmission
 from daimon.core.config import McpSettings
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -34,7 +33,7 @@ from daimon.core.turn.slots import wait_for_slot
 from daimon.testing.builders import provision_workspace
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_fakes import deps_for
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1504,9 +1503,8 @@ async def test_a_queued_thread_failure_or_cancel_finishes_its_notice_before_repl
 
     async with queued_bot.runtime.sessionmaker() as session:
         handled = await session.scalar(
-            select(DiscordMessageAdmission.handled).where(
-                DiscordMessageAdmission.message_id == str(message.id)
-            )
+            text("SELECT handled FROM discord_message_admissions WHERE message_id = :message_id"),
+            {"message_id": str(message.id)},
         )
     if permission_error:
         assert handled is False, "an unknown permission leaves the admission replayable"
@@ -1542,9 +1540,8 @@ async def test_first_discord_batch_failure_or_cancel_has_a_durable_end(
         await task
     async with queued_bot.runtime.sessionmaker() as session:
         handled = await session.scalar(
-            select(DiscordMessageAdmission.handled).where(
-                DiscordMessageAdmission.message_id == str(message.id)
-            )
+            text("SELECT handled FROM discord_message_admissions WHERE message_id = :message_id"),
+            {"message_id": str(message.id)},
         )
     if cancel:
         assert handled is False, "the unfinished first message remains replayable"
