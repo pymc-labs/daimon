@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import httpx
 import pytest
@@ -86,6 +86,23 @@ def interaction(
         "steps": steps or [],
         "usage": {"total_input_tokens": 2, "total_output_tokens": 1},
     }
+
+
+class MadeCheck:
+    """A dispatch check that allows everything and keeps what the provider made."""
+
+    def __init__(self) -> None:
+        self.made_objects: list[tuple[str, str]] = []
+
+    async def session(self, session_id: str) -> None: ...
+    async def request(self, final: Mapping[str, JsonValue]) -> None: ...
+    async def environment(self, config: Mapping[str, JsonValue]) -> None: ...
+    async def upload(self, environment_id: str, path: str, archive: bytes) -> None: ...
+
+    async def made(
+        self, kind: Literal["interaction", "environment"], provider_id: str, key_digest: str
+    ) -> None:
+        self.made_objects.append((kind, provider_id))
 
 
 class Wire:
@@ -1068,11 +1085,13 @@ async def test_both_gemini_mcp_test_clients_refuse_names_before_http_allocation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("followup", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("checked", [False, True])
 async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
     sdk_wire: tuple[SDKTransport, Wire],
     caplog: pytest.LogCaptureFixture,
     followup: bool,
     fallback: bool,
+    checked: bool,
 ) -> None:
     from mux.drivers.gemini.core import compile_agent
 
@@ -1120,8 +1139,17 @@ async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
     assert "offline-private-storage" not in json.dumps(expected)
     if fallback:
         wire.statuses = [503, 200]
+    check = MadeCheck() if checked else None
+    sdk.dispatch_check = check
     dispatch = FlashTransport(sdk, Accounting()) if fallback else sdk
     await dispatch.create(request)
+    # A reused environment is named inside the storage object, and is not a new one.
+    if check is not None:
+        assert check.made_objects == (
+            [("interaction", "interaction-1")]
+            if followup
+            else [("environment", "owned-environment"), ("interaction", "interaction-1")]
+        )
     body = json.loads(wire.requests[-1].content)
     assert body["environment"]["network"] == {
         "allowlist": [

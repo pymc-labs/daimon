@@ -20,7 +20,7 @@ MCPSecretResolver = Callable[[Scope, str, str], Awaitable[str]]
 GCSSecretResolver = Callable[[Scope, tuple[str, ...]], Awaitable[str]]
 type Object = dict[str, JsonValue]
 _REF = re.compile(r"[A-Za-z0-9_.:/-]{1,128}\Z")
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
+MCP_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
 # Gemini rejects any other mcp_server name on every interaction read:
 # "MCP server name must be lowercase and snake case".
 _SERVER_NAME = re.compile(r"[a-z][a-z0-9_]{0,127}\Z")
@@ -100,7 +100,7 @@ def compile_mcp(connections: Sequence[MCPConnection], *, enabled: bool) -> list[
         if (
             connection.transport != "streamable_http"
             or not destination(connection.url)
-            or not _NAME.fullmatch(connection.name)
+            or not MCP_NAME.fullmatch(connection.name)
         ):
             refuse("https_mcp_destination")
         name = native_server_name(connection.name)
@@ -126,7 +126,9 @@ def compile_mcp(connections: Sequence[MCPConnection], *, enabled: bool) -> list[
                 set(policy) != {"allowed_tools"}
                 or not isinstance(allowed, list)
                 or not allowed
-                or any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in allowed)
+                or any(
+                    not isinstance(name, str) or not MCP_NAME.fullmatch(name) for name in allowed
+                )
                 or len(set(str(name) for name in allowed)) != len(allowed)
             ):
                 refuse("mcp_tool_policy")
@@ -135,6 +137,46 @@ def compile_mcp(connections: Sequence[MCPConnection], *, enabled: bool) -> list[
             refuse("mcp_credentials_or_policy")
         tools.append(tool)
     return tools
+
+
+def narrow_mcp(
+    tools: list[JsonValue], connections: Sequence[MCPConnection], allowed: Object
+) -> list[JsonValue]:
+    """Keep only declared servers and intersect any existing tool allowlist."""
+    names = server_names(connections)
+    narrowed: list[JsonValue] = []
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "mcp_server":
+            continue
+        requested = allowed.get(names[str(tool["name"])])
+        if not isinstance(requested, list) or not requested:
+            continue
+        policy = tool.get("allowed_tools")
+        # compile_mcp emits one policy entry if the connection restricts tools.
+        if isinstance(policy, list):
+            entry = policy[0]
+            assert isinstance(entry, dict)
+            existing = entry["tools"]
+            assert isinstance(existing, list)
+            requested = [name for name in existing if name in requested]
+        if requested:
+            narrowed.append({**tool, "allowed_tools": [{"mode": "auto", "tools": requested}]})
+    return narrowed
+
+
+def active_mcp_connections(
+    expected: Object, connections: Sequence[MCPConnection], *, contained: Object | None
+) -> Sequence[MCPConnection]:
+    if contained is None:
+        return connections
+    tools = expected["tools"]
+    assert isinstance(tools, list)
+    names = {
+        str(tool["name"])
+        for tool in tools
+        if isinstance(tool, dict) and tool.get("type") == "mcp_server"
+    }
+    return tuple(c for c in connections if native_server_name(c.name) in names)
 
 
 def validate_tools(value: JsonValue) -> None:
@@ -179,11 +221,15 @@ async def authenticated_template(
     *,
     overrides: Object,
     gcs_secrets: GCSSecretResolver | None = None,
+    contained: Object | None = None,
 ) -> Object:
-    validate_intent(persisted, expected, connections, enabled=resolver is not None)
+    validate_intent(
+        persisted, expected, connections, enabled=resolver is not None, contained=contained
+    )
     if set(overrides) - {"input", "background", "store", "previous_interaction_id", "environment"}:
         refuse("mcp_request_override")
     request = {**copy.deepcopy(expected), **copy.deepcopy(overrides)}
+    connections = active_mcp_connections(expected, connections, contained=contained)
     bound = [c for c in connections if c.credential_ref is not None]
     if not bound:
         if gcs_secrets is not None:
@@ -507,10 +553,17 @@ def _on_current_base_agent(persisted: Object, expected: Object) -> Object:
 
 
 def validate_intent(
-    persisted: Object, expected: Object, connections: Sequence[MCPConnection], *, enabled: bool
+    persisted: Object,
+    expected: Object,
+    connections: Sequence[MCPConnection],
+    *,
+    enabled: bool,
+    contained: Object | None = None,
 ) -> None:
     validate_tools(persisted.get("tools", []))
     compiled = compile_mcp(connections, enabled=enabled)
+    if contained is not None:
+        compiled = narrow_mcp(compiled, connections, contained)
     native = persisted.get("tools", [])
     if not isinstance(native, list):
         refuse("mcp_tool_list")
