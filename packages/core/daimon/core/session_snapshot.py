@@ -278,7 +278,7 @@ class SessionSnapshot(BaseModel):
     unavailable_notice_sent: tuple[str, ...] = ()
     repo_url: str | None
     repo_branch: str | None
-    memory_store_id: str | None
+    memory_store_id: str | None = None
     memory_read_only: bool = False
     shared_memory_read_only: bool = Field(default=False, exclude_if=lambda value: not value)
     # The caller's own store (`memory_resource`), mounted beside the shared one.

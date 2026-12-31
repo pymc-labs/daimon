@@ -92,7 +92,7 @@ class DirectMessageRow(BaseModel):
     scope_id: str
     source_url: str
     context: str
-    memory_read_only: bool
+    memory_read_only: bool = False
     source_channel_id: str | None = None
     source_thread_id: str | None = None
     source_thread_keys: list[str] | None = None

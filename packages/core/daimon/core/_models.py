@@ -4837,7 +4837,7 @@ class DirectMessageConversation(Base):
     # Slack: channel:thread_ts of every copied message, so later thread seals match.
     source_thread_keys: Mapped[list[str] | None]
     context: Mapped[str]
-    memory_read_only: Mapped[bool]
+    memory_read_only: Mapped[bool] = mapped_column(server_default=text("false"))
     history: Mapped[list[dict[str, str]]] = mapped_column(JSONB)
     recent_message_ids: Mapped[list[str]]
     # Set while a delivery's turn holds the conversation: an identity compared on finish
