@@ -1588,12 +1588,17 @@ class TeamsApp:
         mark = self._burst_mark(tenant_id)
 
         async def answer(group: list[TeamsInbound]) -> None:
-            taken.update(map(id, group))
-            await self._run_turns(key, tenant_id, group, burst=True)
+            await self._run_turns(
+                key,
+                tenant_id,
+                group,
+                burst=True,
+                on_handoff=lambda items: taken.update(map(id, items)),
+            )
 
         async def steered(items: list[TeamsInbound]) -> None:
-            taken.update(map(id, items))
             await self._finish(items)
+            taken.update(map(id, items))
 
         try:
             routed = await route_personal_chat(
@@ -1614,7 +1619,10 @@ class TeamsApp:
             await burst.answer(seconds, mark, answer, steered)
         finally:
             left = await self._dm_bursts.end(key, burst)
-            if left := [item for item in left if id(item) not in taken]:
+            already_waiting = {id(item) for item in self._pending.get(key, [])}
+            if left := [
+                item for item in left if id(item) not in taken and id(item) not in already_waiting
+            ]:
                 self._pending.setdefault(key, []).extend(left)
 
     def wake_dm(self, chat: str) -> None:
@@ -1675,6 +1683,8 @@ class TeamsApp:
                     await self._hold(unstarted)
             elif unstarted:
                 for item in await self._finish(unstarted):
+                    if item.unprompted:
+                        continue
                     with contextlib.suppress(*TEAMS_SEND_ERRORS):
                         await self._say(item, _FAILED)
 
@@ -1683,10 +1693,21 @@ class TeamsApp:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
 
     async def _run_turns(
-        self, key: str, tenant_id: uuid.UUID, queued: list[TeamsInbound], *, burst: bool = False
+        self,
+        key: str,
+        tenant_id: uuid.UUID,
+        queued: list[TeamsInbound] | None = None,
+        *,
+        burst: bool = False,
+        on_handoff: Callable[[list[TeamsInbound]], None] | None = None,
     ) -> None:
         """One turn per author, composed of the messages its fence still held. Outside a
         `burst`, a personal chat's queued messages open one, which routes them first."""
+
+        def hand_off(items: list[TeamsInbound]) -> None:
+            self._thread_queue.handed_off(key, items)
+            if on_handoff is not None:
+                on_handoff(items)
 
         async def run(batch: list[TeamsInbound]) -> None:
             self._reactions.clear_queued(batch)
@@ -1694,15 +1715,32 @@ class TeamsApp:
                 self._reactions.mark_waiting(item, on=False)  # a steered message's 👀
             if not burst and batch[0].kind == "dm" and not batch[0].setup_thread_id:
                 # The burst owns its items and restores any it did not answer.
-                self._thread_queue.handed_off(key, batch)
+                hand_off(batch)
                 await self._answer_burst(key, tenant_id, batch)
                 return
+            # Setup routing reads the chat's current binding. Keep admission
+            # replayable while that read can still fail or be cancelled.
+            routed = await route_to_setup(self.runtime.sessionmaker, _compose(batch), tenant_id)
             kept = await self._finish(batch)  # one another process has drops alone
             if not kept:
+                # The admission fence either transferred these to the retry
+                # list or found that another process already owns them.
+                hand_off(batch)
                 return
-            turn = await route_to_setup(self.runtime.sessionmaker, _compose(kept), tenant_id)
-            await self._run_turn_guarded(turn, tenant_id)
-            self._thread_queue.handed_off(key, batch)
+            try:
+                turn = dataclasses.replace(_compose(kept), setup_thread_id=routed.setup_thread_id)
+                await self._run_turn_guarded(turn, tenant_id)
+            except (Exception, asyncio.CancelledError):
+                # The admission fence already ended replay eligibility. A turn
+                # that fails before its own card must still get the old notice.
+                hand_off(batch)
+                if not self.draining:
+                    for item in kept:
+                        if not item.unprompted:
+                            with contextlib.suppress(*TEAMS_SEND_ERRORS):
+                                await self._say(item, _FAILED)
+                raise
+            hand_off(batch)
             await self._dispatch_continuations(turn.thread_id, tenant_id, turn.service_url)
 
         def compose(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
@@ -1712,10 +1750,12 @@ class TeamsApp:
             for item in items:
                 self._reactions.mark_waiting(item, on=False)
             await self._finish(items)
+            if on_handoff is not None:
+                on_handoff(items)
 
         await self._thread_queue.drain(
             key,
-            initial=_by_author(queued),
+            initial=queued,
             compose=compose,
             run=run,
             steered=(lambda item: item.activity_id, steered),
@@ -2443,8 +2483,7 @@ class TeamsApp:
             async def drain() -> None:
                 if self.draining:
                     return  # `_holding` holds what is queued
-                queued = self._pending.pop(conversation_id, [])
-                await self._run_turns(conversation_id, tenant_id, queued)
+                await self._run_turns(conversation_id, tenant_id)
 
             await dispatch_and_drain(
                 lambda: self._dispatch_continuations(thread_id, tenant_id, service_url),

@@ -668,9 +668,9 @@ async def test_messages_still_queued_when_the_turn_ends_early_are_told_why(
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
 
-    expected = HOLDING if draining else app_module._FAILED
-    assert [shown_text(a) for a in sender.activities] == [expected], (
-        "the queued message is answered once, with the notice that matches the cause"
+    expected = [HOLDING] if draining else [app_module._FAILED, app_module._FAILED]
+    assert [shown_text(a) for a in sender.activities] == expected, (
+        "shutdown holds queued work; an ordinary cancellation closes both the first and queued request"
     )
 
 

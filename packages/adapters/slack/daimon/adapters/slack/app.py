@@ -2125,6 +2125,18 @@ class SlackApp:
                         thread_ts=event.get("thread_ts") or event_ts,
                         **render_error_notice(exc, request_id=failure.request_id),
                     )
+        except asyncio.CancelledError:
+            if client is not None and post_state.may_post and not failure.shown:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel,
+                        thread_ts=event.get("thread_ts") or event_ts,
+                        **render_error_notice(
+                            RuntimeError("turn ended before it answered"),
+                            request_id=failure.request_id,
+                        ),
+                    )
+            raise
 
     async def _channel_shared(
         self, client: AsyncWebClient, *, team_id: str, channel: str, envelope_flag: bool = False
@@ -2410,14 +2422,7 @@ class SlackApp:
             )
             return None
 
-        # Composed events leave the thread queue before their batch runs, so the
-        # owner's cleanup never sees them. Whatever was composed but not run when
-        # the drain exits (authorless events, batches abandoned by a cancel) is
-        # cleared here.
-        unsettled: dict[int, dict[str, Any]] = {}
-
         def compose(queued: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-            unsettled.update((id(event), event) for event in queued)
             return group_by_author(
                 queued, author, separate=lambda event: bool(event.get("_handover_agent_id"))
             )
@@ -2425,6 +2430,13 @@ class SlackApp:
         async def run(user_events: list[dict[str, Any]]) -> None:
             failure = TurnFailure()
             handled = False
+            terminal_called = False
+
+            def terminal() -> None:
+                nonlocal terminal_called
+                terminal_called = True
+                self._thread_queue.handed_off((team_id, channel, thread_id), user_events)
+
             try:
                 await self._run_thread_turn(
                     user_events[0],
@@ -2439,6 +2451,7 @@ class SlackApp:
                     # silently drop files on their later mentions.
                     files=_collect_files(user_events),
                     failure=failure,
+                    on_terminal=terminal,
                 )
             except TURN_ERRORS as exc:
                 log.exception(
@@ -2450,20 +2463,23 @@ class SlackApp:
                     causes=backend_refusal_causes(exc),
                 )
                 if not failure.shown:
-                    with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    try:
                         await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                             channel=channel,
                             thread_ts=thread_id,
                             **render_error_notice(exc, request_id=failure.request_id),
                         )
-                handled = True
+                    except (SlackApiError, aiohttp.ClientError, TimeoutError):
+                        pass  # release retries the existing queued-message notice
+                    else:
+                        handled = True
+                else:
+                    handled = True
             else:
                 handled = True
             finally:
-                if handled:
-                    self._thread_queue.handed_off((team_id, channel, thread_id), user_events)
-                    for event in user_events:
-                        unsettled.pop(id(event), None)
+                if handled or failure.shown or terminal_called:
+                    terminal()
                     await self._clear_pending_reactions(
                         user_events, channel=channel, web_client=web_client
                     )
@@ -2471,20 +2487,21 @@ class SlackApp:
         async def taken(events: list[dict[str, Any]]) -> None:
             await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
 
-        try:
-            await self._thread_queue.drain(
-                (team_id, channel, thread_id),
-                compose=compose,
-                run=run,
-                steered=(_steer_key, taken),
-            )
-        finally:
-            restored = {id(event) for event in self._pending.get((team_id, channel, thread_id), [])}
+        async def omitted(events: list[dict[str, Any]]) -> None:
             await self._clear_pending_reactions(
-                [event for identity, event in unsettled.items() if identity not in restored],
+                events,
                 channel=channel,
                 web_client=web_client,
             )
+            self._thread_queue.handed_off((team_id, channel, thread_id), events)
+
+        await self._thread_queue.drain(
+            (team_id, channel, thread_id),
+            compose=compose,
+            run=run,
+            steered=(_steer_key, taken),
+            omit=omitted,
+        )
 
     async def _clear_pending_reactions(
         self,
@@ -2557,6 +2574,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        on_terminal: Callable[[], None] | None = None,
     ) -> None:
         try:
             with observe_turn(
@@ -2576,6 +2594,7 @@ class SlackApp:
                     content_override=content_override,
                     files=files,
                     failure=failure,
+                    on_terminal=on_terminal,
                 )
         finally:
             # One slot per turn: a drained follow-up re-enters admission
@@ -2594,6 +2613,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        on_terminal: Callable[[], None] | None = None,
     ) -> None:
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
@@ -2615,6 +2635,7 @@ class SlackApp:
                 content_override=content_override,
                 files=files,
                 failure=failure,
+                on_terminal=on_terminal,
             )
 
     async def _run_thread_turn_observed_guarded(
@@ -2629,6 +2650,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        on_terminal: Callable[[], None] | None = None,
     ) -> None:
         """Turn body: admission → card+Cancel → bind_session → marker → context → turn → watermark.
 
@@ -3557,6 +3579,11 @@ class SlackApp:
                     failure.shown = intent_terminal = True
             raise
         finally:
+            if lifecycle_holder[0].told:
+                if failure is not None:
+                    failure.shown = True
+                if on_terminal is not None:
+                    on_terminal()
             # Bookkeeping only -- see the comment above the try. Deregister
             # first (idempotent pop), then clear the marker on every mapping
             # row it could be stranded on, each id suppressed independently

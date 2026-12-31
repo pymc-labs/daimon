@@ -1292,8 +1292,10 @@ class DaimonBot(commands.Bot):
             await archive_thread_quietly(thread)
         finally:
             # Resumes a continuation deferred behind the claim, like any release.
-            self._release_thread(thread.id)
-            for queued in self._pending.pop(thread.id, []):
+            waiting = self._thread_queue.release_pending(
+                thread.id, lambda: self._release_thread(thread.id)
+            )
+            for queued in waiting:
                 self._spawn(self.on_message(queued, resume_admitted=True))
 
     async def _sweep_requester_label(
@@ -3501,8 +3503,7 @@ class DaimonBot(commands.Bot):
                 await self._handle_mention(trigger, guild_id, tenant_id, unprompted=True)
                 await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
             finally:
-                await self._release_and_clear(thread_id, tenant_id, clear_reactions=False)
-                self._pending.pop(thread_id, None)
+                await self._release_and_clear(thread_id, tenant_id)
 
     def _plain_text_names(self, guild: discord.Guild | None) -> tuple[str, ...]:
         """The names a typed "@<name>" may use: configured, account and server nickname."""
@@ -4189,18 +4190,14 @@ class DaimonBot(commands.Bot):
                                 # Once the thread exists nothing for it is posted in the
                                 # parent channel, so a drain failing on a lost thread ends
                                 # here instead of reaching the prologue error post.
-                                if self._thread_stops.get(created_thread_ids[0]) is None:
-                                    raise
-                                log.warning("thread_gone.drain_failed", exc_info=True)
+                                log.warning("thread.drain_failed", exc_info=True)
                     finally:
                         # No-op in the normal case (the drain above already emptied
                         # the queue) — this only catches messages that arrive after
                         # the final drain iteration, the same residual window the
                         # thread branch below has.
                         for created_id in created_thread_ids:
-                            await self._release_and_clear(
-                                created_id, tenant_id, clear_reactions=True
-                            )
+                            await self._release_and_clear(created_id, tenant_id)
                     return
 
                 thread_id = message.channel.id
@@ -4214,9 +4211,12 @@ class DaimonBot(commands.Bot):
                         )
                     else:
                         await self._handle_mention(message, guild_id, tenant_id)
-                    await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
+                    try:
+                        await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
+                    except Exception:
+                        log.warning("thread.drain_failed", thread_id=str(thread_id), exc_info=True)
                 finally:
-                    await self._release_and_clear(thread_id, tenant_id, clear_reactions=True)
+                    await self._release_and_clear(thread_id, tenant_id)
         except (DaimonError, _anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
             await self._handle_prologue_failure(message, exc, guild_id, post_state=post_state)
         except Exception as exc:  # on_message event-handler boundary
@@ -4226,7 +4226,12 @@ class DaimonBot(commands.Bot):
                 await self._finish_admitted_messages(tenant_id, (str(message.id),))
 
     async def _finish_admitted_messages(
-        self, tenant_id: uuid.UUID, message_ids: tuple[str, ...], *, discard_committed: bool = True
+        self,
+        tenant_id: uuid.UUID,
+        message_ids: tuple[str, ...],
+        *,
+        discard_committed: bool = True,
+        terminal_notice: bool = False,
     ) -> None:
         committed = self._committed_message_ids.intersection(message_ids)
         if discard_committed:
@@ -4237,7 +4242,7 @@ class DaimonBot(commands.Bot):
         # Cancellation before the durable card intent must leave the input
         # pending for the next process. Posted intents already mark it handled.
         task = asyncio.current_task()
-        if task is not None and task.cancelling():
+        if task is not None and task.cancelling() and not terminal_notice:
             return
         async with self.runtime.sessionmaker() as session:
             await finish_messages(session, tenant_id=tenant_id, message_ids=pending)
@@ -4400,14 +4405,12 @@ class DaimonBot(commands.Bot):
             log.warning("thread_gone.finish_queued_failed", err_type=type(exc).__name__)
         log.info("thread_gone.queued_dropped", dropped=len(messages))
 
-    async def _release_and_clear(
-        self, thread_id: int, tenant_id: uuid.UUID, *, clear_reactions: bool
-    ) -> None:
+    async def _release_and_clear(self, thread_id: int, tenant_id: uuid.UUID) -> None:
         """Release a thread's turn slot; messages that arrived after the last drain go with it.
 
         A stopped thread's leftover queue is dropped (admissions finished);
-        otherwise the callers' own cleanup stands. The stop is read before the
-        release, which forgets it.
+        otherwise an existing failure card settles each unstarted message.
+        The stop is read before the release, which forgets it.
         """
         stopped = self._thread_stops.get(thread_id) is not None
         unstarted = self._thread_queue.release_pending(
@@ -4420,7 +4423,20 @@ class DaimonBot(commands.Bot):
             # The drain restored these messages before an error or cancellation
             # escaped. Give each to the existing prologue failure boundary once.
             for message in unstarted:
-                may_post = await self._may_post_in(tenant_id=tenant_id, channel=message.channel)
+                try:
+                    may_post = await self._may_post_in(tenant_id=tenant_id, channel=message.channel)
+                except Exception:
+                    # The access decision is unknown. Leave this admission
+                    # replayable rather than telling the already-answered root.
+                    log.exception("thread.unstarted_access_failed", message_id=str(message.id))
+                    continue
+                try:
+                    await self._finish_admitted_messages(
+                        tenant_id, (str(message.id),), terminal_notice=True
+                    )
+                except Exception:
+                    log.exception("thread.finish_unstarted_failed", message_id=str(message.id))
+                    continue
                 await self._handle_prologue_failure(
                     message,
                     RuntimeError("thread turn ended before its queued message ran"),
@@ -4464,10 +4480,7 @@ class DaimonBot(commands.Bot):
     async def _drain_pending_mentions(
         self, thread_id: int, guild_id: str, tenant_id: uuid.UUID
     ) -> None:
-        draining: dict[int, discord.Message] = {}
-
         def compose(queued: list[discord.Message]) -> list[list[discord.Message]]:
-            draining.update((id(message), message) for message in queued)
             groups: list[list[discord.Message]] = []
             for author_messages in group_by_author(
                 queued, lambda m: m.author.id, separate=lambda m: isinstance(m, ButtonMessage)
@@ -4490,8 +4503,6 @@ class DaimonBot(commands.Bot):
             self._typed_stops.release(thread_id)
             if self._thread_stops.get(thread_id) is not None:
                 # Checked before every group, so a thread lost mid-drain starts nothing more.
-                for message in messages:
-                    draining.pop(id(message), None)
                 await self._drop_queued(messages, tenant_id)
                 self._thread_queue.handed_off(thread_id, messages)
                 return
@@ -4508,20 +4519,13 @@ class DaimonBot(commands.Bot):
                 self._thread_queue.handed_off(thread_id, messages)
             finally:
                 await self._clear_queued_reactions(messages)
-                for message in messages:
-                    draining.pop(id(message), None)
 
         async def taken(messages: list[discord.Message]) -> None:
             await self._drop_queued(messages, tenant_id)
 
-        try:
-            await self._thread_queue.drain(
-                thread_id, compose=compose, run=run, steered=(lambda m: str(m.id), taken)
-            )
-        finally:
-            # A cancelled/escaping author turn can leave the rest of its popped
-            # batch unrun. Those messages must not retain a queue marker either.
-            await self._clear_queued_reactions(list(draining.values()))
+        await self._thread_queue.drain(
+            thread_id, compose=compose, run=run, steered=(lambda m: str(m.id), taken)
+        )
 
     async def _handle_mention(
         self,
@@ -4830,7 +4834,7 @@ class DaimonBot(commands.Bot):
                 drain_on_error=True,
             )
         finally:
-            await self._release_and_clear(thread.id, tenant_id, clear_reactions=False)
+            await self._release_and_clear(thread.id, tenant_id)
 
     async def turn_model_marks(
         self, admission: Admission, *, tenant_id: uuid.UUID, thread_id: int | str
@@ -5397,7 +5401,7 @@ class DaimonBot(commands.Bot):
                 guild_id=str(thread.guild.id),
             )
         finally:
-            await self._release_and_clear(thread.id, row.tenant_id, clear_reactions=False)
+            await self._release_and_clear(thread.id, row.tenant_id)
 
     def _release_thread(self, thread_id: int) -> None:
         self._processing_tasks.pop(thread_id, None)

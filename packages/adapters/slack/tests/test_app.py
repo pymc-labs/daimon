@@ -2732,6 +2732,124 @@ async def test_cancelled_drain_clears_the_pending_reaction_of_every_popped_reque
     assert all("Try again." in shown_text(notice) for notice in notices)
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_first_slack_batch_failure_or_cancel_posts_one_notice(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    cancel: bool,
+) -> None:
+    team_id = f"T_FIRST_BATCH_{int(cancel)}"
+    fernet_key = Fernet.generate_key().decode()
+    await provision_workspace(
+        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
+    )
+    await upsert_slack_bot_token(
+        db_session,
+        team_id=team_id,
+        encrypted_token=encrypt_token(build_multifernet((fernet_key,)), "xoxb-first-batch"),
+    )
+    await db_session.flush()
+    app = _make_app(db_session_factory, crypto_key=fernet_key)
+    app._bot_user_ids[team_id] = "U_BOT"  # pyright: ignore[reportPrivateUsage]
+    entered = asyncio.Event()
+
+    async def turn(_event: dict[str, Any], **_kwargs: Any) -> None:
+        entered.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise SlackApiError("failed", response={"ok": False, "error": "internal_error"})
+
+    app._run_thread_turn = turn  # type: ignore[method-assign]
+    event = _mention(
+        ts=f"9100000020.00000{int(cancel) + 1}",
+        user="U_TEST",
+        text="<@U_BOT> first",
+        channel="C_TEST",
+    )
+    with patch("daimon.adapters.slack.app.get_turn_cap", new=AsyncMock(return_value=3)):
+        task = asyncio.create_task(app._handle_app_mention(event, team_id=team_id))
+        await entered.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+    notices = _sent(fake_slack_web_client, "chat.postMessage")
+    assert len(notices) == 1
+    assert "Try again." in shown_text(notices[0])
+
+
+@pytest.mark.parametrize("end", ["answer", "notice"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_slack_later_end_cannot_get_a_second_notice(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    end: str,
+    cancel: bool,
+) -> None:
+    team_id, channel, thread_ts = f"T_LATER_END_{end}_{int(cancel)}", "C_TEST", "9100000021.000001"
+    app, tenant_id = await _provisioned_drain_app(db_session_factory, team_id)
+    root_started, release_root, later_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def turn(event: dict[str, Any], **kwargs: Any) -> None:
+        if event["ts"] == thread_ts:
+            root_started.set()
+            await release_root.wait()
+            return
+        if end == "answer":
+            if on_terminal := kwargs.get("on_terminal"):
+                on_terminal()
+            kwargs["failure"].shown = True
+        else:
+            kwargs["failure"].shown = True
+        later_started.set()
+        if cancel:
+            await asyncio.Event().wait()
+        raise RuntimeError("after the end")
+
+    app._run_thread_turn = turn  # type: ignore[method-assign]
+    root = _mention(ts=thread_ts, user="U_ROOT", text="<@U_BOT> root", channel=channel)
+    later = _mention(
+        ts="9100000021.000002",
+        user="U_LATER",
+        text="<@U_BOT> later",
+        channel=channel,
+        thread_ts=thread_ts,
+    )
+    with patch("daimon.adapters.slack.app.get_turn_cap", new=AsyncMock(return_value=3)):
+        task = asyncio.create_task(
+            app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+                root,
+                team_id=team_id,
+                channel=channel,
+                event_ts=thread_ts,
+                web_client=fake_slack_web_client.client,
+                tenant_id=tenant_id,
+            )
+        )
+        await root_started.wait()
+        await app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+            later,
+            team_id=team_id,
+            channel=channel,
+            event_ts=later["ts"],
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant_id,
+        )
+        release_root.set()
+        await later_started.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="after the end"):
+                await task
+    assert _sent(fake_slack_web_client, "chat.postMessage") == []
+
+
 @pytest.mark.parametrize(
     ("owner_exit", "words"),
     [

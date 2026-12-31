@@ -153,9 +153,10 @@ class ThreadQueue[Key: Hashable, Message]:
         *,
         compose: Callable[[list[Message]], list[list[Message]]],
         run: Callable[[list[Message]], Awaitable[None]],
-        initial: list[list[Message]] | None = None,
+        initial: list[Message] | None = None,
         steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]]
         | None = None,
+        omit: Callable[[list[Message]], Awaitable[None]] | None = None,
         defer: Callable[[], bool] = lambda: False,
     ) -> None:
         """Keep each taken batch owned through reconciliation and turn handoff.
@@ -167,51 +168,52 @@ class ThreadQueue[Key: Hashable, Message]:
         owned: list[Message] = []
         self._owned.setdefault(key, []).append(owned)
         confirmed: set[int] = set()
-        turns = initial
-        initial_handoff = turns is not None
-        if turns is not None:
-            owned.extend(message for turn in turns for message in turn)
+        turns: list[list[Message]] | None = None
+        if initial is not None:
+            owned.extend(initial)
         try:
             while True:
                 if defer():
                     return
                 if turns is None:
-                    queued = self.pending.pop(key, [])
+                    queued = initial if initial is not None else self.pending.pop(key, [])
+                    initial = None
                     if not queued:
                         # No await separates this check from the caller's release.
                         return
-                    owned[:] = queued
+                    if not owned:
+                        owned.extend(queued)
                     if steered is not None:
                         key_of, finish = steered
-                        taken: list[Message] = []
                         for message in queued:
                             if await steering.took(key_of(message)):
-                                taken.append(message)
                                 confirmed.add(id(message))
-                        if taken:
-                            await finish(taken)
-                        owned[:] = [message for message in owned if id(message) not in confirmed]
-                        confirmed.clear()
+                                await finish([message])
+                                self._drop_owned(owned, [message])
+                                confirmed.discard(id(message))
                     turns = compose(owned)
-                    # The adapter's compose policy owns any items it omits.
-                    owned[:] = [message for turn in turns for message in turn]
+                    # Author grouping affects execution, never the owner's order.
+                    included = {id(message) for turn in turns for message in turn}
+                    omitted = [message for message in owned if id(message) not in included]
+                    if omitted and omit is None:
+                        raise RuntimeError("composed messages need an explicit handoff")
+                    if omitted and omit is not None:
+                        await omit(omitted)
+                        owned_ids = {id(message) for message in owned}
+                        if any(id(message) in owned_ids for message in omitted):
+                            raise RuntimeError("omitted messages were not handed off")
                     if not turns:
-                        owned.clear()
                         turns = None
                         continue
-                    initial_handoff = False
                 for turn in turns:
                     if defer():
                         return
                     self._start_turn(key)
-                    if initial_handoff:
-                        # The caller already admitted this initial turn. Its own
-                        # error boundary owns it once run starts.
-                        self._drop_owned(owned, turn)
                     await run(turn)
-                    if not initial_handoff:
-                        self._drop_owned(owned, turn)
-                owned.clear()
+                    # Adapters explicitly hand off terminal messages. A return
+                    # without handoff leaves them for the adapter's recovery.
+                if owned:
+                    return
                 turns = None
         finally:
             stack = self._owned[key]

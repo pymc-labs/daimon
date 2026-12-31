@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import dataclasses
 import itertools
+from collections import Counter
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from uuid import UUID
@@ -29,6 +31,86 @@ CLASSES = {"discord": discord.DaimonBot, "slack": slack.SlackApp, "teams": teams
 
 
 _RECORDING = Recording(Path(__file__).with_name("thread_queue_effects.json"))
+
+
+def test_only_the_shared_queue_takes_waiting_messages() -> None:
+    for platform, module in MODULES.items():
+        tree = ast.parse(Path(module.__file__).read_text())
+        direct_takes = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "pop"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "_pending"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "self"
+        ]
+        assert direct_takes == [], (platform, direct_takes)
+
+
+def test_every_recorded_message_has_one_end() -> None:
+    """The recording must never bless an unanswered and unnotified message."""
+    for key, result in _RECORDING.entries.items():
+        if key.startswith(("caps-", "teams-compose-", "teams-setup-threads")):
+            # These rows exercise caps or composition, and contain no inbound
+            # message lifecycle. They still participate in this exhaustive read.
+            assert result, key
+            continue
+        if not any(part in key for part in ("-turn-", "-dispatch-")):
+            assert result, key
+            continue
+        effects = result[0]
+        if not effects:
+            # A Teams shutdown before dispatch admits no messages in this row.
+            assert key.startswith("teams-") and key.endswith("-True"), key
+            continue
+        groups: dict[str, list[str]] = {}
+        ends: Counter[str] = Counter()
+        generic_notices = 0
+        individually_notified = {
+            str(effect[1])
+            for effect in effects
+            if effect[0] == "response" and not isinstance(effect[1], dict)
+        }
+        for effect in effects:
+            if effect[0] == "admit":
+                groups[str(effect[2])] = [
+                    str(item["id"])[1:] if isinstance(item, dict) else str(item)
+                    for item in effect[4]
+                ]
+            elif effect[:2] == ["write", "turn"]:
+                ends.update(groups[str(effect[2])])
+            elif effect[0] == "held":
+                ends[str(effect[1])] += 1
+            elif effect[0] == "response":
+                if isinstance(effect[1], dict):
+                    generic_notices += 1  # Slack's fake post has no event id.
+                else:
+                    carrier = str(effect[1])
+                    # A card for a composed turn ends all its input messages.
+                    group = groups.get(carrier, [carrier])
+                    covered = (
+                        group
+                        if any(item not in individually_notified for item in group)
+                        else [carrier]
+                    )
+                    for item in covered:
+                        ends[item] += 1
+        expected = {"1", "2", "3", "8", "9"}
+        if key.startswith("slack-"):
+            admitted = {item for group in groups.values() for item in group}
+            unanswered_groups = [group for group in groups.values() if not set(group) & ends.keys()]
+            unadmitted = expected - admitted
+            needed = len(unadmitted) + sum(
+                1 if "-turn-expected-" in key else len(group) for group in unanswered_groups
+            )
+            assert generic_notices == needed, (key, generic_notices, needed)
+            ends.update(unadmitted)
+            for group in unanswered_groups:
+                ends.update(group)
+        assert ends == Counter({item: 1 for item in expected}), (key, ends)
 
 
 class Replay:
@@ -70,6 +152,7 @@ class Replay:
         # Teams' admission fence and drain hold: always clear here, and recorded if reached.
         self.obj._replay_queued = {}
         self.obj._finish = self.finish
+        self.obj._finish_admitted_messages = self.finish_admitted
         self.obj._hold = self.hold
         self.obj._may_start_turn = MethodType(teams.TeamsApp._may_start_turn, self.obj)
         names = {
@@ -158,6 +241,11 @@ class Replay:
 
     async def finish(self, items):
         return items
+
+    async def finish_admitted(self, tenant_id, message_ids, **kwargs):
+        # The recorded harness has no database; the adapter's existing finish
+        # boundary is exercised here, while database tests check replay.
+        pass
 
     async def hold(self, items):
         self.effects.extend(("held", item.activity_id) for item in items)
