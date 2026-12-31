@@ -1056,7 +1056,7 @@ async def test_runtime_hook_binds_pin_cards_to_the_admitted_origin_channel(
     channel = MagicMock(spec=discord.TextChannel)
     factory = MagicMock(return_value=(AsyncMock(), AsyncMock()))
     monkeypatch.setattr(confirmation, "backend_switch_callbacks", factory)
-    admission = SimpleNamespace(origin_channel_id="1561246827452571728")
+    admission = SimpleNamespace(origin_channel_id="100000000000000001")
     discord_confirmation_hook(
         channel,
         runtime=runtime,
@@ -1065,7 +1065,7 @@ async def test_runtime_hook_binds_pin_cards_to_the_admitted_origin_channel(
         account_id=account,
     )
     assert factory.call_args.kwargs["pin_channel"] == ChannelRef(
-        tenant_id=str(tenant), platform="discord", channel_id="1561246827452571728"
+        tenant_id=str(tenant), platform="discord", channel_id="100000000000000001"
     )
     discord_confirmation_hook(channel, runtime=runtime, tenant_id=tenant, account_id=account)
     assert factory.call_args.kwargs["pin_channel"] is None, "no admitted channel, no pin card"

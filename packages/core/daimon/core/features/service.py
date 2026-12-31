@@ -850,6 +850,7 @@ async def _write_in(
     check_own_lock: bool = True,
     pin: AnySandboxPin | None = None,
     audit: Subject | None = None,
+    key_share_compatible: bool = False,
 ) -> TierSetting:
     """One tier's write in the caller's transaction: the lock checks, the row, its pin, the
     record. A row already locked at this tier is only changed by someone who may lock;
@@ -868,7 +869,11 @@ async def _write_in(
                 "Set the server's internal roles before you turn this on.",
                 "audience_hold_needs_internal_roles",
             )
-    await lock_tenant(session, place.tenant_id)  # the `expected` check below is then atomic
+    # The `expected` check below is then atomic.
+    if key_share_compatible:
+        await lock_tenant(session, place.tenant_id, key_share_compatible=True)
+    else:
+        await lock_tenant(session, place.tenant_id)
     values = await _values_at(session, settings, spec, place)
     before = _before(spec, place, values, tier)
     if expected is not None and expected.value != before.text:
@@ -1012,6 +1017,7 @@ async def set_agent_feature(
         place,
         None,
         check_own_lock=False,
+        key_share_compatible=key == "github_follow_org",
     )
 
 

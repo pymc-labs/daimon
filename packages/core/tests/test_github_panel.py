@@ -28,6 +28,7 @@ from daimon.core.github_panel import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations, github_panel_grants
 from daimon.core.stores.github_connect import digest, get_invitation
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_new_repo_notices import (
     claim_next_notice,
     claim_notice_group,
@@ -81,8 +82,13 @@ async def test_panel_batch_and_confirmation_serialize_on_tenant_lock(
 
     async def confirmation() -> None:
         async with factory.begin() as session:
-            await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
-            await github_access.lock_repo_grants_batch(session, tenant_id=tenant_id, repo_ids={102})
+            await acquire_github_locks(
+                session,
+                tenant_id=tenant_id,
+                grants=True,
+                workspace="share",
+                repository_ids=frozenset({102}),
+            )
             await github_access.lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
 
     panel_task = asyncio.create_task(panel())

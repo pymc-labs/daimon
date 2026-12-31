@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import structlog
 from daimon.adapters.slack.admin import resolve_is_platform_admin
 from daimon.adapters.slack.agent_setup.github_card_ui import github_card_blocks
 from daimon.adapters.slack.agent_setup.github_link import send_link
 from daimon.adapters.slack.blockkit import notice_fields
+from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
 from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.access_policy import real_thread_id
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
+from daimon.core.card_step import as_notice
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import (
     ConnectCard,
@@ -22,7 +26,7 @@ from daimon.core.github_connect_cards import (
     resolve_connect_card,
 )
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import slack_mrkdwn_escape
+from daimon.core.github_request_cards import slack_dm_card_text, slack_mrkdwn_escape
 from daimon.core.github_request_decisions import (
     DECLINED,
     WAITING,
@@ -36,6 +40,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
+    AccessRequest,
     cancel_request,
     dismiss_delivery,
     get_delivery,
@@ -47,8 +52,36 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.identity import find_platform_principal
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
+
+log = structlog.get_logger(__name__)
+
+
+async def _workspace_name(client: AsyncWebClient) -> str | None:
+    """The workspace's name, or None when Slack does not give it: never its id."""
+    try:
+        identity = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]
+        name = cast(object, identity.get("team"))  # pyright: ignore[reportUnknownMemberType]
+    # The SDK raises the last two for a 200 that is not a JSON object.
+    except (*CLICK_REPLY_ERRORS, AttributeError, ValueError):
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+async def request_card_text(
+    client: AsyncWebClient,
+    request: AccessRequest,
+    text: str,
+    *,
+    name: Callable[[], Awaitable[str | None]] | None = None,
+) -> str:
+    """`text` as a card of `request` says it: in a direct message with its workspace and repo.
+
+    `name` answers the workspace's name from what the app knows; without it Slack is asked."""
+    if not request.thread_id.startswith(DM_SCOPE_PREFIX):
+        return text
+    server = await (name() if name is not None else _workspace_name(client))
+    return slack_dm_card_text(text, server=server, repo_names=request.repo_names)
 
 
 async def _replace_card(
@@ -165,17 +198,23 @@ async def update_requester_card(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     text: str,
+    name: Callable[[], Awaitable[str | None]] | None = None,
     can_cancel: bool,
     link_url: str | None = None,
+    link_label: str = "Get a new link",
     skip_account_id: uuid.UUID | None = None,
-) -> None:
-    """Post an updated ephemeral requester card at the original conversation."""
+) -> bool:
+    """Post an updated ephemeral requester card at the original conversation. A handled failure
+    to post does not stop the decision or queued work.
+
+    `name` as for `request_card_text`: asked only for a person who has a card, and before the
+    card's lock is taken."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
         if request is None or request.tenant_id != tenant_id:
-            return
+            return False
         if request.requester_account_id == skip_account_id:
-            return
+            return False
         delivery = await get_delivery(
             session,
             tenant_id=tenant_id,
@@ -183,51 +222,56 @@ async def update_requester_card(
             recipient_account_id=request.requester_account_id,
         )
     if delivery is None:
-        return
-    try:
-        buttons: list[dict[str, Any]] = []
-        if can_cancel or link_url:
-            if link_url:
-                buttons.append(
-                    {
-                        "type": "button",
-                        "action_id": "github_personal__open",
-                        "url": link_url,
-                        "text": {"type": "plain_text", "text": "Get a new link"},
-                    }
-                )
-            if can_cancel:
-                buttons.append(
-                    {
-                        "type": "button",
-                        "action_id": "github_request__decision",
-                        "value": f"{request_id}:cancel",
-                        "text": {"type": "plain_text", "text": "Cancel request"},
-                    }
-                )
-        blocks = github_card_blocks(text, buttons=buttons)
-        async with runtime.sessionmaker.begin() as session:
-            await lock_delivery_slot(
-                session, request_id=request_id, recipient_account_id=request.requester_account_id
+        return False
+    text = await request_card_text(client, request, text, name=name)
+    buttons: list[dict[str, Any]] = []
+    if can_cancel or link_url:
+        if link_url:
+            buttons.append(
+                {
+                    "type": "button",
+                    "action_id": "github_personal__open",
+                    "url": link_url,
+                    "text": {"type": "plain_text", "text": link_label},
+                }
             )
+        if can_cancel:
+            buttons.append(
+                {
+                    "type": "button",
+                    "action_id": "github_request__decision",
+                    "value": f"{request_id}:cancel",
+                    "text": {"type": "plain_text", "text": "Cancel request"},
+                }
+            )
+    blocks = github_card_blocks(text, buttons=buttons)
+    thread_ts = real_thread_id(request.thread_id)
+    async with runtime.sessionmaker.begin() as session:
+        await lock_delivery_slot(
+            session, request_id=request_id, recipient_account_id=request.requester_account_id
+        )
+        try:
             sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=request.parent_channel_id,
-                thread_ts=real_thread_id(request.thread_id),
+                thread_ts=thread_ts,
                 user=request.requester_platform_user_id,
                 text=text,
                 blocks=blocks,
             )
             message_id = sent.get("message_ts") or sent.get("ts")
-            if isinstance(message_id, str) and message_id:
-                await record_reposted_requester_card(
-                    session,
-                    tenant_id=tenant_id,
-                    request_id=request_id,
-                    recipient_account_id=request.requester_account_id,
-                    message_id=message_id,
-                )
-    except SlackApiError:
-        return
+        # The SDK raises the last two for a 200 that is not a JSON object.
+        except (*CLICK_REPLY_ERRORS, AttributeError, ValueError) as err:
+            log.info("slack.github_request.card_not_changed", error=str(err))
+            return False
+        if isinstance(message_id, str) and message_id:
+            await record_reposted_requester_card(
+                session,
+                tenant_id=tenant_id,
+                request_id=request_id,
+                recipient_account_id=request.requester_account_id,
+                message_id=message_id,
+            )
+    return True
 
 
 async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
@@ -360,7 +404,13 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         )
         return
 
-    async def respond(text: str, *, url: str | None = None, error: bool = False) -> None:
+    async def respond(
+        text: str,
+        *,
+        url: str | None = None,
+        error: bool = False,
+        name: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> None:
         if modal:
             card = (
                 await resolve_connect_card(
@@ -382,7 +432,8 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 channel_id=channel_id,
                 thread_id=real_thread_id(request.thread_id),
                 user_id=user_id,
-                text=text,
+                # A refusal is a notice beside the card; anything else is the card itself.
+                text=text if error else await request_card_text(client, request, text, name=name),
                 error=error,
             )
 
@@ -525,14 +576,30 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
     if not changed:
         await respond("This request is unavailable.", error=True)
         return
-    await respond(WAITING.text, url=url if modal else None)
-    if not modal:
+    if modal:
+        # This update delivers the link itself.
+        await respond(WAITING.text, url=url)
+    else:
+        server: str | None = None
+
+        async def workspace_name() -> str | None:
+            nonlocal server
+            server = await _workspace_name(client)
+            return server
+
+        # The link the presser waits for comes after this card, with the name it found.
+        await as_notice(
+            lambda: respond(WAITING.text, name=workspace_name), call="slack.waiting_card"
+        )
         await send_link(
             client,
             channel_id=channel_id,
             thread_id=real_thread_id(request.thread_id),
             user_id=user_id,
             url=url,
+            dm=(server, ", ".join(request.repo_names))
+            if request.thread_id.startswith(DM_SCOPE_PREFIX)
+            else None,
             app_root_url=str(runtime.settings.mcp.app_root_url)
             if runtime.settings.mcp.app_root_url
             else None,

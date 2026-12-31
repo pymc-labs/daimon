@@ -96,7 +96,18 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
             interaction.edit_original_response.await_args.kwargs
         )
         interaction.followup.send.assert_not_awaited()
+    elif action == "connect":
+        # The requester's Connect press is deferred first, so the answer is a private follow-up.
+        interaction.response.defer.assert_awaited_once()
+        interaction.response.send_message.assert_not_awaited()
+        assert interaction.followup.send.await_args is not None
+        assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+        assert "This request isn't waiting for an admin." in _said(
+            interaction.followup.send.await_args.kwargs
+        )
     else:
+        interaction.response.defer.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
         assert interaction.response.send_message.await_args is not None
         assert "This request isn't waiting for an admin." in _said(
             interaction.response.send_message.await_args.kwargs
@@ -111,3 +122,88 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
             text("SELECT count(*) FROM github_connect_invitations WHERE tenant_id = :tenant_id"),
             {"tenant_id": tenant.id},
         )
+
+
+async def test_person_wait_link_press_opens_only_the_personal_link(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="123")
+        asker = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="99", tenant=tenant, account=asker
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=asker.id,
+            requester_platform_user_id="99",
+            platform="discord",
+            parent_channel_id="100",
+            thread_id="200",
+            agent_id=uuid.uuid4(),
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="one/repo",
+            requested_work="Continue task",
+            is_admin=False,
+            waits_for="person",
+        )
+        assert await record_delivery(
+            session,
+            tenant_id=tenant.id,
+            request_id=request.id,
+            recipient_account_id=asker.id,
+            platform_user_id="99",
+            message_id="999",
+        )
+    interaction = MagicMock()
+    interaction.data = {"custom_id": f"github_request:{request.id}:link"}
+    interaction.guild_id = 123
+    interaction.channel_id = 200
+    interaction.message.id = 999
+    interaction.user.id = 99
+    interaction.response.defer = AsyncMock()
+    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=SimpleNamespace(mcp=SimpleNamespace(app_root_url="https://mcp.test")),
+    )
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    interaction.response.send_message.assert_not_awaited()
+    assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+    words = _said(interaction.followup.send.await_args.kwargs)
+    assert "Link GitHub" in words and "check that you have access" in words
+    assert "Connect repos" not in words and "Approve" not in words
+
+
+@pytest.mark.parametrize("presser", ["99", "88"])
+async def test_personal_denial_link_press_is_bound_to_the_account(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], presser: str
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="123")
+        asker = await make_account(session, tenant=tenant)
+        stranger = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="99", tenant=tenant, account=asker
+        )
+        await make_platform_principal(
+            session, platform="discord", external_id="88", tenant=tenant, account=stranger
+        )
+    interaction = MagicMock()
+    interaction.data = {"custom_id": f"github_person_link:{asker.id}"}
+    interaction.guild_id = 123
+    interaction.user.id = int(presser)
+    interaction.response.send_message = AsyncMock()
+    runtime = SimpleNamespace(
+        sessionmaker=committing_sessionmaker,
+        settings=SimpleNamespace(mcp=SimpleNamespace(app_root_url="https://mcp.test")),
+    )
+    assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
+    assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
+    words = _said(interaction.response.send_message.await_args.kwargs)
+    assert ("Link GitHub" in words) is (presser == "99")
+    assert ("This link is unavailable" in words) is (presser == "88")

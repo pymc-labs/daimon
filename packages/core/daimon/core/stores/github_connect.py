@@ -32,6 +32,7 @@ from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.stores import github_access
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.task_continuations import record_continuation
 from pydantic import BaseModel, ConfigDict
@@ -150,13 +151,27 @@ async def _may_hold_link(
 
 
 async def cli_account_id(
-    session: AsyncSession, *, tenant_id: uuid.UUID, os_user: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    os_user: str,
+    grant_target: tuple[uuid.UUID, int] | None = None,
 ) -> uuid.UUID | None:
-    return await session.scalar(
-        select(CliPrincipal.account_id).where(
-            CliPrincipal.tenant_id == tenant_id, CliPrincipal.os_user == os_user
-        )
+    query = select(CliPrincipal.account_id).where(
+        CliPrincipal.tenant_id == tenant_id, CliPrincipal.os_user == os_user
     )
+    if grant_target is not None:
+        agent_id, repo_id = grant_target
+        await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            workspace="share",
+            grants=True,
+            repository_ids=frozenset({repo_id}),
+        )
+        await github_access.lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
+        query = query.with_for_update(read=True)
+    return await session.scalar(query)
 
 
 async def admin_account_for_platform_user(
@@ -404,12 +419,16 @@ async def activate_confirmed_agent(
     repo_locks_held: bool = False,
 ) -> ConfirmedActivation | None:
     """Grant confirmed repositories immediately to the selected agent."""
-    await github_access.lock_tenant_grants(session, tenant_id=invitation.tenant_id)
     if invitation.agent_id is None:
         return None
+    await acquire_github_locks(
+        session, tenant_id=invitation.tenant_id, workspace="share", grants=True
+    )
     if not repo_locks_held:
-        await github_access.lock_repo_grants_batch(
-            session, tenant_id=invitation.tenant_id, repo_ids={repo.repo_id for repo in repos}
+        await acquire_github_locks(
+            session,
+            tenant_id=invitation.tenant_id,
+            repository_ids=frozenset(repo.repo_id for repo in repos),
         )
     await require_app_eligible_agent(
         session,
@@ -553,6 +572,12 @@ async def get_invitation(
     ):
         return None
     return Invitation.model_validate(row)
+
+
+async def invitation_after_confirm(session: AsyncSession, token_hash: str) -> Invitation | None:
+    """Return the invitation as confirmed under this transaction's row lock."""
+    row = await session.get(GitHubConnectInvitation, token_hash, populate_existing=True)
+    return Invitation.model_validate(row) if row is not None else None
 
 
 async def invitation_status(
@@ -978,8 +1003,8 @@ async def _require_reassignment_admission(
     """Validate every affected agent before changing any confirmed repo row."""
     github_access.assert_tenant_grants_locked(session, tenant_id=invitation.tenant_id)
     repo_by_id = {repo.repo_id: repo for repo in repos}
-    await github_access.lock_repo_grants_batch(
-        session, tenant_id=invitation.tenant_id, repo_ids=set(repo_by_id)
+    await acquire_github_locks(
+        session, tenant_id=invitation.tenant_id, repository_ids=frozenset(repo_by_id)
     )
     agent_ids = await session.scalars(
         select(AgentGitHubGrant.agent_id)
@@ -1099,17 +1124,19 @@ async def write_repo_confirmation(
     """Write or refresh one workspace repo row: the agent's own (`scope_agent_id`) or the
     server-wide one (None). The one writer of confirmed rows, for the connect page and for
     an agent that follows its org. The caller holds the tenant grant lock."""
-    existing = await session.scalar(
-        select(TenantGitHubRepo)
-        .where(
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        repository_ids=frozenset((repo.repo_id,)),
+        repository_query=select(TenantGitHubRepo).where(
             TenantGitHubRepo.tenant_id == tenant_id,
             TenantGitHubRepo.repo_id == repo.repo_id,
             TenantGitHubRepo.scope_agent_id.is_(None)
             if scope_agent_id is None
             else TenantGitHubRepo.scope_agent_id == scope_agent_id,
-        )
-        .with_for_update()
+        ),
     )
+    existing = locked.repositories[0] if locked.repositories else None
     if existing is None:
         existing = TenantGitHubRepo(
             tenant_id=tenant_id, repo_id=repo.repo_id, scope_agent_id=scope_agent_id
@@ -1140,6 +1167,7 @@ async def confirm(
     requester_manages_agent: bool = False,
     verified_platform_admin: bool = False,
     expected_agent_snapshot: str | None = None,
+    expected_agent_target: tuple[uuid.UUID | None, str | None] | None = None,
 ) -> bool:
     """Consume the invitation and write confirmed rows in the caller's transaction.
 
@@ -1153,7 +1181,12 @@ async def confirm(
     invitation = await session.get(GitHubConnectInvitation, flow.invitation_hash)
     if invitation is None:
         return False
-    await github_access.lock_tenant_grants(session, tenant_id=invitation.tenant_id)
+    await acquire_github_locks(
+        session,
+        tenant_id=invitation.tenant_id,
+        workspace="share",
+        grants=True,
+    )
     github_access.assert_tenant_grants_locked(session, tenant_id=invitation.tenant_id)
     flow = await session.get(
         GitHubConnectFlow, digest(state), with_for_update=True, populate_existing=True
@@ -1174,8 +1207,20 @@ async def confirm(
         or invitation.expires_at <= datetime.now(UTC)
     ):
         return False
+    if (
+        expected_agent_target is not None
+        and (
+            invitation.agent_id,
+            invitation.agent_ma_id,
+        )
+        != expected_agent_target
+    ):
+        raise StaleAgentReposError("The agent's repos changed. Reload and try again.")
     account = await session.get(
-        Account, invitation.requester_account_id, with_for_update={"key_share": True}
+        Account,
+        invitation.requester_account_id,
+        with_for_update={"key_share": True},
+        populate_existing=True,
     )
     if not await _may_hold_link(
         session,
