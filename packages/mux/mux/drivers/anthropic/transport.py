@@ -171,13 +171,21 @@ def _sdk_cause(error: BaseException) -> AnthropicError | None:
     return None
 
 
+def retry_after_from_headers(headers: httpx.Headers) -> float | None:
+    return parse_retry_after(headers, now=_server_now(headers))
+
+
+def retry_after_seconds(error: APIStatusError) -> float | None:
+    return retry_after_from_headers(error.response.headers)
+
+
 def _classify_status(error: APIStatusError) -> MutationFailure:
     status = error.status_code
     reason = f"http_{status}"
     headers = error.response.headers
     server_forbids_retry = headers.get("x-should-retry") == "false"
     if status == 429:
-        retry_after = parse_retry_after(headers, now=_server_now(headers))
+        retry_after = retry_after_seconds(error)
         retryable = (
             retry_after is not None
             and not server_forbids_retry
@@ -198,7 +206,7 @@ def _server_now(headers: httpx.Headers) -> datetime:
         return datetime.now(UTC)
     try:
         parsed = cast(datetime, email.utils.parsedate_to_datetime(date))
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return datetime.now(UTC)
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 

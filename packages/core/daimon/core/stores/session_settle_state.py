@@ -276,6 +276,20 @@ async def count_agent_chat_sends(
     return AgentChatSends(begun=row[0], recorded=row[1], turn_event_id=row[2])
 
 
+async def count_recorded_agent_chats(session: AsyncSession) -> int:
+    """Count locally recorded agent chats for the operator's incomplete dry-run signal."""
+    count = await session.scalar(
+        select(func.count())
+        .select_from(SessionSettleState)
+        .where(
+            SessionSettleState.agent_chat_grant.is_not(None)
+            | SessionSettleState.agent_chat_sends.is_not(None)
+            | SessionSettleState.unattended_turn_event_id.is_not(None)
+        )
+    )
+    return count or 0
+
+
 @dataclass(frozen=True)
 class SessionProvenance:
     """Where an agent-chat session came from, as Daimon stamped its metadata at creation:

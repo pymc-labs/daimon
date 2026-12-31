@@ -163,12 +163,13 @@ async def has_pending_for_workspace(session: AsyncSession, *, workspace: str) ->
     )
 
 
+def pending_ids_query() -> sa.Select[tuple[UUID]]:
+    """The erasure worker's pending-work selection, reusable in another statement."""
+    return sa.select(ErasureWork.request_id).where(_OUTSTANDING)
+
+
 async def pending_ids(session: AsyncSession) -> tuple[UUID, ...]:
-    return tuple(
-        await session.scalars(
-            sa.select(ErasureWork.request_id).where(_OUTSTANDING).order_by(ErasureWork.request_id)
-        )
-    )
+    return tuple(await session.scalars(pending_ids_query().order_by(ErasureWork.request_id)))
 
 
 async def get_pending(session: AsyncSession, *, request_id: UUID) -> ErasureWorkRow | Unavailable:
