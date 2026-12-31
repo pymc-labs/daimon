@@ -7,7 +7,7 @@ import logging
 import posixpath
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn, Protocol
 from uuid import uuid4
@@ -113,8 +113,10 @@ from mux.drivers.gemini.transport import (
     ReplyIdentities,
     SelfHostedTransport,
     Transport,
+    admitted_id,
     close_iterator,
     dispatching,
+    named_environment,
     object_value,
     relative_path,
     string,
@@ -201,10 +203,6 @@ class Acceptance:
     """The host could not say which model ran: surfaced once the acceptance is saved."""
 
 
-def _dispatch_facts(record: SessionRecord, pin: SkillRef | None = None) -> DispatchFacts:
-    return DispatchFacts(record.session.ref.id, record.environment_id, record.current, pin)
-
-
 def transient_read_failure(error: ProviderError) -> bool:
     """Capacity, 5xx and network failures; 4xx and malformed replies stay final."""
     return error.retryable and error.category in ("overloaded", "upstream", "transient_network")
@@ -273,6 +271,23 @@ class Base:
         self._transport, self._storage, self._account = transport, storage, account_scope_id
         self._mcp_secrets = mcp_secrets
         self._gcs_secrets = gcs_secrets
+
+    def _held_environment(self, record: SessionRecord) -> str | None:
+        """The environment this session holds: the one place that says so.
+
+        The recorded one; else, for a check, the one its saved request names. That is a
+        self-hosted one, which no reply has named yet.
+        """
+        if (
+            record.environment_id is not None
+            or getattr(self._transport, "dispatch_check", None) is None
+        ):
+            return record.environment_id
+        return named_environment(record.request)
+
+    def _dispatch_facts(self, record: SessionRecord, pin: SkillRef | None = None) -> DispatchFacts:
+        held = self._held_environment(record)
+        return DispatchFacts(record.session.ref.id, held, record.current, pin)
 
     def _needs_environment(self, record: SessionRecord) -> bool:
         return record.environment_id is None and contained_tools(record.spec) is not None
@@ -461,11 +476,19 @@ class Base:
                 "upstream", retryable=False, native_code="interaction_identity_mismatch"
             )
         self._same_workspace(record, raw)
+        environment = raw.get("environment_id")
+        if (
+            self._held_environment(record) is None
+            and environment is not None
+            and getattr(self._transport, "dispatch_check", None) is not None
+            and admitted_id(environment) is None
+        ):
+            # New to this session, so it is admitted as a create's would be.
+            raise ProviderError("upstream", retryable=False, native_code="malformed_interaction")
         return raw
 
-    @staticmethod
-    def _same_workspace(record: SessionRecord, raw: Object) -> None:
-        expected = record.environment_id
+    def _same_workspace(self, record: SessionRecord, raw: Object) -> None:
+        expected = self._held_environment(record)
         actual = raw.get("environment_id")
         if expected is not None and actual is not None and actual != expected:
             raise ContinuityLost(
@@ -1108,7 +1131,7 @@ class GeminiSessions(Base):
         if getattr(self._transport, "dispatch_check", None) is None:
             return seen
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
-            fresh = _dispatch_facts(self._record(records, scope, ref), seen.pin)
+            fresh = self._dispatch_facts(self._record(records, scope, ref), seen.pin)
         return fresh if fresh.environment_id == seen.environment_id else None
 
     async def _prepare(self, scope: Scope, ref: ResourceRef) -> Session:
@@ -1136,7 +1159,7 @@ class GeminiSessions(Base):
                 if not record.uploading and not needs_environment:
                     return record.session
                 config = self._environment_config(record)
-                facts = _dispatch_facts(record)
+                facts = self._dispatch_facts(record)
                 if environments is None or (
                     record.uploading and (self._skill_files is None or replaced > 2)
                 ):
@@ -1160,7 +1183,7 @@ class GeminiSessions(Base):
                         for p in pending
                     }
                     environment_id = record.environment_id
-                upload_facts = {p.id: _dispatch_facts(record, p) for p in pending}
+                upload_facts = {p.id: self._dispatch_facts(record, p) for p in pending}
             if not plain:
                 await self._discard(environments, stale)
                 continue
@@ -1216,7 +1239,7 @@ class GeminiSessions(Base):
                     if saved:
                         record.environment_id = made
                         record.workspace_expires_at = now() + timedelta(days=7)
-                        upload_facts = {p.id: _dispatch_facts(record, p) for p in pending}
+                        upload_facts = {p.id: self._dispatch_facts(record, p) for p in pending}
                 if not saved:
                     await self._discard(environments, made)
                     completion.finish()
@@ -1396,7 +1419,7 @@ class GeminiSessions(Base):
                 return False  # a self-hosted environment is the worker's, not a workspace
             environment_id, placed = record.environment_id, record.placed.get(path)
             config, fresh = self._environment_config(record), record.current is None
-            facts = _dispatch_facts(record)
+            facts = self._dispatch_facts(record)
         if content is None and (placed is None or environment_id is None):
             return False
         mark = f"{environment_id}:{hashlib.sha256(content or b'').hexdigest()}"
@@ -1438,7 +1461,7 @@ class GeminiSessions(Base):
                 if record.environment_id != environment_id:
                     return False
                 record.placed.setdefault(path, "")
-                facts = _dispatch_facts(record)
+                facts = self._dispatch_facts(record)
         with dispatching(facts):
             await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
@@ -1608,15 +1631,16 @@ class GeminiEvents(Base):
             model = stated_model(read)
         return model, failed
 
-    def _created(
+    def _acceptance(
         self,
         record: SessionRecord,
         interaction: str,
         root: str,
         identities: ReplyIdentities | None,
+        read: Object | None = None,
     ) -> Acceptance:
-        """The acceptance a create's reply gave."""
-        model, failed = self._accepting_model(record, interaction, identities)
+        """The one way to build an acceptance: every fact is gathered here, checked or not."""
+        model, failed = self._accepting_model(record, interaction, identities, read)
         return Acceptance(
             interaction, root, model, self._sent_digests(interaction), identities, failed
         )
@@ -1630,12 +1654,11 @@ class GeminiEvents(Base):
         read: Object,
     ) -> Acceptance:
         """The acceptance a saved receipt names, once `read` confirmed its run."""
-        model, failed = self._accepting_model(record, interaction, identities, read)
+        accepted = self._acceptance(record, interaction, root, identities, read)
+        failed = accepted.lookup_error
         if identities is None:
-            if failed is not None:
-                raise failed
-            return Acceptance(interaction, root, model)
-        if model is None:
+            return accepted
+        if accepted.model is None:
             # Never a guess: usage would be priced on the model the session asks for first.
             raise failed or ProviderError(
                 "upstream", retryable=False, native_code="unknown_selected_model"
@@ -1643,7 +1666,7 @@ class GeminiEvents(Base):
         if failed is not None:
             # Another source answered, so nothing is wrong with the run.
             log.warning("gemini_model_lookup_failed error=%s", type(failed).__name__)
-        return Acceptance(interaction, root, model, self._sent_digests(interaction), identities)
+        return replace(accepted, lookup_error=None)
 
     def _keep(
         self,
@@ -1872,14 +1895,10 @@ class GeminiEvents(Base):
                         )
                         interaction, identities = receipt.input_ids[0], None
                         if getattr(self._transport, "dispatch_check", None) is not None:
-                            named = record.request.get("environment")
                             identities = ReplyIdentities(
                                 interaction=interaction,
-                                requested_environment=record.environment_id
-                                or (named if isinstance(named, str) else None),
+                                requested_environment=self._held_environment(record),
                             )
-                            # The save that would have kept it was lost with the acceptance.
-                            record.environment_id = identities.requested_environment
                         raw = await self._get(record, interaction)
                         accepted = self._recovered(
                             record, interaction, receipt.turn_id, identities, raw
@@ -1932,20 +1951,21 @@ class GeminiEvents(Base):
                 c.credential_ref is not None
                 for c in active_mcp_connections(expected, connections, contained=contained)
             )
+            held = self._held_environment(record)
             if record.current is not None:
                 if not authenticated:
                     await self._get(record, record.current)
-                if self._max_output_tokens is None and record.environment_id is None:
+                if self._max_output_tokens is None and held is None:
                     raise ContinuityLost(
                         record.session.binding.id,
                         ("Gemini did not provide a reusable environment ID.",),
                     )
                 overrides["previous_interaction_id"] = record.current
                 if self._max_output_tokens is None:
-                    overrides["environment"] = record.environment_id
-            elif record.environment_id is not None and self._max_output_tokens is None:
+                    overrides["environment"] = held
+            elif held is not None and self._max_output_tokens is None:
                 # Made before this first turn, with its large skills uploaded into it.
-                overrides["environment"] = record.environment_id
+                overrides["environment"] = held
             request = await authenticated_template(
                 scope,
                 record.request,
@@ -1982,7 +2002,7 @@ class GeminiEvents(Base):
             unknown = SendReceipt(operation_id=key, status="outcome_unknown", input_ids=())
             record.unknown_delivery = True
             record.sends[key] = scope.principal_id, digest, unknown
-            facts = _dispatch_facts(record)
+            facts = self._dispatch_facts(record)
         try:
             with dispatching(facts) as completion:
                 raw = await self._transport.create(request)
@@ -2029,20 +2049,18 @@ class GeminiEvents(Base):
         if not is_result:
             root = interaction
         # The host's lookup is asked once.
-        accepted = self._created(record, interaction, root, completion.identities)
+        accepted = self._acceptance(record, interaction, root, completion.identities)
         await self._remember_first(scope, session, accepted)
         async with self._storage.transaction(
             session_keys(session.id, lock=True), after_dispatch=True
         ) as records:
             record = self._record(records, scope, session)
+            # Another call can have saved an environment while the create was out.
+            held = self._held_environment(record)
             if completion.identities is not None:
-                # Another call can have saved an environment while the create was out.
-                replaced = observe and completion.identities.replaces(record.environment_id)
+                replaced = observe and completion.identities.replaces(held)
             else:
-                replaced = record.environment_id is not None and raw.get("environment_id") not in (
-                    None,
-                    record.environment_id,
-                )
+                replaced = held is not None and raw.get("environment_id") not in (None, held)
             if replaced:
                 raise ContinuityLost(
                     record.session.binding.id, ("Gemini silently changed the reused environment.",)

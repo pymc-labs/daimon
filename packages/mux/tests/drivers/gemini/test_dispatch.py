@@ -1565,10 +1565,14 @@ async def test_an_empty_environment_id_is_a_defect_and_not_another_environment(
     assert check.objects == MADE  # `e1` when the session was prepared, then the interaction
     operation = await state.get_operation(SCOPE, "send")
     assert operation is not None and operation.operation.status == "accepted"
-    # A read that repeats the defect says the same, and the run stays cancellable.
-    with pytest.raises(ProviderError) as read:
+    # A read that repeats the defect records nothing, and the run stays cancellable.
+    # Any other text is only another environment than the one we hold.
+    with pytest.raises(ProviderError if unusable == "" else ContinuityLost) as read:
         await ma.events.reconcile(SCOPE, session.ref)
-    assert read.value.native_code == "malformed_interaction"
+    if isinstance(read.value, ContinuityLost):
+        assert read.value.evidence == ("Gemini replaced the reused workspace.",)
+    else:
+        assert read.value.native_code == "malformed_interaction"
     async with storage.read() as records:
         record = records.sessions[session.ref.id]
     assert (record.current, record.environment_id, record.unknown_delivery) == ("i1", "e1", False)
@@ -1840,9 +1844,9 @@ async def test_a_file_placed_during_the_create_keeps_its_environment(harness: Ha
     assert len(edge.posts) == len(edge.uploads) == 1
 
 
-async def self_hosted_session(ma: GeminiManagedAgents, edge: Edge) -> ResourceRef:
-    """A session whose first request names `e1`, which its record does not hold yet."""
-    edge.environment = {"id": "e1", "environment_key": "worker-fixture-key"}
+async def self_hosted_session(ma: GeminiManagedAgents, edge: Edge, held: str = "e1") -> ResourceRef:
+    """A session whose first request names `held`, which its record does not hold yet."""
+    edge.environment = {"id": held, "environment_key": "worker-fixture-key"}
     environment = await ma.environments.create(
         SCOPE,
         EnvironmentSpec(name="sandbox", execution="self_hosted", purpose="eval"),
@@ -1872,6 +1876,7 @@ async def test_a_first_acceptance_keeps_the_environment_its_request_named(
             await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
             assert check.objects == MADE
         assert json.loads(edge.posts[0])["environment"] == "e1"
+        assert check.requests[0][0] == DispatchFacts(session.id, "e1", None)
         operation = await state.get_operation(SCOPE, "send")
         assert operation is not None and operation.operation.status == "accepted"
         async with storage.read() as records:
@@ -2056,8 +2061,9 @@ async def test_a_recovered_fallback_is_never_priced_on_a_guess(
 
 @pytest.mark.parametrize("checked", [True, False])
 @pytest.mark.parametrize("receipt", ["saved", "older", "unsaved"])
-async def test_a_restart_clears_the_echo_of_a_mounted_run_whose_save_was_lost(
-    receipt: str, checked: bool
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_the_echo_of_a_mounted_run_whose_save_was_lost_is_cleared(
+    restarted: bool, receipt: str, checked: bool
 ) -> None:
     edge, storage, state = Edge(), InterruptedStorage(), HeldStateStore()
     check = Check(edge) if checked else None
@@ -2125,17 +2131,23 @@ async def test_a_restart_clears_the_echo_of_a_mounted_run_whose_save_was_lost(
         # The provider gives the mount back as it was sent.
         config = agent_config(FLASH_PRIMARY)
         edge.reads["i1"] = native(status="in_progress", environment=sent, agent_config=config)
-        restarted = agents(second)
-        if receipt == "saved":
-            recovered = await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+        # In the same process the transport still knows what it sent.
+        known = receipt == "saved" or not restarted
+        ma = agents(second) if restarted else ma
+        if known:
+            recovered = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
             assert (recovered.status, recovered.turn_id) == ("queued", "i1")
+            # What recovery saved lets a later process read the run.
+            async with protected(edge, check) as third:
+                later = agents(third)
+                assert (await later.events.reconcile(SCOPE, session)).state == "running"
         else:
             with pytest.raises(ProviderError) as refused:
-                await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+                await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
             assert refused.value.native_code == "gcs_transform_echo"
     async with storage.read() as records:
         record = records.sessions[session.id]
-    if receipt != "saved":
+    if not known:
         assert record == lost
         assert (record.current, record.unknown_delivery) == (None, True)
         assert (record.interaction_models, record.mount_echo_digests) == ({}, {})

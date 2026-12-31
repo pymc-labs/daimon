@@ -621,7 +621,7 @@ async def test_an_id_that_is_not_one_path_segment_never_reaches_the_provider(ide
 
 @pytest.mark.parametrize(
     ("id_", "segment"),
-    # The second is one longer than a checked reply may name; without a check it is sent.
+    # No checked reply may give us the second, but one we already hold is sent as it is.
     [("a/b", "a%2Fb"), ("i" * 32_769, "i" * 32_769)],
     ids=["slash", "32769"],
 )

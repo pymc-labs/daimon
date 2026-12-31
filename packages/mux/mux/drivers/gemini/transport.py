@@ -125,17 +125,30 @@ def usable_id(identity: str) -> bool:
     return True
 
 
-MAX_QUOTED_ID = 32_768
+MAX_NEW_ID = 512
 
 
-def _given_id(identity: JsonValue) -> str | None:
-    """A checked reply's id, if every later request can name it; any other is as good as none."""
+def admitted_id(identity: JsonValue) -> str | None:
+    """A new id from a checked reply, if we may record it; any other is as good as none.
+
+    Asked once, where an id enters our records. An id we already hold is only compared:
+    whatever recorded it, it was stored and sent before this rule."""
     given = _given(identity)
-    if given is None or not usable_id(given):
+    # It must be sent back later, and stored: PostgreSQL refuses NUL, and an index row above
+    # 2,704 bytes. The event that ends a turn is journaled under its run's and its root's id
+    # in one key, so two ids and the rest of a key must fit.
+    if given is None or not usable_id(given) or "\x00" in given:
         return None
-    # Stricter than `path_segment`, so that whatever is admitted can be sent: the client
-    # refuses a whole URL above 65,536 characters. This bound is ours, half of that.
-    return given if len(quote(given, safe="")) <= MAX_QUOTED_ID else None
+    return given if len(quote(given, safe="")) <= MAX_NEW_ID else None
+
+
+def named_environment(request: Mapping[str, JsonValue]) -> str | None:
+    """The environment a request names: a reused or self-hosted one. None for a new one."""
+    named = request.get("environment")
+    if isinstance(named, dict):
+        # Authenticated storage names a reused environment inside an object.
+        named = named.get("environment_id")
+    return _given(named)
 
 
 def _reply_fields(response: httpx.Response) -> Object:
@@ -148,22 +161,20 @@ def _reply_fields(response: httpx.Response) -> Object:
 
 @dataclass(frozen=True)
 class ReplyIdentities:
-    """What one checked reply named, read once, beside what its request named.
+    """What one checked create's reply named, read once, beside what its request named.
 
-    An id is None when the reply gave none, or none that may be recorded.
+    An id is None when the reply gave none, or none that is admitted.
     """
 
     interaction: str | None = None
     environment: str | None = None
-    requested_interaction: str | None = None
-    """The run a read or a cancel asked for; a create asks for none."""
     requested_environment: str | None = None
     model: ModelRef | None = None
     """The model a create's final request named, so a fallback's own model."""
     unsafe_interaction: bool = False
     unsafe_environment: bool = False
     malformed_environment: bool = False
-    """Present, but no usable id: a defect, never another environment."""
+    """Present, but not admitted: a defect, never another environment."""
 
     @property
     def new_environment(self) -> str | None:
@@ -178,15 +189,11 @@ class ReplyIdentities:
         )
 
     def require_interaction(self) -> str:
-        """The run this reply is about; any other reply stops here."""
+        """The run this create started; a reply that names none stops here."""
         if self.unsafe_interaction:
             raise _unsafe_identity()
         if self.interaction is None:
             raise _malformed_interaction()
-        if self.requested_interaction not in (None, self.interaction):
-            raise ProviderError(
-                "upstream", retryable=False, native_code="interaction_identity_mismatch"
-            )
         return self.interaction
 
     def require_sound_environment(self) -> None:
@@ -1050,40 +1057,64 @@ class SDKTransport:
         secrets = {*self._storage_tokens, *self._mcp_tokens, *([api_key] if api_key else [])}
         return any(secret in identity for secret in secrets)
 
-    def _identities(
+    def _admit(
         self,
         reply: Object,
         sent: httpx.Request,
         *,
-        requested_interaction: str | None = None,
         request: Mapping[str, JsonValue] | None = None,
         makes_environment: bool = False,
     ) -> ReplyIdentities:
-        """Every checked reply that names a run or an environment is read here. Never raises.
+        """What a checked create's reply made: its ids are new, so they are admitted here.
 
-        A stream event is no such reply: the driver takes nothing of a run from one.
+        Never raises. The environment the request itself named is held, not new.
         """
-        named_environment = reply.get("id" if makes_environment else "environment_id")
-        interaction = None if makes_environment else _given_id(reply.get("id"))
-        environment = _given_id(named_environment)
+        named = reply.get("id" if makes_environment else "environment_id")
+        asked = request or {}
+        held, config = named_environment(asked), asked.get("agent_config")
+        interaction = None if makes_environment else admitted_id(reply.get("id"))
+        echoed = held is not None and named == held
+        environment = held if echoed else admitted_id(named)
         unsafe_interaction = interaction is not None and self._holds_secret(interaction, sent)
         unsafe_environment = environment is not None and self._holds_secret(environment, sent)
-        asked = request or {}
-        requested, config = asked.get("environment"), asked.get("agent_config")
-        if isinstance(requested, dict):
-            # Authenticated storage names a reused environment inside an object.
-            requested = requested.get("environment_id")
         model = _given(asked.get("model") or (isinstance(config, dict) and config.get("model")))
         return ReplyIdentities(
             interaction=None if unsafe_interaction else interaction,
             environment=None if unsafe_environment else environment,
-            requested_interaction=requested_interaction,
-            requested_environment=_given(requested),
+            requested_environment=held,
             model=None if model is None else ModelRef(provider="gemini", id=model),
             unsafe_interaction=unsafe_interaction,
             unsafe_environment=unsafe_environment,
-            malformed_environment=environment is None and named_environment is not None,
+            malformed_environment=environment is None and named is not None,
         )
+
+    def _match(self, reply: Object, sent: httpx.Request, held: str) -> None:
+        """A checked read's or cancel's reply is about the run we asked for, or stops here.
+
+        A stream event is no such reply: the driver takes nothing of a run from one.
+        """
+        named = _given(reply.get("id"))
+        if named is None:
+            raise _malformed_interaction()
+        if self._holds_secret(named, sent):
+            raise _unsafe_identity()
+        if named != held:
+            raise ProviderError(
+                "upstream", retryable=False, native_code="interaction_identity_mismatch"
+            )
+
+    def _sound_environment(self, reply: Object, sent: httpx.Request) -> None:
+        """A checked read names its environment safely, or not at all.
+
+        Whether it is the one the session holds, or a new one, only the driver knows."""
+        named = reply.get("environment_id")
+        if named is None:
+            return
+        given = _given(named)
+        if given is None:
+            raise _malformed_interaction()
+        if self._holds_secret(given, sent):
+            raise _unsafe_identity()
 
     async def _read_reply(
         self,
@@ -1191,7 +1222,7 @@ class SDKTransport:
             )
             answer = _reply_fields(response)
             if self.dispatch_check is not None:
-                identities = self._identities(answer, response.request, makes_environment=True)
+                identities = self._admit(answer, response.request, makes_environment=True)
                 if identities.unsafe_environment:
                     raise _unsafe_identity()
                 if identities.environment is None:
@@ -1449,7 +1480,7 @@ class SDKTransport:
                 http_response = response.http_response
                 completion = _dispatch_completion.get()
                 assert completion is not None, "checked creates own an acceptance completion"
-                identities = self._identities(
+                identities = self._admit(
                     _reply_fields(http_response), http_response.request, request=bounded
                 )
                 completion.identities = identities
@@ -1495,14 +1526,9 @@ class SDKTransport:
             )
         )
         if self.dispatch_check is not None:
-            # The driver records both ids, and compares the environment.
-            identities = self._identities(
-                _reply_fields(response.http_response),
-                response.http_response.request,
-                requested_interaction=interaction_id,
-            )
-            identities.require_interaction()
-            identities.require_sound_environment()
+            reply, sent = _reply_fields(response.http_response), response.http_response.request
+            self._match(reply, sent, interaction_id)
+            self._sound_environment(reply, sent)
         return await self._read_reply(response, interaction_id, self._protects(interaction_id))
 
     async def cancel(self, interaction_id: str) -> Object:
@@ -1515,11 +1541,8 @@ class SDKTransport:
         )
         if self.dispatch_check is not None:
             # The driver records nothing of this reply, but an attempt's hold can end with it.
-            self._identities(
-                _reply_fields(response.http_response),
-                response.http_response.request,
-                requested_interaction=interaction_id,
-            ).require_interaction()
+            reply, sent = _reply_fields(response.http_response), response.http_response.request
+            self._match(reply, sent, interaction_id)
         return await self._read_reply(response, interaction_id, self._protects(interaction_id))
 
     async def open_stream(
