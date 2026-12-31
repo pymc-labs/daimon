@@ -4,7 +4,8 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, fields
 from datetime import datetime
 from itertools import product
 from typing import Any, Literal
@@ -14,7 +15,7 @@ import pytest
 from mux.contracts.actions import UserMessage, UserToolResult
 from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
-from mux.contracts.ids import ModelRef, ResourceRef, Scope, SkillRef
+from mux.contracts.ids import ModelRef, PageRequest, ResourceRef, Scope, SkillRef
 from mux.contracts.receipts import OperationStatus
 from mux.contracts.resources import (
     Agent,
@@ -49,7 +50,7 @@ from mux.state.lease import Lease
 from mux.state.memory import MemoryStateStore
 from mux.state.operations import OperationRecord
 from mux.testing.drivers.gemini.accounting import Accounting
-from mux.testing.drivers.gemini.edge import Edge
+from mux.testing.drivers.gemini.edge import Edge, agent_config
 from mux.testing.drivers.gemini.fake import MemoryStorage
 from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
@@ -842,7 +843,122 @@ async def test_a_failing_model_lookup_never_loses_the_acceptance(
         record = records.sessions[session.ref.id]
     assert (record.current, record.unknown_delivery) == ("i1", False)
     assert record.session.state == "running"
-    assert record.interaction_models == {}
+    # The model the accepted request named, whatever the host could say of it.
+    assert {k: v.id for k, v in record.interaction_models.items()} == {"i1": "gemini-3.8-flash"}
+
+
+@pytest.mark.parametrize("lookup", ["raises", "unknown", "absent"])
+async def test_a_fallbacks_usage_keeps_the_model_that_accepted_it(
+    harness: Harness, lookup: Literal["raises", "unknown", "absent"]
+) -> None:
+    edge, _, sdk, storage, state = harness
+    accounting = Accounting()
+
+    def failing(interaction: str) -> ModelRef | None:
+        if lookup == "raises":
+            raise LookupError("model store is down")
+        return None
+
+    ma = GeminiManagedAgents(
+        FlashTransport(sdk, accounting),
+        storage=storage,
+        state_store=state,
+        account_scope_id="project",
+        model_for_interaction=None if lookup == "absent" else failing,
+    )
+    session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    edge.responses.extend([503, native(status="in_progress", usage={})])
+    if lookup == "absent":
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    else:
+        with pytest.raises(LookupError if lookup == "raises" else ProviderError):
+            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    edge.reads["i1"] = native()
+    assert (await ma.events.reconcile(SCOPE, session.ref)).state == "idle"
+    usage = await ma.usage.list(SCOPE, session.ref, page=PageRequest())
+    # The host has no price for this moving alias, and must be told that it ran.
+    assert {o.model.id for o in usage.data if o.model is not None} == {"gemini-flash-latest"}
+    assert (usage.data[-1].input_tokens, usage.data[-1].output_tokens) == (10, 23)
+    assert [(a.model.id, a.outcome) for a in accounting.receipts] == [
+        ("gemini-3.8-flash", "refused"),
+        ("gemini-flash-latest", "accepted"),
+    ]
+
+
+@pytest.mark.parametrize("contained", [True, False])
+async def test_a_first_reply_without_a_time_is_still_a_running_turn(
+    harness: Harness, contained: bool
+) -> None:
+    edge, _, _, storage, _ = harness
+    ma = driver(harness)
+    spec = session_spec(await agent_for(ma), allowed={} if contained else None)
+    session = await ma.sessions.create(SCOPE, spec, key="session")
+    reply = {
+        k: v for k, v in native(status="in_progress").items() if k not in ("created", "updated")
+    }
+    edge.responses.append(reply)
+    assert (await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")).status == "queued"
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert (record.current, record.environment_id) == ("i1", "e1")
+    assert (record.session.state, record.session.active_root_turn) == ("running", "i1")
+    # Observed, not discarded as a finished turn reopened.
+    assert [e.type for e in record.events.values()] == [
+        "user.message",
+        "usage.observed",
+        "session.status_running",
+    ]
+    with pytest.raises(UnsupportedCapability) as refused:
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="second")
+    assert refused.value.missing == ("steer",)
+    receipt = await ma.events.cancel(SCOPE, session.ref, turn_id="i1", key="cancel")
+    assert (receipt.status, edge.cancels) == ("requested", ["i1"])
+    assert len(edge.posts) == 1
+
+
+async def test_an_acceptance_alone_and_an_observed_one_differ_only_by_the_observation(
+    harness: Harness,
+) -> None:
+    edge, check, _, storage, _ = harness
+    ma = driver(harness)
+    agent = await agent_for(ma)
+    written: dict[str, set[str]] = {}
+    for case in ("observed", "alone"):
+        spec = session_spec(agent, allowed={})
+        session = await ma.sessions.create(SCOPE, spec, key=case)
+        async with storage.read() as records:
+            before = deepcopy(records.sessions[session.ref.id])
+        edge.responses.append(native(status="in_progress"))
+        if case == "alone":
+            check.refuse = "made"
+            with pytest.raises(ContainmentRefused):
+                await ma.events.send(SCOPE, session.ref, (MESSAGE,), key=case + "-send")
+        else:
+            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key=case + "-send")
+        async with storage.read() as records:
+            after = records.sessions[session.ref.id]
+        written[case] = {
+            f.name for f in fields(after) if getattr(after, f.name) != getattr(before, f.name)
+        }
+        assert (after.session.state, after.session.active_root_turn) == ("running", "i1")
+        refs = after.session.binding.native_refs
+        assert (refs["interaction"], refs["environment"]) == ("i1", "e1")
+    assert written["alone"] == {
+        "current",
+        "root",
+        "interactions",
+        "interaction_models",
+        "events",
+        "sends",
+        "session",
+    }
+    assert written["observed"] - written["alone"] == {
+        "native_updated",
+        "observations",
+        "observation_history",
+        "workspace_expires_at",
+    }
+    assert written["alone"] <= written["observed"]
 
 
 @pytest.mark.parametrize(
@@ -880,14 +996,17 @@ class FailingAccounting(Accounting):
         raise RuntimeError("receipt store is down")
 
 
+@pytest.mark.parametrize(
+    ("status", "state_after"), [("completed", "idle"), ("in_progress", "running")]
+)
 async def test_an_accounting_failure_after_a_create_never_loses_the_acceptance(
-    harness: Harness, caplog: pytest.LogCaptureFixture
+    harness: Harness, caplog: pytest.LogCaptureFixture, status: str, state_after: str
 ) -> None:
     edge, check, sdk, storage, state = harness
     accounting = FailingAccounting()
     ma = driver(harness, transport=FlashTransport(sdk, accounting))
     session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
-    edge.responses.append(native())
+    edge.responses.append(native(status=status))
     with pytest.raises(RuntimeError, match="^receipt store is down$"):
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
     assert check.objects == MADE
@@ -897,13 +1016,23 @@ async def test_an_accounting_failure_after_a_create_never_loses_the_acceptance(
         record = records.sessions[session.ref.id]
     assert (record.current, record.unknown_delivery) == ("i1", False)
     # The reply itself was sound, so it is observed as usual.
-    assert (record.session.state, record.environment_id) == ("idle", "e1")
+    assert (record.session.state, record.environment_id) == (state_after, "e1")
     assert [model.id for model in accounting.held] == ["gemini-3.8-flash"]
     assert accounting.receipts == []
     assert "gemini_attempt_receipt_failed attempt=1 outcome=accepted" in caplog.text
     repeated = await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
     assert repeated == record.sends["send"][2]
     assert len(edge.posts) == 1
+    edge.responses.append(native("i2"))
+    ma = driver(harness, transport=FlashTransport(sdk, Accounting()))
+    if status == "in_progress":
+        with pytest.raises(UnsupportedCapability) as blocked:
+            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="second")
+        assert blocked.value.missing == ("steer",)
+    else:
+        second = await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="second")
+        assert (second.status, second.turn_id) == ("queued", "i2")
+    assert len(edge.posts) == (1 if status == "in_progress" else 2)
 
 
 class WaitingAccounting(Accounting):
@@ -1125,9 +1254,18 @@ async def test_a_read_refuses_an_unsafe_id_only_with_a_check(
     assert error.value.native_code == "unsafe_identity"
 
 
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [
+        ({"id": "id-dispatch-fixture-key"}, "unsafe_identity"),
+        ({}, "malformed_environment"),
+        (b"[" * 200_000, "malformed_environment"),
+    ],
+    ids=["unsafe", "missing", "too-deep"],
+)
 @pytest.mark.parametrize("path", ["skill", "private-file"])
-async def test_an_unsafe_environment_id_stops_preparation(
-    harness: Harness, path: Literal["skill", "private-file"]
+async def test_an_unusable_environment_reply_stops_preparation(
+    harness: Harness, path: Literal["skill", "private-file"], reply: Object | bytes, code: str
 ) -> None:
     edge, check, _, storage, _ = harness
     ma = driver(harness, files=Files(LARGE))
@@ -1135,14 +1273,14 @@ async def test_an_unsafe_environment_id_stops_preparation(
     spec = session_spec(await agent_for(ma))
     if path == "skill":
         spec = spec.model_copy(update={"skills": (pin,)})
-    edge.environment = {"id": "id-dispatch-fixture-key"}
+    edge.environment = reply
     with pytest.raises(ProviderError) as error:
         session = await ma.sessions.create(SCOPE, spec, key="session")
         await ma.sessions.place_file(SCOPE, session.ref, "private/local", b"private bytes")
     assert (error.value.category, error.value.retryable, error.value.native_code) == (
         "upstream",
         False,
-        "unsafe_identity",
+        code,
     )
     async with storage.read() as records:
         (record,) = records.sessions.values()
@@ -1747,23 +1885,223 @@ async def test_a_first_acceptance_keeps_the_environment_its_request_named(
         assert records.sessions[session.id].environment_id == "e1"
 
 
+async def lose_the_save(
+    ma: GeminiManagedAgents, state: HeldStateStore, session: ResourceRef
+) -> None:
+    """A send whose operation is accepted, cut off before its session is saved."""
+    sending = asyncio.create_task(ma.events.send(SCOPE, session, (MESSAGE,), key="send"))
+    accepted = asyncio.create_task(state.accepted.wait())
+    await asyncio.wait((sending, accepted), return_when=asyncio.FIRST_COMPLETED)
+    assert accepted.done()
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+
+
+@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize(
+    ("host", "restarted"),
+    [("absent", False), ("absent", True), ("raises", False), ("raises", True)],
+)
+@pytest.mark.parametrize(
+    "stated",
+    ["gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-4-neon", None],
+    ids=["fallback", "other-member", "non-member", "none"],
+)
+async def test_a_recovered_fallback_is_never_priced_on_a_guess(
+    caplog: pytest.LogCaptureFixture,
+    checked: bool,
+    host: Literal["absent", "raises"],
+    restarted: bool,
+    stated: str | None,
+) -> None:
+    edge, storage, state = Edge(), MemoryStorage(), HeldStateStore()
+
+    def failing(interaction: str) -> ModelRef | None:
+        raise LookupError("model store is down")
+
+    async with protected(edge, Check(edge) if checked else None) as sdk:
+
+        def agents(transport: FlashTransport, *, host: str = host) -> GeminiManagedAgents:
+            return GeminiManagedAgents(
+                transport,
+                storage=storage,
+                state_store=state,
+                account_scope_id="project",
+                model_for_interaction=None if host == "absent" else failing,
+            )
+
+        flash = FlashTransport(sdk, Accounting())
+        ma = agents(flash)
+        spec = session_spec(await agent_for(ma), allowed={})
+        session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
+        edge.responses.extend([503, native(status="in_progress", usage={})])
+        await lose_the_save(ma, state, session)
+        async with storage.read() as records:
+            lost = deepcopy(records.sessions[session.id])
+        assert (lost.current, lost.unknown_delivery) == (None, True)
+        edge.reads["i1"] = native(agent_config=agent_config(stated) if stated else None)
+        # After a restart only the read can say it, and only by naming a member of the chain.
+        lost_model = restarted and stated in ("gemini-4-neon", None)
+        # Flash keeps its answers in memory, so a new one knows no earlier run.
+        ma = agents(FlashTransport(sdk, Accounting())) if restarted else ma
+        known = flash.model_for_interaction("i1")
+        assert known is not None and known.id == "gemini-flash-latest"
+        # What it remembers is exact, so a read that names another member never replaces it.
+        expected = "gemini-3.8-flash"  # without a check: the session's model, as on the base
+        if checked:
+            expected = stated if restarted else "gemini-flash-latest"
+        failure = ""
+        try:
+            sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert (sent.status, sent.turn_id) == ("queued", "i1")
+        except (LookupError, ProviderError) as error:
+            failure = str(error)
+        logged = "gemini_model_lookup_failed error=LookupError" in caplog.text
+        assert logged == (host == "raises" and failure == "")
+        async with storage.read() as records:
+            after = records.sessions[session.id]
+        assert len(edge.posts) == 2  # the primary's 503 and the fallback, never a third
+        if checked and not lost_model:
+            assert failure == ""  # another source answered: a failing host lookup is no defect
+        elif host == "raises":
+            assert failure == "model store is down"
+        elif checked:
+            assert failure == "provider error: upstream (unknown_selected_model)"
+        else:
+            assert failure == ""
+        if (checked and lost_model) or (not checked and host == "raises"):
+            assert after == lost
+            return
+        assert (after.current, after.environment_id, after.unknown_delivery) == ("i1", "e1", False)
+        assert (await ma.events.reconcile(SCOPE, session)).state == "idle"
+        usage = (await ma.usage.list(SCOPE, session, page=PageRequest())).data
+        # Not blocked: the ended run lets the next send through.
+        edge.responses.append(native("i2"))
+        ma = agents(FlashTransport(sdk, Accounting()), host="absent")
+        sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="next")
+        assert (sent.status, sent.turn_id, len(edge.posts)) == ("queued", "i2", 3)
+    assert [
+        (o.model.id if o.model is not None else None, o.input_tokens, o.output_tokens)
+        for o in usage
+    ] == [(expected, 10, 23)]
+
+
+@pytest.mark.parametrize(
+    ("model", "named", "known"),
+    [
+        ("gemini-4-neon", False, True),
+        (FLASH_PRIMARY, True, True),
+        # Its chain could have moved on a 503.
+        (FLASH_PRIMARY, False, False),
+    ],
+    ids=["opt-in", "named-agent", "flash-chain"],
+)
+@pytest.mark.parametrize("stated", [None, "gemini-3.5-flash-lite"])
+async def test_a_recovery_after_a_restart_knows_a_chain_of_one(
+    model: str, named: bool, known: bool, stated: str | None
+) -> None:
+    edge, storage, state = Edge(), MemoryStorage(), HeldStateStore()
+    async with protected(edge, Check(edge)) as sdk:
+
+        def agents(native: Agent | None = None) -> GeminiManagedAgents:
+            transport = FlashTransport(sdk, Accounting(), primary=model, native_agent=native)
+            return GeminiManagedAgents(
+                transport,
+                storage=storage,
+                state_store=state,
+                account_scope_id="project",
+                native_agent=native,
+                model_for_interaction=transport.model_for_interaction,
+            )
+
+        agent = await agents().agents.create(
+            SCOPE, AgentSpec(name="a", model=ModelRef(provider="gemini", id=model)), key="agent"
+        )
+        native_agent = agent if named else None
+        ma = agents(native_agent)
+        spec = session_spec(agent, allowed={})
+        session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
+        edge.responses.append(native(status="in_progress", usage={}))
+        await lose_the_save(ma, state, session)
+        edge.reads["i1"] = native(agent_config=agent_config(stated) if stated else None)
+        restarted = agents(native_agent)
+        if known or stated:
+            sent = await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert (sent.status, sent.turn_id) == ("queued", "i1")
+        else:
+            with pytest.raises(ProviderError) as refused:
+                await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert refused.value.native_code == "unknown_selected_model"
+        async with storage.read() as records:
+            record = records.sessions[session.id]
+    assert (record.current, {k: v.id for k, v in record.interaction_models.items()}) == (
+        # A chain of one can't have run on what the read names; the Flash chain can.
+        ("i1", {"i1": model if known else stated}) if known or stated else (None, {})
+    )
+    assert len(edge.posts) == 1
+
+
+@pytest.mark.parametrize("checked", [True, False])
+async def test_a_recovery_read_that_cannot_be_observed_keeps_a_checked_acceptance(
+    checked: bool,
+) -> None:
+    edge, storage, state = Edge(), MemoryStorage(), HeldStateStore()
+    async with protected(edge, Check(edge) if checked else None) as sdk:
+        ma = GeminiManagedAgents(
+            FlashTransport(sdk, Accounting()),
+            storage=storage,
+            state_store=state,
+            account_scope_id="project",
+        )
+        spec = session_spec(await agent_for(ma), allowed={})
+        session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
+        edge.responses.append(native(status="in_progress", usage={}))
+        await lose_the_save(ma, state, session)
+        async with storage.read() as records:
+            lost = deepcopy(records.sessions[session.id])
+        edge.reads["i1"] = native(usage={"total_input_tokens": -1})
+        with pytest.raises(ProviderError) as unobserved:
+            await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+        assert unobserved.value.native_code == "malformed_interaction"
+        async with storage.read() as records:
+            kept = deepcopy(records.sessions[session.id])
+        if not checked:
+            assert kept == lost
+            assert (kept.current, kept.unknown_delivery) == (None, True)
+            return
+        assert (kept.current, kept.environment_id, kept.unknown_delivery) == ("i1", "e1", False)
+        assert (kept.session.state, kept.session.active_root_turn) == ("running", "i1")
+        assert kept.observations == {}
+        receipt = await ma.events.cancel(SCOPE, session, turn_id="i1", key="cancel")
+        assert (receipt.status, edge.cancels) == ("requested", ["i1"])
+        repeated = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+        assert (repeated.status, repeated.turn_id, len(edge.posts)) == ("queued", "i1", 1)
+        edge.reads["i1"] = native(status="cancelled")
+        assert (await ma.events.reconcile(SCOPE, session)).state == "idle"
+    assert len(edge.posts) == 1
+
+
 @pytest.mark.parametrize("read", ["e2", "e1"])
 async def test_a_recovered_acceptance_is_compared_with_the_environment_it_named(
     harness: Harness, read: str
 ) -> None:
     edge, _, sdk, storage, _ = harness
     state = HeldStateStore()
-    ma = GeminiManagedAgents(sdk, storage=storage, state_store=state, account_scope_id="project")
+    ma = GeminiManagedAgents(
+        sdk,
+        storage=storage,
+        state_store=state,
+        account_scope_id="project",
+        # A plain transport has no lookup of its own.
+        model_for_interaction=lambda _: ModelRef(provider="gemini", id=FLASH_PRIMARY),
+    )
     session = await self_hosted_session(ma, edge)
     edge.responses.append(native())
-    sending = asyncio.create_task(ma.events.send(SCOPE, session, (MESSAGE,), key="send"))
-    accepted = asyncio.create_task(state.accepted.wait())
-    await asyncio.wait((sending, accepted), return_when=asyncio.FIRST_COMPLETED)
-    assert accepted.done()
-    sending.cancel()  # after the operation is accepted, before the session is saved
-    with pytest.raises(asyncio.CancelledError):
-        await sending
-    edge.reads["i1"] = native(environment_id=read)
+    await lose_the_save(ma, state, session)
+    recovered = native(environment_id=read, status="in_progress")
+    # No provider time: an idle session would take the run for a finished turn reopened.
+    edge.reads["i1"] = {k: v for k, v in recovered.items() if k not in ("created", "updated")}
     if read == "e2":
         with pytest.raises(ContinuityLost) as lost:
             await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
@@ -1775,6 +2113,7 @@ async def test_a_recovered_acceptance_is_compared_with_the_environment_it_named(
     assert (record.current, record.environment_id) == (
         (None, None) if read == "e2" else ("i1", "e1")
     )
+    assert record.session.state == ("idle" if read == "e2" else "running")
     assert len(edge.posts) == 1
 
 

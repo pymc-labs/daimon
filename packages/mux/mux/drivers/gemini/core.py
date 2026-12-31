@@ -7,6 +7,7 @@ import logging
 import posixpath
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn, Protocol
 from uuid import uuid4
@@ -69,6 +70,7 @@ from mux.drivers.gemini.bundles import (
     uploaded_pins,
     validate_targets,
 )
+from mux.drivers.gemini.flash import FLASH_MODELS
 from mux.drivers.gemini.mcp_auth import (
     LEGACY_SERVER_NAME,
     MCP_NAME,
@@ -103,10 +105,12 @@ from mux.drivers.gemini.transport import (
     NO_TOOLS_TOOL,
     UNSAFE_IDENTITY,
     DispatchCheck,
+    DispatchCompletion,
     DispatchFacts,
     EnvironmentTransport,
     Object,
     OwnedStream,
+    ReplyIdentities,
     SelfHostedTransport,
     Transport,
     close_iterator,
@@ -128,7 +132,12 @@ from mux.errors import (
     UnsupportedCapability,
 )
 from mux.profiles import PACKAGE_MANAGERS, network_effect
-from mux.profiles.gemini import CONTAINED_TOOLS, SESSION_NAMESPACE, WITHHOLD_BUILTINS
+from mux.profiles.gemini import (
+    CONTAINED_TOOLS,
+    OPT_IN_MODELS,
+    SESSION_NAMESPACE,
+    WITHHOLD_BUILTINS,
+)
 from mux.profiles.gemini import INLINE_REUSE as PROFILE
 from mux.state.operations import SendClaimed, request_digest
 from mux.state.store import StateStore
@@ -167,6 +176,29 @@ def contained_tools(spec: SessionSpec) -> Object | None:
     ):
         raise ValueError("contained_tools must map server names to lists of tool names")
     return value
+
+
+def stated_model(read: Object) -> ModelRef | None:
+    """The model a run's own read says it is on; None when the Flash chain can't name it."""
+    config = read.get("agent_config")
+    model = config.get("model") if isinstance(config, dict) else None
+    return ModelRef(provider="gemini", id=str(model)) if model in FLASH_MODELS else None
+
+
+@dataclass(frozen=True)
+class Acceptance:
+    """All a record keeps of one accepted run, however little of its reply was usable."""
+
+    interaction: str
+    root: str
+    model: ModelRef | None
+    """The model that accepted it, by `_accepting_model`."""
+    mount_echo_digests: tuple[str, ...] = ()
+    identities: ReplyIdentities | None = None
+    """What the request asked for and the reply answered. Set by a dispatch check only: with
+    it the record says `running` from the acceptance itself."""
+    lookup_error: Exception | None = None
+    """The host could not say which model ran: surfaced once the acceptance is saved."""
 
 
 def _dispatch_facts(record: SessionRecord, pin: SkillRef | None = None) -> DispatchFacts:
@@ -1159,7 +1191,7 @@ class GeminiSessions(Base):
                 except ProviderError as error:
                     if (
                         error.retryable
-                        or error.native_code == UNSAFE_IDENTITY
+                        or self._maybe_made(error)
                         or (needs_environment and not pending)
                     ):
                         raise
@@ -1230,6 +1262,13 @@ class GeminiSessions(Base):
                     record.environment_id = record.workspace_expires_at = None
             replaced += 1
             await self._discard(environments, stale)
+
+    def _maybe_made(self, error: ProviderError) -> bool:
+        """A checked create whose reply can't be used is not a refused configuration."""
+        return error.native_code == UNSAFE_IDENTITY or (
+            error.native_code == "malformed_environment"
+            and getattr(self._transport, "dispatch_check", None) is not None
+        )
 
     @staticmethod
     def _environment_config(record: SessionRecord) -> Object:
@@ -1371,7 +1410,7 @@ class GeminiSessions(Base):
                 with dispatching(facts) as completion:
                     made = await environments.create_environment(config)
             except ProviderError as error:
-                if error.retryable or error.native_code == UNSAFE_IDENTITY:
+                if error.retryable or self._maybe_made(error):
                     raise
                 log.warning("gemini_environment_create_refused category=%s", error.category)
                 return False
@@ -1535,19 +1574,115 @@ class GeminiEvents(Base):
             raise ProviderError("upstream", retryable=False, native_code="unknown_selected_model")
         return selected
 
-    def _accept(
+    def _accepting_model(
         self,
         record: SessionRecord,
-        raw: Object,
+        interaction: str,
+        identities: ReplyIdentities | None,
+        read: Object | None = None,
+    ) -> tuple[ModelRef | None, Exception | None]:
+        """Which model accepted this run, and the host lookup's failure if it had one.
+
+        The host's answer; else the model the accepted request named, which a recovery no
+        longer has; else the transport's memory; else the session's own model, where no
+        attempt can name another; else, on the Flash chain, what a recovery's `read` says.
+        Without a check, the host's answer alone.
+        """
+        if identities is None:
+            return self._selected_model(record, interaction), None
+        model, failed = None, None
+        try:
+            model = self._selected_model(record, interaction)
+        except Exception as error:
+            failed = error
+        model = model or identities.model
+        lookup = getattr(self._transport, "model_for_interaction", None)
+        if model is None and lookup is not None:
+            model = lookup(interaction)
+        if model is None and (self._native_agent is not None or record.model.id in OPT_IN_MODELS):
+            model = record.model
+        if model is None and read is not None:
+            model = stated_model(read)
+        return model, failed
+
+    def _created(
+        self,
+        record: SessionRecord,
+        interaction: str,
         root: str,
+        identities: ReplyIdentities | None,
+    ) -> Acceptance:
+        """The acceptance a create's reply gave."""
+        model, failed = self._accepting_model(record, interaction, identities)
+        return Acceptance(
+            interaction, root, model, self._sent_digests(interaction), identities, failed
+        )
+
+    def _recovered(
+        self,
+        record: SessionRecord,
+        interaction: str,
+        root: str,
+        identities: ReplyIdentities | None,
+        read: Object,
+    ) -> Acceptance:
+        """The acceptance a saved receipt names, once `read` confirmed its run."""
+        model, failed = self._accepting_model(record, interaction, identities, read)
+        if identities is None:
+            return Acceptance(interaction, root, model)
+        if model is None:
+            # Never a guess: usage would be priced on the model the session asks for first.
+            raise failed or ProviderError(
+                "upstream", retryable=False, native_code="unknown_selected_model"
+            )
+        if failed is not None:
+            # Another source answered, so nothing is wrong with the run.
+            log.warning("gemini_model_lookup_failed error=%s", type(failed).__name__)
+        return Acceptance(interaction, root, model, self._sent_digests(interaction), identities)
+
+    def _keep(
+        self,
+        records: Records,
+        record: SessionRecord,
+        accepted: Acceptance,
+        raw: Object | None,
         events: Sequence[InputEvent],
-        selected: ModelRef | None,
-        *,
-        observe: bool = True,
+    ) -> Exception | None:
+        """Write one acceptance, then observe its reply; None when only its id was usable.
+
+        A checked reply is observed on a copy, so a defect found halfway leaves exactly the
+        acceptance. The defect is returned, for the caller to raise once that is saved.
+        """
+        self._accept(record, accepted, events)
+        if accepted.identities is None:
+            if raw is not None:
+                self._observe(record, raw, accepted.root)
+            return None
+        if accepted.lookup_error is not None or raw is None:
+            return accepted.lookup_error
+        observed = copy.deepcopy(record)
+        try:
+            self._observe(observed, raw, accepted.root)
+        except Exception as error:
+            return error
+        records.sessions[record.session.ref.id] = observed
+        return None
+
+    def _sent_digests(self, interaction: str) -> tuple[str, ...]:
+        """Of the mount and MCP headers sent for it, so a later worker can clear their echo."""
+        dispatched = getattr(self._transport, "mount_echo_digests", None)
+        return () if dispatched is None else tuple(sorted(dispatched(interaction)))
+
+    def _accept(
+        self, record: SessionRecord, accepted: Acceptance, events: Sequence[InputEvent]
     ) -> None:
-        interaction = string(raw["id"])
-        if selected is not None:
-            record.interaction_models[interaction] = selected
+        """The one writer of an acceptance, for `_keep` alone."""
+        interaction, root = accepted.interaction, accepted.root
+        if accepted.model is not None:
+            record.interaction_models[interaction] = accepted.model
+        if accepted.mount_echo_digests:
+            # Kept with the acceptance, before any read.
+            record.mount_echo_digests[interaction] = list(accepted.mount_echo_digests)
         record.current, record.root = interaction, root
         record.interactions[interaction] = root
         for index, input_ in enumerate(events):
@@ -1569,12 +1704,18 @@ class GeminiEvents(Base):
                         ),
                     ),
                 )
-        if observe:
-            self._observe(record, raw, root)
+        record.unknown_delivery = False
+        if accepted.identities is None:
             return
-        # Only the id is known: the run is live until a read says otherwise.
+        if record.environment_id is None:
+            # Until a reply names it, the next read is compared with what was asked for.
+            record.environment_id = accepted.identities.requested_environment
         session = record.session
         refs = {**session.binding.native_refs, "interaction": interaction}
+        if record.environment_id is not None:
+            refs["environment"] = record.environment_id
+        # The run is live until an observation says otherwise, and before the first one:
+        # an idle session would take that one for a finished turn reopened.
         record.session = session.model_copy(
             update={
                 "binding": session.binding.model_copy(update={"native_refs": refs}),
@@ -1618,9 +1759,11 @@ class GeminiEvents(Base):
                 "expected_turn": expected_turn,
             }
         )
-        async with self._storage.transaction(
-            session_keys(session.id, lock=True, refs=True)
-        ) as records:
+        restored = DispatchCompletion()
+        async with (
+            restored.surfacing(),
+            self._storage.transaction(session_keys(session.id, lock=True, refs=True)) as records,
+        ):
             record = self._record(records, scope, session)
             if record.uploading or self._needs_environment(record):
                 # Its large skills are still uploading: create the session again first.
@@ -1697,19 +1840,22 @@ class GeminiEvents(Base):
                             gcs_secrets=self._gcs_secrets,
                             contained=contained,
                         )
-                        named = record.request.get("environment")
-                        if (
-                            getattr(self._transport, "dispatch_check", None) is not None
-                            and record.environment_id is None
-                            and isinstance(named, str)
-                        ):
+                        interaction, identities = receipt.input_ids[0], None
+                        if getattr(self._transport, "dispatch_check", None) is not None:
+                            named = record.request.get("environment")
+                            identities = ReplyIdentities(
+                                interaction=interaction,
+                                requested_environment=record.environment_id
+                                or (named if isinstance(named, str) else None),
+                            )
                             # The save that would have kept it was lost with the acceptance.
-                            record.environment_id = named
-                        raw = await self._get(record, receipt.input_ids[0])
-                        selected = self._selected_model(record, receipt.input_ids[0])
-                        self._accept(record, raw, receipt.turn_id, events, selected)
-                        record.unknown_delivery = False
+                            record.environment_id = identities.requested_environment
+                        raw = await self._get(record, interaction)
+                        accepted = self._recovered(
+                            record, interaction, receipt.turn_id, identities, raw
+                        )
                         record.sends[key] = scope.principal_id, digest, receipt
+                        restored.error = self._keep(records, record, accepted, raw, events)
                         return receipt
                 return prior[2]
             if record.unknown_delivery:
@@ -1880,37 +2026,13 @@ class GeminiEvents(Base):
                 resource=session,
                 result=receipt.model_dump(mode="json"),
             )
-            # Persist the mount and MCP header digests with the acceptance, before any read.
-            dispatched = getattr(self._transport, "mount_echo_digests", None)
-            if dispatched is not None and (sent := dispatched(interaction)):
-                record.mount_echo_digests[interaction] = sorted(sent)
-            # A checked run was accepted and reported: whatever fails from here on, keep its
-            # id, then surface the defect. The host's lookup is asked once.
-            selected: ModelRef | None = None
-            try:
-                selected = self._selected_model(record, interaction)
-            except Exception as error:
-                if not completion.accepted:
-                    raise
-                completion.defer(error)
-                observe = False
-            # A checked reply is observed on a copy: a defect found halfway leaves nothing behind.
-            accepted = copy.deepcopy(record) if completion.accepted and observe else record
-            try:
-                self._accept(accepted, raw, root, events, selected, observe=observe)
-            except Exception as error:
-                if not completion.accepted or not observe:
-                    raise
-                completion.defer(error)
-                accepted = record
-                self._accept(accepted, raw, root, events, selected, observe=False)
-            if completion.identities is not None and accepted.environment_id is None:
-                # The reply left it open, so the next read is compared with what was asked for.
-                accepted.environment_id = completion.identities.requested_environment
-            accepted.unknown_delivery = False
-            accepted.sends[key] = scope.principal_id, digest, receipt
-            if accepted is not record:
-                records.sessions[session.id] = accepted
+            # A checked run was accepted and reported: whatever fails from here on, keep the
+            # acceptance, then surface the defect. The host's lookup is asked once.
+            accepted = self._created(record, interaction, root, completion.identities)
+            record.sends[key] = scope.principal_id, digest, receipt
+            defect = self._keep(records, record, accepted, raw if observe else None, events)
+            if defect is not None:
+                completion.defer(defect)
         completion.finish()
         return receipt
 

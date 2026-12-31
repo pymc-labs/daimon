@@ -1085,11 +1085,13 @@ async def test_both_gemini_mcp_test_clients_refuse_names_before_http_allocation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("followup", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("checked", [False, True])
 async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
     sdk_wire: tuple[SDKTransport, Wire],
     caplog: pytest.LogCaptureFixture,
     followup: bool,
     fallback: bool,
+    checked: bool,
 ) -> None:
     from mux.drivers.gemini.core import compile_agent
 
@@ -1137,16 +1139,17 @@ async def test_private_gcs_mount_auth_is_fresh_exact_and_memory_only(
     assert "offline-private-storage" not in json.dumps(expected)
     if fallback:
         wire.statuses = [503, 200]
-    check = MadeCheck()
+    check = MadeCheck() if checked else None
     sdk.dispatch_check = check
     dispatch = FlashTransport(sdk, Accounting()) if fallback else sdk
     await dispatch.create(request)
     # A reused environment is named inside the storage object, and is not a new one.
-    assert check.made_objects == (
-        [("interaction", "interaction-1")]
-        if followup
-        else [("environment", "owned-environment"), ("interaction", "interaction-1")]
-    )
+    if check is not None:
+        assert check.made_objects == (
+            [("interaction", "interaction-1")]
+            if followup
+            else [("environment", "owned-environment"), ("interaction", "interaction-1")]
+        )
     body = json.loads(wire.requests[-1].content)
     assert body["environment"]["network"] == {
         "allowlist": [
