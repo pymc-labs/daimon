@@ -5617,8 +5617,8 @@ class DiscordWorkerHeartbeat(Base):
 class MessageWorker(Base):
     """A process that admits chat messages: whether it only reads or also writes how they end.
 
-    `last_seen_at` is its heartbeat; NULL means it stopped cleanly. Private to
-    `daimon.core.stores.message_workers` and `worker_ownership`.
+    `last_seen_at` is its heartbeat; NULL means it stopped cleanly. Only
+    `daimon.core.stores.message_workers` and `worker_ownership` use it.
     """
 
     __tablename__ = "message_workers"
