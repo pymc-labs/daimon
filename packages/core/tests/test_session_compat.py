@@ -28,6 +28,7 @@ from daimon.core.session_compat import (
     ReuseAsIs,
     RotateAppTokens,
     UpdateInPlace,
+    adoptable_memory,
     decide_session_compatibility,
     has_writable_shared_memory,
     identity_change_reasons,
@@ -786,6 +787,27 @@ def test_writable_shared_memory_is_read_from_the_recorded_session(
 ) -> None:
     snapshot = None if recorded is None else make_snapshot(**recorded)
     assert has_writable_shared_memory(snapshot) is writable
+
+
+@pytest.mark.parametrize(
+    ("recorded", "scope", "adoptable"),
+    [
+        ({"memory_store_id": None}, None, True),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, "channel:a", True),
+        (None, None, False),
+        ({"memory_read_only": True}, None, False),
+        ({"memory_store_id": None, "personal_memory_store_id": "personal"}, None, False),
+        ({"memory_scope": "channel:a"}, "channel:a", False),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, None, False),
+        ({"memory_store_id": None}, "channel:a", False),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, "channel:b", False),
+    ],
+)
+def test_only_a_conversation_without_a_store_in_the_same_scope_is_adoptable(
+    recorded: dict[str, Any] | None, scope: str | None, adoptable: bool
+) -> None:
+    snapshot = None if recorded is None else make_snapshot(**recorded)
+    assert adoptable_memory(snapshot, scope=scope) is adoptable
 
 
 def test_a_difference_in_the_mounted_credentials_hold_replaces_the_session() -> None:

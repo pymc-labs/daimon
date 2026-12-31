@@ -848,9 +848,8 @@ async def create_session(
     channel's), added after the agent's own (`session_skills`, the shape the
     drift check hashes too).
 
-    ``identity`` is the session's identity features: a memory store whose feature
-    is off is not mounted (personal memory still needs ``personal_memory``), and
-    agent skills off leaves the agent's own out. The caller filters
+    ``identity`` is the session's identity features: agent skills off leaves the
+    agent's own out. No conversation is given a memory store. The caller filters
     ``channel_skills`` and ``system_override`` by it (`SessionIdentity`).
 
     ``model_override`` replaces the model for this session through
@@ -894,7 +893,7 @@ async def create_session(
     of whoever attached one leaves every other caller's turn failing at MCP
     init; mirroring per session is what makes an agent-level server work for an
     agent-level audience. Unlike the
-    Copilot and memory mounts this is NOT degrade-not-block — a missing
+    Copilot mount, this is NOT degrade-not-block — a missing
     credential hard-fails the turn at MA, so ``anthropic.APIError`` propagates.
 
     The servers themselves are filtered for this caller before the session
@@ -1664,10 +1663,8 @@ async def create_isolated_session(
     and provisions no per-agent long-lived store. There is simply no branch
     in this function that could reach for any of those.
 
-    Contrast with `create_session`'s two optional-mount branches: its memory
-    mount is degrade-not-block (a provisioning failure is logged and
-    swallowed) and its MCP credential mirror hard-fails the turn on error.
-    This function has neither branch, and therefore no degrade path at all —
+    Contrast with `create_session`, whose MCP credential mirror hard-fails the
+    turn on error. This function has no such branch, and no degrade path at all —
     there is nothing optional left to degrade. A caller gets exactly the
     `resources` it passed and nothing else: no vault, no env file, no memory
     store, no repo. `resources` is passed unconditionally (never omitted);

@@ -10,11 +10,18 @@ from daimon.core.features.service import set_workspace_feature
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.thread_sessions import read_session_seals
+from daimon.core.stores.thread_sessions import (
+    get_thread_session_by_id,
+    mark_turn_active,
+    read_session_seals,
+)
 from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn_hold import TurnHold
+from daimon.testing.turn_fakes import run_prepared
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_session_preparation import (
@@ -330,13 +337,233 @@ async def test_recovery_adoption_checks_private_shared_memory(
             dead_mapping_id=first.mapping_id,
         )
 
-    if stored and private is not None:
+    if stored:
         with pytest.raises(SessionBusyError) as busy:
             await recover()
         assert busy.value.pending_reasons == ("seal",)
     else:
         replacement = await recover()
         assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+_HOLD = TurnHold(platform="discord", channel_id="vault", client=False)
+_SCOPE = "channel:discord:vault"
+_SHARED, _PERSONAL = (
+    {"memory_store_id": "memstore_old"},
+    {"personal_memory_store_id": "personal_old"},
+)
+
+
+async def _raced_turns(db_session, db_committing_engine):
+    """A turn still bound to `first` after another turn replaced it with `second`."""
+    tenant, account, factory, transport, deps, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    first = await bind(admitted())
+    moved = _agent(model_id="claude-opus-4-6")
+    _register(transport.state, moved)
+    second = await bind(admitted(moved))
+    async with factory.begin() as session:
+        await mark_turn_active(
+            session, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW
+        )
+
+    async def recover(admission):
+        return await _replace_dead_session(
+            deps,
+            replace(first, admission=admission),
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            dead_session_id=first.ma_session_id,
+            dead_mapping_id=first.mapping_id,
+            active_turn_message_id="card-1",
+        )
+
+    async def rows():
+        async with factory() as session:
+            return [
+                await get_thread_session_by_id(session, id=turn.mapping_id)
+                for turn in (first, second)
+            ]
+
+    return tenant, account, factory, transport, deps, admitted, bind, first, second, recover, rows
+
+
+def _held_from(monkeypatch, call: int) -> None:
+    """Every authorization from the `call`th on finds the room held."""
+    from daimon.core.turn import run
+
+    original, calls = run.reauthorize, 0
+
+    async def reauthorize(deps, admission):
+        nonlocal calls
+        calls += 1
+        current = await original(deps, admission)
+        return replace(current, hold=_HOLD) if calls >= call else current
+
+    monkeypatch.setattr(run, "reauthorize", reauthorize)
+
+
+def _place(admission, place):
+    if place != "dm":
+        return admission
+    return replace(admission, grant=None, private_dm_id="dm:thread-1")
+
+
+@pytest.mark.parametrize(
+    ("place", "recorded", "pointer"),
+    [
+        pytest.param("held", _SHARED, "same", id="room-became-held"),
+        pytest.param("dm", _SHARED | {"memory_scope": _SCOPE}, None, id="held-store-to-dm"),
+        pytest.param("held", {}, None, id="room-became-held-no-store"),
+        pytest.param("dm", {"memory_scope": _SCOPE}, None, id="held-to-dm-no-store"),
+        pytest.param("room", {"memory_scope": _SCOPE}, None, id="held-to-open-no-store"),
+        pytest.param("room", _SHARED, "same", id="shared-pointer-same"),
+        pytest.param("room", _SHARED, "other", id="shared-pointer-changed"),
+        pytest.param("room", _SHARED, None, id="shared-pointer-deleted"),
+        pytest.param("room", _PERSONAL, "same", id="personal-pointer-same"),
+        pytest.param("room", _PERSONAL, "other", id="personal-pointer-changed"),
+        pytest.param("room", _PERSONAL, None, id="personal-pointer-deleted"),
+        pytest.param("room", None, None, id="unknown-record"),
+    ],
+)
+async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
+    db_session, db_committing_engine, monkeypatch, place, recorded, pointer
+):
+    tenant, account, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine
+    )
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = CAST(:config AS jsonb) WHERE id = :id"
+            ),
+            {
+                "id": second.mapping_id,
+                "config": None
+                if recorded is None
+                else second.snapshot.model_copy(update=recorded).model_dump_json(),
+            },
+        )
+        if pointer is not None:
+            await _insert_memory_pointers(
+                session,
+                tenant=tenant,
+                account=account,
+                **{
+                    name: (store if pointer == "same" else "memstore_elsewhere")
+                    if (store := (recorded or {}).get(field))
+                    else None
+                    for name, field in (
+                        ("shared_id", "memory_store_id"),
+                        ("personal_id", "personal_memory_store_id"),
+                    )
+                },
+            )
+    if place == "held":
+        _held_from(monkeypatch, 2)
+    before, calls = await rows(), len(transport.calls)
+
+    with pytest.raises(SessionBusyError) as busy:
+        await recover(_place(first.admission, place))
+
+    assert busy.value.pending_reasons == ("seal",)
+    assert transport.calls[calls:] == [], "the replacement is neither updated nor sent to"
+    assert await rows() == before, "the turn's marker and both rows stay as they were"
+    assert before[0].active_turn_message_id == "card-1"
+
+
+@pytest.mark.parametrize("place", ["room", "held", "dm"])
+async def test_recovery_adopts_a_replacement_without_memory_in_its_own_scope(
+    db_session, db_committing_engine, monkeypatch, place
+):
+    _, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine
+    )
+    if place == "held":
+        async with factory.begin() as session:
+            await session.execute(
+                text("UPDATE thread_sessions SET effective_config = :config WHERE id = :id"),
+                {
+                    "id": second.mapping_id,
+                    "config": second.snapshot.model_copy(
+                        update={"memory_scope": _SCOPE}
+                    ).model_dump_json(),
+                },
+            )
+        _held_from(monkeypatch, 1)
+    creates = transport.creates
+
+    recovered = await recover(
+        replace(
+            _place(first.admission, place),
+            origin_seal_ids=frozenset({"vault"}),
+            memory_read_only=True,
+        )
+    )
+
+    assert recovered.adopted and recovered.ma_session_id == second.ma_session_id
+    assert transport.creates == creates
+    pending = transport.state.pending_agent_update[second.ma_session_id]
+    assert pending["metadata"]["daimon_sealed"] == "vault"
+    old, live = await rows()
+    assert old.active_turn_message_id is None
+    assert live.active_turn_message_id == "card-1"
+
+
+async def test_a_turn_refused_adoption_runs_on_that_conversation_once_prepared(
+    db_session, db_committing_engine, monkeypatch
+):
+    """Both turns lose one session and the other's recovery wins, on an older process that
+    still gave it a store. Its pointer names that store, so preparation reuses it."""
+    from daimon.core.turn import run
+
+    tenant, account, factory, transport, deps, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    first = await bind(admitted())
+    transport.state.sessions[first.ma_session_id] = transport.state.sessions[
+        first.ma_session_id
+    ].model_copy(update={"archived_at": _NOW})
+    original, winners = run._replace_dead_session, []
+
+    async def lose_the_race(deps, prepared, **kwargs):
+        winner = await original(deps, prepared, **{**kwargs, "active_turn_message_id": None})
+        winners.append(winner)
+        await give_writable_store(factory, transport, winner, tenant=tenant, account=account)
+        return await original(deps, prepared, **kwargs)
+
+    monkeypatch.setattr(run, "_replace_dead_session", lose_the_race)
+    results = []
+
+    async def drive(prepared):
+        return await run_prepared(
+            deps, prepared, tenant_id=tenant.id, thread_id="thread-1", user_message="hello"
+        )
+
+    try:
+        await drive(first)
+    except SessionBusyError as busy:
+        results.append(("refused", busy.pending_reasons))
+    (winner,) = winners
+    creates = transport.creates
+    retried = await bind(admitted())
+    results.append(("prepared", retried.reused, retried.ma_session_id == winner.ma_session_id))
+    outcome = await drive(retried)
+    results.append(("ran", outcome.recovered, outcome.ma_session_id == winner.ma_session_id))
+
+    assert results == [
+        ("refused", ("seal",)),
+        ("prepared", True, True),
+        ("ran", False, True),
+    ]
+    assert outcome.state.error is None
+    assert transport.creates == creates, "no further conversation is made"
+    assert len(winners) == 1, "the retry never enters recovery again"
+    async with factory() as session:
+        live = await get_thread_session_by_id(session, id=winner.mapping_id)
+    assert live.effective_config.memory_store_id == "memstore_old"
 
 
 @pytest.mark.parametrize("change", ["pin", "seal"])

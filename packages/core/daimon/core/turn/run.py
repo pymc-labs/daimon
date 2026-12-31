@@ -60,6 +60,7 @@ from daimon.core.mcp_tool_annotations import (
 )
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
+from daimon.core.memory_resource import memory_scope
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
     KeptQuestion,
@@ -82,8 +83,7 @@ from daimon.core.repo_memory import (
     with_memory_prefix,
 )
 from daimon.core.session_compat import (
-    has_writable_memory,
-    has_writable_shared_memory,
+    adoptable_memory,
     resolve_space_label,
     space_binding_changed,
 )
@@ -94,7 +94,6 @@ from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
     SessionSnapshot,
-    private_chat_shared_memory_read_only,
     session_mcp_servers,
 )
 from daimon.core.stores import connection_moves
@@ -1200,9 +1199,9 @@ async def _replace_dead_session_locked(
             if live is not None and live.id != dead_mapping_id:
                 # The lock wait above can be long: decide again before adopting
                 # another turn's replacement. A pin raises `AdmissionDenied`; a
-                # seal added since, or a replacement built writable that the
-                # current decision makes read-only, makes this turn wait (rolls
-                # back the dead-mark) so the next turn rebuilds it read-only.
+                # seal added since, or a replacement that holds a memory store or
+                # belongs to another memory scope, makes this turn wait. Preparation
+                # alone decides memory, so the next turn goes through it.
                 current = await reauthorize(deps, admission)
                 snapshot = live.effective_config
                 dead_snapshot = dead_row.effective_config if dead_row is not None else None
@@ -1231,17 +1230,8 @@ async def _replace_dead_session_locked(
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
                 crossed_space = space_binding_changed(recorded_space, live_space)
-                writable = has_writable_memory(snapshot)
-                if (
-                    current.origin_seal_ids != admission.origin_seal_ids
-                    or (current.memory_read_only and writable)
-                    or (
-                        private_chat_shared_memory_read_only(
-                            channel_id=current.origin_channel_id,
-                            private_dm_id=current.private_dm_id,
-                        )
-                        and has_writable_shared_memory(snapshot)
-                    )
+                if current.origin_seal_ids != admission.origin_seal_ids or not adoptable_memory(
+                    snapshot, scope=memory_scope(current.hold)
                 ):
                     raise SessionBusyError(
                         pending_reasons=("seal",),

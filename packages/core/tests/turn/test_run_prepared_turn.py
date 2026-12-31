@@ -4906,7 +4906,14 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 ma_session_id="session-recovered",
                 ma_agent_id=agent.id,
                 channel_id="mapping-channel",
-                effective_config=session_snapshot("session-recovered", "recovery-grant"),
+                effective_config=session_snapshot("session-recovered", "recovery-grant").model_copy(
+                    update={
+                        # Another turn of the held room made it, so it records the room's scope.
+                        "memory_scope": "channel:discord:C1"
+                        if kind in ("superseded-shared-channel", "superseded-client-hold")
+                        else None
+                    }
+                ),
             )
 
     acquire = PostgresStateStore.acquire_lease

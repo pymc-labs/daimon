@@ -717,7 +717,7 @@ async def create_ma_session(
     admission is decided again here, on the policy as it is at this moment
     (`reauthorize`): a pin added during a transfer or lock wait refuses the
     turn before any session exists, and a seal added since is stamped on the
-    session and mounts memory read-only.
+    session.
 
     `platform` picks the system prompt the session runs (`system_for_platform`),
     derived here from the executing agent's own system.

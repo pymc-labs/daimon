@@ -97,7 +97,7 @@ async def test_recovery_adopt_seal_present_before_recovery(
 
 
 @pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
-async def test_recovery_adopt_already_sealed_replacement_is_allowed(
+async def test_recovery_adopts_an_already_sealed_replacement_unless_it_holds_a_store(
     db_session, db_committing_engine, stored
 ):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
@@ -127,15 +127,23 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     assert row.effective_config.memory_store_id == ("memstore_old" if stored else None)
     assert row.effective_config.memory_read_only is stored
     assert transport.state.sessions[second.ma_session_id].metadata.get("daimon_sealed") == "vault"
-    recovered = await _replace_dead_session(
-        deps,
-        first,
-        tenant_id=tenant.id,
-        platform="discord",
-        thread_id="thread-1",
-        dead_session_id=first.ma_session_id,
-        dead_mapping_id=first.mapping_id,
-    )
+
+    async def recover():
+        return await _replace_dead_session(
+            deps,
+            first,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            dead_session_id=first.ma_session_id,
+            dead_mapping_id=first.mapping_id,
+        )
+
+    if stored:
+        with pytest.raises(SessionBusyError):
+            await recover()
+        return
+    recovered = await recover()
     assert recovered.adopted and recovered.ma_session_id == second.ma_session_id
     assert recovered.admission.memory_read_only
 
@@ -709,7 +717,7 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
             account_id=prepared.admission.account_id,
             ma_session_id="sess_1",
             ma_agent_id=prepared.admission.agent.id,
-            effective_config=make_snapshot(space_binding="south"),
+            effective_config=make_snapshot(space_binding="south", memory_store_id=None),
             identity_fingerprint="successor",
             mutable_fingerprint="successor",
         )

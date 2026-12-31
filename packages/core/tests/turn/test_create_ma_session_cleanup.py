@@ -42,6 +42,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
+from ..test_session_compat import make_snapshot
 from .test_run_prepared_turn import (  # pyright: ignore[reportPrivateUsage]
     _admission,
     _deps,
@@ -421,6 +422,7 @@ async def test_recovery_adopting_another_turns_replacement_archives_nothing(
         account_id=account.id,
         ma_session_id="sess_other_turn",
         created_at=datetime.now(UTC),
+        effective_config=make_snapshot(memory_store_id=None),
     )
     await db_session.commit()
     upstream = _Upstream(dead_session_ids={"sess_old"})
