@@ -58,6 +58,23 @@ def test_a_read_receipt_proves_one_step_read_one_mail() -> None:
     assert not _read_it(stranger, receipt, step, "mail-a"), "sealed by this server only"
 
 
+def test_every_non_provider_mail_gone_code_survives_failure_code() -> None:
+    from daimon.adapters.mcp.tools.lead_intake import (
+        _MAIL_GONE,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.lead_intake_service import failure_code
+
+    expected = {
+        "mail_already_settled",
+        "message_mismatch",
+        "source_identity_mismatch",
+        "unexpired_discovery_required",
+    }
+    assert {code for code in _MAIL_GONE if not code.startswith("provider_http_")} == expected
+    for code in sorted(expected):
+        assert failure_code(ValueError(code)) == code
+
+
 def test_only_what_passes_asks_for_another_try() -> None:
     """A Discord or Gmail outage, the network, or a check that failed for now asks a decide
     step to try again; anything else (a rule, a revoked token, a removed bot, an error that
