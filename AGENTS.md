@@ -239,7 +239,7 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    work, `stopped_clock` to control time, or `eventually` to wait for a result.
    A necessary exception needs `# sleep-ok: <reason>` within the call. The lint
    check advises on new calls only; existing and moved calls stay valid.
-7. Keep a shortened production timing constant scoped to the step it tests; `scripts/check_short_deadlines.py` lists existing sites and blocks new unscoped ones.
+7. Keep a test patch of a production timing constant scoped to the step it tests; `scripts/check_short_deadlines.py` lists existing unscoped sites and blocks new ones. Classify a newly patched numeric constant in `scripts/timing_constants.json`, and regenerate the baseline after reviewing new unscoped sites.
 
 Probes make real calls, so they never run in PR CI. A probe is one file for one
 question, checks shapes, statuses and published constants only, and deletes what it creates.

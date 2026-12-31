@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Ratchet unscoped test patches that shorten production timing constants.
+"""Ratchet every unscoped test patch of a classified timing constant.
 
-The baseline stores only (test, constant, site) keys, with site counting the
-unscoped shortenings of that constant in one test. A missing baseline row is a
-note; a new unscoped shortening is an error. Scoped and provably non-shortening
-patches never need rows. Run with --write-baseline after reviewing new sites.
+The baseline stores (test, constant, site) keys. A new unscoped timing patch
+or a patched numeric constant missing from classification fails. Scoped patches
+and vanished baseline rows do not. Use --write-classification to propose entries
+for review, then --write-baseline after reviewing new sites.
 
-This static scan cannot follow dynamic imports, computed attribute names, module
-aliases made by assignment, or dynamic patch factories. Unknown values count as
-shortenings unless they restore the same constant saved in an enclosing function.
+This static scan does not follow dynamic imports, computed attribute names,
+module aliases made by assignment, or dynamic patch factories.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ from typing import Any, cast
 from check_test_patches import dotted, imports
 
 BASELINE = "scripts/short_deadlines.jsonl"
+CLASSIFICATION = "scripts/timing_constants.json"
 TIMING_PARTS = frozenset(
     {
         "TIMEOUT",
@@ -54,6 +54,8 @@ TIMING_PARTS = frozenset(
         "CHECK",
         "RECHECK",
         "SECONDS",
+        "TRIES",
+        "RETRIES",
     }
 )
 TIMING_END = TIMING_PARTS | {"S", "MS", "SECONDS", "MINUTES", "HOURS", "CAP", "FOR"}
@@ -154,7 +156,7 @@ class Sources:
                 tree = ast.parse(path.read_text())
             except (SyntaxError, UnicodeError):
                 continue
-            self.bindings[module] = imports(tree, module, path.name == "__init__.py")
+            self.bindings[module] = direct_imports(tree.body, module, path.name == "__init__.py")
             expressions: dict[str, ast.expr] = {}
             known: dict[str, float] = {}
 
@@ -274,15 +276,9 @@ def patch_targets(call: ast.Call, bindings: dict[str, str]) -> list[tuple[str, a
     return []
 
 
-def is_timing(name: str, expression: ast.expr) -> bool:
+def suggests_timing(name: str) -> bool:
     parts = name.upper().strip("_").split("_")
-    if not TIMING_PARTS.intersection(parts) or parts[-1] not in TIMING_END:
-        return False
-    if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
-        constructor = expression.func.id
-        if constructor[:1].isupper() and constructor != "timedelta":
-            return False  # A named budget object is not a duration.
-    return True
+    return bool(TIMING_PARTS.intersection(parts) or (len(parts) > 1 and parts[-1] in TIMING_END))
 
 
 def own_steps(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Assert | ast.Await]:
@@ -308,20 +304,6 @@ class Block:
     bound: str = ""
 
 
-type Saved = dict[str, list[tuple[int, str | None, float | None]]]
-
-
-def known_before(saved: Saved, line: int) -> dict[str, float]:
-    known: dict[str, float] = {}
-    for name, entries in saved.items():
-        earlier = [entry for entry in entries if entry[0] < line]
-        if earlier:
-            latest = max(earlier, key=lambda entry: entry[0])[2]
-            if latest is not None:
-                known[name] = latest
-    return known
-
-
 def block_yields(block: ast.With | ast.AsyncWith) -> bool:
     return any(isinstance(item, (ast.Yield, ast.YieldFrom)) for item in ast.walk(block))
 
@@ -344,11 +326,42 @@ def scoped(
     return False
 
 
-def inventory(root: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
+def direct_imports(body: list[ast.stmt], module: str = "", package: bool = False) -> dict[str, str]:
+    """Collect imports in one lexical scope, without leaking later functions' aliases."""
+    return imports(
+        ast.Module(
+            body=[node for node in body if isinstance(node, (ast.Import, ast.ImportFrom))],
+            type_ignores=[],
+        ),
+        module,
+        package,
+    )
+
+
+def own_imports(body: list[ast.stmt]) -> dict[str, str]:
+    found: list[ast.stmt] = []
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.append(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for statement in body:
+        visit(statement)
+    return direct_imports(found)
+
+
+def inventory(
+    root: Path, classification: dict[str, set[str]]
+) -> tuple[list[dict[str, Any]], Counter[str], set[str]]:
     files = python_files(root)
     sources = Sources(root, files)
     rows: list[dict[str, Any]] = []
     skipped: Counter[str] = Counter()
+    unclassified: set[str] = set()
     for path in files:
         if (
             "tests" not in path.relative_to(root).parts
@@ -359,7 +372,7 @@ def inventory(root: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
             tree = ast.parse(path.read_text())
         except (SyntaxError, UnicodeError):
             continue
-        bindings = imports(tree, "", False)
+        module_bindings = direct_imports(tree.body)
         counts: Counter[tuple[str, str]] = Counter()
 
         def walk(
@@ -367,7 +380,7 @@ def inventory(root: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
             scope: str,
             blocks: tuple[Block, ...],
             steps: list[ast.Assert | ast.Await],
-            saved: Saved,
+            bindings: dict[str, str],
             depth: int,
         ) -> None:
             if isinstance(node, ast.ClassDef) and depth == 0:
@@ -378,37 +391,26 @@ def inventory(root: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
                 depth += 1
                 steps = own_steps(node)
                 blocks = ()  # A nested helper is not executed when its enclosing with runs.
-                saved = {name: entries.copy() for name, entries in saved.items()}
-                for name, expression, line in sorted(
-                    assignments(node.body), key=lambda item: item[2]
-                ):
-                    target = sources.home(resolve(expression, bindings))  # noqa: B023
-                    saved.setdefault(name, []).append(
-                        (
-                            line,
-                            target if sources.expression(target) is not None else None,
-                            number(expression, known_before(saved, line)),
-                        )
-                    )
+                bindings = bindings | own_imports(node.body)
                 for decorator in node.decorator_list:
-                    walk(decorator, scope, (), steps, saved, depth)
+                    walk(decorator, scope, (), steps, bindings, depth)
             if isinstance(node, (ast.With, ast.AsyncWith)):
                 contexts: list[Block] = []
                 for item in node.items:
                     contexts.append(Block(node, direct=item.context_expr))
-                    walk(item.context_expr, scope, blocks + (contexts[-1],), steps, saved, depth)
+                    walk(item.context_expr, scope, blocks + (contexts[-1],), steps, bindings, depth)
                     if isinstance(item.context_expr, ast.Call) and isinstance(
                         item.optional_vars, ast.Name
                     ):
-                        how = resolve(item.context_expr.func, bindings)  # noqa: B023
+                        how = resolve(item.context_expr.func, bindings)
                         if how in {"monkeypatch.context", "pytest.MonkeyPatch.context"}:
                             contexts.append(Block(node, bound=item.optional_vars.id))
                 for statement in node.body:
-                    walk(statement, scope, blocks + tuple(contexts), steps, saved, depth)
+                    walk(statement, scope, blocks + tuple(contexts), steps, bindings, depth)
                 return
             sites: list[tuple[str, ast.expr, str, str]] = []
             if isinstance(node, ast.Call):
-                sites = patch_targets(node, bindings)  # noqa: B023
+                sites = patch_targets(node, bindings)
             elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 expression = (
@@ -418,63 +420,77 @@ def inventory(root: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
                 )
                 if expression is not None:
                     sites = [
-                        (resolve(target, bindings), expression, "assign", "")  # noqa: B023
+                        (resolve(target, bindings), expression, "assign", "")
                         for target in targets
                         if isinstance(target, ast.Attribute)
                     ]
-            for target, replacement, kind, receiver in sites:
+            for target, _replacement, kind, receiver in sites:
                 name = sources.home(target)
-                expression = sources.expression(name)
-                if expression is None or not is_timing(name.rpartition(".")[2], expression):
+                category = next(
+                    (
+                        label
+                        for label in ("timing", "not_timing")
+                        if target in classification[label]
+                    ),
+                    None,
+                )
+                if category is None:
+                    category = next(
+                        (
+                            label
+                            for label in ("timing", "not_timing")
+                            if name in classification[label]
+                        ),
+                        None,
+                    )
+                if category is None and sources.numeric(name) is not None:
+                    unclassified.add(name)
+                    continue
+                if category is None or category == "not_timing":
                     continue
                 if scoped(node, kind, receiver, blocks, steps):
                     skipped["scoped"] += 1
                     continue
-                original = sources.numeric(name)
-                node_line = cast(int, getattr(node, "lineno", 0))
-                replacement_number = number(replacement, known_before(saved, node_line))
-                if (
-                    original is not None
-                    and replacement_number is not None
-                    and replacement_number >= original
-                ):
-                    skipped["non_shortening"] += 1
-                    continue
-                if isinstance(replacement, ast.Name):
-                    earlier = [
-                        (line, prior)
-                        for line, prior, _ in saved.get(replacement.id, ())
-                        if line < node_line
-                    ]
-                    if earlier and max(earlier, key=lambda item: item[0])[1] == name:
-                        skipped["non_shortening"] += 1
-                        continue
                 test = f"{path.relative_to(root).as_posix()}::{scope}"  # noqa: B023
-                key = (test, name)
+                key = (test, target)
                 counts[key] += 1  # noqa: B023
-                rows.append({"test": test, "constant": name, "site": counts[key]})  # noqa: B023
+                rows.append({"test": test, "constant": target, "site": counts[key], "home": name})  # noqa: B023
             for child in ast.iter_child_nodes(node):
                 if (
                     not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                     or child not in node.decorator_list
                 ):
-                    walk(child, scope, blocks, steps, saved, depth)
+                    walk(child, scope, blocks, steps, bindings, depth)
 
-        walk(tree, "<module>", (), [], {}, 0)
-    return sorted(rows, key=lambda row: (row["test"], row["constant"], row["site"])), skipped
+        walk(tree, "<module>", (), [], module_bindings, 0)
+    return (
+        sorted(rows, key=lambda row: (row["test"], row["constant"], row["site"])),
+        skipped,
+        unclassified,
+    )
 
 
 def key(row: dict[str, Any]) -> tuple[str, str, int]:
     return row["test"], row["constant"], row["site"]
 
 
+def matches(row: dict[str, Any], old: dict[str, Any]) -> bool:
+    return (
+        row["test"] == old["test"]
+        and row["site"] == old["site"]
+        and old["constant"] in {row["constant"], row["home"]}
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--write-baseline", action="store_true")
+    parser.add_argument("--write-classification", action="store_true")
     args = parser.parse_args()
     root = args.root.resolve()
     baseline = root / BASELINE
+    classification_path = root / CLASSIFICATION
     try:
         old = (
             [json.loads(line) for line in baseline.read_text().splitlines() if line.strip()]
@@ -482,33 +498,79 @@ def main() -> int:
             else []
         )
         old_keys = [key(row) for row in old]
+        classified = (
+            cast(dict[str, list[str]], json.loads(classification_path.read_text()))
+            if classification_path.exists()
+            else {}
+        )
+        classification: dict[str, set[str]] = {
+            "timing": set(classified.get("timing", [])),
+            "not_timing": set(classified.get("not_timing", [])),
+        }
     except (ValueError, KeyError, TypeError) as error:
         print(f"invalid baseline: {error}")
         return 2
     if len(old_keys) != len(set(old_keys)):
         print("invalid baseline: duplicate keys")
         return 2
-    rows, skipped = inventory(root)
-    current = {key(row) for row in rows}
-    stale = set(old_keys) - current
-    new: set[tuple[str, str, int]] = current - set(old_keys)
+    if classification["timing"] & classification["not_timing"] or any(
+        len(classified.get(label, [])) != len(classification[label])
+        for label in ("timing", "not_timing")
+    ):
+        print("invalid classification: duplicate constants")
+        return 2
+    rows, skipped, unclassified = inventory(root, classification)
+    if args.write_classification:
+        for name in unclassified:
+            expression_name = name.rpartition(".")[2]
+            # The name rule proposes the initial list; the committed lists decide.
+            bucket = "timing" if suggests_timing(expression_name) else "not_timing"
+            classification[bucket].add(name)
+        classification_path.parent.mkdir(parents=True, exist_ok=True)
+        classification_path.write_text(
+            json.dumps({name: sorted(values) for name, values in classification.items()}, indent=2)
+            + "\n"
+        )
+        rows, skipped, unclassified = inventory(root, classification)
+    remaining = old.copy()
+    new_rows: list[dict[str, Any]] = []
+    for row in rows:
+        match = next((item for item in remaining if matches(row, item)), None)
+        if match is None:
+            new_rows.append(row)
+        else:
+            remaining.remove(match)
+    stale = {key(row) for row in remaining}
     for item in sorted(stale):
         print(f"note: vanished baseline site: {item}")
-    if args.write_baseline:
+    if args.write_baseline and not unclassified:
         baseline.parent.mkdir(parents=True, exist_ok=True)
-        baseline.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-        new = set()
-    for item in sorted(new):
-        print(f"new unscoped shortening: {item}")
+        baseline.write_text(
+            "".join(
+                json.dumps(
+                    {field: row[field] for field in ("test", "constant", "site")}, sort_keys=True
+                )
+                + "\n"
+                for row in rows
+            )
+        )
+        new_rows = []
+    for row in new_rows:
+        print(f"new unscoped timing patch: {key(row)}")
+    for name in sorted(unclassified):
+        print(f"unclassified patched numeric constant: {name}; classify it in {CLASSIFICATION}")
     by_package = Counter(
         row["test"].split("/")[1] if row["test"].startswith(("packages/", "apps/")) else "root"
         for row in rows
     )
     package_summary = dict(sorted(by_package.items()))
-    print(f"short deadlines: {len(rows)} unscoped shortened sites; packages: {package_summary}")
-    print(f"timing scan: scoped {skipped['scoped']}; non-shortening {skipped['non_shortening']}")
+    print(f"short deadlines: {len(rows)} unscoped timing patches; packages: {package_summary}")
+    print(
+        f"timing classification: timing {len(classification['timing'])}; "
+        f"not timing {len(classification['not_timing'])}; scoped {skipped['scoped']}"
+    )
     print(f"timing scan: vanished notes {len(stale)}")
-    return int(bool(new))
+    return int(bool(new_rows or unclassified))
 
 
 if __name__ == "__main__":

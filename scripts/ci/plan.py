@@ -50,6 +50,7 @@ FILES: dict[str, str] = {
     "scripts/check_new_sleeps.py": "repo",
     "scripts/check_short_deadlines.py": "repo",
     "scripts/short_deadlines.jsonl": "repo",
+    "scripts/timing_constants.json": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tested_tree.py": "repo",
