@@ -285,6 +285,22 @@ def _reads_reasons_itself(tree: ast.Module) -> list[int]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "lines"),
+    [
+        pytest.param("refusal = busy\nsealed = 'seal' in refusal.pending_reasons", [2], id="alias"),
+        pytest.param(
+            "def sealed(busy):\n    return 'seal' in busy.pending_reasons", [2], id="helper"
+        ),
+        pytest.param("show_busy_copy(busy.pending_reasons)", [1], id="other-caller"),
+    ],
+)
+def test_busy_copy_scan_rejects_reasons_read_outside_the_shared_rule(
+    source: str, lines: list[int]
+) -> None:
+    assert _reads_reasons_itself(ast.parse(source)) == lines
+
+
 def test_every_chat_app_asks_the_one_rule_whether_access_changed() -> None:
     """A busy refusal names a takeover or asks to send again by `access_changed` alone. Each
     app's own tests hold the words (`test_continuity_orchestration`, `test_continuity_copy`,

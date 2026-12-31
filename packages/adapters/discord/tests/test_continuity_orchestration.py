@@ -30,7 +30,6 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.continuity.messages import (
     ACCESS_CHANGED_REASONS,
-    render_current_work_must_finish,
 )
 from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import ResolverCache
@@ -779,9 +778,10 @@ async def test_session_busy_posts_must_finish_copy_and_runs_no_turn(
         for c in message.channel.send.return_value.edit.call_args_list
         if c.kwargs.get("view") is not None
     ]
-    assert render_current_work_must_finish("test-agent", handoff=True) in edited, (
-        f"expected the busy copy edited into the status embed, got {edited}"
-    )
+    assert (
+        "test-agent takes over from your next message here.\n"
+        "The message I'm working on now finishes with me."
+    ) in edited, f"expected the busy copy edited into the status embed, got {edited}"
     await _assert_no_recoverable_cards(db_session_factory)
 
 

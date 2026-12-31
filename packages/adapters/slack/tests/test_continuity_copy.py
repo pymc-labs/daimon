@@ -757,7 +757,11 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
 @pytest.mark.parametrize(
     ("reason", "expected"),
     [
-        ("agent_identity", render_current_work_must_finish("uat-agent", handoff=True)),
+        (
+            "agent_identity",
+            "uat-agent takes over from your next message here.\n"
+            "The message I'm working on now finishes with me.",
+        ),
         *(
             (
                 reason,
