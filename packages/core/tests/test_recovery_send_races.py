@@ -34,11 +34,17 @@ from daimon.testing.room_spaces import put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .test_action_time_races import setup
+from .test_action_time_races import _SPACE_ROOM, give_writable_store, setup
 from .test_session_compat import make_snapshot
-from .test_session_preparation import _agent, _register
+from .test_session_preparation import (
+    _agent,
+    _insert_memory_pointers,
+    _register,
+    _seed_legacy_memory,
+)
 from .turn.test_run_prepared_turn import (
     _admission,
     _archived_session_log,
@@ -49,7 +55,10 @@ from .turn.test_run_prepared_turn import (
 )
 
 
-async def test_recovery_adopt_seal_present_before_recovery(db_session, db_committing_engine):
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
+async def test_recovery_adopt_seal_present_before_recovery(
+    db_session, db_committing_engine, stored
+):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
@@ -59,11 +68,12 @@ async def test_recovery_adopt_seal_present_before_recovery(db_session, db_commit
     second = await bind(admitted(moved))
     assert not second.admission.memory_read_only
     assert not transport.state.sessions[second.ma_session_id].metadata.get("daimon_sealed")
+    if stored:
+        await give_writable_store(factory, transport, second, tenant=tenant, account=account)
     await policy("seal")
-    # A stale PreparedTurn is precisely the recovery input. The existing live
-    # replacement was built before the seal, so it must never be adopted as-is.
-    with pytest.raises(SessionBusyError):
-        await _replace_dead_session(
+
+    async def recover():
+        return await _replace_dead_session(
             deps,
             first,
             tenant_id=tenant.id,
@@ -73,9 +83,23 @@ async def test_recovery_adopt_seal_present_before_recovery(db_session, db_commit
             dead_mapping_id=first.mapping_id,
         )
 
+    # A stale PreparedTurn is precisely the recovery input. The existing live
+    # replacement was built before the seal: with a writable store it must never be
+    # adopted as-is; with none it is adopted and takes the seal.
+    if stored:
+        with pytest.raises(SessionBusyError):
+            await recover()
+        return
+    recovered = await recover()
+    assert recovered.adopted and recovered.ma_session_id == second.ma_session_id
+    assert recovered.admission.memory_read_only
+    pending = transport.state.pending_agent_update[second.ma_session_id]
+    assert pending["metadata"]["daimon_sealed"] == "vault"
 
-async def test_recovery_adopt_already_sealed_replacement_is_allowed(
-    db_session, db_committing_engine
+
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
+async def test_recovery_adopts_an_already_sealed_replacement_unless_it_holds_a_store(
+    db_session, db_committing_engine, stored
 ):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
@@ -86,19 +110,41 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     _register(transport.state, moved)
     second = await bind(admitted(moved))
     assert second.admission.memory_read_only
+    if stored:
+        async with factory.begin() as session:
+            await _seed_legacy_memory(
+                session,
+                transport,
+                second,
+                shared_id="memstore_old",
+                personal_id=None,
+                read_only=True,
+            )
+            await _insert_memory_pointers(
+                session, tenant=tenant, account=account, shared_id="memstore_old", personal_id=None
+            )
     async with factory() as session:
         row = await get_thread_session_by_id(session, id=second.mapping_id)
-    assert row.effective_config.memory_read_only
+    assert row.effective_config.memory_store_id == ("memstore_old" if stored else None)
+    assert row.effective_config.memory_read_only is stored
     assert transport.state.sessions[second.ma_session_id].metadata.get("daimon_sealed") == "vault"
-    recovered = await _replace_dead_session(
-        deps,
-        first,
-        tenant_id=tenant.id,
-        platform="discord",
-        thread_id="thread-1",
-        dead_session_id=first.ma_session_id,
-        dead_mapping_id=first.mapping_id,
-    )
+
+    async def recover():
+        return await _replace_dead_session(
+            deps,
+            first,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            dead_session_id=first.ma_session_id,
+            dead_mapping_id=first.mapping_id,
+        )
+
+    if stored:
+        with pytest.raises(SessionBusyError):
+            await recover()
+        return
+    recovered = await recover()
     assert recovered.adopted and recovered.ma_session_id == second.ma_session_id
     assert recovered.admission.memory_read_only
 
@@ -172,6 +218,23 @@ async def _dead_session_turn(
     return tenant, db_session_factory, deps, prepared, bodies, batches
 
 
+async def _in_space(factory, tenant, prepared, space):
+    """The turn in a Discord room that stored facts put in `space`; None: they have lapsed."""
+    grant = replace(prepared.admission.grant, platform="discord")
+    async with factory.begin() as db:
+        await put_room_in_space(
+            db,
+            tenant_id=tenant.id,
+            guild_id=tenant.external_id,
+            room=grant.channel_id,
+            space=space or "south",
+            people=["user-1"],
+            threads=[grant.thread_id],
+            now=datetime.now(UTC) - timedelta(hours=space is None),
+        )
+    return replace(prepared, admission=replace(prepared.admission, grant=grant))
+
+
 @pytest.mark.parametrize(("recorded_agent_id", "carries"), [(None, True), ("ag_2", False)])
 async def test_recovery_uses_the_turns_responder_only_when_its_old_row_is_unstamped(
     db_session, db_committing_engine, recorded_agent_id: str | None, carries: bool
@@ -216,7 +279,8 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
         db_session,
         db_committing_engine,
         thread_id="thread-recovery-space",
-        vault=False,
+        vault=True,
+        channel=_SPACE_ROOM,
         replay=True,
         recorded_agent_id=recorded_agent_id,
     )
@@ -239,14 +303,15 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
             agent_id=prepared.admission.agent.id,
             space_binding="north",
         )
+    prepared = await _in_space(factory, tenant, prepared, current)
     prepared = replace(prepared, snapshot=old, space_binding="north")
     checks = 0
 
-    async def room_space():
+    def count(_conn, _cursor, statement, *_rest):
         nonlocal checks
-        checks += 1
-        return current
+        checks += "FROM discord_guild_facts" in statement
 
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", count)
     recovered = await _replace_dead_session_locked(
         deps,
         prepared,
@@ -255,8 +320,8 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
         thread_id="thread-recovery-space",
         dead_session_id="sess_old",
         dead_mapping_id=prepared.mapping_id,
-        space_check=room_space,
     )
+    event.remove(db_committing_engine.sync_engine, "before_cursor_execute", count)
     assert checks == 1
     assert (recovered.previous_session is not None) is carries
     if carries:
@@ -283,7 +348,11 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     from daimon.core.turn_origin import turn_origin
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-clean-recovery", vault=True
+        db_session,
+        db_committing_engine,
+        thread_id="thread-clean-recovery",
+        vault=True,
+        channel=_SPACE_ROOM,
     )
     old = make_snapshot(space_binding="north")
     async with factory.begin() as db:
@@ -298,7 +367,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             db,
             tenant_id=tenant.id,
             platform="discord",
-            parent_channel_id="vault",
+            parent_channel_id=_SPACE_ROOM,
             thread_id="thread-clean-recovery",
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name="daimon",
@@ -309,7 +378,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             db,
             tenant_id=tenant.id,
             platform="discord",
-            parent_channel_id="vault",
+            parent_channel_id=_SPACE_ROOM,
             thread_id="thread-clean-recovery",
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
@@ -317,17 +386,14 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             summary="Private details from north Space.",
             space_binding=summary_space,
         )
+    prepared = await _in_space(factory, tenant, prepared, "south")
     prepared = replace(prepared, snapshot=old, space_binding="north")
-
-    async def current_space() -> str:
-        return "south"
-
     async with turn_origin(
         factory,
         tenant_id=tenant.id,
         account_id=prepared.admission.account_id,
         platform="discord",
-        parent_channel_id="vault",
+        parent_channel_id=_SPACE_ROOM,
         thread_id="thread-clean-recovery",
         responder_ma_agent_id=prepared.admission.agent.id,
         responder_name=prepared.admission.agent.name,
@@ -349,7 +415,6 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
                     "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"},
                 }
             ],
-            recovery_space_check=current_space,
         )
     assert outcome.recovered and outcome.state.error is None
     assert outcome.continuity.clean_start
@@ -496,7 +561,12 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
     from daimon.core.turn.mutation_gate import send_prefix
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-calls", vault=True, archived=True
+        db_session,
+        db_committing_engine,
+        thread_id="thread-calls",
+        vault=True,
+        channel=_SPACE_ROOM,
+        archived=True,
     )
     async with factory.begin() as db:
         await record_snapshot(
@@ -507,8 +577,7 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
             mutable_fingerprint="old",
         )
 
-    async def space() -> str:
-        return room_now
+    prepared = await _in_space(factory, tenant, prepared, room_now)
 
     async def ran() -> str:
         return results
@@ -520,7 +589,6 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
             tenant_id=tenant.id,
             thread_id="thread-calls",
             request_text="hello",
-            recovery_space_check=space,
         )
     assert outcome.recovered and outcome.state.error is None
     (sent,) = _texts(batches, "sess_1")
@@ -699,7 +767,11 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
     from daimon.core.stores.thread_session_lineage import mark_superseded
 
     tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-adopt-space", vault=False
+        db_session,
+        db_committing_engine,
+        thread_id="thread-adopt-space",
+        vault=True,
+        channel=_SPACE_ROOM,
     )
     old = make_snapshot(space_binding="north")
     async with factory.begin() as db:
@@ -718,15 +790,13 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
             account_id=prepared.admission.account_id,
             ma_session_id="sess_1",
             ma_agent_id=prepared.admission.agent.id,
-            effective_config=make_snapshot(space_binding="south"),
+            effective_config=make_snapshot(space_binding="south", memory_store_id=None),
             identity_fingerprint="successor",
             mutable_fingerprint="successor",
         )
         await mark_superseded(db, id=prepared.mapping_id, replaced_by_id=successor.id)
 
-    async def current_space() -> str:
-        return "south"
-
+    prepared = await _in_space(factory, tenant, prepared, "south")
     recovery = await _replace_dead_session_locked(
         deps,
         replace(prepared, snapshot=old, space_binding="north"),
@@ -735,7 +805,6 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
         thread_id="thread-adopt-space",
         dead_session_id="sess_old",
         dead_mapping_id=prepared.mapping_id,
-        space_check=current_space,
     )
     assert recovery.adopted and recovery.clean_start
     assert recovery.snapshot is not None and recovery.snapshot.space_binding == "south"
@@ -854,7 +923,7 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
 
 
 @pytest.mark.parametrize("change", ["pin", "seal"])
-@pytest.mark.parametrize("path", ["fresh", "replacement"])
+@pytest.mark.parametrize("path", ["fresh", "replacement", "replacement-store"])
 async def test_policy_change_inside_create_session(
     db_session, db_committing_engine, monkeypatch, change, path
 ):
@@ -862,8 +931,10 @@ async def test_policy_change_inside_create_session(
         db_session, db_committing_engine
     )
     agent = None
-    if path == "replacement":
-        await bind(admitted())
+    if path != "fresh":
+        first = await bind(admitted())
+        if path == "replacement-store":
+            await give_writable_store(factory, transport, first, tenant=tenant, account=account)
         agent = _agent(model_id="claude-opus-4-6")
         _register(transport.state, agent)
     original = prep_mod.create_session
@@ -896,8 +967,11 @@ async def test_policy_change_inside_create_session(
         )
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 @pytest.mark.parametrize("change", ["pin", "seal"])
-async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monkeypatch, change):
+async def test_checkpoint_after_lock_wait(
+    db_session, db_committing_engine, monkeypatch, change, stored
+):
     """Does the checkpoint (executes the OLD session) run after a policy change
     that landed during the preparation lock wait?"""
     import asyncio
@@ -909,7 +983,9 @@ async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monk
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
-    await bind(admitted())
+    first = await bind(admitted())
+    if stored:
+        await give_writable_store(factory, transport, first, tenant=tenant, account=account)
     moved = _agent(model_id="claude-opus-4-6")
     _register(transport.state, moved)
     ran = []
@@ -943,7 +1019,14 @@ async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monk
         with pytest.raises(AdmissionDenied):
             await task
     else:
-        await task
+        bound = await task
+        assert (
+            transport.state.sessions[bound.ma_session_id].metadata.get("daimon_sealed") == "vault"
+        )
+    if change == "seal" and not stored:
+        # With no store the old session can write no memory, so its work is carried over.
+        assert ran == [first.ma_session_id]
+        return
     assert not ran, "checkpoint executed the old session after the policy change"
 
 

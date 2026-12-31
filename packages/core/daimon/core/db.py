@@ -215,6 +215,14 @@ async def read_only_snapshot(
         yield session
 
 
+async def take_snapshot(session: AsyncSession) -> None:
+    """Take the open REPEATABLE READ transaction's snapshot now.
+
+    PostgreSQL takes it at the transaction's first query, not at `SET TRANSACTION`. This is
+    for a caller that must read something else (a clock) no earlier than its rows."""
+    await session.execute(text("SELECT 1"))
+
+
 MIGRATE_HINT: Final = (
     "database not migrated.\n  run: uv run alembic upgrade head\n"
     "  (with DAIMON_DATABASE_URL set to your target DB)"

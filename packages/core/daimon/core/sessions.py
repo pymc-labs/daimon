@@ -26,9 +26,6 @@ from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_agent_with_overrides_params import (
     BetaManagedAgentsAgentWithOverridesParams,
 )
-from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import (
-    BetaManagedAgentsMemoryStoreResourceParam,
-)
 from anthropic.types.beta.beta_managed_agents_model_config_params import (
     BetaManagedAgentsModelConfigParams,
 )
@@ -72,7 +69,6 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_RUN,
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
-from daimon.core.errors import StoreError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.github_app_auth import PermissionProfile, group_repository_access
@@ -110,13 +106,7 @@ from daimon.core.mcp_vault import (
     create_relay_vault,
     ensure_agent_mcp_vault,
 )
-from daimon.core.memory_resource import (
-    ensure_channel_memory_store_and_mount,
-    ensure_memory_store_and_mount,
-    ensure_personal_memory_store_and_mount,
-    memory_instructions,
-    memory_scope,
-)
+from daimon.core.memory_resource import memory_instructions, memory_scope
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
 from daimon.core.repo_instructions import repo_instructions, with_repo_instructions
 from daimon.core.session_ports_compat import (
@@ -757,6 +747,8 @@ async def create_session(
     agent: BetaManagedAgentsAgent,
     environment: BetaEnvironment,
     mcp_settings: McpSettings | None = None,
+    # settings, memory_read_only, shared_memory_read_only and personal_memory
+    # are accepted and unused: no conversation is given a memory store.
     settings: Settings | None = None,
     account_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
@@ -837,12 +829,8 @@ async def create_session(
     carries a Daimon credential too, gets the same hold. Without a caller
     account (a shared thread) there is no Daimon credential and so no hold to carry.
 
-    ``memory_hold`` is the held place whose memory the session mounts: the
-    channel's own store (``ensure_channel_memory_store_and_mount``), read-write
-    unless ``memory_read_only``, and neither the agent-wide store nor a
-    personal one. It is the turn's hold whether or not a credential carries it,
-    so a shared thread (no caller account, hence no ``hold``) still mounts the
-    channel's memory.
+    ``memory_hold`` records the held-room boundary even for a shared thread
+    without a caller credential.
 
     ``origin_channel_id``/``origin_thread_id``/``origin_seal_ids`` name the channel
     turn a session is opened for; they are stamped on it so the transcript tools
@@ -860,9 +848,8 @@ async def create_session(
     channel's), added after the agent's own (`session_skills`, the shape the
     drift check hashes too).
 
-    ``identity`` is the session's identity features: a memory store whose feature
-    is off is not mounted (personal memory still needs ``personal_memory``), and
-    agent skills off leaves the agent's own out. The caller filters
+    ``identity`` is the session's identity features: agent skills off leaves the
+    agent's own out. No conversation is given a memory store. The caller filters
     ``channel_skills`` and ``system_override`` by it (`SessionIdentity`).
 
     ``model_override`` replaces the model for this session through
@@ -906,7 +893,7 @@ async def create_session(
     of whoever attached one leaves every other caller's turn failing at MCP
     init; mirroring per session is what makes an agent-level server work for an
     agent-level audience. Unlike the
-    Copilot and memory mounts this is NOT degrade-not-block — a missing
+    Copilot mount, this is NOT degrade-not-block — a missing
     credential hard-fails the turn at MA, so ``anthropic.APIError`` propagates.
 
     The servers themselves are filtered for this caller before the session
@@ -923,26 +910,6 @@ async def create_session(
     The ``resources`` kwarg is passed only when the agent actually has
     secrets; otherwise it is omitted entirely. ``resources`` composes
     alongside ``vault_ids`` — it never replaces the vault branch.
-
-    The same gate (``tenant_id`` + ``agent_uuid`` + ``session_factory``) also
-    attaches the agent's per-agent memory store via
-    ``ensure_memory_store_and_mount`` (lazily provisioned on first use). This
-    mount is degrade-not-block: a memory-store provisioning failure
-    (``anthropic.APIError`` or ``daimon.core.errors.StoreError``) is logged
-    and swallowed rather than propagated — the session is created without
-    persistent memory that turn instead of failing outright.
-
-    ``personal_memory`` also mounts the caller's own personal store for this
-    agent (``ensure_personal_memory_store_and_mount``, keyed by ``account_id``),
-    with the same access as the shared one and the same degrade-not-block
-    handling. Only a caller whose session belongs to one verified person
-    passes it: an interactive chat turn (keyed on the caller's account), a hub
-    `ask`/`start_turn` (platform sign-in, owner-only handles), and explicit DM
-    routines through the normal live-DM pipeline. A headless routine passes it
-    only when its result reaches nobody but its owner (no destination or
-    channel), read-only like its shared mount; every other headless routine
-    mounts the shared store alone, with instructions that forbid recording
-    personal facts. Agent keys and operator/CLI tokens also leave it off.
 
     GitHub repository resources and credentials come from the agent's usable
     GitHub App grants. ``prepare_app_access`` mints installation tokens and
@@ -981,7 +948,6 @@ async def create_session(
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="sessions:create_session"
     )
-    resource_agent = agent
     app_mode = False
     if tenant_id is not None and agent_uuid is not None and session_factory is not None:
         app_mode = await _session_app_mode(
@@ -1273,83 +1239,6 @@ async def create_session(
             )
             if mount is not None:
                 resources.append(mount)
-            if memory_hold is not None:
-                # A held turn mounts only its channel's store, shared with
-                # everyone there, so nothing agent-wide or personal can leak in.
-                if identity.channel_memory:
-                    try:
-                        channel_mount = await ensure_channel_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            platform=memory_hold.platform,
-                            channel_id=memory_hold.channel_id,
-                            agent_name=resource_agent.name,
-                            read_only=memory_read_only,
-                            settings=settings,
-                        )
-                        if channel_mount is not None:
-                            resources.append(channel_mount)
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.channel_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-            else:
-                personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
-                if personal_memory and identity.personal_memory and account_id is not None:
-                    try:
-                        personal_mount = await ensure_personal_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            account_id=account_id,
-                            agent_name=agent.name,
-                            read_only=memory_read_only,
-                            settings=settings,
-                        )
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.personal_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if identity.shared_memory:
-                    try:
-                        memory_resource = await ensure_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            agent_name=resource_agent.name,
-                            read_only=memory_read_only,
-                            personal_mounted=personal_mount is not None,
-                            shared_memory_read_only=shared_memory_read_only,
-                            expected_memory_store_id=None,
-                            settings=settings,
-                        )
-                        if memory_resource is not None:
-                            resources.append(memory_resource)
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if personal_mount is not None:
-                    resources.append(personal_mount)
 
         # A server somebody connected through OAuth authenticates from the
         # connecting person's vault alone, so mounting it on anyone else's session
@@ -1776,10 +1665,8 @@ async def create_isolated_session(
     and provisions no per-agent long-lived store. There is simply no branch
     in this function that could reach for any of those.
 
-    Contrast with `create_session`'s two optional-mount branches: its memory
-    mount is degrade-not-block (a provisioning failure is logged and
-    swallowed) and its MCP credential mirror hard-fails the turn on error.
-    This function has neither branch, and therefore no degrade path at all —
+    Contrast with `create_session`, whose MCP credential mirror hard-fails the
+    turn on error. This function has no such branch, and no degrade path at all —
     there is nothing optional left to degrade. A caller gets exactly the
     `resources` it passed and nothing else: no vault, no env file, no memory
     store, no repo. `resources` is passed unconditionally (never omitted);

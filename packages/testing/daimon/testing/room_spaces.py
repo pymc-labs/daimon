@@ -11,10 +11,11 @@ from collections.abc import Collection
 from datetime import datetime, timedelta
 
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.audience_facts import publish_facts
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -35,11 +36,13 @@ async def put_room_in_space(
     now: datetime,
     threads: Collection[str] = (),
     fresh_for: timedelta = timedelta(minutes=10),
+    team_by_mark: bool = False,
 ) -> None:
     """Pin `room` to `space`, read by `people`, with only `threads` listed under it.
 
     `space=None` is a room that is known and has no Space. Call it again to move the room;
     a past `now` with a short `fresh_for` leaves facts that are no longer current.
+    `team_by_mark` publishes the room as one an admin marked as the team's.
     """
     await set_feature_value(
         session,
@@ -61,8 +64,10 @@ async def put_room_in_space(
     await put_named_spaces(
         session, tenant_id=tenant_id, rooms={} if space is None else {space: (room,)}
     )
+    marked = StoredRoom(RoomFacts(contained=False, narrow=False, team_by_mark=True))
+    rooms = {room: marked} if team_by_mark else {}
     generation = await publish_facts(
-        session, tenant_id=tenant_id, rooms={}, now=now, fresh_until=now + fresh_for
+        session, tenant_id=tenant_id, rooms=rooms, now=now, fresh_until=now + fresh_for
     )
     await replace_raw_facts(
         session,

@@ -61,6 +61,8 @@ from daimon.core.stores.audience_facts import (
     read_status,
     stored_rooms,
 )
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.turn.deps import TurnDeps
 from daimon.testing.factories import make_tenant
@@ -449,6 +451,35 @@ async def test_mode_on_with_lapsed_facts_makes_every_discord_room_narrow(
     policy = await store.load_access_policy(db_session, tenant_id=tenant.id)
     assert policy.automatic_channel_rules == {}
     assert effective_channel_rule(policy, OPEN).readers == "inside"
+
+
+async def test_the_policy_judges_room_facts_at_the_time_it_is_given(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="4107")
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="audience_hold",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    fresh, lapsed = datetime(2026, 9, 1, tzinfo=UTC), datetime(2026, 9, 3, tzinfo=UTC)
+    await publish_facts(
+        db_session,
+        tenant_id=tenant.id,
+        rooms={OPEN: StoredRoom(RoomFacts(contained=False, narrow=False))},
+        now=fresh,
+        fresh_until=datetime(2026, 9, 2, tzinfo=UTC),
+    )
+    seen = []
+    for at in (fresh, lapsed, None):
+        await db_session.commit()  # a transaction keeps the rules of its first load
+        policy = await store.load_access_policy(db_session, tenant_id=tenant.id, now=at)
+        seen.append((policy.automatic_channel_rules, policy.automatic_facts_missing))
+    assert seen == [({OPEN: OPEN_RULE}, False), ({}, True), ({}, True)]
 
 
 async def test_mode_on_leaves_a_server_of_another_platform_alone(

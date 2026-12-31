@@ -1,0 +1,1 @@
+- **No conversation is given a memory store.** A conversation that still has one keeps it until its store is deleted.
