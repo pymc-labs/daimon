@@ -41,6 +41,7 @@ from daimon.core.turn.termination import (
 from daimon.core.usage_aggregation import disjoint_observations, replace_observation
 from daimon.core.usage_compat import event_observation
 from mux.contracts.config import ConfigRevision
+from mux.contracts.events import Event
 from mux.contracts.usage import UsageObservation
 from mux.profiles import MANAGED_AGENTS, accounting_mode_for
 from pydantic import JsonValue
@@ -266,6 +267,22 @@ def note_threads(events: Iterable[SessionEvent], *, stopped: bool = False) -> No
         observation.side_costs.setdefault(thread_id, SideCost(None))
 
 
+def wants_text() -> bool:
+    """Whether someone hears the message a reply is writing, so that its pieces are asked for."""
+    observation = current_outcome.get()
+    return observation is not None and observation.on_text is not None
+
+
+def note_text(event: Event) -> None:
+    """Tell a piece of the agent's own message, or the saved message, to whoever hears it.
+    A running item that OpenAI shows as a preview `agent.message` is neither."""
+    observation = current_outcome.get()
+    if observation is None or observation.on_text is None or event.thread_id is not None:
+        return
+    if event.type == ("agent.message.delta" if event.authority == "preview" else "agent.message"):
+        observation.on_text(event)
+
+
 def backend_label(revision: ConfigRevision | None) -> str:
     """The `provider/profile` a turn runs on; no revision is Claude's Managed Agents."""
     if revision is None:
@@ -315,6 +332,12 @@ class TurnObservation:
     on_spend: Callable[[Decimal], None] | None = field(default=None, kw_only=True)
     """Hears what the reply's session cost so far, in US dollars at list price, each time the
     host reads its running usage (`SpendGuard`): set where someone counts it as it runs."""
+    on_text: Callable[[Event], None] | None = field(default=None, kw_only=True)
+    """Hears each piece of the message the reply is writing, and the saved message that ends
+    it (`note_text`): set where someone keeps what a reply cut short had written."""
+    sent: bool = field(default=False, kw_only=True)
+    """Once the turn is over: whether its message may have reached the provider, so that it
+    may have cost something."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""

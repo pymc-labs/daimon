@@ -58,13 +58,15 @@ class HelperPrice:
     provider: Provider
     rates: ModelRates | ProviderPrice
 
-    def cost(self, state: TurnState, *, ended: bool) -> Decimal:
+    def cost(self, state: TurnState, *, ended: bool, stopped: bool = False) -> Decimal:
         """What the turn cost so far at list price, in US dollars. Once it `ended`, whatever it
-        used that was not reported, or can't be priced, adds `UNREPORTED_USD`."""
+        used that was not reported, or can't be priced, adds `UNREPORTED_USD`. `stopped` says
+        it was at work until then."""
         costs = self._costs(state)
         known = sum((cost for cost in costs if cost is not None), Decimal(0))
         # Nothing reported and nothing said: the provider was down, which costs nothing.
-        unreported = None in costs or (not costs and bool(state.content))
+        # One that was stopped may have been thinking.
+        unreported = None in costs or (not costs and (stopped or bool(state.content)))
         return known + UNREPORTED_USD if ended and unreported else known
 
     def _costs(self, state: TurnState) -> list[Decimal | None]:

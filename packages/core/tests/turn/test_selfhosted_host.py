@@ -92,6 +92,7 @@ class Wire:
         self.workers: list[tuple[str, dict]] = []  # (thread, event) of a worker's own
         self.capabilities: list[str] = []
         self.intercept = None
+        self.held = False  # a turn runs on until it is cancelled
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
@@ -106,6 +107,10 @@ class Wire:
             events = [e for e in self.events if e["seq"] > after]
             self.served.extend(e["seq"] for e in events)
             return httpx.Response(200, json={"events": events, "complete": True})
+        if request.url.path.endswith("/cancel"):
+            ended = {"type": "turn_ended", "data": {"outcome": "interrupted"}}
+            self.events.append({**self.events[-1], "seq": len(self.events) + 1, **ended})
+            return httpx.Response(200, json={"cancelled": True})
         body = json.loads(request.content)
         if body["idempotency_key"] not in self.turns:
             self.turns[body["idempotency_key"]] = body
@@ -148,6 +153,8 @@ class Wire:
                 )
                 self.pending_checkpoint_warning = False
             events[1:1] = [(kind, data, thread) for thread, kind, data in self.workers]
+            if self.held:
+                events.pop()
             for kind, data, *thread in (e if len(e) == 3 else (*e, None) for e in events):
                 self.events.append(
                     dict(
@@ -547,8 +554,8 @@ async def test_a_harness_that_cannot_serve_reads_the_same_in_a_new_and_an_old_th
     assert text == f"{title}\n\n{next_step}"
 
 
-async def failed_reply(request):
-    """The person's reply in a new thread, which fails: its notice, and why it ended."""
+async def reply(request):
+    """The person's reply in a new thread, as the chat saw it."""
     from daimon.core.turn.outcomes import drain_outcomes
 
     prepared = await bind_session_impl(
@@ -581,14 +588,18 @@ async def failed_reply(request):
         render_interval_s=0.01,
     )
     await drain_outcomes()
-    [(state, error)] = lifecycle.terminal_failures
+    return lifecycle
+
+
+async def failed_reply(request):
+    """The person's reply, which fails: its notice, and why it ended."""
+    [(state, error)] = (await reply(request)).terminal_failures
     return render_termination_notice(state.termination, state=state, error=error)
 
 
-@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
-    request, _, _, _ = composed
-    # 15 tokens at $10,000/M is 15 cents, past the limit; the wire has the whole turn at once.
+def capped(request):
+    """The request with a limit of 5 cents a reply, and whom a stop at it told."""
+    # 15 tokens at $10,000/M is 15 cents, past the limit.
     rate = Decimal(10_000)
     price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
     told: list[str] = []
@@ -599,12 +610,32 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     guard = SpendGuard(limit_cents=5, price=price, notify=notify, provider="selfhosted")
     runtime = replace(request.deps.turn_runtimes[PROFILE], spend_guard=guard)
     deps = replace(request.deps, turn_runtimes={PROFILE: runtime})
-    notice = await failed_reply(replace(request, deps=deps))
+    return replace(request, deps=deps), told
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
+    request, wire, _, _ = composed
+    wire.held = True
+    limited, told = capped(request)
+    notice = await failed_reply(limited)
     assert notice.title == "This reply passed its $0.05 spend limit, so Daimon stopped it."
     assert (
         notice.next_step == "Ask whoever runs Daimon to raise the limit, or ask for less at once."
     )
     assert told == ["notified"], "the agent hears it too"
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_an_answer_that_is_finished_is_kept_over_the_spend_limit(composed):
+    from daimon.core.turn.state import TextBlock
+
+    request, _, _, _ = composed  # the wire has the whole turn at once
+    limited, told = capped(request)
+    lifecycle = await reply(limited)
+    assert not lifecycle.terminal_failures and told == []
+    [state] = lifecycle.terminal_success
+    assert [part.text for part in state.content if isinstance(part, TextBlock)] == ["answer 1"]
 
 
 async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):

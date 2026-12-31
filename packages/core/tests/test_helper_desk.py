@@ -223,6 +223,58 @@ async def test_a_helper_still_running_when_its_turn_ends_is_stopped(
     assert await _statuses(sm, origin) == {"slow": "stopped"}, "its work ends with the turn"
 
 
+async def test_helpers_are_told_to_stop_before_time_is_up_and_none_starts_after(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One that somebody had stopped already says so, not that it ran out of time."""
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _origin(sm)
+    told, end = list[str](), asyncio.Event()
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        await cancel.wait()
+        told.append(ask.message)
+        await end.wait()
+        raise RuntimeError("cut off")
+
+    async def heard(*asks: str) -> bool:
+        async def check() -> bool:
+            return told == [*asks]
+
+        return await eventually(check)
+
+    for name in ("unwanted", "slow"):
+        await _ask(sm, origin, name, agent=f"ag_{name}")
+    desk = _desk(sm, origin, runner)
+    serving = asyncio.create_task(desk.serve())
+    try:
+        await _until(sm, origin, {"unwanted": "running", "slow": "running"})
+        async with sm.begin() as session:
+            await helper_asks.request_stop(
+                session, origin_id=origin.id, conversation="ag_unwanted", now=datetime.now(UTC)
+            )
+        assert await heard("unwanted")
+        loop = asyncio.get_running_loop()  # 290 of the desk's 300 seconds pass.
+        monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 290)
+        assert await heard("unwanted", "slow")
+        await _ask(sm, origin, "another", agent="ag_another")
+        await _until(sm, origin, {"unwanted": "running", "slow": "running", "another": "failed"})
+        end.set()
+        await _until(sm, origin, {"unwanted": "stopped", "slow": "failed", "another": "failed"})
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await desk.stop()
+    async with sm() as session:
+        asks = await helper_asks.list_asks(session, tenant_id=origin.tenant_id, origin_id=origin.id)
+    assert {ask.message: ask.reply for ask in asks} == {
+        "unwanted": "ag_unwanted was stopped before it finished.",
+        "slow": "ag_slow ran out of time before it finished.",
+        "another": helpers.NO_TIME_LEFT,
+    }
+    assert told == ["unwanted", "slow"], "the last one never started"
+
+
 async def test_a_helper_stopped_by_its_turns_end_is_not_asked_for_files(
     db_committing_engine: AsyncEngine,
 ) -> None:

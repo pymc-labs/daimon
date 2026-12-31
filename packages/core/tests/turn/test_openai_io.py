@@ -645,6 +645,8 @@ async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(host):
     io, wire, persistence, told = await _capped(host, limit_cents=1)
     # 100 input and 20 output tokens at $1000/M is $0.12 = 12 cents.
     source = await io.open_stream(read_timeout_s=2)
+    said = await source.__anext__()
+    assert said.native.type == "agent.message", "what came with the cost is handed on first"
     with pytest.raises(InterruptedDuringRecovery):
         await source.__anext__()
     assert told == ["notified"]
@@ -653,10 +655,27 @@ async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(host):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit_cents", [100, 1])
+async def test_a_finished_answer_is_handed_on_whatever_it_cost(host, limit_cents):
+    io, wire, persistence, told = await _capped(host, limit_cents=limit_cents)
+    wire.turns[-1], wire.running = turn("root"), False
+    wire.live.append(wire.event("turn.completed", "done", turn=turn("root")))
+    source = await io.open_stream(read_timeout_s=2)
+    frames = [await source.__anext__() for _ in range(2)]
+    await source.close()
+    assert [frame.normalized.type for frame in frames] == ["agent.message", "session.turn_ended"]
+    assert told == [] and not wire.cancelled
+    assert bool(persistence.operations) is (limit_cents == 1)
+
+
+@pytest.mark.asyncio
 async def test_a_turn_under_the_spend_limit_runs_on(host):
     io, wire, persistence, told = await _capped(host, limit_cents=100)
+    more = message("more", "root", "more of it")
+    wire.live.append(wire.event("turn.item.done", "more-event", turn_id="root", item=more))
     source = await io.open_stream(read_timeout_s=2)
-    await source.__anext__()
+    for _ in range(2):  # the second read asks what the first one cost
+        await source.__anext__()
     await source.close()
     assert told == [] and not persistence.operations
 

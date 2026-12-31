@@ -125,11 +125,10 @@ class Progress:
         if not self.quiet:
             return None
         phase = "status" if self.phase is None and self.polled else self.phase
-        if phase in ("status", "replay_usage") and self.script.status_refusal is not None:
-            if phase == "status":
-                self.status_failed += 1
-            else:
-                self.usage_failed += 1
+        if self.script.status_refusal is not None and phase != "replay":
+            # Lost access refuses the read before a stop too, which no phase marks.
+            self.status_failed += phase == "status"
+            self.usage_failed += phase == "replay_usage"
             return httpx.Response(self.script.status_refusal, json={"error": {"message": "denied"}})
         if phase == "status" and self.status_failed < self.script.status_failures:
             self.status_failed += 1

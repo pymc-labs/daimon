@@ -29,6 +29,7 @@ def event(
     now: datetime,
     preview: bool = False,
     native_type: str | None = None,
+    record: Object | None = None,
 ) -> Event:
     return Event(
         id=f"gemini:{interaction_id}:{identity}",
@@ -45,8 +46,19 @@ def event(
             event_id=f"{interaction_id}:{identity}",
             event_type=native_type,
             ordering_domain=interaction_id,
+            record=record,
         ),
     )
+
+
+def text_piece(raw: Object) -> str:
+    """What a `step.delta` adds to the message being written. Pieces are best effort: an
+    empty one, or one of another kind, is no text and never an error."""
+    delta = raw.get("delta")
+    if not isinstance(delta, dict) or delta.get("type") != "text":
+        return ""
+    text = delta.get("text")
+    return text if isinstance(text, str) else ""
 
 
 def actions(raw: Object) -> tuple[RequiredAction, ...]:

@@ -2134,6 +2134,7 @@ async def run_prepared_turn(
     finally:
         try:
             SEND_ATTEMPTED.reset(marking)
+            observation.sent = bool(sent)
             SEND_SUCCEEDED.reset(succeeding)
             SEND_CLAIM.reset(claiming)
             try:

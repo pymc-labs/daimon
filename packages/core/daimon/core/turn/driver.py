@@ -1194,17 +1194,39 @@ async def run_turn(
             # "idle": the retried pump runs the turn normally.
             return await _new_pump()
 
-    async def _pump_metered() -> TurnState:
-        if not isinstance(billing, ObservationBilled):
-            return await _pump_unwedging()
+    async def abandon_native() -> None:
+        hook = getattr(io, "abandon_native", None)
+        if hook is not None:
+            await hook()
+
+    async def _pump_stopping() -> TurnState:
+        # A provider codec that runs work natively (Gemini) stops it when the
+        # host ends the turn as a failure, including a cancelled or timed-out
+        # pump. Codecs without the optional hook are unaffected.
         try:
-            final = await _pump_unwedging()
+            state = await _pump_unwedging()
+        except BaseException:
+            await abandon_native()
+            raise
+        # A rate-limited provider cannot take another call to stop it.
+        if (
+            state.termination is not None
+            and state.termination.is_failure
+            and state.termination != TerminationReason.RATE_LIMITED
+        ):
+            await abandon_native()
+        return state
+
+    async def _pump_metered() -> TurnState:
+        """The run's usage is read once it is stopped: what it then used is all it cost."""
+        try:
+            final = await _pump_stopping()
         except BaseException:
             # The codec's bounded post-run fetch retains pending unknown usage
             # on interrupted/failed runs too. Its callback is transactionally
             # idempotent, including observations already consumed live.
             try:
-                await _replay_usage(io, billing, [TurnState()], set())
+                await _replay_usage(io, billing, [TurnState()], set(), failed_session_id=session_id)
             except Exception as error:
                 _log_usage_failure(session_id, error)
             raise
@@ -1225,30 +1247,7 @@ async def run_turn(
         return final_cell[0]
 
     # Native usage reconciliation remains inside the admitted binding lease.
-    pumped = _pump_metered if isinstance(billing, ObservationBilled) else _pump_unwedging
-
-    async def abandon_native() -> None:
-        hook = getattr(io, "abandon_native", None)
-        if hook is not None:
-            await hook()
-
-    async def pump() -> TurnState:
-        # A provider codec that runs work natively (Gemini) stops it when the
-        # host ends the turn as a failure, including a cancelled or timed-out
-        # pump. Codecs without the optional hook are unaffected.
-        try:
-            state = await pumped()
-        except BaseException:
-            await abandon_native()
-            raise
-        # A rate-limited provider cannot take another call to stop it.
-        if (
-            state.termination is not None
-            and state.termination.is_failure
-            and state.termination != TerminationReason.RATE_LIMITED
-        ):
-            await abandon_native()
-        return state
+    pump = _pump_metered if isinstance(billing, ObservationBilled) else _pump_stopping
 
     async def contextual_pump() -> TurnState:
         nonlocal context_input
@@ -2276,12 +2275,6 @@ async def _consume_with_reconnect(
                     continue
                 silence.status = status
                 if status in {"running", "rescheduling"}:
-                    # A provider whose stream omits what a status read stores
-                    # (Gemini: a running interaction's usage) replays it from
-                    # stored history into the same open stream.
-                    idle_running = getattr(io, "idle_running", None)
-                    if callable(idle_running):
-                        idle_running()
                     continue
                 log.info("turn.idle_check_ended", session_id=session_id, idle_check_s=idle_check_s)
                 raise _EventlessCycle(reason="read_timeout")

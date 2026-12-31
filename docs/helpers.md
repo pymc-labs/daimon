@@ -100,7 +100,8 @@ Limits keep a turn bounded:
 - A helper answers one message at a time; more messages to it wait their turn.
 - The folder holds 200 MB and 1,000 files, at most 24 MB a file. Deleting files makes room.
 - Helpers end a few minutes before the asking turn's time limit, so the agent can still
-  answer. The folder ends with the turn.
+  answer. A saved agent whose own [answer time limit](features.md#answer-time-limit) is
+  shorter ends at that. The folder ends with the turn.
 - A helper asks no helpers of its own.
 - Copies of self, temporary helpers and agents made in the turn share a $10 budget per
   turn, counted while they run. When it is spent, they all stop. A helper whose provider

@@ -134,7 +134,14 @@ from daimon.core.thread_model_switch import (
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn import host_spend_cap
 from daimon.core.turn.admission import Admission, AdmitRequest, HelperCall
-from daimon.core.turn.ceiling import HELPER_MARGIN_S, helper_deadline, turn_deadline
+from daimon.core.turn.ceiling import (
+    HELPER_MARGIN_S,
+    ahead_of,
+    ceiling_error,
+    helper_deadline,
+    remaining_s,
+    turn_deadline,
+)
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.driver import cancel_and_drain
 from daimon.core.turn.errors import AdmissionDenied, MissingTurnConfigError
@@ -149,6 +156,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionHook,
     ProviderActionPrompt,
 )
+from daimon.core.turn.provider_events import UnsavedText
 from daimon.core.turn.side_costs import count_helper_cost, follow_helper
 from daimon.core.turn.state import (
     TextBlock,
@@ -179,8 +187,10 @@ MAX_DIR_CHARS = 60
 #: none does: most turns ask no agent, so an idle turn reads the database less.
 POLL_S = 1.0
 IDLE_POLL_S = 3.0
-#: How long a stopped helper gets to end its turn before it is cancelled.
+#: How long a stopped helper gets to end its turn before it is cancelled. One that runs
+#: out of time is told to stop this long before.
 STOP_GRACE_S = 15.0
+NO_TIME_LEFT = "There is no time left for helpers on this message. Answer now."
 #: Longest wait for the files a helper saved, well within `HELPER_MARGIN_S`: its reply waits.
 COLLECT_S = 60.0
 #: Turns that serve helpers: a person's own messages. A helper's, a routine's or a
@@ -234,6 +244,7 @@ class _Quiet(TurnLifecycle):
     def __init__(self, note: Callable[[_Quiet, bool], None] | None = None) -> None:
         self._note = note
         self.seen = TurnState()
+        self.unsaved = UnsavedText()
 
     def see(self, state: TurnState) -> None:
         # A turn past its time limit ends on an empty state: what it used is in the one before.
@@ -241,8 +252,9 @@ class _Quiet(TurnLifecycle):
             self.seen = state
 
     def written(self) -> str:
-        """All it said so far, also between its tool calls."""
-        texts = (block.text for block in self.seen.content if isinstance(block, TextBlock))
+        """All it said so far, also between its tool calls and in a message it was writing."""
+        said = [block.text for block in self.seen.content if isinstance(block, TextBlock)]
+        texts = (*said, *self.unsaved.texts("".join(said)))
         return "\n\n".join(text.strip() for text in texts if text.strip())
 
     async def on_render(self, state: TurnState) -> None:
@@ -426,6 +438,15 @@ def _is_temporary(conversation: str) -> bool:
     return conversation.startswith("new~")
 
 
+def _last_call(deadline: datetime) -> float:
+    """When a helper that must end by `deadline` is told to stop, by the loop's clock: while
+    its provider has time to end it and tell what it used. At the deadline itself, some would
+    run on there."""
+    now = datetime.now(UTC)
+    last_call = ahead_of(deadline, STOP_GRACE_S, now=now)
+    return asyncio.get_running_loop().time() + remaining_s(last_call, now=now)
+
+
 @dataclass
 class _Desk:
     """One asking turn's helpers: what they run on and what is running now."""
@@ -469,6 +490,11 @@ class _Desk:
     outputs: dict[uuid.UUID, OutputRuntime] = field(default_factory=dict[uuid.UUID, OutputRuntime])
     # The asking turn is over, and the folder with it.
     over: bool = False
+    # Too little time is left for a helper; when one whose own time limit is shorter is told
+    # to stop, by conversation; and the asks that ran out of time.
+    out_of_time: bool = False
+    last_calls: dict[str, float] = field(default_factory=dict[str, float])
+    late: set[uuid.UUID] = field(default_factory=set[uuid.UUID])
     # The copies' and temporary helpers' turns, whose sessions end with this turn, by thread key.
     lanes: dict[str, PreparedTurn] = field(default_factory=dict[str, PreparedTurn])
     # What the asking agent has, for the agents it makes; read on the first ask of one.
@@ -489,12 +515,18 @@ class _Desk:
         return conversation.startswith(("self~", "new~")) or conversation in self.made
 
     async def serve(self) -> None:
+        loop, last_call = asyncio.get_running_loop(), _last_call(self.deadline)
         while True:
             for key, task in list(self.running.items()):
                 if task.done():
                     del self.running[key]
                     self.current.pop(key, None)
                     self.stops.pop(key, None)
+                    self.last_calls.pop(key, None)
+            self.out_of_time = loop.time() >= last_call
+            for key, ask_id in self.current.items():
+                if self.out_of_time or loop.time() >= self.last_calls.get(key, last_call):
+                    self._end_late(key, ask_id)
             try:
                 async with self.deps.sessionmaker.begin() as session:
                     states = await helper_asks.list_states(session, origin_id=self.origin.id)
@@ -544,8 +576,7 @@ class _Desk:
         by_id = {state.id: state for state in states}
         for key, ask_id in self.current.items():
             if (state := by_id.get(ask_id)) is not None and state.stop_requested:
-                for event in self.stops.get(key, []):
-                    event.set()
+                self._halt(key)
         serving = set(self.current.values())
         for state in states:
             if state.status == "running" and state.id not in serving:
@@ -553,7 +584,26 @@ class _Desk:
                     state.id, "failed", refusal_words(RuntimeError(), state.helper_name)
                 )
 
+    def _halt(self, conversation: str) -> None:
+        for event in self.stops.get(conversation, []):
+            event.set()
+
+    def _end_late(self, conversation: str, ask_id: uuid.UUID) -> None:
+        """Stop a helper whose time is up; one told to stop before had another reason."""
+        if not any(event.is_set() for event in self.stops[conversation]):
+            self.late.add(ask_id)
+        self._halt(conversation)
+
+    def _cut_short(self, ask: HelperAskRow) -> Answered:
+        """How an ask that was told to stop ended."""
+        if ask.id in self.late:
+            return "failed", refusal_words(ceiling_error(), ask.helper_name)
+        return "stopped", f"{ask.helper_name} was stopped before it finished."
+
     async def _start(self, ask: HelperAskRow, states: list[HelperAskState]) -> None:
+        if self.out_of_time:
+            await self._finish(ask.id, "failed", NO_TIME_LEFT)
+            return
         if self.is_copy(ask) and ask.lane is None:
             # The previous release's tool: the copy's lane is its place among the asks.
             number = next(
@@ -575,9 +625,8 @@ class _Desk:
 
     async def stop(self) -> None:
         self.over = True
-        for events in self.stops.values():
-            for event in events:
-                event.set()
+        for key in self.stops:
+            self._halt(key)
         try:
             tasks = list(self.running.values())
             if tasks:
@@ -628,7 +677,7 @@ class _Desk:
             log.warning("helpers.ask_failed", err_type=type(error).__name__, exc_info=error)
             status, reply = "failed", refusal_words(error, ask.helper_name)
             if cancel.is_set():  # It was told to stop, however its turn ended.
-                status, reply = "stopped", _stopped(ask)
+                status, reply = self._cut_short(ask)
         if status == "stopped" and self.shares_budget(ask.conversation):
             reply = self.budget.refusal() or reply
         written = self.unfinished.pop(ask.id, "")
@@ -738,8 +787,7 @@ class _Desk:
         ]
         log.warning("helpers.budget_ended", stopped=len(stopped))
         for key in stopped:
-            for event in self.stops.get(key, []):
-                event.set()
+            self._halt(key)
 
     async def _finish(self, ask_id: uuid.UUID, status: HelperAskStatus, reply: str) -> None:
         try:
@@ -901,6 +949,9 @@ class _Desk:
         observation = admission.observation
         assert observation is not None, "an admitted turn keeps its observation"
         self.turns[ask.id] = observation
+        own = turn_deadline(now=datetime.now(UTC), ceiling_s=admission.turn_ceiling_s)
+        deadline = min(self.deadline, own)
+        self.last_calls[ask.conversation] = _last_call(deadline)
         if self.observation is not None:
             follow_helper(observation, self.observation, str(ask.id))
         if ask.lane is None and admission.limits is not None:
@@ -920,7 +971,8 @@ class _Desk:
         def tally(run: _Quiet, ended: bool, *, final: bool = False) -> None:
             if price is None:
                 return
-            cost = price.cost(run.seen, ended=final)
+            stopped = cancel.is_set() and run is runs[-1] and observation.sent
+            cost = price.cost(run.seen, ended=final, stopped=stopped)
             # The copies its provider ran for it, which its own usage leaves out.
             sides = [side.usd for key, side in observation.side_costs.items() if led_by(key) is run]
             cost += sum((usd for usd in sides if usd is not None), Decimal(0))
@@ -935,6 +987,7 @@ class _Desk:
 
         def counted() -> _Quiet:
             runs.append(_Quiet(tally))
+            observation.on_text = runs[-1].unsaved.hear
             return runs[-1]
 
         def heard(usd: Decimal, run: _Quiet | None = None) -> None:
@@ -942,8 +995,7 @@ class _Desk:
             over. This may be all it cost, so the helper that passes the limit stops the
             others, and itself only once it costs more: then it still runs."""
             if self.budget.refusal() is not None:
-                for event in self.stops[ask.conversation]:
-                    event.set()
+                self._halt(ask.conversation)
             self.count(ask.conversation, run or runs[-1], usd, ended=True)
 
         if price is not None:
@@ -965,7 +1017,7 @@ class _Desk:
             thread_id=call.thread_key,
             session_account_id=admission.account_id,
             reuse_existing=True,
-            deadline=self.deadline,
+            deadline=deadline,
         )
         if ask.lane is not None:
             self.lanes[call.thread_key] = prepared
@@ -1092,7 +1144,7 @@ class _Desk:
                     recovery_lifecycle=recovered,
                     origin="helper",
                     attended=True,
-                    deadline=self.deadline,
+                    deadline=deadline,
                     confirm_write=_asked_by(self.confirm_write, label),
                     provider_action=_in_thread(self.provider_action, asking.thread_id, label),
                 )
@@ -1108,7 +1160,7 @@ class _Desk:
                     self.unfinished[ask.id] = run.written() or self.unfinished.get(ask.id, "")
                 await cancel_and_drain(*following)
         if cancel.is_set():
-            return "stopped", _stopped(ask)
+            return self._cut_short(ask)
         stop = outcome.state.stop_reason
         if stop is not None and str(stop.type) == "budget_reached":
             return "failed", BUDGET_SPENT
@@ -1117,10 +1169,6 @@ class _Desk:
             return "failed", refusal_words(outcome.state.error, ask.helper_name)
         reply = extract_final_response(outcome.state.content).strip()
         return "done", reply or f"{ask.helper_name} finished without a reply."
-
-
-def _stopped(ask: HelperAskRow) -> str:
-    return f"{ask.helper_name} was stopped before it finished."
 
 
 def helper_lines(states: Sequence[HelperAskState], self_id: str | None) -> dict[str, HelperLine]:

@@ -58,6 +58,7 @@ from mux.contracts.resources import (
     eval_tools,
     self_hosted_allowed,
 )
+from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini.bundles import (
     UPLOAD_ROOT,
     file_archive,
@@ -80,7 +81,7 @@ from mux.drivers.gemini.mcp_auth import (
     validate_intent,
     validate_network,
 )
-from mux.drivers.gemini.normalize import OUTCOMES, actions, event, saved_events
+from mux.drivers.gemini.normalize import OUTCOMES, actions, event, saved_events, text_piece
 from mux.drivers.gemini.packages import package_sources
 from mux.drivers.gemini.storage import (
     ACCOUNT,
@@ -108,7 +109,12 @@ from mux.drivers.gemini.transport import (
     relative_path,
     string,
 )
-from mux.drivers.gemini.usage import observation_from_interaction, provider_time
+from mux.drivers.gemini.usage import (
+    estimate,
+    observation_from_interaction,
+    provider_time,
+    running_usage,
+)
 from mux.errors import (
     ContinuityLost,
     ExtensionVersionError,
@@ -455,8 +461,8 @@ class Base:
         Provider reads now run outside the records transaction, so an older read can
         commit after a fresher one. A seconds-precision `updated` (or the `created`
         fallback) can't order two such reads; their content can: a reading never
-        un-finalises, never lowers or un-measures a token count, and never re-opens
-        a finished turn.
+        un-finalises, never lowers or un-measures a token count Gemini reported, and
+        never re-opens a finished turn.
         """
         interaction = string(raw["id"])
         prior = record.observations.get(interaction)
@@ -477,7 +483,9 @@ class Base:
                 (prior.output_tokens, fresh.output_tokens),
                 (prior.output_reasoning_tokens, fresh.output_reasoning_tokens),
             ):
-                if before is not None and (after is None or after < before):
+                if prior.estimated or before is None:
+                    continue
+                if after is None or after < before:
                     return True
         return (
             interaction == record.current
@@ -526,30 +534,19 @@ class Base:
                 root_turn=root,
                 model=record.interaction_models.get(interaction, record.model),
             )
+            if prior is not None and prior.estimated and observation.completeness != "measured":
+                observation = estimate(observation, prior)  # still no report to replace it
             # A meter change, or the interaction ending, is a new revision: the
             # terminal reading must reach the host even when its meter is unchanged.
-            changed = prior is None or (prior.native_meter, prior.final) != (
+            changed = prior is None or (prior.native_meter, prior.final, prior.estimated) != (
                 observation.native_meter,
                 observation.final,
+                observation.estimated,
             )
             if prior is not None and changed:
                 observation = observation.model_copy(update={"revision": prior.revision + 1})
             if changed:
-                record.observations[interaction] = observation
-                record.observation_history[(interaction, observation.revision)] = observation
-                usage_event = event(
-                    record.session.ref,
-                    interaction,
-                    root,
-                    "usage.observed",
-                    {
-                        "observation_id": observation.id,
-                        "revision": observation.revision,
-                    },
-                    identity=f"usage:{observation.revision}",
-                    now=now(),
-                )
-                self._append(record, (usage_event,))
+                self._save_usage(record, interaction, root, observation)
             normalized = saved_events(
                 raw,
                 record.session.ref,
@@ -589,6 +586,22 @@ class Base:
             raise ProviderError(
                 "upstream", retryable=False, native_code="malformed_interaction"
             ) from None
+
+    def _save_usage(
+        self, record: SessionRecord, interaction: str, root: str, observation: UsageObservation
+    ) -> None:
+        record.observations[interaction] = observation
+        record.observation_history[(interaction, observation.revision)] = observation
+        usage_event = event(
+            record.session.ref,
+            interaction,
+            root,
+            "usage.observed",
+            {"observation_id": observation.id, "revision": observation.revision},
+            identity=f"usage:{observation.revision}",
+            now=now(),
+        )
+        self._append(record, (usage_event,))
 
     def _append(self, record: SessionRecord, incoming: Sequence[Event]) -> None:
         for item in incoming:
@@ -1760,30 +1773,29 @@ class GeminiEvents(Base):
             try:
                 async for raw in source:
                     kind = raw.get("event_type")
-                    if kind == "step.delta" and previews:
-                        delta = object_value(raw["delta"])
-                        if delta.get("type") == "text":
-                            yield event(
-                                session,
-                                interaction,
-                                root,
-                                "agent.message.delta",
-                                {
-                                    "item_id": f"step:{raw.get('index', 0)}",
-                                    "content_index": 0,
-                                    "text": string(delta["text"]),
-                                    "preview_sequence": preview_sequence,
-                                },
-                                identity=str(raw.get("event_id") or f"preview:{preview_sequence}"),
-                                now=now(),
-                                preview=True,
-                                native_type="step.delta",
-                            )
-                            preview_sequence += 1
-                    elif kind == "interaction.completed" or (
-                        kind == "interaction.status_update"
-                        and raw.get("status") in (None, "requires_action", *OUTCOMES)
-                    ):
+                    update = kind == "interaction.status_update"
+                    over = kind == "interaction.completed" or (
+                        update and raw.get("status") in ("requires_action", *OUTCOMES)
+                    )
+                    if previews and kind == "step.delta" and (text := text_piece(raw)):
+                        yield event(
+                            session,
+                            interaction,
+                            root,
+                            "agent.message.delta",
+                            {
+                                "item_id": f"step:{raw.get('index', 0)}",
+                                "content_index": 0,
+                                "text": text,
+                                "preview_sequence": preview_sequence,
+                            },
+                            identity=str(raw.get("event_id") or f"preview:{preview_sequence}"),
+                            now=now(),
+                            preview=True,
+                            native_type="step.delta",
+                        )
+                        preview_sequence += 1
+                    elif over or (update and raw.get("status") is None):
                         # Status events alone have no saved final content. Fetch
                         # canonical steps; EOF or a child/native event is never an end.
                         # A plain progress update changes nothing a reconcile would see.
@@ -1819,6 +1831,21 @@ class GeminiEvents(Base):
                         if gap.id not in delivered:
                             delivered.add(gap.id)
                             yield gap
+                    if previews and not over and (used := running_usage(raw)) is not None:
+                        # Told only here while the run goes on: a read of it has none.
+                        yield event(
+                            session,
+                            interaction,
+                            root,
+                            "usage.observed",
+                            {"observation_id": f"gemini:{interaction}:usage", "revision": 1},
+                            identity=f"running_usage:{preview_sequence}",
+                            now=now(),
+                            preview=True,
+                            native_type=str(kind),
+                            record={"id": interaction, "status": "in_progress", "usage": used},
+                        )
+                        preview_sequence += 1
             finally:
                 close = getattr(source, "aclose", None)
                 if close is not None:

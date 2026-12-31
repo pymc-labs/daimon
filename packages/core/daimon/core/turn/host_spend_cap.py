@@ -22,11 +22,12 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING
 
 import structlog
 from daimon.core.pricing import ProviderPrice, provider_cost_of
 from mux.contracts.ids import ModelRef, Provider
+from mux.contracts.receipts import StopObservation
 from mux.contracts.usage import UsageObservation
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 
@@ -187,12 +188,15 @@ class SpendGuard:
     def _over(self) -> bool:
         return self._limit is not None and self._spent + self._held > self._limit
 
-    async def stop(self, interrupt: Callable[..., Awaitable[object]]) -> NoReturn:
-        """Cancel the reply that passed the limit and end it, saying why."""
+    async def stop(self, interrupt: Callable[..., Awaitable[StopObservation]]) -> None:
+        """Cancel the reply that passed the limit and end it, saying why. One that had
+        finished by then goes on: its answer is paid for."""
         from daimon.core.turn.driver import InterruptedDuringRecovery
 
         assert self._limit is not None, "only a limit stops a reply"
-        await interrupt(timeout_s=30.0)
+        if (await interrupt(timeout_s=30.0)).outcome == "completed":
+            self._limit = None
+            return
         await self.notify()
         raise InterruptedDuringRecovery(phase="replay") from SpendLimitPassed(self._limit)
 

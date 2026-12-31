@@ -5,17 +5,21 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from itertools import count
 from typing import Any, cast
 
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsEventParams
 from daimon.core.mux_backend import TurnBackendRequest
 from daimon.core.pricing import ProviderPrice
-from daimon.core.turn.driver import run_turn
+from daimon.core.turn import gemini as gemini_turn
+from daimon.core.turn.driver import InterruptedDuringRecovery, run_turn
 from daimon.core.turn.gemini import PROFILE, GeminiTurnIO
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.io import TurnConnectionLost
+from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.posture import BillingExempt
+from daimon.core.turn.provider_events import UnsavedText
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -30,6 +34,7 @@ from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
+from pydantic import JsonValue
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="host", authorization_id="offline")
 CHANNEL = ChannelRef(tenant_id="t", platform="test", channel_id="c")
@@ -267,18 +272,15 @@ async def test_eof_without_root_outcome_is_a_replayable_connection_loss(harness:
     )
 
 
-@pytest.mark.asyncio
-async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(harness: Harness) -> None:
-    from itertools import count
+async def one_cent(harness: Harness) -> tuple[GeminiTurnIO, list[str]]:
+    """A turn with a 1 cent limit that was just sent, and who was told of a stop.
 
-    from daimon.core.turn.driver import InterruptedDuringRecovery
-
+    64 input and 11 output tokens at $1000 a million are 7.5 cents."""
     told: list[str] = []
 
     async def notify() -> None:
         told.append("notified")
 
-    # 64 input and 11 output tokens at $1000/M is 7.5 cents, past a 1 cent limit.
     price = ProviderPrice(
         "gemini", "gemini-3.8-flash", date(2020, 1, 1), Decimal(1000), Decimal(1000), Decimal(1)
     )
@@ -286,14 +288,65 @@ async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(harness: Harnes
     guard = SpendGuard(
         limit_cents=1, price=price, notify=notify, provider="gemini", clock=lambda: next(ticks)
     )
-    harness.transport.responses.append(interaction("costly"))
     io = GeminiTurnIO(harness.backend, SCOPE, harness.session, spend_guard=guard)
-    stream = await io.open_stream(read_timeout_s=1)
     await io.send([{"type": "user.message", "content": [{"type": "text", "text": "hi"}]}])
-    with pytest.raises(InterruptedDuringRecovery):
-        async for _ in stream:
-            pass
+    return io, told
+
+
+def piece(text: str, **told: JsonValue) -> Object:
+    delta: JsonValue = {"type": "text", "text": text}
+    return {"event_type": "step.delta", "index": 0, "delta": delta, **told}
+
+
+@pytest.mark.asyncio
+async def test_a_running_turn_over_the_spend_limit_is_stopped_and_told(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gemini tells what a run used so far on its stream alone, refuses a stop while that
+    stream is attached and for some seconds after it closed (observed 2026-12-28)."""
+    monkeypatch.setattr(gemini_turn, "STOP_RETRY_S", (0.01, 0.01, 0.01))
+    running = interaction("costly", status="in_progress")
+    used = running.pop("usage")
+    harness.transport.responses.append(running)
+    harness.transport.held_streams.add("costly")
+    harness.transport.streams["costly"] = [piece("So far", metadata={"usage": used})]
+    harness.transport.still_refused["costly"] = 2
+    # Read before each of the three stops, for the second and third also after the wait.
+    harness.transport.reads["costly"] = [running] * 6 + [interaction("costly", status="cancelled")]
+    written = UnsavedText()
+    observation = TurnObservation(None, None, "slack", on_text=written.hear)  # pyright: ignore[reportArgumentType]
+    with observation.activate():
+        io, told = await one_cent(harness)
+        stream = await io.open_stream(read_timeout_s=5)
+        with pytest.raises(InterruptedDuringRecovery):
+            async for _ in stream:
+                pass
     assert told == ["notified"]
+    assert harness.transport.cancelled == ["costly"], "asked again until Gemini took it"
+    assert written.texts("") == ["So far"], "what came with the last count is kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told_first", [False, True])
+async def test_an_answer_that_is_finished_is_kept_over_the_spend_limit(
+    harness: Harness, told_first: bool
+) -> None:
+    """It is paid for. Gemini may tell the cost while the run goes on, or with the answer."""
+    running = interaction("costly", status="in_progress")
+    used = running.pop("usage")
+    finished = interaction("costly", text="The whole answer.")
+    harness.transport.responses.append(running if told_first else finished)
+    if told_first:
+        harness.transport.held_streams.add("costly")
+        harness.transport.streams["costly"] = [piece("The whole", metadata={"usage": used})]
+        harness.transport.reads["costly"] = [finished]
+    io, told = await one_cent(harness)
+    stream = await io.open_stream(read_timeout_s=5)
+    natives = [frame.native async for frame in stream if frame.native is not None]
+    said = [n.content[0].text for n in natives if n.type == "agent.message" and n.content]
+    assert said[-1] == "The whole answer." and natives[-1].type == "session.status_idle"
+    assert told == [] and harness.transport.cancelled == [], "nothing was stopped"
+    assert harness.transport.opened == ["costly"], "the finished run is not opened again"
 
 
 @pytest.mark.asyncio
@@ -312,6 +365,22 @@ async def test_restart_cancel_uses_provider_root_and_requires_observed_stop(
     stopped = await restarted.interrupt(timeout_s=1)
     assert stopped.stopped and stopped.outcome == "interrupted"
     assert harness.transport.cancelled == ["running"] and len(harness.transport.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_stop_is_not_asked_again_once_the_run_is_over(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gemini_turn, "STOP_RETRY_S", (0.01, 0.01, 0.01))
+    running = interaction("running", status="in_progress")
+    harness.transport.responses.append(running)
+    io = GeminiTurnIO(harness.backend, SCOPE, harness.session)
+    await io.send([{"type": "user.message", "content": [{"type": "text", "text": "hi"}]}])
+    harness.transport.still_refused["running"] = 9
+    harness.transport.reads["running"] = [running, interaction("running")]
+    stopped = await io.interrupt(timeout_s=5)
+    assert stopped.stopped and stopped.outcome == "completed", "it finished by itself"
+    assert harness.transport.still_refused["running"] == 8, "Gemini was asked once"
 
 
 def test_foreign_tenant_refuses_before_any_io(harness: Harness) -> None:
@@ -502,7 +571,9 @@ async def test_close_disposes_stream_returned_by_cancel_resistant_opener(
         async def aclose(self) -> None:
             closed.append("closed")
 
-    async def opening(scope: Scope, session: ResourceRef) -> AsyncIterator[Event]:
+    async def opening(
+        scope: Scope, session: ResourceRef, *, previews: bool = False
+    ) -> AsyncIterator[Event]:
         entered.set()
         try:
             await asyncio.Event().wait()
@@ -611,7 +682,10 @@ async def test_idle_stream_while_running_keeps_polling_then_delivers_once(
 
 
 @pytest.mark.asyncio
-async def test_idle_stream_past_the_real_deadline_is_the_ceiling(harness: Harness) -> None:
+async def test_idle_stream_past_the_real_deadline_is_the_ceiling(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gemini_turn, "ABANDON_TIMEOUT_S", 0.05)  # this wire never says it stopped
     state, lifecycle = await stalled_turn(harness, flip_after_opens=None, deadline_s=1.0)
     assert state.termination == TerminationReason.CEILING
     assert len(lifecycle.terminal_failures) == 1 and not lifecycle.terminal_success

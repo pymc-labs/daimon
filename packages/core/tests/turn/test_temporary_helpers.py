@@ -546,6 +546,7 @@ async def test_a_running_helper_is_priced_from_what_it_used(
         assert each.cost(TurnState(content=said), ended=False) == 0
         assert each.cost(TurnState(content=said), ended=True) == UNREPORTED_USD, "never free"
         assert each.cost(TurnState(), ended=True) == 0, "a provider that was down cost nothing"
+        assert each.cost(TurnState(), ended=True, stopped=True) == UNREPORTED_USD
 
 
 def test_helpers_share_one_budget_and_a_cost_never_shrinks() -> None:

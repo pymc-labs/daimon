@@ -70,6 +70,32 @@ def observation_from_interaction(
     )
 
 
+def estimate(untold: UsageObservation, running: UsageObservation) -> UsageObservation:
+    """`untold`, a reading that tells no usage, with the counts of `running`: what the run had
+    used when its stream last said so."""
+    counts = (
+        "input_tokens",
+        "input_cached_tokens",
+        "output_tokens",
+        "output_reasoning_tokens",
+        "native_meter",
+        "completeness",
+        "web_searches",
+    )
+    return untold.model_copy(
+        update={**{name: getattr(running, name) for name in counts}, "estimated": True}
+    )
+
+
+def running_usage(raw: Mapping[str, JsonValue]) -> dict[str, JsonValue] | None:
+    """What an event of a stream says its interaction used so far, if it does: on the event or
+    its `interaction`, or in the `metadata` any event may carry (documented by the SDK)."""
+    for holder in (raw, raw.get("interaction"), raw.get("metadata")):
+        if isinstance(holder, Mapping) and isinstance(usage := holder.get("usage"), dict) and usage:
+            return usage
+    return None
+
+
 def provider_time(raw: Mapping[str, JsonValue]) -> datetime | None:
     """The interaction's last `updated` time (else `created`), in UTC; None if it has none."""
     active = raw.get("updated") or raw.get("created")

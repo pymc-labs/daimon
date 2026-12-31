@@ -38,6 +38,7 @@ from daimon.core.turn.io import (
     TurnStream,
     neutral_inputs,
 )
+from daimon.core.turn.outcomes import note_text
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
 from daimon.core.turn.termination import ProviderTerminalFailure, normalized_termination_reason
 from mux.contracts.actions import InputEvent, UserMessage, UserToolResult
@@ -70,6 +71,7 @@ from mux.drivers.gemini import (
     FlashTransport,
     GCSSecretResolver,
     GeminiManagedAgents,
+    GeminiUsage,
     MCPSecretResolver,
     SkillBundlePublisher,
     SkillFiles,
@@ -78,6 +80,7 @@ from mux.drivers.gemini import (
     compile_agent,
     compile_environment,
 )
+from mux.drivers.gemini.usage import observation_from_interaction
 from mux.errors import ContinuityLost, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS
 from mux.state.store import StateStore
@@ -88,8 +91,12 @@ _DISPLAY = TypeAdapter[BetaManagedAgentsSessionEvent](BetaManagedAgentsSessionEv
 _INPUTS = TypeAdapter(list[dict[str, JsonValue]])
 log = structlog.get_logger(__name__)
 
-#: Most a host terminal failure waits to stop the native interaction.
-ABANDON_TIMEOUT_S = 10.0
+#: How long after each refused stop Gemini is asked again: it refuses one while a stream
+#: is attached to the run, and for some seconds after that stream closed.
+STOP_RETRY_S = (1.0, 2.0, 4.0, 8.0, 16.0)
+#: Most a host terminal failure waits to stop the native interaction: all of `STOP_RETRY_S`,
+#: and the last answer.
+ABANDON_TIMEOUT_S = 40.0
 #: First backoff after a failed stream open/read; doubles per consecutive
 #: failure (jittered, capped at 32x). Any delivered event resets it.
 STREAM_RETRY_BASE_S = 1.0
@@ -345,6 +352,12 @@ class GeminiTurnIO:
         # `_refused_reopen`) from a refused first open.
         self._opened_roots: set[str] = set()
         self.status_since_open: str | None = None
+        # What each running interaction used so far, by usage id (`hear_preview`).
+        self._running: dict[str, UsageObservation] = {}
+        # The host has ended the turn, or asked Gemini to: no later reading is waited for.
+        self._given_up = False
+        # Gemini refused the last stop we asked for, or never answered it.
+        self._stop_unanswered = False
 
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
         inputs: list[InputEvent] = []
@@ -695,27 +708,58 @@ class GeminiTurnIO:
             if frame.native is not None
         ]
 
+    async def hear_preview(self, event: Event) -> None:
+        """A piece of the message being written, or what the run used so far. Gemini tells
+        both only on its stream while the run goes on, and neither is saved."""
+        if event.turn_id is None or event.turn_id != self.root:
+            return
+        note_text(event)
+        record = event.native.record
+        if event.type != "usage.observed" or not isinstance(record, dict):
+            return
+        try:
+            usage = observation_from_interaction(
+                record,
+                self.session,
+                revision=1,
+                observed_at=event.observed_at,
+                root_turn=event.turn_id,
+                model=ModelRef(provider="gemini", id=FLASH_PRIMARY),  # the price names its own
+            )
+        except ValueError:
+            log.warning("turn.gemini_running_usage_unreadable", session_id=self.session.id)
+            return
+        self._running[usage.id] = usage
+        await self.enforce_spend_limit(event)
+
     async def enforce_spend_limit(self, event: Event) -> None:
         """Cancel the root once its priced usage passes the row's limit (host-side cap)."""
         guard = self._spend_guard
         if guard is None or event.turn_id != self.root or event.type == "session.turn_ended":
             return
         try:
-            over = await guard.exceeded(self._local_usage)
+            over = await guard.exceeded(self._usage_so_far)
         except (ProviderError, TimeoutError) as error:
             over = guard.unread(error)
-        if over:
-            await guard.stop(self.interrupt)
+        if not over:
+            return
+        streams = tuple(self._streams)
+        for stream in streams:
+            await stream.detach()  # Gemini refuses a stop while a stream is attached.
+        await guard.stop(self.interrupt)
+        for stream in streams:
+            await stream.catch_up()  # It had finished by itself: its saved answer goes on.
 
     async def replay_usage(self) -> Sequence[UsageObservation]:
         if self._delivery_unknown and self.root is None:
             return ()
         async with asyncio.timeout(REPLAY_TIMEOUT_S):
             await self.backend.usage.reconcile(self.scope, self.session)
-            return await self._local_usage()
+            return await self._known_usage()
 
     async def replay_usage_after_rate_limit(self) -> Sequence[UsageObservation]:
         """Fetch-only exception policy for an already finalized host failure."""
+        self._given_up = True
         async with asyncio.timeout(REPLAY_TIMEOUT_S):
             try:
                 await self.backend.usage.reconcile(self.scope, self.session)
@@ -731,19 +775,20 @@ class GeminiTurnIO:
                 # Local reads and validation are deliberately outside the
                 # native fetch handler. Their failures must still propagate.
             else:
-                return await self._local_usage()
+                return await self._known_usage()
             return await self.retained_usage()
 
     async def retained_usage(self) -> Sequence[UsageObservation]:
         """Bounded local proof; unknown is retained, absent proof is refused."""
+        self._given_up = True
         async with asyncio.timeout(REPLAY_TIMEOUT_S):
-            records = await self._history()
             root = self.root
+            values = () if root is None else await self._known_usage()
+            records = await self._history()
             if root is None or not any(
                 e.turn_id == root and e.type == "user.message" for e in records
             ):
                 raise ProviderError("upstream", retryable=False, native_code="missing_usage_root")
-            values = await self._local_usage()
             if not values:
                 raise ProviderError(
                     "upstream", retryable=False, native_code="missing_retained_usage"
@@ -776,24 +821,49 @@ class GeminiTurnIO:
                 latest[observation.id] = observation
         return tuple(latest.values())
 
-    def idle_running(self) -> None:
-        """The driver's idle check read `running`: open streams catch up (see `wake`)."""
-        for stream in self._streams:
-            stream.wake()
+    async def _known_usage(self) -> Sequence[UsageObservation]:
+        """The saved usage. A run that is over, or given up, and that no reading told the
+        usage of, keeps what its stream last said it had used."""
+        usages = await self._local_usage()
+        untold = [
+            running
+            for usage in usages
+            if usage.completeness != "measured"
+            and (usage.final or self._given_up)
+            and (running := self._running.get(usage.id)) is not None
+            and running.completeness == "measured"
+        ]
+        if not untold:
+            return usages
+        driver = self.backend.usage
+        assert isinstance(driver, GeminiUsage), "the Gemini codec runs on the Gemini driver"
+        for running in untold:
+            await driver.keep_running(self.scope, self.session, running)
+        return await self._local_usage()
+
+    async def _usage_so_far(self) -> Sequence[UsageObservation]:
+        """The saved usage, with a run's own count until Gemini tells its final one."""
+        usages = {usage.id: usage for usage in await self._local_usage()}
+        for id_, running in self._running.items():
+            if (saved := usages.get(id_)) is None or not saved.final:
+                usages[id_] = running
+        return tuple(usages.values())
 
     def forget_stream(self, stream: _LazyStream) -> None:
         if stream in self._streams:
             self._streams.remove(stream)
 
-    async def abandon_native(self, *, timeout_s: float = ABANDON_TIMEOUT_S) -> None:
+    async def abandon_native(self, *, timeout_s: float | None = None) -> None:
         """Stop a still-running interaction after the host gave up on the turn.
 
         Best effort and bounded: a host failure must not leave Gemini working
         (and spending) on a reply nobody will deliver.
         """
+        self._given_up = True
         root = self.root
         if root is None:
             return
+        timeout_s = ABANDON_TIMEOUT_S if timeout_s is None else timeout_s
         try:
             async with asyncio.timeout(timeout_s):
                 projection = await self.backend.events.reconcile(self.scope, self.session)
@@ -838,11 +908,12 @@ class GeminiTurnIO:
                 raise UnsupportedCapability(("unknown_cancel_root",), PROFILE)
 
             async def deliver(key: str) -> CancelReceipt:
-                receipt = await self.backend.events.cancel(
-                    self.scope, self.session, turn_id=root, key=f"driver:{key}"
-                )
+                receipt = await self._ask_to_stop(root, f"driver:{key}")
                 return receipt.model_copy(update={"operation_id": key})
 
+            self._given_up = True
+            # A stop Gemini refused, or never answered, is asked again as a new operation.
+            again = str(uuid4()) if self._stop_unanswered else None
             try:
                 receipt = (
                     await deliver(str(uuid4()))
@@ -856,6 +927,7 @@ class GeminiTurnIO:
                         lambda r: (
                             "outcome_unknown" if r.status == "outcome_unknown" else "accepted"
                         ),
+                        operation_key=again,
                     )
                 )
             except UncertainSend as error:
@@ -892,6 +964,37 @@ class GeminiTurnIO:
                     min(0.05, max(0, (deadline - datetime.now(UTC)).total_seconds()))
                 )
 
+    async def _ask_to_stop(self, root: str, key: str) -> CancelReceipt:
+        """Ask again while Gemini refuses (`STOP_RETRY_S`). All of it is one durable
+        operation: a second one is never sent while the outcome of the first is unknown."""
+
+        async def ask(attempt: str) -> CancelReceipt:
+            self._stop_unanswered = True
+            receipt = await self.backend.events.cancel(
+                self.scope, self.session, turn_id=root, key=f"{key}:{attempt}"
+            )
+            self._stop_unanswered = receipt.status == "outcome_unknown"
+            return receipt
+
+        for attempt, wait_s in enumerate(STOP_RETRY_S):
+            try:
+                return await ask(str(attempt))
+            except ProviderError as error:
+                if not _refused_stop(error):
+                    raise
+                log.warning(
+                    "turn.gemini_stop_refused",
+                    session_id=self.session.id,
+                    provider_message=error.native_message,
+                    causes=backend_refusal_causes(error),
+                    again_in_s=wait_s,
+                )
+            await asyncio.sleep(wait_s)
+            seen = await self.backend.events.reconcile(self.scope, self.session)
+            if seen.state != "running":
+                break  # Over by itself, which the driver then says without asking Gemini.
+        return await ask("last")
+
     async def archive(self) -> None:
         # Native unsupported archive remains typed; never send an Anthropic call.
         await self.backend.sessions.archive(self.scope, self.session, key=str(uuid4()))
@@ -901,6 +1004,11 @@ class _StreamFailure(Exception):
     def __init__(self, phase: str, error: ProviderError) -> None:
         super().__init__(phase)
         self.phase, self.error = phase, error
+
+
+def _refused_stop(error: ProviderError) -> bool:
+    """A plain 400, not one of the driver's own checks (a native code)."""
+    return error.native_error_code == "http_400" and error.native_code is None
 
 
 def _refused_reopen(error: ProviderError) -> bool:
@@ -943,10 +1051,6 @@ def _transient_stream_error(error: ProviderError) -> bool:
 NO_TOOLS_REPLY = "No tools are available here; answer directly."
 
 
-async def _next_event(source: AsyncIterator[Event]) -> Event:
-    return await source.__anext__()
-
-
 class _LazyStream(AsyncIterator[TurnEvent]):
     def __init__(self, io: GeminiTurnIO, timeout_s: float) -> None:
         self.io, self.timeout_s = io, timeout_s
@@ -958,21 +1062,9 @@ class _LazyStream(AsyncIterator[TurnEvent]):
         self._root: str | None = None
         self._ended = False
         self._reader: asyncio.Task[object] | None = None
-        self._wake = asyncio.Event()
-        self._pull: asyncio.Task[Event] | None = None
 
     def ready(self) -> None:
         self._gate.set()
-
-    def wake(self) -> None:
-        """Catch up from stored history without closing the stream.
-
-        Gemini's stream only says when an interaction needs action or ends. While it
-        runs, a status read stores no steps, only a new usage reading when the meter
-        changes; this replays that into the stream so the spend limit keeps up while
-        the stream stays open.
-        """
-        self._wake.set()
 
     def __aiter__(self) -> _LazyStream:
         return self
@@ -989,33 +1081,18 @@ class _LazyStream(AsyncIterator[TurnEvent]):
                 await self._gate.wait()
                 if self._closed:
                     raise StopAsyncIteration
-                if self._source is None:
-                    await self._open()
                 while True:
                     if self._buffer:
                         frame = self._buffer.popleft()
+                    elif self._ended:
+                        await self.close()
+                        raise StopAsyncIteration
+                    elif self._source is None:
+                        await self._open()
+                        continue
                     else:
-                        if self._ended:
-                            await self.close()
-                            raise StopAsyncIteration
-                        # Opened above, or reopened by `_no_tools` on a continuation.
-                        assert self._source is not None
-                        if self._pull is None:
-                            self._pull = asyncio.ensure_future(_next_event(self._source))
-                        waker = asyncio.ensure_future(self._wake.wait())
                         try:
-                            await asyncio.wait(
-                                {self._pull, waker}, return_when=asyncio.FIRST_COMPLETED
-                            )
-                        finally:
-                            waker.cancel()
-                        if not self._pull.done():
-                            self._wake.clear()
-                            await self._catch_up()
-                            continue
-                        pull, self._pull = self._pull, None
-                        try:
-                            event = pull.result()
+                            event = await self._source.__anext__()
                         except ProviderError as error:
                             raise _StreamFailure("read", error) from error
                         except StopAsyncIteration:
@@ -1023,6 +1100,7 @@ class _LazyStream(AsyncIterator[TurnEvent]):
                                 "Gemini stream ended without an authoritative root outcome"
                             ) from None
                         if event.authority == "preview":
+                            await self.io.hear_preview(event)
                             continue
                         usage = event.type == "usage.observed"  # only it reads the list
                         frame = self.io.frame(
@@ -1043,6 +1121,7 @@ class _LazyStream(AsyncIterator[TurnEvent]):
                     self.io.check_terminal(normalized)
                     self._ended |= normalized.type == "session.turn_ended"
                     self.io.stream_failures = 0
+                    note_text(normalized)  # first: the limit can end the reply here
                     await self.io.enforce_spend_limit(normalized)
                     return frame
         except _StreamFailure as failure:
@@ -1098,16 +1177,18 @@ class _LazyStream(AsyncIterator[TurnEvent]):
     async def _open(self) -> None:
         self._root = self.io.root
         try:
-            self._source = await self.io.backend.events.open_stream(self.io.scope, self.io.session)
+            self._source = await self.io.backend.events.open_stream(
+                self.io.scope, self.io.session, previews=True
+            )
         except ProviderError as error:
             raise _StreamFailure("open", error) from error
         self.io.stream_opened(self._root)
         if self._closed:
-            await self._drop_source()
+            await self.detach()
             raise StopAsyncIteration
-        await self._catch_up()
+        await self.catch_up()
 
-    async def _catch_up(self) -> None:
+    async def catch_up(self) -> None:
         """Buffer this root's stored events; `_seen` drops the ones already sent."""
         answered = self.io.no_tools_answers
         frames = await self.io.replay_turn_events(reconcile=False)
@@ -1115,11 +1196,11 @@ class _LazyStream(AsyncIterator[TurnEvent]):
             # The replay answered a pending sentinel call: this stream belongs to
             # the interaction that asked. Follow the continuation instead of
             # waiting out the read timeout on a stream that will never speak.
-            await self._drop_source()
+            await self.detach()
             self.io.status_since_open = None  # read before the continuation existed
             try:
                 self._source = await self.io.backend.events.open_stream(
-                    self.io.scope, self.io.session
+                    self.io.scope, self.io.session, previews=True
                 )
             except ProviderError as error:
                 raise _StreamFailure("open", error) from error
@@ -1142,7 +1223,7 @@ class _LazyStream(AsyncIterator[TurnEvent]):
             # The answer continues as a new interaction of the same root turn;
             # a status read before it says nothing about that interaction.
             self.io.status_since_open = None
-            await self._drop_source()
+            await self.detach()
             await self._open()
         return True
 
@@ -1156,19 +1237,12 @@ class _LazyStream(AsyncIterator[TurnEvent]):
             reader.cancel()
             with suppress(asyncio.CancelledError, StopAsyncIteration):
                 await reader
-        await self._drop_source()
+        await self.detach()
         self.io.forget_stream(self)
 
-    async def _drop_source(self) -> None:
-        pull, self._pull = self._pull, None
+    async def detach(self) -> None:
+        """Close the connection to Gemini, not the stream: what is buffered still goes on."""
         source, self._source = self._source, None
-        try:
-            if pull is not None:
-                pull.cancel()
-                await asyncio.wait({pull})  # never raises the read's own error
-                if not pull.cancelled():
-                    pull.exception()  # retrieved: a closed stream's read error is moot
-        finally:
-            close = getattr(source, "aclose", None)
-            if close is not None:
-                await close()
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            await close()

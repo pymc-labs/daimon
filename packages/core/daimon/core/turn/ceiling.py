@@ -19,6 +19,7 @@ __all__ = [
     "PINNED_CHAT_TOKEN_MAX_TTL_S",
     "current_turn_deadline",
     "turn_deadline",
+    "ahead_of",
     "helper_deadline",
     "remaining_s",
     "CEILING_MESSAGE",
@@ -89,10 +90,15 @@ def turn_deadline(
 HELPER_MARGIN_S: float = 3.0 * 60.0
 
 
+def ahead_of(deadline: datetime, margin_s: float, *, now: datetime) -> datetime:
+    """`margin_s` before `deadline`, or a fifth of the time left when that is less."""
+    left = max((deadline - now).total_seconds(), 0.0)
+    return deadline - timedelta(seconds=min(margin_s, left / 5))
+
+
 def helper_deadline(deadline: datetime, *, now: datetime) -> datetime:
     """When the helpers of a turn that ends at `deadline` run out of time."""
-    left = max((deadline - now).total_seconds(), 0.0)
-    return deadline - timedelta(seconds=min(HELPER_MARGIN_S, left / 5))
+    return ahead_of(deadline, HELPER_MARGIN_S, now=now)
 
 
 def remaining_s(deadline: datetime, *, now: datetime, refuse_expired: bool = False) -> float:

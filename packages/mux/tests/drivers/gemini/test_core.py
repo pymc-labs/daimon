@@ -19,10 +19,12 @@ from mux.contracts.resources import (
     SessionSpec,
     ToolSpec,
 )
+from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.core import MAX_INLINE_VIDEO_BYTES, compile_agent
 from mux.drivers.gemini.storage import ALL, Keys
 from mux.drivers.gemini.transport import NO_TOOLS_TOOL, Object, close_iterator
+from mux.drivers.gemini.usage import observation_from_interaction
 from mux.errors import (
     ContinuityLost,
     ExtensionVersionError,
@@ -420,15 +422,120 @@ async def test_previews_and_eof_do_not_complete_or_bill_a_turn(setup: Setup) -> 
     t.responses.append(native(status="in_progress", steps=[], usage=None))
     await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
     t.streams["i1"] = [
+        {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": ""}},
         {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": "preview"}},
+        {"event_type": "step.delta", "index": 1, "delta": {"type": "thought_summary"}},
         {"event_type": "native.child.completed"},
     ]
     streamed = [e async for e in ma.events.stream(SCOPE, s.ref, previews=True)]
-    assert len(streamed) == 1 and streamed[0].authority == "preview"
+    assert len(streamed) == 1 and streamed[0].authority == "preview", "only text is a piece"
     assert t.stream_closed
     current = await ma.sessions.retrieve(SCOPE, s.ref)
     assert current.state == "running" and current.active_root_turn is not None
     assert (await ma.usage.reconcile(SCOPE, s.ref))[0].output_tokens is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place", ["event", "interaction", "metadata"])
+async def test_a_run_tells_what_it_used_so_far_on_its_stream_alone(
+    setup: Setup, place: str
+) -> None:
+    ma, t, _, _, s, _ = setup
+    t.responses.append(native(status="in_progress", steps=[], usage=None))
+    await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
+    # observed 2026-12-28 that the stream tells tokens; which place is documented only.
+    used: JsonValue = {"total_input_tokens": 40, "total_output_tokens": 7}
+    told: Object = {"usage": used} if place == "event" else {place: {"usage": used}}
+    t.streams["i1"] = [{"event_type": "step.stop", "index": 0, **told}]
+    assert [e async for e in ma.events.stream(SCOPE, s.ref)] == [], "only whoever asks hears it"
+    [event] = [e async for e in ma.events.stream(SCOPE, s.ref, previews=True)]
+    assert (event.type, event.authority) == ("usage.observed", "preview")
+    assert event.native.record == {"id": "i1", "status": "in_progress", "usage": used}
+    assert (await ma.usage.reconcile(SCOPE, s.ref))[0].output_tokens is None, "it is not saved"
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_names_no_status_also_tells_what_the_run_used(setup: Setup) -> None:
+    """Its run is read, as its status may have changed, and what it tells is heard too."""
+    ma, t, _, _, s, _ = setup
+    t.responses.append(native(status="in_progress", steps=[], usage=None))
+    await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
+    t.streams["i1"] = [{"event_type": "interaction.status_update", "metadata": {"usage": _used(7)}}]
+    reads = len(t.read_requests)
+    heard = [e async for e in ma.events.stream(SCOPE, s.ref, previews=True)]
+    assert [e.type for e in heard if e.authority == "preview"] == ["usage.observed"]
+    assert len(t.read_requests) == reads + 1
+
+
+def _used(output_tokens: int) -> Object:
+    return {
+        "total_input_tokens": 40,
+        "total_output_tokens": output_tokens,
+        "total_thought_tokens": 0,
+    }
+
+
+def _running(untold: UsageObservation, output_tokens: int) -> UsageObservation:
+    """What the stream of a run said it had used so far."""
+    assert untold.turn_id is not None and untold.model is not None
+    return observation_from_interaction(
+        {"id": "i1", "status": "in_progress", "usage": _used(output_tokens)},
+        untold.session,
+        revision=1,
+        observed_at=datetime.now(UTC),
+        root_turn=untold.turn_id,
+        model=untold.model,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [30, 40, 55], ids=["less", "the-same", "more"])
+async def test_what_a_cut_off_run_used_is_an_estimate_until_gemini_tells_it(
+    setup: Setup, told: int
+) -> None:
+    ma, t, _, _, s, _ = setup
+    # Gemini's `updated` stays equal to `created`, so every read has the same stamp.
+    stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
+
+    def read(status: str, usage: Object | None) -> Object:
+        return native(status=status, steps=[], usage=usage, created=stamp, updated=stamp)
+
+    async def last() -> UsageObservation:
+        return (await ma.usage.list(SCOPE, s.ref, page=PageRequest())).data[-1]
+
+    t.responses.append(read("in_progress", None))
+    await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
+    untold = await last()
+    await ma.usage.keep_running(SCOPE, s.ref, _running(untold, 40))
+    kept = await last()
+    assert (kept.id, kept.revision) == (untold.id, 2)
+    assert (kept.completeness, kept.estimated, kept.final) == ("measured", True, False)
+    assert (kept.input_tokens, kept.output_tokens, kept.native_meter) == (40, 40, _used(40))
+
+    t.saved["i1"] = read("cancelled", None)
+    await ma.usage.reconcile(SCOPE, s.ref)
+    ended = await last()
+    assert (ended.revision, ended.estimated, ended.final) == (3, True, True)
+    assert ended.output_tokens == 40, "a read that tells no usage takes nothing back"
+    assert (await ma.sessions.retrieve(SCOPE, s.ref)).state == "idle"
+
+    t.saved["i1"] = read("cancelled", _used(told))
+    await ma.usage.reconcile(SCOPE, s.ref)
+    reported = await last()
+    assert (reported.revision, reported.estimated, reported.final) == (4, False, True)
+    assert reported.output_tokens == told
+    await ma.usage.reconcile(SCOPE, s.ref)
+    assert await last() == reported
+
+
+@pytest.mark.asyncio
+async def test_an_estimate_never_replaces_what_gemini_told(setup: Setup) -> None:
+    ma, t, _, _, s, _ = setup
+    t.responses.append(native(usage=_used(20)))
+    await ma.events.send(SCOPE, s.ref, (MESSAGE,), key="first")
+    [told] = await ma.usage.reconcile(SCOPE, s.ref)
+    await ma.usage.keep_running(SCOPE, s.ref, _running(told, 40))
+    assert await ma.usage.reconcile(SCOPE, s.ref) == (told,)
 
 
 @pytest.mark.asyncio

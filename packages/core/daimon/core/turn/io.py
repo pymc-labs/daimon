@@ -25,6 +25,7 @@ from anthropic.types.beta.sessions import (
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.mux_backend import TurnBackendRequest, TurnRuntime, turn_backend
+from daimon.core.turn.outcomes import note_text, wants_text
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
 from daimon.core.turn.provider_actions import BoundProviderActions, ProviderActionApproval
 from daimon.core.turn.runtimes import hosted_backend
@@ -150,12 +151,12 @@ class _MuxStream(AsyncIterator[TurnEvent]):
             ):
                 await self._on_gap()
                 raise
-            await self._on_record(event)
             if event.authority == "preview":
-                # The existing host consumes finalized messages only. Preview
-                # authority cannot bill or end a turn. A journal may keep it
-                # in its separate preview namespace.
+                # The host consumes finalized messages only. Preview authority
+                # cannot bill or end a turn, and is not journaled.
+                note_text(event)
                 continue
+            await self._on_record(event)
             record = event.native.record
             if event.native.provider != "anthropic" or not isinstance(record, dict):
                 raise UnsupportedCapability(("legacy_event_codec",), "daimon.turn")
@@ -174,6 +175,7 @@ class _MuxStream(AsyncIterator[TurnEvent]):
                 if event.type == "usage.observed"
                 else None
             )
+            note_text(event)
             return TurnEvent(native, event, usage)
 
     async def close(self) -> None:
@@ -355,7 +357,7 @@ class MuxTurnIO:
         # The injected Events implementation owns its read timeout. The default
         # Anthropic composition receives this value when the host builds it.
         source = await _native_error_edge(
-            self._backend.events.open_stream(self._scope, self._session)
+            self._backend.events.open_stream(self._scope, self._session, previews=wants_text())
         )
         return _MuxStream(source, self._session, self._record, self._gap)
 
@@ -366,8 +368,7 @@ class MuxTurnIO:
     async def _record(self, event: Event) -> None:
         if self._persistence is not None:
             await self._persistence.record(self._session, event)
-        if event.authority != "preview":
-            self._remember_root(event)
+        self._remember_root(event)
 
     def _remember_root(self, event: Event) -> None:
         if event.turn_id is not None:

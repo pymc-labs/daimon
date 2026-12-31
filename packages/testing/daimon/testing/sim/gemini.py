@@ -95,7 +95,6 @@ class GeminiAPI(StrictFake):
         self.route("DELETE", env, lambda r, m: httpx.Response(200, json={}))
         self.route("POST", "/v1beta/interactions", self._create)
         self.route("GET", one, self._read)
-        self.route("POST", one + ":cancel", self._cancel)
         self.route("POST", "/v1beta/models/([^/:]+):generateContent", self._generate)
 
     def refuse(self, status: int, message: str, param: str | None = None) -> httpx.Response:
@@ -292,8 +291,3 @@ class GeminiAPI(StrictFake):
                 yield f"data: {json.dumps(event)}\n\n".encode()
 
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=follow())
-
-    def _cancel(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        raw = self.interactions[match[1]].raw
-        raw["status"] = "cancelled"
-        return httpx.Response(200, json=raw)

@@ -12,8 +12,8 @@ import json
 import re
 import socket
 from collections import defaultdict
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -89,6 +89,7 @@ from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Provider, ResourceRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
 from mux.contracts.usage import UsageObservation
+from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, NotHandled
 from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG, ma_model_usage
@@ -105,6 +106,7 @@ from .selfhosted_e2e import (
     PLATFORM,
     PROMPT,
     THREAD,
+    answer,
     replying,
 )
 from .test_selfhosted_moves import CLAUDE, OPENAI, A, Choice, ClaudeWire, _asks
@@ -119,6 +121,8 @@ GATED = "delete_post"
 EXTRA = "https://extra.example/mcp"
 CONNECTIONS_ONLY = "connections only"
 LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
+PIECES = ("event_start", "event_delta")
+"""Claude's events for a message being written, which it keeps no record of."""
 
 
 def _spent(output_tokens: int) -> dict[str, Any]:
@@ -145,6 +149,16 @@ def _said(words: str) -> dict[str, Any]:
     }
 
 
+def _writing(words: str) -> list[dict[str, Any]]:
+    """Claude's events for a message it has not finished (documented, never seen live)."""
+    message = {"id": "evt_writing", "type": "agent.message"}
+    piece = {"type": "content_delta", "index": 0, "content": {"type": "text", "text": words}}
+    return [
+        {"type": "event_start", "event": message},
+        {"type": "event_delta", "event_id": message["id"], "delta": piece},
+    ]
+
+
 def _ran_a_command() -> dict[str, Any]:
     """Claude's event for a call to the sandbox's shell."""
     return {
@@ -164,12 +178,23 @@ def listed_once(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _Live(httpx.AsyncByteStream):
-    """A session's events from when it is opened: Daimon listens before it sends a message."""
+    """A session's events from when it is opened: Daimon listens before it sends a message.
+    The pieces of a message being written go only to those who asked for them."""
 
-    def __init__(self) -> None:
+    def __init__(self, call: httpx.Request) -> None:
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        self.asked = 0
-        """How often the next event was asked for: each time, all before it were handled."""
+        self.pieces = "event_deltas" in str(call.url.params)
+        self.sent = self.asked = 0
+
+    def send(self, event: dict[str, Any]) -> None:
+        if self.pieces or event["type"] not in PIECES:
+            self.sent += 1
+            self.events.put_nowait(event)
+
+    @property
+    def handled(self) -> bool:
+        """The next event was asked for, so all before it were dealt with."""
+        return self.asked > self.sent
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         while True:
@@ -214,15 +239,15 @@ class Script:
         self._emit(session, answer)
         return sent
 
-    def _listen(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        self.listening[match[1]].append(live := _Live())
+    def _listen(self, call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        self.listening[match[1]].append(live := _Live(call))
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=live)
 
     def _emit(self, session: str, events: list[dict[str, Any]]) -> None:
-        self.wire.events[session] += events
+        self.wire.events[session] += [e for e in events if e["type"] not in PIECES]
         for live in self.listening[session]:
             for event in events:
-                live.events.put_nowait(event)
+                live.send(event)
 
     def copy_worked(self, session: str, output_tokens: int) -> str:
         """The session's agent put a new copy of itself to work, which is done. The event of
@@ -337,7 +362,9 @@ async def _asking(
     hosted: bool = True,
     confirm: Any = None,
     deadline: datetime | None = None,
+    guarded: bool = True,
 ) -> AsyncIterator[Turn]:
+    """Unless `guarded`, a test may move the loop's clock by more than a minute."""
     moves, e2e = team.moves, team.moves.e2e
     if hosted:
         _host(team)
@@ -355,7 +382,7 @@ async def _asking(
     )
     card = TurnObservation(e2e.sessionmaker, e2e.tenant_id, PLATFORM)
     async with (
-        hang_limit("the turn and its helpers"),
+        hang_limit("the turn and its helpers") if guarded else nullcontext(),
         turn_origin(
             e2e.sessionmaker,
             tenant_id=e2e.tenant_id,
@@ -687,6 +714,74 @@ async def test_a_stopped_helper_hands_over_what_it_had_written(
         async with team.moves.e2e.sessionmaker() as db:
             kept = await helper_folder.read_file(db, origin_id=turn.origin.id, path="LONG/reply.md")
         assert kept == f"{head}{texts['LONG'].strip()}".encode()
+
+
+def _writes(
+    team: Team, to: Choice, words: str
+) -> tuple[Callable[[], Awaitable[bool]], Callable[[], Any]]:
+    """The next helper on `to` gets as far as `words` of its answer: whether Daimon has heard
+    them, and whether the provider was told to stop it."""
+    claude, openai, gemini, e2e = team.moves.claude, team.moves.openai, team.gemini, team.moves.e2e
+
+    def once(seen: Callable[[], bool]) -> Callable[[], Awaitable[bool]]:
+        async def check() -> bool:
+            return seen()
+
+        return check
+
+    if to == CLAUDE:
+        listening = Script(claude, {"WRITE": _writing(words)}).listening
+        return (
+            once(lambda: any(live.sent and live.handled for [live] in listening.values())),
+            lambda: any(b"user.interrupt" in call.content for call in claude.calls),
+        )
+    if to == OPENAI:
+        openai.running, openai.writing = True, words
+        return once(openai.handled.is_set), lambda: openai.cancelled
+    if to == GEMINI:
+        gemini.running, gemini.writing = True, words
+        return once(gemini.handled.is_set), lambda: gemini.cancelled
+    # Its model is asked once more after them, so that its stream tells a usage after them.
+    e2e.pi.script([PROMPT, *answer(words)[:2], ASK])
+    e2e.gateway.script([say("Working")])
+
+    async def read_on() -> bool:
+        async with e2e.sessionmaker() as db:
+            usage = text("SELECT 1 FROM journal WHERE event ->> 'type' = 'usage.observed'")
+            return await db.scalar(usage) is not None
+
+    return read_on, lambda: any(c["type"] == "abort" for c in e2e.pi.records("command"))
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["stopped", "out-of-time"])
+@BACKENDS
+async def test_a_helper_cut_short_is_ended_at_its_provider_and_hands_over_the_message_it_was_writing(
+    team: Team, monkeypatch: pytest.MonkeyPatch, to: Choice, late: bool
+) -> None:
+    heard, ended = _writes(team, to, "It costs $4 a")
+    loop = asyncio.get_running_loop()
+    started, deadline = loop.time(), datetime.now(UTC) + timedelta(seconds=75)
+
+    async with _asking(team, hosted=to != A, deadline=deadline) as turn:
+        ask = await turn.ask("new", "WRITE", model=":".join(to), wait=False)
+
+        assert await eventually(heard)
+        assert not ended()
+        if late:
+            # 50 of the turn's 75 seconds pass. Its helpers have until 60, and are told before.
+            ahead = started + 50 - loop.time()
+            monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + ahead)
+            [cut] = await turn.wait(ask)
+        else:
+            cut = await turn.stop(ask)
+        assert ended(), "it must not go on at its provider"
+
+    how = "ran out of time" if late else "was stopped"
+    assert (cut.status, cut.reply) == (
+        "failed" if late else "stopped",
+        f"{ask.helper} {how} before it finished.\n\n"
+        "What it had written so far, unfinished:\nIt costs $4 a",
+    )
 
 
 @pytest.fixture
@@ -1181,7 +1276,7 @@ async def test_a_helpers_copies_are_billed_and_its_session_archived(
         [live] = script.listening[session]
 
         async def seen() -> bool:
-            return live.asked > len(claude.events[session])
+            return live.handled
 
         assert await eventually(seen)
         if in_time:
@@ -1243,17 +1338,64 @@ async def test_a_cost_known_only_once_the_turn_ended_stops_the_others(
         assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
 
 
-async def test_a_cost_openai_tells_while_a_helper_runs_stops_it_and_the_others(
-    team: Team, monkeypatch: pytest.MonkeyPatch
+def _for_41_cents(to: Choice) -> int:
+    """How many tokens `to` writes for $0.41 on any day: more than `_nearly_spent` leaves of the
+    $10, and less than one reply's own limit."""
+    profile = {OPENAI: PERSISTENT_WORKSPACE, GEMINI: INLINE_REUSE}[to]
+    return int(410_000 / provider_prices(profile.profile_id)[to].output)
+
+
+@pytest.mark.parametrize("to", [OPENAI, GEMINI], ids=lambda to: to[0])
+async def test_a_cost_told_while_a_helper_runs_stops_it_and_the_others(
+    team: Team, monkeypatch: pytest.MonkeyPatch, to: Choice
 ) -> None:
     monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
-    openai = team.moves.openai
-    openai.running, openai.usage["output_tokens"] = True, 10_000  # $0.40, and it goes on
+    openai, gemini = team.moves.openai, team.gemini
+    openai.running, openai.usage["output_tokens"] = True, _for_41_cents(OPENAI)
+    gemini.running, gemini.output_tokens = True, _for_41_cents(GEMINI)
     async with _nearly_spent(team) as (turn, waiting, _):
-        running = await turn.ask("new", model="Astra", wait=False)
+        running = await turn.ask("new", model=":".join(to), wait=False)
         for stopped in await turn.wait(waiting, running):
-            assert (stopped.status, stopped.reply) == ("stopped", BUDGET_SPENT)
-        assert openai.cancelled, "a helper past the limit must not go on at its provider"
+            assert stopped.status == "stopped" and stopped.reply.startswith(BUDGET_SPENT)
+        assert openai.cancelled or gemini.cancelled, "it must not go on at its provider"
+
+
+async def test_a_stopped_helper_whose_cost_was_never_told_counts_a_fixed_amount(
+    team: Team,
+) -> None:
+    """$1, on top of the $9.70 spent before it."""
+    async with _nearly_spent(team) as (turn, waiting, _):
+        assert (await turn.stop(waiting)).status == "stopped"
+        another = await turn.ask("new")
+        assert (another.status, another.reply) == ("failed", BUDGET_SPENT)
+
+
+async def test_a_helper_stopped_before_its_message_went_out_costs_nothing(team: Team) -> None:
+    assert team.moves.openai.usage is not None
+    team.moves.openai.usage["output_tokens"] = 5_000  # $0.20
+    async with _nearly_spent(team) as (turn, _, script):
+        starting, started = asyncio.Event(), asyncio.Event()
+
+        async def slow(call: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            starting.set()
+            await started.wait()
+            return script.wire._create(call, match)  # pyright: ignore[reportPrivateUsage]
+
+        script.wire.router.routes.insert(0, ("POST", re.compile("/v1/sessions"), cast(Any, slow)))
+        early = await turn.ask("new", "WAIT", wait=False)
+        await starting.wait()
+        stopping = asyncio.create_task(turn.stop(early))
+
+        async def told() -> bool:
+            asks = await turn.read(helper_asks.list_asks, origin_id=turn.origin.id)
+            return any(str(ask.id) == early.ask_id and ask.stop_requested for ask in asks)
+
+        assert await eventually(told)
+        # Its answer shows that the desk looked again since, so it stopped the other one.
+        assert (await turn.ask("new", model="Astra")).status == "done"
+        started.set()
+        assert (await stopping).status == "stopped"
+        assert (await turn.ask("new", model="Astra")).status == "done", "$9.90 before it"
 
 
 async def test_a_cost_gemini_has_not_told_yet_stops_nobody_until_it_is_known(
@@ -1261,7 +1403,7 @@ async def test_a_cost_gemini_has_not_told_yet_stops_nobody_until_it_is_known(
 ) -> None:
     monkeypatch.setattr(host_spend_cap, "POLL_INTERVAL_S", 0)
     gemini = team.gemini
-    gemini.running, gemini.output_tokens = True, 110_000  # $0.41, twice that from 2027
+    gemini.running, gemini.untold, gemini.output_tokens = True, True, _for_41_cents(GEMINI)
 
     async def working() -> bool:
         return gemini.turns == 1
@@ -1304,25 +1446,16 @@ async def test_what_a_helpers_own_copies_cost_counts_too(team: Team) -> None:
 async def test_a_helper_out_of_time_ends_before_the_turn_and_hands_over_what_it_wrote(
     team: Team, monkeypatch: pytest.MonkeyPatch, listed_once: None
 ) -> None:
-    """What it cost was never told, so it counts $1 on top of the $9.70 spent before it."""
-    held = [_said("Half done."), *_held_call("daimon-mcp", GATED)]
-    script = Script(team.moves.claude, {"SPEND": [_spent(19_400_000)], "LONG": held})
-    await _credit(team, 20)
+    """Its time passes all at once, so nothing could tell it to stop before."""
+    Script(team.moves.claude, {"LONG": [_said("Half done."), *_held_call("daimon-mcp", GATED)]})
     asked = asyncio.Event()
 
     async def nobody_there(_: ConfirmationPrompt) -> ConfirmationAnswer:
         asked.set()
         return await asyncio.Future()
 
-    async def working() -> bool:
-        return len(script.waiting) == 1
-
     deadline = datetime.now(UTC) + timedelta(seconds=50)
     async with _asking(team, confirm=nobody_there, deadline=deadline) as turn:
-        spent = await turn.ask("new", "SPEND", wait=False)
-        assert await eventually(working)
-        script.finish(next(iter(script.waiting)))
-        assert (await turn.wait(spent))[0].status == "done"
         long = await turn.ask("new", "LONG", tools=["daimon-mcp"], wait=False)
         await asked.wait()
         # 41 of its 50 seconds pass: the last fifth is kept for the turn's own answer.
@@ -1336,7 +1469,36 @@ async def test_a_helper_out_of_time_ends_before_the_turn_and_hands_over_what_it_
             "What it had written so far, unfinished:\nHalf done.",
         )
         assert [file.path for file in late.files] == ["A_job/report.txt"]
-        assert (another.status, another.reply) == ("failed", BUDGET_SPENT)
+        assert (another.status, another.reply) == ("failed", helpers.NO_TIME_LEFT)
+        assert len(team.moves.claude.sessions) == 1, "the last one never started"
+
+
+async def test_an_agents_own_shorter_time_limit_holds_when_it_helps(
+    team: Team, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = Script(team.moves.claude, {"WAIT": [_said("Half done.")]})
+    async with _asking(team, guarded=False) as turn:
+        await _hire(team, "agent_reviewer", "Reviewer", made=LONG_AGO)
+        await _set_for_it(team, "turn_time_limit", "15", agent="agent_reviewer")
+        asked = [await turn.ask(helper, "WAIT", wait=False) for helper in ("new", "Reviewer")]
+
+        async def working() -> bool:
+            live = [script.listening[session][-1] for session in script.waiting]
+            return len(live) == 2 and all(each.handled for each in live)
+
+        assert await eventually(working)
+        loop = asyncio.get_running_loop()  # All but 10 seconds of its 15 minutes pass.
+        monkeypatch.setattr(loop, "time", lambda now=loop.time: now() + 14 * 60 + 50)
+        async with hang_limit("the one that is out of time, then the other"):
+            [late] = await turn.wait(asked[1])
+            assert (late.status, late.reply) == (
+                "failed",
+                "Reviewer ran out of time before it finished.\n\n"
+                "What it had written so far, unfinished:\nHalf done.",
+            )
+            [other] = script.waiting
+            script.finish(other)
+            assert (await turn.wait(asked[0]))[0].status == "done"
 
 
 def _lose_once(claude: ClaudeWire) -> list[str]:
@@ -1648,14 +1810,14 @@ async def _rule(
         )
 
 
-async def _set_for_it(team: Team, key: str, value: str) -> None:
-    """A feature set for the asking agent alone."""
+async def _set_for_it(team: Team, key: str, value: str, *, agent: str | None = None) -> None:
+    """A feature set for one agent alone, the asking one unless `agent` names another."""
     e2e = team.moves.e2e
     async with e2e.sessionmaker.begin() as db:
         await set_feature_value(
             db,
             tenant_id=e2e.tenant_id,
-            target=FeatureTarget("agent", agent_id=team.moves.claude.agent.id),
+            target=FeatureTarget("agent", agent_id=agent or team.moves.claude.agent.id),
             key=key,
             value=value,
             set_by=None,

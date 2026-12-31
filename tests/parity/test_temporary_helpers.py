@@ -84,6 +84,25 @@ def _sent(call: httpx.Request | bytes) -> str:
     return f"{call.url.path} {(gzip.decompress(body) if packed else body).decode()}"
 
 
+class Running(httpx.AsyncByteStream):
+    """The stream of an interaction that goes on. It alone tells what that used so far, and no
+    interaction is cancelled while its stream is open (both observed 2026-12-28)."""
+
+    def __init__(self, wire: GeminiWire, name: str) -> None:
+        self.wire, self.name = wire, name
+        wire.attached.add(name)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for number, event in enumerate(self.wire.progress()):
+            yield f"data: {json.dumps({**event, 'event_id': f'event-{number}'})}\n\n".encode()
+        self.wire.handled.set()
+        await self.wire.ended.wait()
+        yield b'data: {"event_type":"interaction.completed","event_id":"done"}\n\n'
+
+    async def aclose(self) -> None:
+        self.wire.attached.discard(self.name)
+
+
 @dataclass
 class GeminiWire:
     """Gemini's API: it keeps the agents it is sent and ends every interaction at once,
@@ -94,8 +113,16 @@ class GeminiWire:
     agents: dict[str, Any] = field(default_factory=dict)
     turns: int = 0
     running: bool = False
+    writing: str | None = None
+    """What a running interaction has written of its answer (documented, never seen live)."""
     output_tokens: int = 8
+    untold: bool = False
+    """A running interaction doesn't tell what it used: Gemini calls that optional."""
+    handled: asyncio.Event = field(default_factory=asyncio.Event)
+    """All that a running interaction's stream sent was dealt with."""
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+    attached: set[str] = field(default_factory=set)
+    cancelled: set[str] = field(default_factory=set)
     uses: tuple[str, UseServer] | None = None
     said: str = "answer"
 
@@ -110,15 +137,31 @@ class GeminiWire:
         self.running = False
         self.ended.set()
 
-    async def stream(self) -> AsyncIterator[bytes]:
-        await self.ended.wait()
-        yield b'data: {"event_type":"interaction.completed","event_id":"done"}\n\n'
+    def progress(self) -> list[dict[str, Any]]:
+        """The events of a running interaction so far, each with what it used by then."""
+        going = {"event_type": "interaction.status_update", "status": "in_progress"}
+        events = [going, going]
+        if self.writing is not None:
+            piece = {"type": "text", "text": self.writing}
+            events.append({"event_type": "step.delta", "index": 0, "delta": piece})
+        if self.untold:
+            return events
+        used = interaction("")["usage"]
+        return [
+            {
+                **event,
+                "metadata": {"usage": {**used, "total_output_tokens": self.output_tokens + number}},
+            }
+            for number, event in enumerate(events)
+        ]
 
     def interaction(self, name: str) -> dict[str, Any]:
-        """A running one has no steps yet and has not said what it used."""
-        status = "in_progress" if self.running else "completed"
+        """A running one has no steps yet and does not say what it used, and neither does one
+        that was cancelled (synthetic: no probe has read one)."""
+        cut = name in self.cancelled
+        status = "cancelled" if cut else "in_progress" if self.running else "completed"
         raw = interaction(name, status=status, text=self.said)
-        if self.running:
+        if status != "completed":
             del raw["usage"]
             return {**raw, "steps": []}
         raw["usage"]["total_output_tokens"] = self.output_tokens
@@ -138,12 +181,17 @@ class GeminiWire:
             if name not in self.agents:
                 return httpx.Response(404, json={"error": {"message": "not found"}})
             return httpx.Response(200, json=self.agents[name])
-        if call.method == "POST":
+        if name == "cancel":
+            name = path.split("/")[-2]
+            if name in self.attached:
+                return httpx.Response(400, json={"error": {"message": "stream attached"}})
+            self.cancelled.add(name)
+        elif call.method == "POST":
             self.turns += 1
             name = f"turn-{self.turns}"
         elif self.running and call.url.params.get("stream") == "true":
             sse = {"content-type": "text/event-stream"}
-            return httpx.Response(200, headers=sse, content=self.stream())
+            return httpx.Response(200, headers=sse, stream=Running(self, name))
         return httpx.Response(200, json=self.interaction(name))
 
 
