@@ -3,15 +3,174 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 import pytest
 from daimon.core import dm_debounce
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds, split_approvals
+from daimon.core.dm_debounce import BurstPhase, DmBurst, DmBursts, debounce_seconds, split_approvals
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from daimon.testing.stopped_clock import StoppedClock, stopped_clock
+
+# The cases are generated from the classes. A new public operation needs an
+# invocation here before it can silently act on an ended burst.
+BURST_ARGS: dict[str, tuple[object, ...]] = {
+    "add": ("next",),
+    "stop": (),
+    "wake": (),
+    "refuse": (),
+    "end": (),
+    "hold": (),  # supplied with callbacks below
+    "mark": (),
+    "answer": (),
+    "ask_again": (["first"],),
+    "offer": ("person", "next"),
+    "discard_started": (["first"],),
+    "close": (),
+}
+REGISTRY_ARGS: dict[str, tuple[object, ...]] = {
+    "join": ("key", "next"),
+    "open": ("other", "next"),
+    "rekey": ("key", "other"),
+    "remember_card": ("card",),
+    "card_burst": ("card",),
+    "forget_card": ("card",),
+    "end": (),
+    "wake": ("key",),
+    "refuse": (),
+    "refuse_card": ("card",),
+    "detach": (),
+    "detach_card": ("card",),
+    "stop": (),
+}
+
+
+def _public_methods(cls: type[object]) -> set[str]:
+    return {
+        name
+        for name, value in cls.__dict__.items()
+        if not name.startswith("_") and inspect.isfunction(value)
+    }
+
+
+@pytest.mark.parametrize("phase", list(BurstPhase))
+@pytest.mark.parametrize("target", list(BurstPhase))
+def test_burst_transition_table_is_exact(phase: BurstPhase, target: BurstPhase) -> None:
+    burst = DmBurst("first", str)
+    if phase is BurstPhase.ANSWERING:
+        assert burst._transition(phase)
+    elif phase is BurstPhase.ENDED:
+        assert burst.end()
+    allowed = (phase, target) in {
+        (BurstPhase.WAITING, BurstPhase.ANSWERING),
+        (BurstPhase.WAITING, BurstPhase.ENDED),
+        (BurstPhase.ANSWERING, BurstPhase.ENDED),
+    }
+    assert burst._transition(target) is allowed
+    assert burst.phase is (target if allowed else phase)
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["current", "replaced"])
+@pytest.mark.parametrize("phase_name", ["waiting", "answering", "closed", "refused"])
+@pytest.mark.parametrize("method", sorted(BURST_ARGS))
+async def test_every_burst_method_obeys_its_phase(
+    method: str, phase_name: str, replaced: bool
+) -> None:
+    assert _public_methods(DmBurst) == set(BURST_ARGS)
+    registry = DmBursts(str, str)
+    burst = registry.open("key", "first")
+    if replaced:
+        registry.open("key", "newer")
+    if phase_name == "answering":
+        assert burst._transition(BurstPhase.ANSWERING)
+    elif phase_name == "closed":
+        await burst.close()
+    elif phase_name == "refused":
+        burst.refuse()
+    marks: list[tuple[str, bool]] = []
+    groups: list[list[str]] = []
+    picks: list[bool] = []
+
+    async def react(item: str, on: bool) -> None:
+        marks.append((item, on))
+
+    async def picked() -> str:
+        picks.append(True)
+        return "winner"
+
+    async def answer(group: list[str]) -> None:
+        groups.append(group)
+
+    args = {
+        "hold": (picked, react, 0),
+        "mark": ("first", react),
+        "answer": (0, react, answer),
+    }.get(method, BURST_ARGS[method])
+    result = getattr(burst, method)(*args)
+    if inspect.isawaitable(result):
+        await result
+    if phase_name in {"closed", "refused"}:
+        assert burst.phase is BurstPhase.ENDED
+        assert marks == [] and groups == [] and picks == []
+    elif phase_name == "answering":
+        assert burst.phase is (
+            BurstPhase.ENDED if method in {"end", "close"} else BurstPhase.ANSWERING
+        )
+    else:
+        assert burst.phase is (
+            BurstPhase.ENDED
+            if method in {"answer", "close", "end", "refuse"}
+            else BurstPhase.WAITING
+        )
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["current", "replaced"])
+@pytest.mark.parametrize("phase_name", ["waiting", "answering", "closed", "refused"])
+@pytest.mark.parametrize("method", sorted(REGISTRY_ARGS))
+async def test_every_registry_method_obeys_the_held_phase(
+    method: str, phase_name: str, replaced: bool
+) -> None:
+    assert _public_methods(DmBursts) == set(REGISTRY_ARGS)
+    registry = DmBursts(str)
+    burst = registry.open("key", "first")
+    registry.remember_card("card", burst)
+    if replaced:
+        registry.open("key", "newer")
+    if phase_name == "answering":
+        assert burst._transition(BurstPhase.ANSWERING)
+    elif phase_name == "closed":
+        await burst.close()
+    elif phase_name == "refused":
+        burst.refuse()
+    args = {
+        "rekey": ("key", "other", burst),
+        "remember_card": ("card", burst),
+        "forget_card": ("card", burst),
+        "end": (burst,),
+        "refuse": (burst,),
+        "refuse_card": ("card", burst),
+        "detach": (burst,),
+        "detach_card": ("card", burst),
+    }.get(method, REGISTRY_ARGS[method])
+    result = getattr(registry, method)(*args)
+    if inspect.isawaitable(result):
+        await result
+    if phase_name in {"closed", "refused"}:
+        assert burst.phase is BurstPhase.ENDED
+        assert registry.card_burst("card") is None
+        if method in {"end", "detach", "detach_card", "refuse", "refuse_card"}:
+            assert "card" not in registry._cards
+    elif phase_name == "answering":
+        assert burst.phase is (
+            BurstPhase.ENDED if method in {"end", "detach"} else BurstPhase.ANSWERING
+        )
+    else:
+        settles = method in {"end", "detach", "refuse"} or (
+            not replaced and method in {"detach_card", "refuse_card"}
+        )
+        assert burst.phase is (BurstPhase.ENDED if settles else BurstPhase.WAITING)
 
 
 def test_the_setting_defaults_to_three_seconds_with_presets() -> None:
@@ -133,6 +292,22 @@ async def test_an_approval_reply_ends_the_wait_and_stands_alone() -> None:
     assert turns.groups == [["question"], ["yes"]], "the approval gets its own turn"
 
 
+async def test_end_stops_groups_already_selected_for_a_burst() -> None:
+    burst = DmBurst("first", str)
+    burst.add("yes")
+    burst.add("third")
+    groups: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        groups.append(group)
+        burst.end()
+
+    await burst.answer(5.0, _Turns().react, answer)
+    assert groups == [["first"]]
+    assert burst.unanswered == ["yes", "third"], "the posted group is recorded before stopping"
+    assert await burst.close() == ["yes", "third"]
+
+
 async def test_an_approval_alone_is_answered_unmarked() -> None:
     turns = _Turns()
     await DmBurst("yes", str).answer(5.0, turns.react, turns.answer)
@@ -180,13 +355,13 @@ async def test_messages_sent_during_a_turn_are_answered_by_the_next() -> None:
     assert turns.marks[-1] == ("two", False)
 
 
-async def test_a_mark_after_its_turn_ended_comes_off_at_once() -> None:
+async def test_a_mark_after_its_turn_ended_is_not_added() -> None:
     burst = DmBurst("one", str)
     turns = _Turns()
     burst.add("two")
     await burst.answer(0, turns.react, turns.answer)
     await burst.mark("two", turns.react)
-    assert turns.marks == [("two", True), ("two", False)], "no mark is left behind"
+    assert turns.marks == [], "an ended burst cannot add a mark"
 
 
 async def test_a_failure_leaves_the_rest_unanswered_and_unmarked() -> None:
@@ -200,8 +375,8 @@ async def test_a_failure_leaves_the_rest_unanswered_and_unmarked() -> None:
     await burst.mark("two", turns.react)
     with pytest.raises(RuntimeError):
         await burst.answer(0, turns.react, fail)
-    assert await bursts.end("k", burst) == ["one", "two"], "the caller tells the person"
-    assert turns.marks[-1] == ("two", False) and await bursts.end("k", burst) == [], "once"
+    assert await bursts.end(burst) == ["one", "two"], "the caller tells the person"
+    assert turns.marks[-1] == ("two", False) and await bursts.end(burst) == [], "once"
 
 
 async def test_stopping_ends_a_wait_now() -> None:
@@ -220,16 +395,115 @@ def test_a_message_joins_only_an_open_burst() -> None:
     assert bursts.join("k", "early") is None
     burst = bursts.open("k", "first")
     assert bursts.join("k", "second") is burst and burst.unanswered == ["first", "second"]
-    burst.closed = True
+    burst.end()
     assert bursts.join("k", "late") is None, "a closed burst takes nothing more"
+    refused = bursts.open("k", "next")
+    refused.refuse()
+    assert bursts.join("k", "retry") is None, "a refused burst takes nothing more"
+    refused.add("direct retry")
+    assert refused.unanswered == ["next"]
 
 
 async def test_ending_a_stale_burst_keeps_the_newer_one() -> None:
     bursts: DmBursts[str, str] = DmBursts(str)
     old = bursts.open("k", "first")
+    bursts.remember_card("old card", old)
     newer = bursts.open("k", "next")
-    await bursts.end("k", old)
+    await bursts.end(old)
+    assert "old card" not in bursts._cards, "removal also clears a replaced burst's card"
     assert bursts.join("k", "still open") is newer and newer.unanswered == ["next", "still open"]
+
+
+async def test_detaching_an_overwritten_answering_burst_stops_its_selected_groups() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    old = bursts.open("k", "first")
+    old.add("yes")
+    old.add("third")
+    groups: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        groups.append(group)
+        newer = bursts.open("k", "new request")
+        assert bursts.detach(old) is old
+        assert await old.close() == ["first", "yes", "third"]
+        assert bursts.join("k", "still here") is newer
+
+    await old.answer(0, _Turns().react, answer)
+    assert groups == [["first"]] and old.phase is BurstPhase.ENDED
+
+
+async def test_card_cannot_refuse_an_answering_burst_or_erase_a_posted_group() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    burst = bursts.open("k", "first")
+    burst.add("yes")
+    burst.add("third")
+    bursts.remember_card("card", burst)
+    posted: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        posted.append(group)
+        assert not bursts.refuse_card("card", burst)
+
+    await burst.answer(0, _Turns().react, answer)
+    assert posted == [["first"], ["yes"], ["third"]]
+    assert burst.unanswered == [] and not burst.refused
+
+
+async def test_refused_wait_exits_without_reopening_or_dispatching() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    with _stopped() as clock:
+        burst = bursts.open("k", "first")
+        posted: list[list[str]] = []
+
+        async def answer(group: list[str]) -> None:
+            posted.append(group)
+
+        answering = asyncio.create_task(burst.answer(5, _Turns().react, answer))
+        await clock.advance(0.05)
+        bursts.refuse(burst)
+        await clock.finish(answering)
+    assert posted == [] and burst.phase is BurstPhase.ENDED and burst.refused
+    assert bursts.join("k", "retry") is None
+
+
+async def test_ended_hold_ignores_a_winner_that_arrives_after_its_end() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    burst = bursts.open("k", "first")
+    looking, release = asyncio.Event(), asyncio.Event()
+
+    async def picked() -> str:
+        looking.set()
+        await release.wait()
+        return "agent"
+
+    holding = asyncio.create_task(burst.hold(picked, _Turns().react, 300))
+    await looking.wait()
+    await bursts.end(burst)
+    release.set()
+    assert await holding is None
+    assert burst.phase is BurstPhase.ENDED
+
+
+async def test_detach_removes_a_refused_burst_before_reaction_cleanup() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    old = bursts.open("k", "first")
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def react(_item: str, on: bool) -> None:
+        if not on:
+            cleaning.set()
+            await release.wait()
+
+    await old.mark("first", react)
+    assert bursts.detach(old) is old
+    closing = asyncio.create_task(old.close())
+    await cleaning.wait()
+    assert old.refused
+    assert bursts.join("k", "retry") is None
+    fresh = bursts.open("k", "retry")
+    release.set()
+    assert await closing == ["first"]
+    assert bursts.join("k", "later") is fresh
 
 
 async def test_stopping_ends_every_wait_and_skips_later_ones() -> None:
@@ -299,7 +573,7 @@ async def test_a_refused_pick_ends_the_hold_at_once() -> None:
         burst = bursts.open("k", "one")
         holding = asyncio.create_task(burst.hold(lambda: _found([]), _Turns().react, 5.0))
         await clock.advance(0.05)
-        bursts.refuse("k")
+        bursts.refuse(burst)
         assert await clock.finish(holding) is None
     assert burst.refused and not burst.stopped
 
