@@ -23,6 +23,7 @@ from daimon.adapters.mcp.search_transform import (
     AgentChatAwareBM25SearchTransform,
     PrivateRoutine,
     RunningStep,
+    private_names_for,
 )
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.contained_run import ContainedClaim, ContainedGrant, RunIdentity
@@ -269,6 +270,11 @@ async def test_a_private_jobs_run_lists_exactly_what_its_session_enables(
     mcp.add_middleware(_SetAuth(run))
     async with Client(mcp) as client:
         assert {tool.name for tool in await client.list_tools()} == listed
+    if private:
+        catalogue = {*_GATED, *WORKFLOW_STEP_TOOLS, *_OTHERS, *_DECIDE_NAMES}
+        live_names = private_names_for(run)
+        assert live_names is not None
+        assert listed == set(live_names) & catalogue
 
 
 async def test_a_routine_whose_verified_place_is_gone_lists_nothing() -> None:

@@ -49,7 +49,7 @@ from daimon.core.private_job_words import (
     PRIVATE_CONNECTION_TOOL_REFUSAL,
 )
 from daimon.core.routine_place import RUN_UNAVAILABLE
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
@@ -265,6 +265,11 @@ async def copy_connection_skill(
     """A skill of a connection the asker reaches, for the calling agent to keep. Never one of
     fewer than everyone here, or read with their account: everyone who talks to the agent reads
     it."""
+    decision = await decide_contained(runtime, auth)
+    if decision is not None and (
+        not decision.permits(DAIMON_SERVER_NAME, "add_skill") or not decision.tools.get(connection)
+    ):
+        raise ToolError(RUN_UNAVAILABLE)
     deps, asking = await _asks(runtime, auth)
     if asking.turn.place.private_job:
         raise ToolError(ONLY_TO_OWNER)
@@ -308,6 +313,12 @@ async def use_my_connections_impl(
 ) -> str:
     """Keep the person's one yes to a connection, once their press on its card is proven, or
     end it."""
+    decision = await decide_contained(runtime, auth)
+    if decision is not None and (
+        not decision.permits(DAIMON_SERVER_NAME, "use_my_connections")
+        or not decision.tools.get(connection)
+    ):
+        raise ToolError(RUN_UNAVAILABLE)
     deps, asking = await _asks(runtime, auth)
     if stop:
         return await _stop(deps, asking, connection)

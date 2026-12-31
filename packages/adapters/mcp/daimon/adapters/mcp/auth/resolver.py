@@ -211,7 +211,8 @@ def contained_identity_from_claims(
     claims: Mapping[str, object], grant: ContainedGrant
 ) -> AuthIdentity | None:
     """One verified row binding, with the turn claims needed by the live asker."""
-    from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_LABEL_CLAIM
+    from daimon.adapters.mcp.auth.verifier import FOREIGN_HOME_CLAIM
+    from daimon.adapters.mcp.middleware.mcp_identity import hold_from_claims, token_fields
     from daimon.core.mcp_auth import (
         ACTION_STEP_CLAIM,
         CONTAINED_CLAIM,
@@ -234,10 +235,10 @@ def contained_identity_from_claims(
         return None
 
     chat_id = claims.get("chat_session_id")
-    label = claims.get(TOKEN_LABEL_CLAIM)
     asker = claims.get("platform_user_id")
     external = claims.get("external_id")
     private = claims.get(ROUTINE_STARTED_PRIVATE_CLAIM)
+    home = claims.get(FOREIGN_HOME_CLAIM)
     return AuthIdentity(
         tenant_id=run.tenant_id,
         account_id=run.account_id,
@@ -251,14 +252,15 @@ def contained_identity_from_claims(
         routine_id=named_uuid("routine_id"),
         execution_id=named_uuid("execution_id"),
         workflow_run_id=named_uuid("workflow_run_id"),
+        requester_account_id=named_uuid("requester_account_id"),
         routine_started_private=private if type(private) is bool else None,
-        token_label=label if isinstance(label, str) else None,
-        token_kind="agent",
-        is_chat_execution=claims.get(CHAT_EXECUTION_CLAIM) is True,
+        hold=hold_from_claims(claims),
+        foreign_home_id=home if isinstance(home, str) else None,
         no_confirmation_surface=claims.get("no_confirmation_surface") is True,
         action_step=claims.get(ACTION_STEP_CLAIM) is True,
         contained_claim=claim,
         contained_grant=grant,
+        **token_fields(claims),
     )
 
 

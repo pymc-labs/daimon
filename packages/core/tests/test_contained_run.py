@@ -424,8 +424,8 @@ def test_granted_only_removes() -> None:
         own_url="https://example.test/mcp",
         definition_urls=(("records", "https://records.example.test/mcp"),),
         definition_skills=(("guide", "v1"),),
-        consent_servers=("records",),
         connection_servers=("records",),
+        prepared_definition={"source": "https://records.example.test/mcp"},
     )
     target = AgentSpec(
         name="worker",
@@ -453,8 +453,8 @@ def test_granted_only_removes() -> None:
     assert grant.builtins == frozenset({"search"})
     assert grant.skills == (("guide", "v1"),)
     assert grant.definition_skills == (("guide", "v1"),)
-    assert grant.consent_servers == ("records",)
     assert grant.connection_servers == ("records",)
+    assert grant.prepared_definition == run.prepared_definition
     assert grant.connector_reads == (("records", frozenset({"read"})),)
     assert contained_tool_policy(grant) == {DAIMON_SERVER_NAME: ["now"], "records": ["read"]}
     assert target.mcp_servers is not None

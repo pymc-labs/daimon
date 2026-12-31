@@ -340,6 +340,7 @@ async def _scene(
         "signed_in_without_press",
         "only_in_empty_dm",
         "extension_only_with_override",
+        "extension_overlap_with_override",
         "change_default_ask",
         "change_without_row",
         "thread_parent_consent",
@@ -403,7 +404,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
             assert await store.set_only_in(
                 session, tenant_id=connection.tenant_id, connection_id=connection.id, channels=[]
             )
-    elif state == "extension_only_with_override":
+    elif state in {"extension_only_with_override", "extension_overlap_with_override"}:
         definition = AgentSpec(
             name="Analyst",
             model=ModelRef(provider="selfhosted", id="model"),
@@ -431,7 +432,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         grant = replace(
             grant,
             connector_reads=(("tracker", frozenset({"list_issues", "create_issue"})),),
-            connection_servers=(),
+            connection_servers=("tracker",) if state == "extension_overlap_with_override" else (),
         )
     elif state == "change_default_ask":
         async with scene.sessions.begin() as session:
@@ -456,7 +457,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         now=runtime.connections.upstream.clock(),
     )
     found = live.find("tracker") if isinstance(live, rule.AgentUse) else None
-    if state == "extension_only_with_override":
+    if state in {"extension_only_with_override", "extension_overlap_with_override"}:
         connector = connectors_of(definition)["tracker"]
         expected = {
             "tracker": frozenset(

@@ -79,7 +79,6 @@ class ContainedRun:
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
     definition_skills: tuple[tuple[str, str], ...] = ()
-    consent_servers: tuple[str, ...] = ()
     connection_servers: tuple[str, ...] = ()
     agent_name: str | None = None
     prepared_definition: Mapping[str, object] | None = None
@@ -96,8 +95,6 @@ class ContainedRun:
             or any(name not in names for name, _ in self.definition_urls)
             or any(name not in dict(self.definition_urls) for name, _ in self.connector_reads)
             or any(pin not in self.skills for pin in self.definition_skills)
-            or len(self.consent_servers) != len(set(self.consent_servers))
-            or any(name not in names for name in self.consent_servers)
             or len(self.connection_servers) != len(set(self.connection_servers))
             or any(name not in names for name in self.connection_servers)
         ):
@@ -150,14 +147,11 @@ class ContainedRun:
             own_url=self.own_url,
             definition_urls=tuple(pair for pair in self.definition_urls if pair[0] in kept_names),
             definition_skills=tuple(pin for pin in self.definition_skills if pin in granted_skills),
-            consent_servers=tuple(name for name in self.consent_servers if name in kept_names),
             connection_servers=tuple(
                 name for name in self.connection_servers if name in kept_names
             ),
             agent_name=target.name,
-            prepared_definition=target.model_dump(
-                mode="json", exclude={"description", "system", "skills"}
-            ),
+            prepared_definition=self.prepared_definition,
         )
 
 
@@ -173,7 +167,6 @@ class ContainedGrant:
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
     definition_skills: tuple[tuple[str, str], ...] = ()
-    consent_servers: tuple[str, ...] = ()
     connection_servers: tuple[str, ...] = ()
     agent_name: str | None = None
     prepared_definition: Mapping[str, object] | None = None
@@ -192,8 +185,6 @@ class ContainedGrant:
             or any(name not in names for name, _ in self.definition_urls)
             or any(name not in dict(self.definition_urls) for name in read_names)
             or any(pin not in self.skills for pin in self.definition_skills)
-            or len(self.consent_servers) != len(set(self.consent_servers))
-            or any(name not in names for name in self.consent_servers)
             or len(self.connection_servers) != len(set(self.connection_servers))
             or any(name not in names for name in self.connection_servers)
         ):
@@ -208,7 +199,6 @@ class ContainedGrant:
             "own_url": self.own_url,
             "definition_urls": [list(pair) for pair in sorted(self.definition_urls)],
             "definition_skills": [list(pin) for pin in sorted(self.definition_skills)],
-            "consent_servers": sorted(self.consent_servers),
             "connection_servers": sorted(self.connection_servers),
             "daimon_tools": sorted(self.daimon_tools),
             "builtins": sorted(self.builtins),
@@ -257,7 +247,6 @@ class ContainedGrant:
             "own_url",
             "definition_urls",
             "definition_skills",
-            "consent_servers",
             "connection_servers",
             "daimon_tools",
             "builtins",
@@ -297,7 +286,6 @@ class ContainedGrant:
             skills, servers = pairs(row["skills"]), pairs(row["servers"])
             definition_urls = pairs(row["definition_urls"])
             definition_skills = pairs(row["definition_skills"])
-            consent_servers = strings(row["consent_servers"])
             connection_servers = strings(row["connection_servers"])
             raw_reads = row["connector_reads"]
             if (
@@ -316,7 +304,6 @@ class ContainedGrant:
                 or servers is None
                 or definition_urls is None
                 or definition_skills is None
-                or consent_servers is None
                 or connection_servers is None
             ):
                 return None
@@ -342,7 +329,6 @@ class ContainedGrant:
                 own_url,
                 definition_urls,
                 definition_skills,
-                consent_servers,
                 connection_servers,
                 agent_name,
                 cast(dict[str, object] | None, prepared_definition),
@@ -527,47 +513,14 @@ async def _watch_authority(
     )
 
 
-def _private_policy(
-    settings: Settings | None, source: ContainedRun | ContainedGrant
-) -> tuple[frozenset[str], Mapping[str, frozenset[str]]]:
-    del source
-    from daimon.core.private_job import PRIVATE_DAIMON_TOOLS, attached_reads
-
-    return PRIVATE_DAIMON_TOOLS, attached_reads(settings)
-
-
-def _watch_policy(
-    settings: Settings | None, source: ContainedRun | ContainedGrant
-) -> tuple[frozenset[str], Mapping[str, frozenset[str]]] | None:
-    from daimon.core.continuity.watch_turn import read_report_policy
-    from daimon.core.tool_safety import classify_tool
-
-    if settings is None:
-        return None
-    policy = read_report_policy(settings.tool_safety)
-    declared = {
-        name: frozenset(
-            tool
-            for tool in tools
-            if classify_tool(policy, server_name=name, tool_name=tool) == "read"
-        )
-        for name, tools in source.connector_reads
-    }
-    return frozenset[str](), declared
-
-
 @dataclass(frozen=True)
 class _Kind:
     authority: Callable[[AsyncSession, Settings | None, RunIdentity, str | None], Awaitable[bool]]
-    policy: Callable[
-        [Settings | None, ContainedRun | ContainedGrant],
-        tuple[frozenset[str], Mapping[str, frozenset[str]]] | None,
-    ]
 
 
 _KINDS: Mapping[str, _Kind] = {
-    "private_job": _Kind(_private_authority, _private_policy),
-    "watch_report": _Kind(_watch_authority, _watch_policy),
+    "private_job": _Kind(_private_authority),
+    "watch_report": _Kind(_watch_authority),
 }
 
 

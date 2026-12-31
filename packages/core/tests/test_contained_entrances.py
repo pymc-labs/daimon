@@ -12,15 +12,21 @@ from pathlib import Path
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import INTERACTIVE_LIMITS
 from daimon.adapters.mcp.contained_access import (
     decide_contained,
+    decision_claims,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._live_asker import live_asker
+from daimon.adapters.mcp.tools.connection_use import (
+    copy_connection_skill,
+    use_my_connections_impl,
+)
 from daimon.core._models import (
     AgentDaimonToolAllowlist,
     AgentToolRuleRecord,
@@ -31,19 +37,28 @@ from daimon.core._models import (
     Watch,
     WatchFiring,
 )
-from daimon.core.config import McpSettings
+from daimon.core.billing import BillingConfig
+from daimon.core.config import (
+    CryptoSettings,
+    GithubAppSettings,
+    McpIdentitySettings,
+    McpSettings,
+)
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
     _KINDS,  # pyright: ignore[reportPrivateUsage]
     ContainedGrant,
+    ContainedRun,
 )
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.lead_intake_execution import (
     current_intake_execution,
     current_routine_start_private,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import bind_execution_session, mint_agent_mcp_token
+from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.mcp_tool_call import McpToolSession, mcp_tool_session
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
@@ -51,7 +66,8 @@ from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.connections import create_connection
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
@@ -65,6 +81,7 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.ma import no_agents
 from daimon.testing.shared_helpers import door_settings
 from daimon.testing.watch_fixtures import install_poll_ports
+from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec, MCPConnection, SkillRef, ToolSpec
 from pydantic import HttpUrl, SecretStr
@@ -289,6 +306,28 @@ async def test_real_contained_credential_at_each_bearer_route(
                 jwt_secret=SecretStr(_SECRET.decode()), public_url=HttpUrl("https://x/mcp")
             ),
             "tool_safety": ToolSafetyPolicy(enabled=True, agent_rules=True),
+            "crypto": CryptoSettings(keys=(SecretStr(Fernet.generate_key().decode()),)),
+            "github_app": GithubAppSettings(
+                app_id="123456", private_key=SecretStr("stub-pem-not-parsed")
+            ),
+        }
+    )
+    settings = settings.model_copy(
+        update={
+            "mcp_identity": McpIdentitySettings.model_validate(
+                {
+                    "signing_key": encode_seed(generate_signing_key()),
+                    "servers": [
+                        *(server.model_dump(mode="json") for server in settings.mcp_identity.doors),
+                        {
+                            "name": "aux",
+                            "url": "https://aux.example.test/mcp",
+                            "issuer": "synthetic",
+                            "audience": "aux",
+                        },
+                    ],
+                }
+            )
         }
     )
     now = datetime.now(UTC)
@@ -318,19 +357,43 @@ async def test_real_contained_credential_at_each_bearer_route(
             )
             routine_fire = (routine.id, run_id)
             channel = "dm:contained-run"
-            grant = ContainedGrant(
+            source_url = "https://records.example.test/mcp"
+            source = AgentSpec(
+                name="bound",
+                model=ModelRef(provider="anthropic", id="claude-sonnet-4-5"),
+                tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
+                mcp_servers=(MCPConnection(name="records", url=source_url),),
+            )
+            own_url = str(settings.mcp.public_url)
+            relayed = str(relay_url(own_url, "records"))
+            grant = ContainedRun(
                 kind,
                 frozenset({"now", "what_can_i_use"}),
                 frozenset(),
                 (),
-                (),
-                (),
-                agent_id,
-                str(settings.mcp.public_url),
-                prepared_definition=AgentSpec(
-                    name="bound",
-                    model=ModelRef(provider="anthropic", id="claude-sonnet-4-5"),
-                ).model_dump(mode="json", exclude={"description", "system", "skills"}),
+                (("records", relayed),),
+                (("records", frozenset({"get_summary"})),),
+                agent_id=agent_id,
+                own_url=own_url,
+                definition_urls=(("records", source_url),),
+                prepared_definition=source.model_dump(mode="json"),
+            ).granted(
+                source.model_copy(
+                    update={
+                        "mcp_servers": (
+                            MCPConnection(
+                                name=DAIMON_SERVER_NAME,
+                                url=own_url,
+                                tool_policy={"allowed_tools": ["now", "what_can_i_use"]},
+                            ),
+                            MCPConnection(
+                                name="records",
+                                url=relayed,
+                                tool_policy={"allowed_tools": ["get_summary"]},
+                            ),
+                        )
+                    }
+                )
             )
         else:
             routine_fire = None
@@ -369,12 +432,13 @@ async def test_real_contained_credential_at_each_bearer_route(
                 added_by=account.id,
                 preapproved=True,
             )
-            grant = ContainedGrant(
+            relayed = str(relay_url(str(settings.mcp.public_url), "records"))
+            grant = ContainedRun(
                 kind,
                 frozenset(),
                 frozenset(),
                 (),
-                (("records", str(relay_url(str(settings.mcp.public_url), "records"))),),
+                (("records", relayed),),
                 (("records", frozenset({"get_summary"})),),
                 agent_id,
                 str(settings.mcp.public_url),
@@ -382,6 +446,19 @@ async def test_real_contained_credential_at_each_bearer_route(
                 connection_servers=("records",)
                 if route == "/billing/checkout" and not admin
                 else (),
+                prepared_definition=spec.model_dump(mode="json"),
+            ).granted(
+                spec.model_copy(
+                    update={
+                        "mcp_servers": (
+                            MCPConnection(
+                                name="records",
+                                url=relayed,
+                                tool_policy={"allowed_tools": ["get_summary"]},
+                            ),
+                        )
+                    }
+                )
             )
         derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
         fire_context = current_intake_execution.set(routine_fire)
@@ -404,6 +481,21 @@ async def test_real_contained_credential_at_each_bearer_route(
                 contained_id=run_id,
                 routine_fire=routine_fire,
             )
+            ordinary_token = await mint_agent_mcp_token(
+                session,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                agent_id=derived,
+                label="turn",
+                secret=_SECRET,
+                now=now,
+                ttl_days=120 / 86400,
+                chat_execution=True,
+                surface="provider_turn",
+                platform=tenant.platform,
+                channel_id=channel,
+                routine_fire=routine_fire,
+            )
         finally:
             current_routine_start_private.reset(private_context)
             current_intake_execution.reset(fire_context)
@@ -412,6 +504,19 @@ async def test_real_contained_credential_at_each_bearer_route(
             token = await bind_execution_session(
                 db_session_factory,
                 token=token,
+                secret=_SECRET,
+                scope=Scope(
+                    tenant_id=str(tenant.id),
+                    account_id=str(account.id),
+                    principal_id="turn",
+                    authorization_id="turn",
+                ),
+                agent_id=derived,
+                now=now,
+            )
+            ordinary_token = await bind_execution_session(
+                db_session_factory,
+                token=ordinary_token,
                 secret=_SECRET,
                 scope=Scope(
                     tenant_id=str(tenant.id),
@@ -443,6 +548,18 @@ async def test_real_contained_credential_at_each_bearer_route(
     assert direct_decision is not None and direct_decision.tools.get(DAIMON_SERVER_NAME) == (
         frozenset({"now", "what_can_i_use"}) if kind == "private_job" else frozenset()
     )
+    nested_decision = await decision_claims(
+        McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault()), access.claims
+    )
+    assert nested_decision is not None and nested_decision.tools == direct_decision.tools
+    if route == "/mcp":
+        runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
+        with pytest.raises(ToolError):
+            await copy_connection_skill(
+                runtime, nested_identity, agent_id=agent_id, connection="records", skill="guide"
+            )
+        with pytest.raises(ToolError):
+            await use_my_connections_impl(runtime, nested_identity, connection="records")
     if kind == "watch_report":
         assert direct_decision.tools.get("records") == frozenset({"get_summary"})
         if route == "/billing/checkout" and not admin:
@@ -494,9 +611,20 @@ async def test_real_contained_credential_at_each_bearer_route(
         sessionmaker=db_session_factory,
         anthropic=no_agents(),
         connector_open_session=open_connection,
+        billing_config=BillingConfig(
+            secret_key=SecretStr("synthetic"),
+            webhook_secret=SecretStr("synthetic"),
+            prices={10: "synthetic-price"},
+            success_url="https://x/success",
+            cancel_url="https://x/cancel",
+        ),
     )
     listing = await mcp_session(app, token=token, method="tools/list")
     names = {item["name"] for item in listing["result"]["tools"]}
+    if admin:
+        ordinary_listing = await mcp_session(app, token=ordinary_token, method="tools/list")
+        ordinary_names = {item["name"] for item in ordinary_listing["result"]["tools"]}
+        assert names == ordinary_names & set(grant.daimon_tools)
     assert names == ({"now", "what_can_i_use"} if kind == "private_job" else set())
     if route == "/mcp":
         result = await mcp_session(
@@ -570,8 +698,8 @@ async def test_real_contained_credential_at_each_bearer_route(
         return
     path, method, status = {
         "/bundles": ("/bundles", "PUT", 403),
-        "/billing/checkout": ("/billing/checkout", "POST", 404),
-        "GITHUB_ROUTER_ROUTE": ("/github/mcp", "POST", 404),
+        "/billing/checkout": ("/billing/checkout", "POST", 403),
+        "GITHUB_ROUTER_ROUTE": ("/github/mcp", "POST", 401),
         "EVAL_MCP_ROUTE": (f"/eval-mcp/{uuid.uuid4()}/records", "GET", 401),
         "RELAY_ROUTE": ("/mcp-identity/records", "GET", 503),
         "RELAY_ROUTE + '/'": ("/mcp-identity/records/", "GET", 503),
@@ -589,10 +717,34 @@ async def test_real_contained_credential_at_each_bearer_route(
             else None,
         )
     assert response.status_code == status, (route, kind, admin, response.text)
+    if route == "RELAY_ROUTE":
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://x"
+        ) as client:
+            signed = await client.post(
+                "/mcp-identity/aux",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+        assert signed.status_code == 403
     if route == "prefix + CONNECTOR_ROUTE":
         assert {item["name"] for item in response.json()["result"]["tools"]} == (
             {"get_summary"} if kind == "watch_report" else set()
         )
+        if admin:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://x"
+            ) as client:
+                ordinary = await client.post(
+                    path,
+                    headers={"Authorization": f"Bearer {ordinary_token}"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+            assert ordinary.status_code == 200
+            ordinary_names = {item["name"] for item in ordinary.json()["result"]["tools"]}
+            assert {item["name"] for item in response.json()["result"]["tools"]} == (
+                ordinary_names & set(dict(grant.connector_reads)["records"])
+            )
         assert bool(upstream_requests) is (kind == "watch_report")
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="https://x"
@@ -616,6 +768,34 @@ async def test_real_contained_credential_at_each_bearer_route(
                 assert allowed.status_code == 200 and not allowed.json()["result"]["isError"]
                 assert len(upstream_requests) > before
                 before = len(upstream_requests)
+                changed_settings = settings.model_copy(
+                    update={
+                        "tool_safety": ToolSafetyPolicy(
+                            enabled=False, effects={"records/get_summary": "write"}
+                        )
+                    }
+                )
+                changed_app = create_mcp_app(
+                    settings=changed_settings,
+                    sessionmaker=db_session_factory,
+                    anthropic=no_agents(),
+                    connector_open_session=open_connection,
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=changed_app), base_url="https://x"
+                ) as changed_client:
+                    write = await changed_client.post(
+                        path,
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {"name": "get_summary", "arguments": {}},
+                        },
+                    )
+                assert write.status_code == 200 and "error" in write.json()
+                assert len(upstream_requests) == before
                 if delivery != "dm":
                     async with db_session_factory.begin() as session:
                         session.add(
@@ -634,7 +814,7 @@ async def test_real_contained_credential_at_each_bearer_route(
                             )
                         )
                     ruled_out = await call("get_summary")
-                    assert ruled_out.status_code == 200 and ruled_out.json()["result"]["isError"]
+                    assert ruled_out.status_code == 200 and "error" in ruled_out.json()
                     async with db_session_factory.begin() as session:
                         await session.execute(
                             delete(AgentToolRuleRecord).where(
@@ -774,23 +954,33 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
                 owner_agent_name="bound",
                 actor_account_id=account.id,
             )
-        grant = ContainedGrant(
+        relayed = str(relay_url(str(settings.mcp.public_url), "records"))
+        grant = ContainedRun(
             "watch_report",
             frozenset(),
             frozenset(),
             (("guide", "v1"),),
-            (("records", str(relay_url(str(settings.mcp.public_url), "records"))),),
+            (("records", relayed),),
             (("records", frozenset({"get_summary"})),),
             agent_id,
             str(settings.mcp.public_url),
             definition_urls=(("records", source_url),),
             definition_skills=(("guide", "v1"),) if agent_pin else (),
             agent_name="bound",
-            prepared_definition=spec.model_dump(
-                mode="json", exclude={"description", "system", "skills"}
+            prepared_definition=spec.model_dump(mode="json") if not record else None,
+        ).granted(
+            spec.model_copy(
+                update={
+                    "skills": (SkillRef(id="guide", version="v1"),),
+                    "mcp_servers": (
+                        MCPConnection(
+                            name="records",
+                            url=relayed,
+                            tool_policy={"allowed_tools": ["get_summary"]},
+                        ),
+                    ),
+                }
             )
-            if not record
-            else None,
         )
         token = await mint_agent_mcp_token(
             session,
@@ -833,6 +1023,44 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
     runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
     before = await decide_contained(runtime, identity)
     assert before is not None and before.skills == frozenset({("guide", "v1")})
+    assert before.tools.get("records") == frozenset({"get_summary"})
+    if record and agent_pin:
+        async with db_session_factory.begin() as session:
+            local = await session.get(SelfHostedAgentRecord, agent_id)
+            assert local is not None
+            local.spec = {**local.spec, "metadata": {MA_METADATA_KEY_ISOLATED: "true"}}
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key="connections",
+                value="off",
+                set_by=None,
+                surface="cli",
+            )
+        async with db_session_factory() as session:
+            stored = await session.get(SelfHostedAgentRecord, agent_id)
+            assert (
+                stored is not None and stored.spec["metadata"][MA_METADATA_KEY_ISOLATED] == "true"
+            )
+        isolated = await decide_contained(runtime, identity)
+        assert isolated is not None and not isolated.tools.get("records")
+        async with db_session_factory.begin() as session:
+            for target, key in (
+                (FeatureTarget("workspace"), "connections"),
+                (FeatureTarget("agent", agent_id=agent_id), "agent_connections"),
+            ):
+                await set_feature_value(
+                    session,
+                    tenant_id=tenant.id,
+                    target=target,
+                    key=key,
+                    value="on",
+                    set_by=None,
+                    surface="cli",
+                )
+        reopened = await decide_contained(runtime, identity)
+        assert reopened is not None and reopened.tools.get("records") == frozenset({"get_summary"})
     async with db_session_factory.begin() as session:
         if agent_pin and record:
             local = await session.get(SelfHostedAgentRecord, agent_id)
@@ -874,3 +1102,140 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
     assert after.skills == (
         frozenset({("guide", "v1")}) if agent_pin and not record else frozenset()
     )
+
+
+async def test_local_private_isolation_keeps_memory_with_connections_off(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr(_SECRET.decode()), public_url=HttpUrl("https://x/mcp")
+            )
+        }
+    )
+    now = datetime.now(UTC)
+    agent_id = "dm_agent_isolation"
+    own_url = str(settings.mcp.public_url)
+    spec = AgentSpec(name="bound", model=ModelRef(provider="selfhosted", id="model"))
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform=tenant.platform, external_id="42", tenant=tenant, account=account
+        )
+        session.add(
+            SelfHostedAgentRecord(
+                id=agent_id,
+                tenant_id=tenant.id,
+                name=spec.name,
+                spec=spec.model_dump(mode="json"),
+                skill_attachments=[],
+                revision=1,
+                created_at=now,
+                updated_at=now,
+                archived_at=None,
+            )
+        )
+        routine = await new_routine(
+            session, tenant, agent_id=agent_id, created_by_user_id="42", destination_kind="dm"
+        )
+        await set_routine_private(session, routine.id)
+        live = await get_routine(session, routine.id, tenant_id=tenant.id)
+        assert live is not None
+        fire = await new_routine_execution(
+            session,
+            tenant_id=tenant.id,
+            routine_id=routine.id,
+            revision=await revision_now(session, live),
+            expires_at=now + timedelta(minutes=5),
+        )
+        grant = ContainedRun(
+            "private_job",
+            frozenset({"memory_view", "use_tool"}),
+            frozenset(),
+            (),
+            (),
+            agent_id=agent_id,
+            own_url=own_url,
+        ).granted(
+            spec.model_copy(
+                update={
+                    "mcp_servers": (
+                        MCPConnection(
+                            name=DAIMON_SERVER_NAME,
+                            url=own_url,
+                            tool_policy={"allowed_tools": ["memory_view", "use_tool"]},
+                        ),
+                    )
+                }
+            )
+        )
+        bound_fire = (routine.id, fire)
+        fire_context = current_intake_execution.set(bound_fire)
+        private_context = current_routine_start_private.set(True)
+        try:
+            token = await mint_agent_mcp_token(
+                session,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+                label="turn",
+                secret=_SECRET,
+                now=now,
+                ttl_days=120 / 86400,
+                chat_execution=True,
+                surface="provider_turn",
+                platform=tenant.platform,
+                channel_id="dm:isolated",
+                contained_grant=grant,
+                contained_id=fire,
+                routine_fire=bound_fire,
+            )
+        finally:
+            current_routine_start_private.reset(private_context)
+            current_intake_execution.reset(fire_context)
+    access = await DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory).verify_token(
+        token
+    )
+    assert access is not None
+    verified = access.claims[CONTAINED_GRANT_KEY]
+    assert isinstance(verified, ContainedGrant)
+    identity = contained_identity_from_claims(access.claims, verified)
+    assert identity is not None
+    runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
+    initial = await decide_contained(runtime, identity)
+    assert initial is not None
+    assert initial.tools[DAIMON_SERVER_NAME] == frozenset({"memory_view", "use_tool"})
+    async with db_session_factory.begin() as session:
+        local = await session.get(SelfHostedAgentRecord, agent_id)
+        assert local is not None
+        local.spec = {**local.spec, "metadata": {MA_METADATA_KEY_ISOLATED: "true"}}
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+    closed = await decide_contained(runtime, identity)
+    assert closed is not None and closed.tools[DAIMON_SERVER_NAME] == frozenset({"memory_view"})
+    async with db_session_factory.begin() as session:
+        for target, key in (
+            (FeatureTarget("workspace"), "connections"),
+            (FeatureTarget("agent", agent_id=agent_id), "agent_connections"),
+        ):
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=target,
+                key=key,
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+    open_again = await decide_contained(runtime, identity)
+    assert open_again is not None
+    assert open_again.tools[DAIMON_SERVER_NAME] == frozenset({"memory_view", "use_tool"})

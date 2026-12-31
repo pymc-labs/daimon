@@ -906,6 +906,16 @@ async def mint_agent_mcp_token(
         raise ValueError("a contained run needs a provider turn without host built-ins")
     if contained_grant is not None and not contained_tool_policy(contained_grant):
         raise ValueError("an empty contained grant has no credential")
+    if (
+        contained_grant is not None
+        and contained_grant.kind == "private_job"
+        and (
+            routine_fire is None
+            or routine_fire[1] != contained_id
+            or routine_start_private(routine_fire) is not True
+        )
+    ):
+        raise ValueError("a contained private job needs its own private routine fire")
     contained_record = None if contained_grant is None else contained_grant.to_record()
     max_ttl_s = (
         PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S

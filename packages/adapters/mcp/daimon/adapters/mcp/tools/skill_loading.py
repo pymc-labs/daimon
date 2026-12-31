@@ -10,6 +10,7 @@ Everything else is refused, so with no feature at Dynamic every call refuses, an
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -202,5 +203,5 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError(f"`{path}` {_UNSERVABLE}. Its files:\n{listing}")
         head = f"Skill `{skill.name}`, version {skill.version}. Its files:\n{listing}"
         if len(files) > 1:
-            head += f"\n\n{await files_download(runtime, auth, skill, held)}"
+            head += f"\n\n{await files_download(runtime, auth, skill, replace(held, skills=pins))}"
         return f"{head}\n\n{path}:\n{text}"

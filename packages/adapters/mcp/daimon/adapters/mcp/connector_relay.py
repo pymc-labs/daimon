@@ -684,12 +684,24 @@ class ConnectorRelay:
         by_rule: bool = False,
     ) -> Response:
         """Resolve one contained allowance before discovery, OAuth, or an upstream request."""
-        decision = await decision_claims(self._runtime, claims)
+        params = message.get("params")
+        tool = params.get("name") if isinstance(params, dict) else None
+        arguments = params.get("arguments") if isinstance(params, dict) else None
+        method = str(message["method"])
+        decision = await decision_claims(
+            self._runtime,
+            claims,
+            call=ToolCall(
+                tool_use_id="contained",
+                server_name=key,
+                tool_name=tool,
+                input=dict(arguments) if isinstance(arguments, dict) else {},
+            )
+            if method == "tools/call" and isinstance(tool, str)
+            else None,
+        )
         if decision is not None:
             allowed = decision.tools.get(key, frozenset())
-            method = str(message["method"])
-            params = message.get("params")
-            tool = params.get("name") if isinstance(params, dict) else None
             if not allowed:
                 if method == "tools/list" and "id" in message:
                     return _reply(message["id"], {"tools": []})
@@ -997,7 +1009,10 @@ class ConnectorRelay:
         if credential is not None:
             return await self._session_request(key, credential, claims, message, raw_body)
         if turn is not None and is_eval_tenant(turn.tenant_id):
-            return await answer_relayed(self._world, claims, key, message)
+            response = await answer_relayed(self._world, claims, key, message)
+            if method == "tools/list":
+                return self._filter_hosted_list(request_id, response, self._contained_visible(key))
+            return response
         if hosted_receiver and (answer := _handshake(request_id, method, key)) is not None:
             return answer
         saved = None

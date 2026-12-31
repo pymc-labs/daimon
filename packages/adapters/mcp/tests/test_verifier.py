@@ -20,6 +20,7 @@ from pathlib import Path
 
 import jwt as pyjwt
 import pytest
+from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import (
     CONTAINED_GRANT_KEY,
     REFUSAL_AUDIT_TOOL,
@@ -154,6 +155,29 @@ def test_every_server_route_declaration_classifies_its_credential() -> None:
     assert len(declared) == len(bearer) + len(other)
     assert set(declared) == bearer.keys() | other
 
+    # These two mount families sit outside server.py's Route declarations. A new staged
+    # pack or a changed hub mount shape must be classified before its bearer is accepted.
+    from daimon.adapters.mcp.hub.app import HUB_MCP_PATH, mount_hub_apps
+    from daimon.adapters.mcp.staged import PACKS, mount_staged_routes
+
+    assert not PACKS, "classify each staged pack's bearer routes"
+    staged = ast.parse(Path(mount_staged_routes.__code__.co_filename).read_text())
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_route"
+        for node in ast.walk(staged)
+    )
+    hub = ast.parse(Path(mount_hub_apps.__code__.co_filename).read_text())
+    mounts = [
+        node
+        for node in ast.walk(hub)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Mount"
+    ]
+    assert len(mounts) == 1 and HUB_MCP_PATH == "/mcp"
+
 
 async def test_contained_claim_requires_its_rows_exact_grant(
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -184,6 +208,8 @@ async def test_contained_claim_requires_its_rows_exact_grant(
             surface="provider_turn",
             contained_grant=grant,
             contained_id=uuid.uuid4(),
+            hold=TurnHold("discord", "room-2", True),
+            eval_item_id=uuid.uuid4(),
         )
     verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
     access = await verifier.verify_token(token)
@@ -193,6 +219,10 @@ async def test_contained_claim_requires_its_rows_exact_grant(
     assert verified.to_record() == grant.to_record()
     assert verified.binding is not None
     assert CONTAINED_CLAIM in access.claims
+    identity = contained_identity_from_claims(access.claims, verified)
+    assert identity is not None
+    assert identity.hold == TurnHold("discord", "room-2", True)
+    assert identity.eval_item_id is not None
     claims = pyjwt.decode(token, SECRET, algorithms=["HS256"])
     async with sessionmaker.begin() as s:
         with pytest.raises(IntegrityError):

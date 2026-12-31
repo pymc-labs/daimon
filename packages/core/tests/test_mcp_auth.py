@@ -889,6 +889,11 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
     )
     with pytest.raises(ValueError, match="without host built-ins"):
         await mint_agent_mcp_token(db_session, **arguments, host_builtins=True)
+    with pytest.raises(ValueError, match="private routine fire"):
+        await mint_agent_mcp_token(
+            db_session,
+            **{**arguments, "contained_grant": replace(grant, kind="private_job")},
+        )
     with pytest.raises(ValueError, match="provider turn"):
         await mint_agent_mcp_token(db_session, **{**arguments, "chat_execution": False})
     empty = ContainedGrant(
