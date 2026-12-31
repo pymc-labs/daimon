@@ -41,15 +41,13 @@ from daimon.adapters.scheduler.main import (
     _sweep_write_proofs,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
-from daimon.core._models import GitHubIssuedToken
 from daimon.core.config import Settings
-from daimon.core.github_credentials import encrypt_token
 from daimon.core.stores import github_issued_tokens
 from daimon.core.stores.github_issued_tokens import IssuedToken, select_stale_tokens
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.testing.factories import make_tenant
 from daimon.testing.github_api import GitHubUsers
-from sqlalchemy import text, update
+from sqlalchemy import text
 from sqlalchemy.exc import PendingRollbackError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -526,11 +524,10 @@ async def test_a_busy_session_defers_its_revocation_and_the_loops_go_on(
             expires_at=now + timedelta(minutes=55),
             requester_account_id=None,
         )
-        await db_session.execute(
-            update(GitHubIssuedToken)
-            .where(GitHubIssuedToken.token_id == token.token_id)
-            .values(status="delivered", encrypted_token=encrypt_token(fernet, f"token-{name}"))
+        await github_issued_tokens.store_token(
+            db_session, token_id=token.token_id, token=f"token-{name}", fernet=fernet
         )
+        await github_issued_tokens.mark_delivered(db_session, token_id=token.token_id)
     await db_session.commit()
 
     async def busy_first(session: AsyncSession) -> list[IssuedToken]:
