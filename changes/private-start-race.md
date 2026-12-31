@@ -1,0 +1,1 @@
+- **First private messages survive a simultaneous conversation start.** If another start wins while Daimon finds an agent, your message is answered in that workspace's conversation. If the conversation moved to another workspace, Daimon tells you the message was not answered.
