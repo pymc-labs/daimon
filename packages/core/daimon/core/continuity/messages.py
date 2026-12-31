@@ -16,7 +16,7 @@ Lines are joined with ``"\\n"`` and never end in a trailing newline.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import Final, Literal
 
@@ -24,12 +24,15 @@ from daimon.core.env_file import MEMBER_SECRET_SUFFIX_HINT, EnvProblem, EnvRejec
 from pydantic import BaseModel, ConfigDict
 
 __all__ = [
+    "ACCESS_CHANGED_REASONS",
     "ChangeAvailability",
     "ChangeKind",
     "ConfigurationChange",
     "FORBIDDEN_TOKENS",
     "TransferKind",
     "UnsavedWorkChoice",
+    "access_changed",
+    "render_access_changed_try_again",
     "render_change_confirmation",
     "render_current_work_must_finish",
     "render_env_import_applied",
@@ -491,8 +494,19 @@ def render_current_work_must_finish(target_name: str, *, handoff: bool) -> str:
     )
 
 
+#: Why a refused turn's access changed (`SessionBusyError.pending_reasons`): a seal landed,
+#: or the conversation runs under another credential hold of the room.
+ACCESS_CHANGED_REASONS: Final = frozenset({"seal", "credential_hold"})
+
+
+def access_changed(pending_reasons: Collection[str]) -> bool:
+    """Whether the turn was refused because the access it would run with changed: no agent
+    takes over, and the person is asked to send again (`render_access_changed_try_again`)."""
+    return not ACCESS_CHANGED_REASONS.isdisjoint(pending_reasons)
+
+
 def render_access_changed_try_again() -> str:
-    """Tell the person a seal landed while their turn was being prepared, so it didn't run."""
+    """Tell the person their turn didn't run because its access changed (`access_changed`)."""
     return "\n".join(
         [
             "This channel's access settings changed while I was getting ready.",

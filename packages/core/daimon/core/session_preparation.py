@@ -60,6 +60,7 @@ from daimon.core.mux_compat import legacy_call
 from daimon.core.relay_scope import relay_memory_is_on
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
+    ISOLATING_REASONS,
     ChangeReason,
     MaCapabilities,
     RemirrorVaultCredentials,
@@ -1212,16 +1213,14 @@ async def _prepare_session_for_turn_locked(
         if (
             isinstance(decision, ReplaceSession)
             and (
-                "agent_identity" in decision.reasons
-                or "budget_channel" in decision.reasons
-                or "space_binding" in decision.reasons
+                ISOLATING_REASONS.intersection(decision.reasons)
                 or tightening_memory
                 or leaving_memory
             )
             and await turn_is_active(row, now=moment, sessionmaker=deps.sessionmaker)
         ):
-            # A changed billing channel, responder or memory restriction
-            # cannot run against the old session while replacement is deferred.
+            # A changed billing channel, responder, Space, credential hold or memory
+            # restriction cannot run against the old session while replacement is deferred.
             log.info(
                 "session_preparation.busy",
                 mapping_id=str(row.id),

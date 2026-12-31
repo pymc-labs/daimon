@@ -32,6 +32,7 @@ from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.config import OutboundSettings
 from daimon.core.continuity.messages import (
+    ACCESS_CHANGED_REASONS,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
@@ -753,10 +754,27 @@ async def test_pending_posts_must_finish_copy_after_the_answer(
     ], "the must-finish line is a neutral-barred notice after the answer, not a red error"
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("agent_identity", render_current_work_must_finish("uat-agent", handoff=True)),
+        *(
+            (
+                reason,
+                "This channel's access settings changed while I was getting ready.\n"
+                "Send your message again and I'll answer under the new settings.",
+            )
+            for reason in sorted(ACCESS_CHANGED_REASONS)
+        ),
+    ],
+    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+)
 async def test_session_busy_renders_must_finish_copy_and_does_not_run_turn(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    reason: str,
+    expected: str,
 ) -> None:
     """A responder change that arrives while the previous turn is still
     running must not be made *around* that turn: the session still in flight
@@ -803,7 +821,7 @@ async def test_session_busy_renders_must_finish_copy_and_does_not_run_turn(
         mock_resolve_env.return_value = _ENV_ID
         mock_over_balance.return_value = False
         mock_bind_session.side_effect = SessionBusyError(
-            pending_reasons=("agent_identity",), retry_after=datetime.now(UTC)
+            pending_reasons=(reason,), retry_after=datetime.now(UTC)
         )
 
         await app._handle_app_mention(event, team_id=team_id)  # pyright: ignore[reportPrivateUsage]
@@ -816,9 +834,7 @@ async def test_session_busy_renders_must_finish_copy_and_does_not_run_turn(
         for req in reqs
     ]
     assert len(updates) == 1, "the status card must be edited in place with the busy copy"
-    assert shown_text(updates[0].kwargs["json"]) == render_current_work_must_finish(
-        "uat-agent", handoff=True
-    )
+    assert shown_text(updates[0].kwargs["json"]) == expected
 
 
 async def test_the_turn_marker_is_cleared_before_continuations_are_dispatched(

@@ -794,6 +794,55 @@ async def test_a_held_turn_never_shares_a_session_with_an_unheld_one(
     assert other.continuity.applied == ("credential_hold", "memory_scope")
 
 
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param({}, {"client": True}, id="member-then-client"),
+        pytest.param({"client": True}, {}, id="client-then-member"),
+        pytest.param({}, {"relay": True}, id="plain-then-relay"),
+        pytest.param({"relay": True}, {}, id="relay-then-plain"),
+    ],
+)
+async def test_a_turn_never_runs_under_another_hold_of_its_own_channel(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    before: dict[str, bool],
+    after: dict[str, bool],
+    active: bool,
+) -> None:
+    """Both holds share one memory scope, so only the credential tells them apart: the
+    session is replaced, and while it still runs the turn waits, never deferred onto it."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    plain = _admission(account=account)
+    first = await _prepare(
+        deps, replace(plain, hold=replace(_HELD, **before)), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    if active:
+        async with db_session_factory.begin() as session:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+
+    second = await _prepare(
+        deps, replace(plain, hold=replace(_HELD, **after)), tenant=tenant, account=account
+    )
+
+    if active:
+        assert isinstance(second, PreparationBusy)
+        assert second.pending_reasons == ("credential_hold",)
+        assert transport.creates == 1
+    else:
+        assert isinstance(second, PreparedTurn)
+        assert not second.reused and second.ma_session_id != first.ma_session_id
+        assert second.continuity.applied == ("credential_hold",)
+
+
 async def test_a_compatible_session_is_reused_without_touching_ma(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

@@ -122,6 +122,8 @@ from daimon.core.continuity.continuation import (
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.messages import (
+    access_changed,
+    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
@@ -2106,6 +2108,8 @@ class TeamsApp:
         if isinstance(error, SessionPreparationFailed):
             return render_preparation_failed(name), ()
         if isinstance(error, SessionBusyError):
+            if access_changed(error.pending_reasons):
+                return render_access_changed_try_again(), ()
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
         with contextlib.suppress(

@@ -29,6 +29,7 @@ import pytest
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.continuity.messages import (
+    ACCESS_CHANGED_REASONS,
     render_current_work_must_finish,
 )
 from daimon.core.discord_card import component_text
@@ -784,19 +785,20 @@ async def test_session_busy_posts_must_finish_copy_and_runs_no_turn(
     await _assert_no_recoverable_cards(db_session_factory)
 
 
+@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
 @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
-async def test_session_busy_for_a_seal_says_to_send_again(
+async def test_session_busy_for_changed_access_says_to_send_again(
     mock_resolve_config: AsyncMock,
     mock_resolve_env: AsyncMock,
     mock_resolve_agent: AsyncMock,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    reason: str,
 ) -> None:
-    """A seal landing while the turn is prepared defers it; the copy asks for a resend."""
-    from daimon.core.continuity.messages import render_access_changed_try_again
-
+    """A seal landing while the turn is prepared, or a session running under another hold of
+    the room, defers it; the copy asks for a resend and names no takeover."""
     guild_id = "700000011"
     await _seed_tenant(db_session, guild_id=guild_id)
     mock_resolve_config.return_value = _stub_resolved_config()
@@ -809,7 +811,7 @@ async def test_session_busy_for_a_seal_says_to_send_again(
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,
-            side_effect=SessionBusyError(pending_reasons=("seal",), retry_after=datetime.now(UTC)),
+            side_effect=SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC)),
         ),
         patch(
             "daimon.adapters.discord.bot.run_prepared_turn", new_callable=AsyncMock
@@ -823,7 +825,10 @@ async def test_session_busy_for_a_seal_says_to_send_again(
         for c in message.channel.send.return_value.edit.call_args_list
         if c.kwargs.get("view") is not None
     ]
-    assert render_access_changed_try_again() in edited, edited
+    assert (
+        "This channel's access settings changed while I was getting ready.\n"
+        "Send your message again and I'll answer under the new settings."
+    ) in edited, edited
     await _assert_no_recoverable_cards(db_session_factory)
 
 
