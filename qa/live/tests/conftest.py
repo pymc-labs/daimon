@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -9,11 +10,61 @@ import pytest
 from pydantic import JsonValue
 
 from qa.live.billing import BillingEvidence
-from qa.live.config import Pricing
+from qa.live.config import SCOPE_ENV, Pricing, Target
 from qa.live.cost import Ledger
 from qa.live.models import STAGING_LEGACY_MODEL
 from qa.live.schema import Assertion, Scenario, Step
 from qa.live.types import Message, Pending, Turn, Usage, utcnow
+
+STAGING_GUILD = "100000000000000001"
+STAGING_CATEGORY = "100000000000000002"
+BOT_ID = "100000000000000003"
+QA_USER_ID = "100000000000000004"
+PROD_GUILD = "200000000000000001"
+SCOPE = {
+    "staging_guild_id": STAGING_GUILD,
+    "staging_category_id": STAGING_CATEGORY,
+    "staging_project": "example-qa-staging",
+    "prod_guild_ids": [PROD_GUILD],
+}
+
+
+@pytest.fixture(autouse=True)
+def scope_file(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The scope every test runs under; not in `tmp_path`, which some tests load catalogs from."""
+    path = tmp_path_factory.mktemp("qa-scope") / "scope.json"
+    path.write_text(json.dumps(SCOPE))
+    monkeypatch.setenv(SCOPE_ENV, str(path))
+    return path
+
+
+def staging_target(**overrides: object) -> Target:
+    """An enabled, complete staging target inside SCOPE."""
+    values: dict[str, object] = {
+        "enabled": True,
+        "guild_id": STAGING_GUILD,
+        "category_id": STAGING_CATEGORY,
+        "daimon_id": BOT_ID,
+        "qa_user_ids": [QA_USER_ID],
+        "project": "example-qa-staging",
+        "warm_url": "https://staging.example.com/readyz",
+    }
+    return Target.model_validate(values | overrides)
+
+
+def prod_target(**overrides: object) -> Target:
+    """An enabled, complete production target inside SCOPE."""
+    values: dict[str, object] = {
+        "guild_id": PROD_GUILD,
+        "guild_allowlist": [PROD_GUILD],
+        "category_id": STAGING_CATEGORY,
+        "daimon_id": BOT_ID,
+        "qa_user_ids": [QA_USER_ID],
+        "project": "example-qa-prod",
+        "database_env": "DAIMON_QA_PROD_DATABASE_URL",
+        "warm_url": "",
+    }
+    return staging_target(**(values | overrides))
 
 
 class FakeJudge:
@@ -38,7 +89,7 @@ class FakeBackend:
         self.verdict = "answered"
 
     def context(self) -> dict[str, str]:
-        return {"guild_id": "1435062989119295640"}
+        return {"guild_id": "100000000000000001"}
 
     def current_messages(self, turn: Turn) -> list[Message]:
         return turn.messages

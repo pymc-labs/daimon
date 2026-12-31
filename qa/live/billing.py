@@ -29,7 +29,7 @@ class BillingSchedule(BaseModel):
 
 
 def approved_rates() -> dict[str, BillingSchedule]:
-    # Driver hack/GO-pricing-check.md, official rates verified 2026-10-10.
+    # Official list rates, checked 2026-10-10.
     # These are independent QA inputs, never Daimon's MODEL_PRICING table.
     return {
         "claude-haiku-5-5": BillingSchedule(

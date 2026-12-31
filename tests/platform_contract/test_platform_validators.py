@@ -3,9 +3,9 @@
     pytest -m platform_contract tests/platform_contract          (see README.md)
 
 Slack needs `SLACK_QA_BOT_TOKEN`. Discord needs `DISCORD_QA_BOT_TOKEN` and
-`DISCORD_PLATFORM_CONTRACT_CHANNEL_ID`, and that channel must be in the Daimon QA guild (the
-fixture checks; `DISCORD_PLATFORM_CONTRACT_GUILD_ID` overrides the expected guild). A platform
-without its variables is skipped.
+`DISCORD_PLATFORM_CONTRACT_CHANNEL_ID`, and that channel must be in the QA guild named by
+`DISCORD_PLATFORM_CONTRACT_GUILD_ID` (the fixture checks, and fails without it). A platform
+without its token and channel variables is skipped.
 Each platform also gets one known-bad canary that must be rejected, so a validator
 (or a token that reaches the wrong endpoint) that accepts everything fails the run.
 Run without xdist: the calls are paced to the platforms' rate limits in one process.
@@ -32,9 +32,6 @@ pytestmark = [
     ),
 ]
 
-# The Daimon QA guild. Scratch posts go only to a channel in this guild.
-DEFAULT_QA_GUILD_ID = "1435062989119295640"
-
 SLACK_NAMES = sorted(name for name in CATALOGUE if name.startswith("slack/"))
 DISCORD_NAMES = sorted(name for name in CATALOGUE if name.startswith("discord/"))
 
@@ -57,14 +54,16 @@ def discord_channel() -> Iterator[DiscordScratchChannel]:
         pytest.skip(
             "DISCORD_QA_BOT_TOKEN and DISCORD_PLATFORM_CONTRACT_CHANNEL_ID are not both set"
         )
+    expected_guild = os.environ.get("DISCORD_PLATFORM_CONTRACT_GUILD_ID", "")
+    if not expected_guild.isdecimal():
+        pytest.fail("set DISCORD_PLATFORM_CONTRACT_GUILD_ID to the QA guild id; refusing to post")
     channel = DiscordScratchChannel(token, channel_id)
-    expected_guild = os.environ.get("DISCORD_PLATFORM_CONTRACT_GUILD_ID", DEFAULT_QA_GUILD_ID)
     actual_guild = channel.guild_id()
     if actual_guild != expected_guild:
         channel.close()
         pytest.fail(
             f"scratch channel {channel_id} is in guild {actual_guild or 'none (a DM?)'}, not the QA guild "
-            f"{expected_guild}; refusing to post (set DISCORD_PLATFORM_CONTRACT_GUILD_ID to override)"
+            f"{expected_guild}; refusing to post"
         )
     yield channel
     channel.close()

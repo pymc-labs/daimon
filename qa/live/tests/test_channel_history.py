@@ -2,11 +2,11 @@ from datetime import timedelta
 
 import pytest
 
-from qa.live.config import Config, Pricing, Target
+from qa.live.config import Config, Pricing
 from qa.live.discord import DiscordBackend
 from qa.live.evaluate import evaluate
 from qa.live.schema import Assertion
-from qa.live.tests.conftest import FakeBackend, FakeJudge
+from qa.live.tests.conftest import FakeBackend, FakeJudge, staging_target
 from qa.live.tests.test_burst_timing import snowflake
 from qa.live.tests.test_discord import FakeDriver
 from qa.live.types import Message, Pending, Turn, utcnow
@@ -39,7 +39,7 @@ def test_channel_text_since_turn(backend: FakeBackend, judge: FakeJudge) -> None
 def test_channel_history_filters_user_and_earlier_content(pricing: Pricing) -> None:
     driver = FakeDriver()
     backend = DiscordBackend(
-        Config(pricing=pricing, staging=Target(enabled=True)), "staging", driver=driver
+        Config(pricing=pricing, staging=staging_target()), "staging", driver=driver
     )
     backend.owned.add("parent")
     now = utcnow()
@@ -71,7 +71,7 @@ def test_agent_header_evidence_is_per_turn_and_deduplicated(pricing: Pricing) ->
     driver = FakeDriver()
     config = Config(
         pricing=pricing,
-        staging=Target(enabled=True, qa_agent_name="qa-agent"),
+        staging=staging_target(qa_agent_name="qa-agent"),
         settle_s=0.001,
         poll_interval_s=0.001,
     )
@@ -99,7 +99,7 @@ def test_channel_history_includes_threads_only_after_terminal_answer(pricing: Pr
 
     driver = Driver()
     backend = DiscordBackend(
-        Config(pricing=pricing, staging=Target(enabled=True)), "staging", driver=driver
+        Config(pricing=pricing, staging=staging_target()), "staging", driver=driver
     )
     backend.owned.add("parent")
     backend.threads.add("thread")

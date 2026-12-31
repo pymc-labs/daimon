@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
+import sys
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from qa.live.config import Config, Pricing, Target
+from qa.live import __main__ as cli
+from qa.live import discord
+from qa.live.config import SCOPE_ENV, Config, Pricing, Target, load_config, write_example
 from qa.live.cost import Ledger, estimate
+from qa.live.discord import DiscordBackend
 from qa.live.schema import Assertion, Scenario, Step, load_catalog
+from qa.live.tests.conftest import PROD_GUILD, SCOPE, STAGING_GUILD, prod_target, staging_target
 from qa.live.types import Usage, utcnow
 
 
@@ -82,7 +90,7 @@ def test_only_exact_model_and_qa_guild(pricing: Pricing) -> None:
     with pytest.raises(ValidationError):
         Config.model_validate({"pricing": pricing.model_dump(), "model": "claude-sonnet-4-5"})
     with pytest.raises(ValidationError, match="QA guild"):
-        Config(pricing=pricing, staging=Target(guild_id="customer"))
+        Config(pricing=pricing, staging=staging_target(guild_id="customer"))
     with pytest.raises(ValidationError, match="customer"):
         Config(pricing=pricing, prod=Target(guild_allowlist=["customer"]))
     config = Config(pricing=pricing)
@@ -90,7 +98,156 @@ def test_only_exact_model_and_qa_guild(pricing: Pricing) -> None:
     with pytest.raises(ValueError, match="disabled"):
         config.target("prod")
     with pytest.raises(ValidationError, match="explicitly allowed"):
-        Config(pricing=pricing, prod=Target(enabled=True, guild_id="745261709622771773"))
+        Config(pricing=pricing, prod=prod_target(guild_allowlist=[]))
+
+
+def _unset(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    monkeypatch.delenv(SCOPE_ENV)
+
+
+def _missing(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    path.unlink()
+
+
+def _malformed(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    path.write_text("{")
+
+
+def _overlap(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    path.write_text(json.dumps(SCOPE | {"prod_guild_ids": [STAGING_GUILD]}))
+
+
+def _blank_id(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    path.write_text(json.dumps(SCOPE | {"prod_guild_ids": [""]}))
+
+
+def _revoked(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    path.write_text(json.dumps(SCOPE | {"prod_guild_ids": []}))
+
+
+def _refuses_before_any_driver(
+    config: Config,
+    env: str,
+    match: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both entrances refuse: `python -m qa.live canary` and the backend's constructor."""
+    built: list[object] = []
+
+    def no_driver(*args: object, **kwargs: object) -> None:
+        built.append(args)
+        raise AssertionError("a driver or backend was built")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(discord, "load_driver", no_driver)
+        patch.setattr(subprocess, "run", no_driver)
+        patch.setattr(socket.socket, "connect", no_driver)
+        with pytest.raises(ValueError, match=match):
+            DiscordBackend(config, env)
+        patch.setattr(cli, "DiscordBackend", no_driver)
+        patch.setattr(cli, "load_catalog", lambda path: [])
+        patch.setattr(cli, "load_config", lambda path: config)
+        ledger = tmp_path / "ledger.jsonl"
+        argv = ["qa.live", "canary", "--go", "--env", env, "--ledger", str(ledger)]
+        patch.setattr(sys, "argv", argv)
+        with pytest.raises(ValueError, match=match):
+            cli.main()
+    assert built == [] and not ledger.exists()
+
+
+@pytest.mark.parametrize(
+    ("break_scope", "env", "match"),
+    [
+        (_unset, "staging", "set DAIMON_QA_SCOPE_FILE"),
+        (_missing, "staging", "not readable"),
+        (_malformed, "staging", "Invalid JSON"),
+        (_overlap, "prod", "also listed as production"),
+        (_blank_id, "prod", "pattern"),
+        (_revoked, "prod", "disabled|customer"),
+    ],
+)
+def test_bad_scope_refuses_before_any_driver(
+    break_scope: Callable[[pytest.MonkeyPatch, Path], None],
+    env: str,
+    match: str,
+    pricing: Pricing,
+    scope_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = Config(pricing=pricing, staging=staging_target(), prod=prod_target())
+    break_scope(monkeypatch, scope_file)
+    with pytest.raises(ValueError, match=match):
+        Config(pricing=pricing, staging=staging_target(), prod=prod_target())
+    _refuses_before_any_driver(config, env, match, tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("env", "field", "value", "match"),
+    [
+        ("prod", "guild_allowlist", [], "explicitly allowed"),
+        ("prod", "guild_id", "300000000000000001", "disabled"),
+        ("prod", "backend", "openai", "Claude Haiku"),
+        ("prod", "daimon_id", "", "incomplete"),
+        ("prod", "qa_user_ids", [], "incomplete"),
+        ("prod", "qa_user_ids", ["someone"], "incomplete"),
+        ("prod", "category_id", " ", "incomplete"),
+        ("prod", "project", "  ", "incomplete"),
+        ("staging", "guild_id", "200000000000000001", "QA guild"),
+        ("staging", "daimon_id", "", "incomplete"),
+        ("staging", "warm_url", "", "incomplete"),
+    ],
+)
+def test_target_changed_after_validation_refuses_before_any_driver(
+    env: str,
+    field: str,
+    value: object,
+    match: str,
+    pricing: Pricing,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = Config(pricing=pricing, staging=staging_target(), prod=prod_target())
+    assert config.target(env)
+    setattr(config.staging if env == "staging" else config.prod, field, value)
+    _refuses_before_any_driver(config, env, match, tmp_path, monkeypatch)
+
+
+def test_prod_guild_outside_this_runs_allow_list_is_refused(
+    pricing: Pricing, scope_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the scope file is not enough: this run's config must allow the guild too."""
+    other = "300000000000000001"
+    scope_file.write_text(json.dumps(SCOPE | {"prod_guild_ids": [PROD_GUILD, other]}))
+    config = Config(pricing=pricing, prod=prod_target())
+    config.prod.guild_id = other
+    _refuses_before_any_driver(config, "prod", "explicitly allowed", tmp_path, monkeypatch)
+
+
+def test_example_config_never_replaces_a_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        write_example(path)
+    assert path.read_bytes() == b"keep"
+
+
+def test_generated_example_names_no_deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(SCOPE_ENV)
+    path = tmp_path / "config.json"
+    write_example(path)
+    config = load_config(path)
+    for target in (config.staging, config.prod):
+        ids = (target.guild_id, target.category_id, target.daimon_id, target.project)
+        assert ids == ("", "", "", "") and target.qa_user_ids == [] and target.warm_url == ""
+        assert not target.enabled
+    assert config.alerts.command == []
+    assert "pymc" not in path.read_text()
+    with pytest.raises(ValueError, match="disabled"):
+        config.target("staging")
 
 
 def test_estimate_includes_all_judges(pricing: Pricing, scenario: Scenario) -> None:
