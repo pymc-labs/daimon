@@ -129,9 +129,6 @@ class _Harness:
             "resolve_bot_identity": AsyncMock(return_value=None),
             "upload_github_repo_helpers_and_mount": AsyncMock(return_value=()),
             "upload_env_and_mount": AsyncMock(return_value=None),
-            "ensure_memory_store_and_mount": AsyncMock(
-                return_value={"type": "memory_store", "memory_store_id": "memstore_router"}
-            ),
         }.items():
             monkeypatch.setattr(f"daimon.core.sessions.{name}", value)
 

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from time import perf_counter
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import structlog
 from anthropic import APIError, APIStatusError
@@ -90,6 +90,7 @@ from daimon.core.channel_skills import (
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
+from daimon.core.db import read_only_snapshot, take_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
@@ -260,8 +261,12 @@ __all__ = [
     "carries_platform_skills",
     "StandingRequest",
     "reauthorize",
+    "reauthorize_in_room",
 ]
 
+
+if TYPE_CHECKING:
+    from daimon.core.call_place import CallPlace
 
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
@@ -3012,6 +3017,8 @@ async def _tightened_hold(
     admission: Admission,
     grant: AdmissionGrant,
     resolver: MembershipResolver | None = None,
+    *,
+    now: datetime | None = None,
 ) -> tuple[AdmissionGrant, bool, ChannelAudience | None]:
     """The grant, shared flag and the room's audience, with what was learned since admission;
     never relaxed.
@@ -3043,6 +3050,7 @@ async def _tightened_hold(
             platform=grant.platform,
             user_id=external_id,
             source_channel_id=source,
+            now=now,
         )
         if refusal == "client_requester":
             raise AdmissionDenied(reason=refusal)
@@ -3061,6 +3069,7 @@ async def _tightened_hold(
         platform=grant.platform,
         channel_id=grant.channel_id,
         thread_id=grant.thread_id,
+        now=now,
         public_thread=grant.public_thread,
     )
     shared = shared or audience.contained
@@ -3109,28 +3118,122 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     A hand-built admission with no recorded grant (tests only) is returned
     unchanged.
     """
+    return (await _decide_again(deps, admission))[0]
+
+
+async def reauthorize_in_room(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    now: Callable[[], datetime],
+) -> tuple[Admission, str | None]:
+    """`reauthorize`, and the Space of the turn's room (`room_space_for_turn`; None when it is
+    unknown or Spaces is not On). The turn's hold and seals, the Spaces switch and the room's
+    Space are decided from one snapshot at one evaluation time, `now` called once after the
+    snapshot is taken.
+
+    A membership lookup can still run inside or after the snapshot, on its resolver's own
+    time. A change committed after the snapshot is not seen here."""
+    from daimon.core.place_decision import room_space_in
+
+    asked = room_call(admission, tenant_id=tenant_id, platform=platform)
+    if asked is None or not asked.known:
+        return await _decide_again(deps, admission, now=now)
+
+    async def space(
+        session: AsyncSession, current: Admission, policy: TenantAccessPolicy, at: datetime
+    ) -> str | None:
+        caller = room_call(current, tenant_id=tenant_id, platform=platform)
+        if caller is None:
+            return None
+        return await room_space_in(session, caller, clock=lambda: at, policy=policy)
+
+    return await _decide_again(deps, admission, space=space, now=now)
+
+
+def room_call(admission: Admission, *, tenant_id: uuid.UUID, platform: str) -> CallPlace | None:
+    """The place whose Space the turn's data access belongs to; None when Spaces do not
+    decide it."""
+    from daimon.core.access_policy import place_thread_id
+    from daimon.core.call_place import CallPlace
+
+    grant = admission.grant
+    if (
+        platform != "discord"
+        or grant is None
+        or grant.platform != platform
+        or grant.tenant_id != tenant_id
+        or grant.surface != Surface.CHANNEL
+        or grant.is_dm
+        or not grant.channel_id
+    ):
+        return None
+    return CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "channel",
+        admission.account_id,
+        grant.subject.platform_user_id,
+        grant.channel_id,
+        place_thread_id(grant.thread_id),
+        public_thread=grant.public_thread,
+        held=admission.hold.channel_id if admission.hold else None,
+        attended=True,
+    )
+
+
+async def _wait_for_room_facts(deps: TurnDeps, admission: Admission, grant: AdmissionGrant) -> None:
+    """Wait for a fresh publish of the room's facts, in sessions that end before the snapshot
+    is taken: inside it a publish would never be seen."""
+    if (
+        grant.platform != "discord"
+        # Held and narrow already: both only tighten, so no fact can change this turn.
+        or (grant.hold is not None and grant.narrow_room)
+        or (grant.is_dm and grant.dm_source is None)
+    ):
+        return
+    async with deps.sessionmaker() as session:
+        place = FeaturePlace(grant.tenant_id, "discord", grant.channel_id)
+        if await audience_mode(session, place) != "on":
+            return
+        budget = admission.facts_wait
+        budget.waited_s += (
+            await wait_for_usable_facts(
+                session, tenant_id=grant.tenant_id, budget_s=FACTS_WAIT_S - budget.waited_s
+            )
+            or 0.0
+        )
+
+
+async def _decide_again(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    space: Callable[[AsyncSession, Admission, TenantAccessPolicy, datetime], Awaitable[str | None]]
+    | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[Admission, str | None]:
+    """The one body of `reauthorize` and `reauthorize_in_room`. The policy, the hold and what
+    `space` answers are decided from one snapshot, taken after the wait for room facts, at one
+    evaluation time, `now` called once after the snapshot is taken. `space` is given the
+    snapshot's session, the held turn, the policy and that time. A membership lookup keeps its
+    resolver's own time."""
     grant = admission.grant
     if grant is None:
-        return admission
-    async with deps.sessionmaker() as session:
-        if (
-            grant.platform == "discord"
-            # Held and narrow already: both only tighten, so no fact can change this turn.
-            and not (grant.hold is not None and grant.narrow_room)
-            and (not grant.is_dm or grant.dm_source is not None)
-            and await audience_mode(
-                session, FeaturePlace(grant.tenant_id, "discord", grant.channel_id)
-            )
-            == "on"
-        ):
-            budget = admission.facts_wait
-            budget.waited_s += (
-                await wait_for_usable_facts(
-                    session, tenant_id=grant.tenant_id, budget_s=FACTS_WAIT_S - budget.waited_s
-                )
-                or 0.0
-            )
-        policy = await load_access_policy(session, tenant_id=grant.tenant_id)
+        return admission, None
+    # Lazy: place_decision is loaded only where a place is decided.
+    from daimon.core.place_decision import own_factory
+
+    room_space: str | None = None
+    await _wait_for_room_facts(deps, admission, grant)
+    async with read_only_snapshot(own_factory(deps.sessionmaker)) as session:
+        await take_snapshot(session)
+        at = now()
+        # The transaction's first policy load: a later one in it reuses these room rules.
+        policy = stored = await load_access_policy(session, tenant_id=grant.tenant_id, now=at)
         providers = await configured_providers(session, tenant_id=grant.tenant_id)
         if grant.public_thread:
             policy = with_public_thread_room(
@@ -3151,8 +3254,11 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
             ):
                 raise AdmissionDenied(reason="invoker_not_allowed")
         grant, shared_channel, audience = await _tightened_hold(
-            session, admission, grant, deps.membership_resolver
+            session, admission, grant, deps.membership_resolver, now=at
         )
+        if space is not None:
+            current = replace(admission, grant=grant, hold=grant.hold)
+            room_space = await space(session, current, stored, at)
     # The room rule again, on the room as it is now (`daimon.core.outside_access`), in the
     # mode admission read: no second read while preparation holds its lock. The person's
     # standing is admission's: a role lost since applies from their next turn.
@@ -3255,8 +3361,8 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         and approval_gate == admission.approval_gate
         and rule_tools == admission.daimon_rule_tools
     ):
-        return admission
-    return replace(
+        return admission, room_space
+    decided = replace(
         admission,
         agent=agent,
         grant=grant,
@@ -3272,6 +3378,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         room=room,
         room_readers=room_readers,
     )
+    return decided, room_space
 
 
 def inherited_memory_read_only(

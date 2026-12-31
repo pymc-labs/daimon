@@ -69,8 +69,9 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    has_writable_memory,
+    has_writable_shared_memory,
     resolve_space_label,
-    tightens_shared_memory,
 )
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import lock_session_mutation
@@ -455,6 +456,8 @@ async def _run_replacement(
             return PreparationFailure(
                 reasons=reasons, stage=failed_stage(preparation.failure_reason), retry_after=due
             )
+        # The retry starts now: a deferral below must not leave the old failure to wait out.
+        await _advance(deps, preparation.id, "decided", now)
 
     replacement: PreparedReplacement | None = None
     stage: PreparationStageName = "create"
@@ -509,6 +512,11 @@ async def _run_replacement(
             space_binding=space_binding,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
+        if isinstance(error, AdmissionDenied | DmSourceSealedError | SessionBusyError):
+            # Decided again just before the successor was created: refused or deferred
+            # for a seal, not a failed preparation. Nothing is recorded, so the next turn
+            # prepares again instead of waiting out a failure's backoff.
+            raise
         async with deps.sessionmaker() as session, session.begin():
             await fail_preparation(
                 session,
@@ -525,10 +533,6 @@ async def _run_replacement(
             error=str(error),
             causes=backend_refusal_causes(error),
         )
-        if isinstance(error, AdmissionDenied | DmSourceSealedError | SessionBusyError):
-            # Decided again just before the successor was created: refused or
-            # deferred for a seal, not a failed preparation.
-            raise error
         if isinstance(error, SkillUnavailable):
             # A skill the successor mounts is gone: asking again fails the same
             # way, so the turn says which skill to detach instead.
@@ -612,7 +616,7 @@ def _replaced_outcome(
 async def _advance(
     deps: TurnDeps,
     preparation_id: uuid.UUID,
-    stage: Literal["checkpointed", "uploaded"],
+    stage: Literal["decided", "checkpointed", "uploaded"],
     now: dt.datetime,
     *,
     transfer_file_id: str | None = None,
@@ -1189,9 +1193,13 @@ async def _prepare_session_for_turn_locked(
             model_choice_id(admission.agent.model) if recorded is None else recorded.pricing_id
         )
 
-        tightening_memory = (
-            admission.memory_read_only and (recorded is None or not recorded.memory_read_only)
-        ) or tightens_shared_memory(recorded, desired)
+        # Asked of what the old session holds, never of the target, which is given no store.
+        restricted = admission.hold is None and private_chat_shared_memory_read_only(
+            channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+        )
+        tightening_memory = (admission.memory_read_only and has_writable_memory(recorded)) or (
+            restricted and has_writable_shared_memory(recorded)
+        )
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
         # it never runs again once the place has moved on.

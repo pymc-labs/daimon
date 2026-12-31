@@ -1898,7 +1898,7 @@ async def test_a_wizard_membership_refusal_ends_the_original_card_once(
 @pytest.mark.parametrize(
     "sealed_id", ["5001", "4001", None], ids=["sealed-thread", "sealed-parent", "open"]
 )
-async def test_wizard_origin_controls_the_actual_memory_mount(
+async def test_wizard_turn_opens_without_memory_stores(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     sealed_id: str | None,
@@ -1931,7 +1931,7 @@ async def test_wizard_origin_controls_the_actual_memory_mount(
             agent_id=_AGENT_ID,
             model=_MODEL_ID,
             environment_id=_ENV_ID,
-            resources=body["resources"],
+            resources=body.get("resources", []),
         )
         return httpx.Response(200, json=session.model_dump(mode="json"))
 
@@ -1944,13 +1944,9 @@ async def test_wizard_origin_controls_the_actual_memory_mount(
     await item.callback(interaction)
     await asyncio.gather(*list(bot._bg_tasks))
 
-    assert len(created) == 1
-    memory = next(
-        resource for resource in created[0]["resources"] if resource["type"] == "memory_store"
-    )
-    assert memory["access"] == ("read_write" if sealed_id is None else "read_only")
-    if sealed_id is not None:
-        assert "mounted read-only" in memory["instructions"]
+    (body,) = created
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
+    assert body["metadata"].get("daimon_sealed") == sealed_id
     assert stream_hits == ["ses_wizard_policy"]
 
 

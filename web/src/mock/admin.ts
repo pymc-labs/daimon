@@ -118,6 +118,15 @@ const admin = () => me()?.capabilities.includes("people.manage")
 const log = (action: string, target: string, detail?: string) =>
   audit.unshift(entry({ id: `a${Date.now()}`, source: "web", at: new Date().toISOString(), who: me()!.name, action, target, detail }))
 
+/** The admins' picks for direct messages (a name) and web chat (an id), as they stand. */
+export const chosen = { dm: () => dmSettings.default_agent, web: () => settings.default_agent }
+/** Whether the signed-in member may use an agent on the web; one with no row is on for everyone. */
+export function onWebForMe(agentId: string): boolean {
+  const a = access.find((x) => x.agent.id === agentId)
+  const mine = people.find((p) => p.id === me()?.id)?.groups ?? []
+  return !a || (a.web && (a.who === "everyone" || (a.who === "groups" && a.groups.some((g) => mine.includes(g)))))
+}
+
 export const adminHandlers: HttpHandler[] = [
   http.get("/api/admin/*", async () => { await wait(); if (!admin()) return forbidden() }),
   // The list leaves credit out; the person has it.

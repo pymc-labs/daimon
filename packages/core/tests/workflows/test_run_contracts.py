@@ -1,5 +1,5 @@
-"""Contracts found by AST: `start_run` is the only way a run is created, and preflight
-runs before a run is created or a step spends.
+"""Contracts found by AST: `start_run` is the only way a run is created, preflight runs
+before a run is created or a step spends, and what may end a running attempt is listed.
 """
 
 from __future__ import annotations
@@ -42,6 +42,56 @@ def test_start_run_is_the_only_run_creator() -> None:
         "runs.py:start_run:create_run",
         "workflow_runs.py:create_run:WorkflowRun",
     }, f"runs are created only through start_run: {sorted(creators)}"
+
+
+#: What may end a running attempt, and why a deciding step's recorded result is safe there.
+ATTEMPT_ENDERS = {
+    "runs.py:_settle_locked": "asks `_decided` first",
+    "runs.py:_park": "asks `_decided` first",
+    "runs.py:reclaim": "only an attempt with no saved session, whose brief was never sent",
+    "runs.py:resume": "only a waiting step: a deciding step never asks",
+    "runs.py:settle_from_child": "only a Workflow step",
+    "runs.py:settle_from_post": "only a Post step",
+    "runs.py:_apply": "the run ended, or a transition cancelled the step",
+    "runs.py:_cancel_items": "the run ended, or its For each did",
+    "workflow_runs.py:cancel_active_steps": "the run ended",
+}
+
+
+def _sets_attempt_status(fn: ast.AST) -> bool:
+    """`update(WorkflowAttempt)....values(status=...)`."""
+    return any(
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "values"
+        and any(k.arg == "status" for k in call.keywords)
+        and any(
+            isinstance(arg, ast.Name) and arg.id == "WorkflowAttempt"
+            for update in ast.walk(call.func)
+            if isinstance(update, ast.Call) and _called(update, "update")
+            for arg in update.args
+        )
+        for call in ast.walk(fn)
+    )
+
+
+def test_only_the_listed_functions_end_an_attempt_and_a_recorded_decision_comes_first() -> None:
+    """A new one must say here what happens to a deciding step's recorded result."""
+    enders: set[str] = set()
+    for path in PACKAGES.glob("**/daimon/**/*.py"):
+        text = path.read_text()
+        if "finish_attempt" not in text and "WorkflowAttempt" not in text:
+            continue
+        for fn in ast.walk(ast.parse(text)):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if _called(fn, "finish_attempt") or _sets_attempt_status(fn):
+                enders.add(f"{path.name}:{fn.name}")
+    assert enders - {"workflow_runs.py:finish_attempt"} == set(ATTEMPT_ENDERS), f"{sorted(enders)}"
+    fns = _functions(ast.parse(RUNS.read_text()))
+    for name in ("_settle_locked", "_park"):
+        decided, ends = _called(fns[name], "_decided"), _called(fns[name], "finish_attempt")
+        assert decided and ends and max(decided) < min(ends), f"{name} asks `_decided` first"
 
 
 def test_preflight_runs_before_a_run_is_created_or_a_step_spends() -> None:

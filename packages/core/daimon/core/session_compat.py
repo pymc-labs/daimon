@@ -170,6 +170,38 @@ def _without(urls: tuple[str, ...], excluded: tuple[str, ...]) -> tuple[str, ...
     return tuple(url for url in urls if url not in excluded) if excluded else urls
 
 
+def has_writable_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a store it can write: an unknown record may, and a
+    record with no store has none."""
+    if recorded is None:
+        return True
+    return not recorded.memory_read_only and (
+        recorded.memory_store_id is not None or recorded.personal_memory_store_id is not None
+    )
+
+
+def has_writable_shared_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a shared store it can write: an unknown record may."""
+    if recorded is None:
+        return True
+    return (
+        recorded.memory_scope is None
+        and recorded.memory_store_id is not None
+        and not (recorded.shared_memory_read_only or recorded.memory_read_only)
+    )
+
+
+def adoptable_memory(recorded: SessionSnapshot | None, *, scope: str | None) -> bool:
+    """Whether a turn may take over a conversation another turn made, without preparing it:
+    only one that holds no store, in the turn's own memory scope. An unknown record may hold one."""
+    return (
+        recorded is not None
+        and recorded.memory_store_id is None
+        and recorded.personal_memory_store_id is None
+        and recorded.memory_scope == scope
+    )
+
+
 def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
     return desired.shared_memory_read_only and (
         recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)
@@ -223,9 +255,8 @@ def identity_change_reasons(
         ),
         (
             # A session running without the caller's personal store keeps
-            # running: adding it is no reason to end a live conversation, and
-            # the caller's next new session mounts it. One that has a store
-            # and should now have another (or none) is replaced, because a
+            # running: no conversation is given a memory store. One that has a
+            # store and should now have another (or none) is replaced, because a
             # stale personal mount is the one memory difference that could
             # expose a person's memory where it no longer belongs.
             recorded.personal_memory_store_id is not None

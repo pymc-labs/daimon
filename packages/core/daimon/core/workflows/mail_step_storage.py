@@ -19,8 +19,22 @@ FIXED_FAILURE: Final = "Mail decision failed."
 PATH_UNSUPPORTED_REASON: Final = "content_free_path_unsupported"
 PATH_UNSUPPORTED_MESSAGE: Final = (
     "This mail-deciding step cannot run on its agent's current model provider. "
-    "Use the managed-agents provider before starting the step. The mail remains unread."
+    "Ask an admin to choose a provider that limits the step to its mail tools. "
+    "The mail remains unread."
 )
+
+
+HELD_REASON: Final = "mail_step_held"
+HELD_MESSAGE: Final = (
+    "This step decides mail, but its channel is limited to itself, so it can't. "
+    "Move it to another channel."
+)
+#: The failures whose own fixed sentence tells the owner what to do. Each is stored as the
+#: sentence declared here, never as the text the failure arrived with.
+OWNER_SENTENCES: Final = {
+    PATH_UNSUPPORTED_REASON: PATH_UNSUPPORTED_MESSAGE,
+    HELD_REASON: HELD_MESSAGE,
+}
 
 
 def stored[T](node: object, value: T, replacement: T) -> T:
@@ -65,8 +79,6 @@ def outcome(node: object, value: engine.Outcome) -> engine.Outcome:
     if isinstance(value, engine.Failed):
         return replace(
             value,
-            message=PATH_UNSUPPORTED_MESSAGE
-            if value.reason == PATH_UNSUPPORTED_REASON
-            else FIXED_FAILURE,
+            message=OWNER_SENTENCES.get(value.reason or "", FIXED_FAILURE),
         )
     return replace(value, message=FIXED_FAILURE)

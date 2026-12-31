@@ -17,7 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TypedDict, cast
+from typing import Protocol, TypedDict, cast
 
 import anthropic as _anthropic
 import structlog
@@ -60,6 +60,7 @@ from daimon.core.mcp_tool_annotations import (
 )
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
+from daimon.core.memory_resource import memory_scope
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
     KeptQuestion,
@@ -81,7 +82,11 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
-from daimon.core.session_compat import resolve_space_label, space_binding_changed
+from daimon.core.session_compat import (
+    adoptable_memory,
+    resolve_space_label,
+    space_binding_changed,
+)
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
@@ -89,7 +94,6 @@ from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
     SessionSnapshot,
-    private_chat_shared_memory_read_only,
     session_mcp_servers,
 )
 from daimon.core.stores import connection_moves
@@ -124,6 +128,7 @@ from daimon.core.turn.admission import (
     decide_before_send,
     is_direct_mention_admission,
     reauthorize,
+    reauthorize_in_room,
     refresh_approval_gate,
     require_current_spend,
 )
@@ -1101,6 +1106,20 @@ def _no_archive(err: BaseException | None) -> bool:
     return isinstance(err, UnsupportedCapability) and "session_archive" in err.missing
 
 
+class _DecideInRoom(Protocol):
+    """`reauthorize_in_room`, or a test's wrapper that waits around the whole of it."""
+
+    async def __call__(
+        self,
+        deps: TurnDeps,
+        admission: Admission,
+        *,
+        tenant_id: uuid.UUID,
+        platform: str,
+        now: Callable[[], datetime],
+    ) -> tuple[Admission, str | None]: ...
+
+
 async def _replace_dead_session(
     deps: TurnDeps,
     prepared: PreparedTurn,
@@ -1111,7 +1130,7 @@ async def _replace_dead_session(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
-    space_check: Callable[[], Awaitable[str | None]] | None = None,
+    decide_in_room: _DecideInRoom = reauthorize_in_room,
 ) -> _Replacement:
     async def attempt():
         async with deps.preparation_gate.hold(), pool_headroom(deps.sessionmaker, preparation=True):
@@ -1124,7 +1143,7 @@ async def _replace_dead_session(
                 dead_session_id=dead_session_id,
                 dead_mapping_id=dead_mapping_id,
                 active_turn_message_id=active_turn_message_id,
-                space_check=space_check,
+                decide_in_room=decide_in_room,
             )
 
     return await retry_fences(attempt)
@@ -1140,7 +1159,7 @@ async def _replace_dead_session_locked(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
-    space_check: Callable[[], Awaitable[str | None]] | None = None,
+    decide_in_room: _DecideInRoom = reauthorize_in_room,
 ) -> _Replacement:
     """Mark the dead mapping dead and move onto one live replacement.
 
@@ -1198,29 +1217,32 @@ async def _replace_dead_session_locked(
                 raise SessionRetired("This conversation moved. Continue in the new one.")
 
             if live is not None and live.id != dead_mapping_id:
-                # The lock wait above can be long: decide again before adopting
-                # another turn's replacement. A pin raises `AdmissionDenied`; a
-                # seal added since, or a replacement built writable that the
-                # current decision makes read-only, makes this turn wait (rolls
-                # back the dead-mark) so the next turn rebuilds it read-only.
-                current = await reauthorize(deps, admission)
+                # Another turn's replacement: decide again before adopting it. The turn's hold
+                # and seals, the Spaces switch and the room's Space are decided from one
+                # snapshot at one evaluation time, taken after the preparation lock and the
+                # wait for room facts. A membership lookup can still run inside or after it,
+                # and a change committed after the snapshot is not seen here. A hold or a seal
+                # is then caught before sending (`decide_before_send`). A changed Space stops
+                # this turn's posts at the output check (`audience_output_check`), when the
+                # replacement records its Space, and the next turn's preparation replaces the
+                # conversation.
+                # A pin raises `AdmissionDenied`; a seal added since, or a replacement
+                # that holds a memory store or belongs to another memory scope, refuses
+                # this turn. Preparation alone decides memory, so the next turn goes
+                # through it.
+                current, current_space = await decide_in_room(
+                    deps,
+                    admission,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    now=lambda: datetime.now(UTC),
+                )
                 snapshot = live.effective_config
                 dead_snapshot = dead_row.effective_config if dead_row is not None else None
                 recorded_space = (
                     dead_snapshot.space_binding
                     if dead_snapshot is not None
                     else prepared.space_binding
-                )
-                current_space = await (
-                    space_check()
-                    if space_check is not None
-                    else room_space_for_turn(
-                        deps,
-                        current,
-                        tenant_id=tenant_id,
-                        platform=platform,
-                        now=lambda: datetime.now(UTC),
-                    )
                 )
                 live_space = snapshot.space_binding if snapshot is not None else None
                 if space_binding_changed(live_space, current_space) or (
@@ -1242,26 +1264,8 @@ async def _replace_dead_session_locked(
                         space=live_space if live_space is not None else current_space,
                     ),
                 )
-                writable = snapshot is None or not snapshot.memory_read_only
-                if (
-                    current.origin_seal_ids != admission.origin_seal_ids
-                    or (current.memory_read_only and writable)
-                    or (
-                        private_chat_shared_memory_read_only(
-                            channel_id=current.origin_channel_id,
-                            private_dm_id=current.private_dm_id,
-                        )
-                        and (
-                            snapshot is None
-                            or (
-                                snapshot.memory_scope is None
-                                and snapshot.memory_store_id is not None
-                                and not (
-                                    snapshot.shared_memory_read_only or snapshot.memory_read_only
-                                )
-                            )
-                        )
-                    )
+                if current.origin_seal_ids != admission.origin_seal_ids or not adoptable_memory(
+                    snapshot, scope=memory_scope(current.hold)
                 ):
                     raise SessionBusyError(
                         pending_reasons=("seal",),
@@ -1272,6 +1276,8 @@ async def _replace_dead_session_locked(
                         "This conversation moved to another agent. Continue there."
                     )
                 admission = current
+                # The seal is stamped first. The marker moves in this transaction, which
+                # cannot commit before the stamp returns in either order.
                 await stamp_session_seal(
                     deps,
                     live.ma_session_id,
@@ -1309,16 +1315,12 @@ async def _replace_dead_session_locked(
             recorded_space = (
                 dead_snapshot.space_binding if dead_snapshot is not None else prepared.space_binding
             )
-            current_space = await (
-                space_check()
-                if space_check is not None
-                else room_space_for_turn(
-                    deps,
-                    admission,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    now=lambda: datetime.now(UTC),
-                )
+            current_space = await room_space_for_turn(
+                deps,
+                admission,
+                tenant_id=tenant_id,
+                platform=platform,
+                now=lambda: datetime.now(UTC),
             )
             label = resolve_space_label(
                 dead_origin.space if dead_origin is not None else recorded_space, current_space
@@ -1841,7 +1843,6 @@ async def run_prepared_turn(
     steerable: bool = False,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
-    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -2080,7 +2081,6 @@ async def run_prepared_turn(
                     request_text=request_text,
                     direct_mention_message_id=direct_mention_message_id,
                     mention_check=mention_check,
-                    recovery_space_check=recovery_space_check,
                     continues=continues,
                     crossings=crossings if chat else None,
                 )
@@ -2325,7 +2325,6 @@ async def run_prepared_turn_impl(
     request_text: str | None = None,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
-    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
     continues: TaskContinuationRow | None = None,
     crossings: list[int] | None = None,
 ) -> RunOutcome:
@@ -3883,7 +3882,6 @@ async def run_prepared_turn_impl(
                 dead_session_id=ma_session_id,
                 dead_mapping_id=mapping_id,
                 active_turn_message_id=active_turn_message_id,
-                space_check=recovery_space_check,
             )
             new_session_id = recovery.ma_session_id
             new_mapping_id = recovery.mapping_id

@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import anthropic as anthropic_pkg
 import httpx
@@ -25,9 +25,6 @@ from anthropic.types.beta import (
 from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_agent_with_overrides_params import (
     BetaManagedAgentsAgentWithOverridesParams,
-)
-from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import (
-    BetaManagedAgentsMemoryStoreResourceParam,
 )
 from anthropic.types.beta.beta_managed_agents_model_config_params import (
     BetaManagedAgentsModelConfigParams,
@@ -72,8 +69,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_RUN,
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
-from daimon.core.errors import StoreError
-from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
+from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset, is_isolated
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.github_app_auth import PermissionProfile, group_repository_access
 from daimon.core.github_app_session import (
@@ -93,14 +89,12 @@ from daimon.core.github_app_session import (
     revoke_app_access,
 )
 from daimon.core.github_key_policy import legacy_delivery_github_name
-from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, SessionKind, identity_relay_urls
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import (
     github_router_url,
-    is_session_mcp_url,
     same_mcp_url,
     session_mcp_url,
 )
@@ -110,13 +104,7 @@ from daimon.core.mcp_vault import (
     create_relay_vault,
     ensure_agent_mcp_vault,
 )
-from daimon.core.memory_resource import (
-    ensure_channel_memory_store_and_mount,
-    ensure_memory_store_and_mount,
-    ensure_personal_memory_store_and_mount,
-    memory_instructions,
-    memory_scope,
-)
+from daimon.core.memory_resource import memory_instructions, memory_scope
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
 from daimon.core.repo_instructions import repo_instructions, with_repo_instructions
 from daimon.core.session_ports_compat import (
@@ -153,11 +141,16 @@ from daimon.core.stores.github_access import (
 )
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
 from daimon.core.thread_models import sent_effort
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows.step_session_terms import StepSessionTerms, require_issued
 from mux.contracts.ids import Scope
 from mux.contracts.resources import ResourceBinding, WorkspaceSource
-from mux.drivers.anthropic import UNCLASSIFIED_SOURCE_NAMESPACE, agent_record
+from mux.drivers.anthropic import (
+    UNCLASSIFIED_SOURCE_NAMESPACE,
+    agent_record,
+    single_attempt_mutation,
+)
 from mux.errors import ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -727,28 +720,232 @@ async def _channel_skill_name(
     return next((row.name for row in rows if row.tenant_id == tenant_id), None)
 
 
-def mail_deciding_session_restricted(
-    session: BetaManagedAgentsSession, *, public_url: str | None
-) -> bool:
-    """A saved deciding session may resume only with its closed mail tool surface."""
+def _model_param(
+    agent: BetaManagedAgentsAgent, model_override: str | None, model_effort: str | None
+) -> str | BetaManagedAgentsModelConfigParams | None:
+    if model_override is None:
+        return None
+    carried = sent_effort(agent, model_override, model_effort)
+    if carried is None:
+        return model_override
+    # The API takes an effort the SDK's param type doesn't list yet.
+    return cast(
+        BetaManagedAgentsModelConfigParams,
+        {
+            "id": model_override,
+            "speed": agent.model.speed if model_override == agent.model.id else "standard",
+            "effort": carried,
+        },
+    )
+
+
+def _session_marks(
+    *,
+    account_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | None,
+    billing_exempt: ExemptReason | None,
+    budget_channel_id: str | None,
+    agent_chat: bool,
+    workflow_run_id: uuid.UUID | None,
+    workflow_step_id: uuid.UUID | None,
+    chat_session_id: str | None,
+    github_transport: GithubTransport,
+    slack_turn_context_id: uuid.UUID | None,
+    private_dm_id: str | None,
+    origin_channel_id: str | None,
+    origin_thread_id: str | None,
+    origin_seal_ids: Collection[str],
+) -> dict[str, str]:
+    metadata = _session_metadata(
+        account_id=account_id,
+        tenant_id=tenant_id,
+        billing_exempt=billing_exempt,
+        budget_channel_id=budget_channel_id,
+        agent_chat=agent_chat,
+    )
+    if workflow_run_id is not None:
+        metadata[MA_METADATA_KEY_WORKFLOW_RUN] = str(workflow_run_id)
+    if workflow_step_id is not None:
+        metadata[MA_METADATA_KEY_WORKFLOW_STEP] = str(workflow_step_id)
+    if chat_session_id is not None:
+        metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
+    if github_transport == "router":
+        metadata[MA_METADATA_KEY_GITHUB_TRANSPORT] = github_transport
+    if slack_turn_context_id is not None:
+        metadata[MA_METADATA_KEY_PRIVATE_DM] = str(slack_turn_context_id)
+    elif private_dm_id is not None:
+        metadata[MA_METADATA_KEY_PRIVATE_DM] = private_dm_id
+    if origin_channel_id is not None:
+        metadata.update(
+            origin_stamp(
+                channel_id=origin_channel_id,
+                thread_id=origin_thread_id,
+                seal=origin_seal_ids,
+            )
+        )
+    return metadata
+
+
+async def _mail_decision_session(
+    anthropic: AsyncAnthropic,
+    *,
+    agent: BetaManagedAgentsAgent,
+    environment: BetaEnvironment,
+    mcp_settings: McpSettings | None,
+    account_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | None,
+    agent_uuid: uuid.UUID | None,
+    session_factory: async_sessionmaker[AsyncSession] | None,
+    terms: StepSessionTerms,
+    budget_channel_id: str | None,
+    model_override: str | None,
+    model_effort: str | None,
+    system_override: str | None,
+    billing_exempt: ExemptReason | None,
+    origin_channel_id: str | None,
+    origin_thread_id: str | None,
+    origin_seal_ids: Collection[str],
+    private_dm_id: str | None,
+    hold: TurnHold | None,
+    toolset: SessionToolset,
+) -> BetaManagedAgentsSession:
+    """Build a deciding session from an empty surface and one signed credential."""
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.unattended_capabilities import daimon_offers
+
+    if terms.skills or terms.builtins:
+        raise ValueError("mail decision session requires no skills or built-in tools")
+    own = [tool.model_dump(mode="json") for tool in agent.tools]
+    if (
+        hold is not None
+        or not toolset.daimon_tools
+        or is_isolated(agent)
+        or account_id is None
+        or tenant_id is None
+        or agent_uuid is None
+        or session_factory is None
+        or mcp_settings is None
+        or mcp_settings.public_url is None
+        or mcp_settings.jwt_secret is None
+        or agent.multiagent is not None
+        or not all(daimon_offers(own, name) for name in terms.tool_names)
+        or terms.tool_names & toolset.hidden_daimon_tools
+    ):
+        raise AdmissionDenied(reason="backend_unsupported")
+    scope = session_scope(
+        tenant_id=tenant_id, account_id=account_id, call_site="sessions:mail_decision"
+    )
+    grant = str(uuid.uuid4())
+    url = session_mcp_url(str(mcp_settings.public_url), grant)
+    # Holds and isolation were refused above. A seal grants room access this step needs none of.
+    vault_id = await ensure_agent_mcp_vault(
+        anthropic,
+        account_id=account_id,
+        agent_id=agent_uuid,
+        jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+        public_url=url,
+        now=dt.datetime.now(dt.UTC),
+        session_factory=session_factory,
+        chat_session_id=grant,
+        workflow_execution=terms.execution,
+        content_free=True,
+        scope=scope,
+    )
+    overrides: BetaManagedAgentsAgentWithOverridesParams = {
+        "type": "agent_with_overrides",
+        "id": agent.id,
+        "mcp_servers": [
+            BetaManagedAgentsURLMCPServerParams(name=terms.server, type="url", url=url)
+        ],
+        "tools": [
+            cast(
+                Tool,
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": terms.server,
+                    "default_config": {
+                        "enabled": False,
+                        "permission_policy": {"type": "always_allow"},
+                    },
+                    "configs": [
+                        {
+                            "name": name.split("/", 1)[1],
+                            "enabled": True,
+                            "permission_policy": {"type": "always_allow"},
+                        }
+                        for name in sorted(terms.tools)
+                    ],
+                },
+            )
+        ],
+        "skills": list(terms.skills),
+    }
+    model = _model_param(agent, model_override, model_effort)
+    if model is not None:
+        overrides["model"] = model
+    if system_override is not None:
+        overrides["system"] = system_override
+    metadata = _session_marks(
+        account_id=account_id,
+        tenant_id=tenant_id,
+        billing_exempt=billing_exempt,
+        budget_channel_id=budget_channel_id,
+        agent_chat=False,
+        workflow_run_id=terms.execution.run_id,
+        workflow_step_id=terms.step_id,
+        chat_session_id=grant,
+        github_transport="direct",
+        slack_turn_context_id=None,
+        private_dm_id=private_dm_id,
+        origin_channel_id=origin_channel_id,
+        origin_thread_id=origin_thread_id,
+        origin_seal_ids=origin_seal_ids,
+    )
+    # A repeated POST after a lost response could open a second conversation.
+    with single_attempt_mutation():
+        created = await create_session_record(
+            anthropic,
+            scope=scope,
+            agent=overrides,
+            environment_id=environment.id,
+            metadata=metadata,
+            resources=(),
+            vault_ids=(vault_id,),
+        )
+    validate_mail_decision_session(created, terms=terms, grant=grant, url=url, vault_id=vault_id)
+    return created
+
+
+def validate_mail_decision_session(
+    session: BetaManagedAgentsSession,
+    *,
+    terms: StepSessionTerms,
+    grant: str,
+    url: str,
+    vault_id: str,
+) -> None:
+    """The provider's returned snapshot must still hold the exact issued surface."""
     agent = session.agent
-    if public_url is None or agent.skills or len(agent.mcp_servers) != 1 or len(agent.tools) != 1:
-        return False
-    server = agent.mcp_servers[0]
-    if server.name != DAIMON_SERVER_NAME:
-        return False
-    if not (same_mcp_url(server.url, public_url) or is_session_mcp_url(server.url, public_url)):
-        return False
-    tool = agent.tools[0].model_dump(mode="json")
-    if tool.get("type") != "mcp_toolset" or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
-        return False
-    default = cast(dict[str, Any], tool.get("default_config") or {})
-    if default.get("enabled") is not False:
-        return False
-    configs = cast(list[dict[str, Any]], tool.get("configs") or [])
-    return len(configs) == len(DECIDE_STEP_TOOLS) and {
-        config.get("name") for config in configs if config.get("enabled") is True
-    } == {name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS}
+    if (
+        session.vault_ids != [vault_id]
+        or session.resources
+        or session.metadata.get(MA_METADATA_KEY_CHAT_SESSION) != grant
+        or session.metadata.get(MA_METADATA_KEY_WORKFLOW_RUN) != str(terms.execution.run_id)
+        or session.metadata.get(MA_METADATA_KEY_WORKFLOW_STEP) != str(terms.step_id)
+        or len(agent.mcp_servers) != 1
+        or agent.mcp_servers[0].name != terms.server
+        or agent.mcp_servers[0].url != url
+        or len(agent.tools) != 1
+        or agent.tools[0].type != "mcp_toolset"
+        or agent.tools[0].mcp_server_name != terms.server
+        or agent.tools[0].default_config.enabled
+        or {config.name for config in agent.tools[0].configs}
+        != {name.split("/", 1)[1] for name in terms.tools}
+        or any(not config.enabled for config in agent.tools[0].configs)
+        or tuple(agent.skills) != terms.skills
+        or agent.multiagent is not None
+    ):
+        raise ValueError("mail decision session did not keep its issued terms")
 
 
 async def create_session(
@@ -757,6 +954,8 @@ async def create_session(
     agent: BetaManagedAgentsAgent,
     environment: BetaEnvironment,
     mcp_settings: McpSettings | None = None,
+    # settings, memory_read_only, shared_memory_read_only and personal_memory
+    # are accepted and unused: no conversation is given a memory store.
     settings: Settings | None = None,
     account_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
@@ -785,7 +984,7 @@ async def create_session(
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
     toolset: SessionToolset = DEFAULT_TOOLSET,
-    mail_deciding: bool = False,
+    session_terms: StepSessionTerms | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
     hold: TurnHold | None = None,
     memory_hold: TurnHold | None = None,
@@ -837,12 +1036,8 @@ async def create_session(
     carries a Daimon credential too, gets the same hold. Without a caller
     account (a shared thread) there is no Daimon credential and so no hold to carry.
 
-    ``memory_hold`` is the held place whose memory the session mounts: the
-    channel's own store (``ensure_channel_memory_store_and_mount``), read-write
-    unless ``memory_read_only``, and neither the agent-wide store nor a
-    personal one. It is the turn's hold whether or not a credential carries it,
-    so a shared thread (no caller account, hence no ``hold``) still mounts the
-    channel's memory.
+    ``memory_hold`` records the held-room boundary even for a shared thread
+    without a caller credential.
 
     ``origin_channel_id``/``origin_thread_id``/``origin_seal_ids`` name the channel
     turn a session is opened for; they are stamped on it so the transcript tools
@@ -860,9 +1055,8 @@ async def create_session(
     channel's), added after the agent's own (`session_skills`, the shape the
     drift check hashes too).
 
-    ``identity`` is the session's identity features: a memory store whose feature
-    is off is not mounted (personal memory still needs ``personal_memory``), and
-    agent skills off leaves the agent's own out. The caller filters
+    ``identity`` is the session's identity features: agent skills off leaves the
+    agent's own out. No conversation is given a memory store. The caller filters
     ``channel_skills`` and ``system_override`` by it (`SessionIdentity`).
 
     ``model_override`` replaces the model for this session through
@@ -906,7 +1100,7 @@ async def create_session(
     of whoever attached one leaves every other caller's turn failing at MCP
     init; mirroring per session is what makes an agent-level server work for an
     agent-level audience. Unlike the
-    Copilot and memory mounts this is NOT degrade-not-block — a missing
+    Copilot mount, this is NOT degrade-not-block — a missing
     credential hard-fails the turn at MA, so ``anthropic.APIError`` propagates.
 
     The servers themselves are filtered for this caller before the session
@@ -923,26 +1117,6 @@ async def create_session(
     The ``resources`` kwarg is passed only when the agent actually has
     secrets; otherwise it is omitted entirely. ``resources`` composes
     alongside ``vault_ids`` — it never replaces the vault branch.
-
-    The same gate (``tenant_id`` + ``agent_uuid`` + ``session_factory``) also
-    attaches the agent's per-agent memory store via
-    ``ensure_memory_store_and_mount`` (lazily provisioned on first use). This
-    mount is degrade-not-block: a memory-store provisioning failure
-    (``anthropic.APIError`` or ``daimon.core.errors.StoreError``) is logged
-    and swallowed rather than propagated — the session is created without
-    persistent memory that turn instead of failing outright.
-
-    ``personal_memory`` also mounts the caller's own personal store for this
-    agent (``ensure_personal_memory_store_and_mount``, keyed by ``account_id``),
-    with the same access as the shared one and the same degrade-not-block
-    handling. Only a caller whose session belongs to one verified person
-    passes it: an interactive chat turn (keyed on the caller's account), a hub
-    `ask`/`start_turn` (platform sign-in, owner-only handles), and explicit DM
-    routines through the normal live-DM pipeline. A headless routine passes it
-    only when its result reaches nobody but its owner (no destination or
-    channel), read-only like its shared mount; every other headless routine
-    mounts the shared store alone, with instructions that forbid recording
-    personal facts. Agent keys and operator/CLI tokens also leave it off.
 
     GitHub repository resources and credentials come from the agent's usable
     GitHub App grants. ``prepare_app_access`` mints installation tokens and
@@ -978,10 +1152,32 @@ async def create_session(
 
     On MA failure: ``anthropic.APIError`` propagates uncaught.
     """
+    if session_terms is not None:
+        return await _mail_decision_session(
+            anthropic,
+            agent=agent,
+            environment=environment,
+            mcp_settings=mcp_settings,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_uuid=agent_uuid,
+            session_factory=session_factory,
+            terms=require_issued(session_terms, run_id=workflow_run_id, step_id=workflow_step_id),
+            budget_channel_id=budget_channel_id,
+            model_override=model_override,
+            model_effort=model_effort,
+            system_override=system_override,
+            billing_exempt=billing_exempt,
+            origin_channel_id=origin_channel_id,
+            origin_thread_id=origin_thread_id,
+            origin_seal_ids=origin_seal_ids,
+            private_dm_id=private_dm_id,
+            hold=hold,
+            toolset=toolset,
+        )
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="sessions:create_session"
     )
-    resource_agent = agent
     app_mode = False
     if tenant_id is not None and agent_uuid is not None and session_factory is not None:
         app_mode = await _session_app_mode(
@@ -1273,83 +1469,6 @@ async def create_session(
             )
             if mount is not None:
                 resources.append(mount)
-            if memory_hold is not None:
-                # A held turn mounts only its channel's store, shared with
-                # everyone there, so nothing agent-wide or personal can leak in.
-                if identity.channel_memory:
-                    try:
-                        channel_mount = await ensure_channel_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            platform=memory_hold.platform,
-                            channel_id=memory_hold.channel_id,
-                            agent_name=resource_agent.name,
-                            read_only=memory_read_only,
-                            settings=settings,
-                        )
-                        if channel_mount is not None:
-                            resources.append(channel_mount)
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.channel_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-            else:
-                personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
-                if personal_memory and identity.personal_memory and account_id is not None:
-                    try:
-                        personal_mount = await ensure_personal_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            account_id=account_id,
-                            agent_name=agent.name,
-                            read_only=memory_read_only,
-                            settings=settings,
-                        )
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.personal_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if identity.shared_memory:
-                    try:
-                        memory_resource = await ensure_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            agent_name=resource_agent.name,
-                            read_only=memory_read_only,
-                            personal_mounted=personal_mount is not None,
-                            shared_memory_read_only=shared_memory_read_only,
-                            expected_memory_store_id=None,
-                            settings=settings,
-                        )
-                        if memory_resource is not None:
-                            resources.append(memory_resource)
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if personal_mount is not None:
-                    resources.append(personal_mount)
 
         # A server somebody connected through OAuth authenticates from the
         # connecting person's vault alone, so mounting it on anyone else's session
@@ -1423,8 +1542,7 @@ async def create_session(
         gated = list(tools) != list(visible_tools(agent, hidden))
         servers_changed = list(servers) != list(visible_mcp_servers(agent, hidden))
         if (
-            mail_deciding
-            or hidden
+            hidden
             or gated
             or servers_changed
             or reserved_healed
@@ -1449,62 +1567,12 @@ async def create_session(
                     cast(Tool, tool.model_dump(mode="json", exclude_none=True)) for tool in tools
                 ],
             }
-            if mail_deciding:
-                # Replace the agent's servers, tools and skills for this session.
-                # Credentials and resources mounted by create_session remain present.
-                overrides["mcp_servers"] = [
-                    server
-                    for server in overrides["mcp_servers"]
-                    if server["name"] == DAIMON_SERVER_NAME
-                ]
-                overrides["tools"] = [
-                    cast(
-                        Tool,
-                        {
-                            "type": "mcp_toolset",
-                            "mcp_server_name": DAIMON_SERVER_NAME,
-                            "default_config": {
-                                "enabled": False,
-                                "permission_policy": {"type": "always_allow"},
-                            },
-                            "configs": [
-                                {
-                                    "name": name.split("/", 1)[1],
-                                    "enabled": True,
-                                    "permission_policy": {"type": "always_allow"},
-                                }
-                                for name in sorted(DECIDE_STEP_TOOLS)
-                            ],
-                        },
-                    )
-                ]
-                # The brief carries the step's instructions inline. A skill needs
-                # the provider read tool, which this closed toolset does not offer.
-                overrides["skills"] = []
-            carried = (
-                None if model_override is None else sent_effort(agent, model_override, model_effort)
-            )
-            if model_override is not None:
-                overrides["model"] = (
-                    model_override
-                    if carried is None
-                    # The API takes an effort the SDK's param type doesn't list yet.
-                    else cast(
-                        BetaManagedAgentsModelConfigParams,
-                        {
-                            "id": model_override,
-                            "speed": agent.model.speed
-                            if model_override == agent.model.id
-                            else "standard",
-                            "effort": carried,
-                        },
-                    )
-                )
+            model = _model_param(agent, model_override, model_effort)
+            if model is not None:
+                overrides["model"] = model
             if system_override is not None:
                 overrides["system"] = system_override
-            if not mail_deciding and (
-                channel_skills or identity.own_skills(agent.skills) is not None
-            ):
+            if channel_skills or identity.own_skills(agent.skills) is not None:
                 # A full replacement too: the agent's own at the versions it pins.
                 overrides["skills"] = [
                     cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
@@ -1519,33 +1587,22 @@ async def create_session(
             if gated:
                 _log.info("session.tool_safety_applied", agent_id=agent.id)
 
-        metadata = _session_metadata(
+        metadata = _session_marks(
             account_id=account_id,
             tenant_id=tenant_id,
             billing_exempt=billing_exempt,
             budget_channel_id=budget_channel_id,
             agent_chat=agent_chat,
+            workflow_run_id=workflow_run_id,
+            workflow_step_id=workflow_step_id,
+            chat_session_id=chat_session_id,
+            github_transport=github_transport,
+            slack_turn_context_id=slack_turn_context_id,
+            private_dm_id=private_dm_id,
+            origin_channel_id=origin_channel_id,
+            origin_thread_id=origin_thread_id,
+            origin_seal_ids=origin_seal_ids,
         )
-        if workflow_run_id is not None:
-            metadata[MA_METADATA_KEY_WORKFLOW_RUN] = str(workflow_run_id)
-        if workflow_step_id is not None:
-            metadata[MA_METADATA_KEY_WORKFLOW_STEP] = str(workflow_step_id)
-        if chat_session_id is not None:
-            metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
-        if github_transport == "router":
-            metadata[MA_METADATA_KEY_GITHUB_TRANSPORT] = github_transport
-        if slack_turn_context_id is not None:
-            metadata[MA_METADATA_KEY_PRIVATE_DM] = str(slack_turn_context_id)
-        elif private_dm_id is not None:
-            metadata[MA_METADATA_KEY_PRIVATE_DM] = private_dm_id
-        if origin_channel_id is not None:
-            metadata.update(
-                origin_stamp(
-                    channel_id=origin_channel_id,
-                    thread_id=origin_thread_id,
-                    seal=origin_seal_ids,
-                )
-            )
 
         try:
             if app_mode and vault_id is not None:
@@ -1645,9 +1702,7 @@ async def create_session(
                     environment_id=environment.id,
                     metadata=metadata if metadata else None,
                     vault_ids=mounted_vault_ids or None,
-                    # The closed mail session offers no read tool, and the provider
-                    # refuses a file resource without one, so it mounts nothing.
-                    resources=resources if resources and not mail_deciding else None,
+                    resources=resources if resources else None,
                 )
             except anthropic_pkg.APIError as error:
                 unresolved = unresolved_skill_id(error)
@@ -1776,10 +1831,8 @@ async def create_isolated_session(
     and provisions no per-agent long-lived store. There is simply no branch
     in this function that could reach for any of those.
 
-    Contrast with `create_session`'s two optional-mount branches: its memory
-    mount is degrade-not-block (a provisioning failure is logged and
-    swallowed) and its MCP credential mirror hard-fails the turn on error.
-    This function has neither branch, and therefore no degrade path at all —
+    Contrast with `create_session`, whose MCP credential mirror hard-fails the
+    turn on error. This function has no such branch, and no degrade path at all —
     there is nothing optional left to degrade. A caller gets exactly the
     `resources` it passed and nothing else: no vault, no env file, no memory
     store, no repo. `resources` is passed unconditionally (never omitted);

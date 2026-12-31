@@ -93,6 +93,14 @@ class DecidedElsewhere(Exception):
         self.record = record
 
 
+class StepNotEnded(Exception):
+    """The workflow step could not end with the decision, so the decision is not stored."""
+
+    def __init__(self, said: str) -> None:
+        super().__init__("step_not_ended")
+        self.said = said
+
+
 _FINAL_CAPTURE_REFUSALS: Final = frozenset({"mail_hold_undeliverable", "mail_already_settled"})
 
 
@@ -107,11 +115,15 @@ class IntakeStore:
         *,
         before_decision: Callable[[AsyncSession], Awaitable[None]] | None = None,
         decision_refused: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
+        after_decision: Callable[[AsyncSession, IntakeRecord | NamedHoldReceipt], Awaitable[None]]
+        | None = None,
     ) -> None:
         self.sessions, self.fernet, self.tenant_id = sessions, fernet, tenant_id
         # A workflow checks its claim in the transaction that settles the mail.
         self._before_decision = before_decision
         self._decision_refused = decision_refused
+        # A workflow ends its step in the transaction that stores its own decision.
+        self._after_decision = after_decision
 
     def seal(self, value: str) -> bytes:
         return encrypt_token(self.fernet, value)
@@ -421,6 +433,8 @@ class IntakeStore:
                 raise SettledElsewhere(await self._settled(session, digest) or "other")
             await self._settle(session, digest, row.id, row.status)
             found = self._record(row)
+            if self._after_decision is not None and found.id == record.id:
+                await self._after_decision(session, found)
         if not replay and found.id != record.id:
             raise DecidedElsewhere(found)
         return found
@@ -650,6 +664,8 @@ class IntakeStore:
             ledger.encrypted_message_id = None
             ledger.mailbox_key = ""
             ledger.expires_at = datetime(1970, 1, 1, tzinfo=UTC)
+            if self._after_decision is not None:
+                await self._after_decision(session, NamedHoldReceipt())
         return existing_id
 
     async def record_failure(
