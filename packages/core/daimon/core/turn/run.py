@@ -1217,15 +1217,15 @@ async def _replace_dead_session_locked(
                 raise SessionRetired("This conversation moved. Continue in the new one.")
 
             if live is not None and live.id != dead_mapping_id:
-                # Another turn's replacement: decide again before adopting it. This turn's
-                # hold and seals and the room's Space come from one snapshot, so they agree
-                # with each other: nothing compared below is read on either side of a wait
-                # from the other. The snapshot is taken after the preparation lock and the
-                # wait for room facts. A membership lookup can still run inside or after it.
-                # A change committed after the snapshot, also during such a lookup, is not
-                # seen here: a hold or a seal applies from the check before sending
-                # (`decide_before_send`), a Space from the next turn's preparation, as for
-                # every turn.
+                # Another turn's replacement: decide again before adopting it. The turn's hold
+                # and seals, the Spaces switch and the room's Space are decided from one
+                # snapshot at one evaluation time, taken after the preparation lock and the
+                # wait for room facts. A membership lookup can still run inside or after it,
+                # and a change committed after the snapshot is not seen here. A hold or a seal
+                # is then caught before sending (`decide_before_send`). A changed Space stops
+                # this turn's posts at the output check (`audience_output_check`), when the
+                # replacement records its Space, and the next turn's preparation replaces the
+                # conversation.
                 # A pin raises `AdmissionDenied`; a seal added since, or a replacement
                 # that holds a memory store or belongs to another memory scope, refuses
                 # this turn. Preparation alone decides memory, so the next turn goes

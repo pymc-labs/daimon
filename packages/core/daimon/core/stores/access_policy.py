@@ -302,17 +302,23 @@ async def _roles_supported(
 
 
 async def load_access_policy(
-    session: AsyncSession, *, tenant_id: uuid.UUID, report_shadow: bool = True
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    report_shadow: bool = True,
+    now: datetime | None = None,
 ) -> TenantAccessPolicy:
     """The tenant's stored policy, with the computed narrow-room rules when the server's
     audience mode is `on`. Writers save without them: they are never dumped.
     Protected transactions can skip the shadow report, which uses a savepoint.
+    `now` is the time the room facts are judged fresh at; None is the current time.
     """
     return await _with_automatic_rules(
         session,
         tenant_id,
         await _load_stored_policy(session, tenant_id=tenant_id),
         report_shadow=report_shadow,
+        now=now,
     )
 
 
@@ -410,9 +416,11 @@ async def _with_automatic_rules(
     policy: TenantAccessPolicy,
     *,
     report_shadow: bool,
+    now: datetime | None = None,
 ) -> TenantAccessPolicy:
     """Attach the computed rules, if the mode is `on`. Off costs one mode read, and a
-    transaction reads each server once: a later load in it reuses the answer."""
+    transaction reads each server once: a later load in it reuses the answer, judged at
+    the first load's `now`."""
     # Valid for one transaction only: a commit or rollback starts a new one, and facts
     # can expire or turn narrow between them.
     transaction = session.get_transaction()
@@ -424,7 +432,9 @@ async def _with_automatic_rules(
         session.info[_CACHE_KEY] = held
     cache = held[1]
     if tenant_id not in cache:
-        cache[tenant_id] = await _automatic_rules(session, tenant_id, report_shadow=report_shadow)
+        cache[tenant_id] = await _automatic_rules(
+            session, tenant_id, report_shadow=report_shadow, now=now
+        )
     automatic = cache[tenant_id]
     if automatic is None:
         return policy
@@ -439,7 +449,11 @@ async def _with_automatic_rules(
 
 
 async def _automatic_rules(
-    session: AsyncSession, tenant_id: uuid.UUID, *, report_shadow: bool
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    *,
+    report_shadow: bool,
+    now: datetime | None = None,
 ) -> _Automatic | None:
     # The mode first: it is the only read a server with the hold off pays for.
     mode = await audience_mode(session, tenant_id)
@@ -454,13 +468,13 @@ async def _automatic_rules(
             # Shadow enforces nothing: a failed facts read is logged, never a refusal.
             try:
                 async with session.begin_nested():
-                    rooms, usable = await _stored_rooms(session, tenant_id)
+                    rooms, usable = await _stored_rooms(session, tenant_id, now=now)
             except Exception:
                 log.warning("audience.shadow_facts_failed", tenant_id=str(tenant_id), exc_info=True)
             else:
                 _log_shadow(tenant_id, narrow=sum(room.narrow for room in rooms), usable=usable)
         return None
-    rooms, usable = await _stored_rooms(session, tenant_id)
+    rooms, usable = await _stored_rooms(session, tenant_id, now=now)
     # A public thread has its parent's audience: its parent's rule decides, so it has none.
     public_threads = {
         room.channel_id: room.parent_id
@@ -472,9 +486,9 @@ async def _automatic_rules(
 
 
 async def _stored_rooms(
-    session: AsyncSession, tenant_id: uuid.UUID
+    session: AsyncSession, tenant_id: uuid.UUID, *, now: datetime | None = None
 ) -> tuple[list[StoredChannelFact], bool]:
-    status = await read_status(session, tenant_id=tenant_id, now=datetime.now(UTC))
+    status = await read_status(session, tenant_id=tenant_id, now=now or datetime.now(UTC))
     usable = status is not None and status.usable
     return (await list_channel_facts(session, tenant_id=tenant_id) if usable else []), usable
 

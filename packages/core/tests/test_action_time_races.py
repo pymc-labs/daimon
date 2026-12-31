@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
@@ -18,8 +19,11 @@ from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import (
+    clear_active_turn,
     get_thread_session_by_id,
     mark_turn_active,
     read_session_seals,
@@ -31,12 +35,14 @@ from daimon.core.turn.admission import (
     reauthorize_in_room,
 )
 from daimon.core.turn.errors import SessionBusyError
-from daimon.core.turn.prepare import bind_session, room_space_for_turn
-from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn.output import OutputGate
+from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.run import _install_audience_gate, _replace_dead_session
 from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.util import await_only
 
 from .test_session_preparation import (
     _NOW,
@@ -382,8 +388,23 @@ _SHARED, _PERSONAL = (
 )
 
 
-async def _put_in_space(factory, tenant, space):
-    """Stored facts put the room in `space`; they are fresh for the fixture's clock and ours."""
+async def _switch(factory, tenant, key, value):
+    async with factory.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value=value,
+            set_by=None,
+            surface="cli",
+        )
+
+
+async def _put_in_space(factory, tenant, space, *, fresh_until=None, team_by_mark=False):
+    """Stored facts put the room in `space`; they are fresh for the fixture's clock and ours,
+    unless `fresh_until` says otherwise."""
+    fresh_until = fresh_until or datetime.now(UTC) + timedelta(hours=1)
     async with factory.begin() as session:
         await put_room_in_space(
             session,
@@ -394,7 +415,8 @@ async def _put_in_space(factory, tenant, space):
             people=["user-1"],
             threads=["thread-1"],
             now=_NOW,
-            fresh_for=datetime.now(UTC) - _NOW + timedelta(hours=1),
+            fresh_for=fresh_until - _NOW,
+            team_by_mark=team_by_mark,
         )
 
 
@@ -414,10 +436,12 @@ async def _raced_turns(db_session, db_committing_engine, *, space=None):
             session, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW
         )
 
-    async def recover(admission, *, before_reading=None, deps=deps):
+    async def recover(admission, *, before_reading=None, deps=deps, now=None):
         async def decide_in_room(*args, **kwargs):
             if before_reading is not None:
                 await before_reading()
+            if now is not None:
+                kwargs["now"] = now
             return await reauthorize_in_room(*args, **kwargs)
 
         return await _replace_dead_session(
@@ -575,13 +599,138 @@ async def test_recovery_refuses_a_replacement_of_the_space_its_room_just_left(
     assert before[0].active_turn_message_id == "card-1"
 
 
-async def test_recovery_does_not_see_a_space_change_made_during_a_later_membership_lookup(
+@pytest.mark.parametrize("switch", ["shadow", "off"])
+async def test_recovery_sees_spaces_turned_on_right_before_its_snapshot(
+    db_session, db_committing_engine, switch
+):
+    tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="north"
+    )
+    assert second.snapshot.space_binding == "north"
+    await _switch(factory, tenant, "spaces", switch)
+    before, calls = await rows(), len(transport.calls)
+    waiting = []
+
+    async def arm():
+        waiting.append("the next snapshot")
+
+    def turn_on(_conn, _cursor, statement, *_rest):
+        if waiting and "REPEATABLE READ" in statement:
+            waiting.clear()
+            await_only(_put_in_space(factory, tenant, "south"))  # commits on its own connection
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", turn_on)
+    try:
+        with pytest.raises(SessionBusyError) as busy:
+            await recover(first.admission, before_reading=arm)
+    finally:
+        event.remove(engine, "before_cursor_execute", turn_on)
+
+    assert waiting == [], "Spaces was turned on while recovery decided"
+
+    assert busy.value.pending_reasons == ("space_binding",)
+    assert transport.calls[calls:] == []
+    assert await rows() == before
+    assert before[0].active_turn_message_id == "card-1"
+
+
+def _in_public_thread(admission):
+    return replace(admission, grant=replace(admission.grant, public_thread=True))
+
+
+async def test_facts_that_lapse_during_the_membership_lookup_still_show_the_changed_space(
     db_session, db_committing_engine
 ):
-    """The documented limit: hold, seals and Space agree with each other, and a change
-    committed after their snapshot is not seen. The next turn's preparation applies a Space;
-    the check before sending covers a hold or a seal."""
-    tenant, _, factory, _, deps, _, _, first, second, recover, rows = await _raced_turns(
+    tenant, _, factory, transport, deps, _, _, first, _, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="north"
+    )
+    time = datetime.now(UTC)
+    await _put_in_space(
+        factory, tenant, "south", fresh_until=time + timedelta(hours=1), team_by_mark=True
+    )
+    await _switch(factory, tenant, "audience_hold", "on")
+    before, calls, lookups = await rows(), len(transport.calls), []
+
+    async def fetch(*_key):
+        nonlocal time
+        lookups.append("lookup")
+        if len(lookups) == 2:  # the one inside the snapshot of the second decision
+            time += timedelta(hours=2)
+        return Membership(is_member=True, role_ids=(TEAM_ROLE,))
+
+    with pytest.raises(SessionBusyError) as busy:
+        await recover(
+            _in_public_thread(first.admission),
+            deps=replace(deps, membership_resolver=CachedMembershipResolver(fetch)),
+            now=lambda: time,
+        )
+
+    assert len(lookups) == 2
+    assert busy.value.pending_reasons == ("space_binding",)
+    assert transport.calls[calls:] == []
+    assert await rows() == before
+
+
+@pytest.mark.parametrize("hold", ["off", "on"])
+async def test_facts_already_lapsed_leave_the_space_unknown(db_session, db_committing_engine, hold):
+    """An unknown Space proves no change. With the outside-people hold On an unknown room is
+    held, and that refuses the turn."""
+    tenant, _, factory, _, _, _, _, first, second, recover, _ = await _raced_turns(
+        db_session, db_committing_engine, space="north"
+    )
+    await _put_in_space(
+        factory, tenant, "south", fresh_until=_NOW + timedelta(hours=1), team_by_mark=True
+    )
+    await _switch(factory, tenant, "audience_hold", hold)
+    if hold == "on":
+        with pytest.raises(SessionBusyError) as busy:
+            await recover(_in_public_thread(first.admission))
+        assert busy.value.pending_reasons == ("seal",)
+    else:
+        adopted = await recover(_in_public_thread(first.admission))
+        assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
+
+
+async def test_deciding_again_judges_every_room_fact_at_one_time(db_session, db_committing_engine):
+    """The facts are fresh only at the clock's first answer, long past for the real clock: a
+    read that takes a time of its own finds them lapsed and seals, holds or loses the Space."""
+    tenant, _, factory, _, deps, admitted, _, _ = await setup(
+        db_session, db_committing_engine, room=_SPACE_ROOM
+    )
+    await _put_in_space(
+        factory, tenant, "team", fresh_until=_NOW + timedelta(minutes=1), team_by_mark=True
+    )
+    await _switch(factory, tenant, "audience_hold", "on")
+    asked, lookups = [], []
+
+    def now():
+        asked.append(_NOW + len(asked) * timedelta(days=1))
+        return asked[-1]
+
+    async def fetch(*_key):
+        lookups.append("lookup")
+        return Membership(is_member=True, role_ids=(TEAM_ROLE,))
+
+    decided, space = await reauthorize_in_room(
+        replace(deps, membership_resolver=CachedMembershipResolver(fetch)),
+        _in_public_thread(admitted()),
+        tenant_id=tenant.id,
+        platform="discord",
+        now=now,
+    )
+
+    assert (decided.origin_seal_ids, decided.hold, space) == (frozenset(), None, "team")
+    assert asked == [_NOW]
+    assert lookups == ["lookup"], "the lookup inside the snapshot ran, on its resolver's clock"
+
+
+async def test_a_space_changed_after_adoption_stops_the_posts_and_the_next_turn_moves(
+    db_session, db_committing_engine
+):
+    """The documented limit: a change committed after the snapshot, here during a membership
+    lookup, is not seen by adoption."""
+    tenant, _, factory, _, deps, _, bind, first, second, recover, rows = await _raced_turns(
         db_session, db_committing_engine, space="team"
     )
     lookups = []
@@ -606,14 +755,28 @@ async def test_recovery_does_not_see_a_space_change_made_during_a_later_membersh
     assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
     old, live = await rows()
     assert (old.active_turn_message_id, live.active_turn_message_id) == (None, "card-1")
-    space = await room_space_for_turn(
+
+    gate, send = OutputGate(), AsyncMock(return_value="sent")
+    _install_audience_gate(
         deps,
-        first.admission,
         tenant_id=tenant.id,
         platform="discord",
-        now=lambda: datetime.now(UTC),
+        admission=adopted.admission,
+        lifecycle=gate,
+        prior=None,
+        space_binding=adopted.snapshot.space_binding,
     )
-    assert space == "south"
+    with pytest.raises(AdmissionDenied) as denied:
+        await gate.guarded_output(send)()
+    assert denied.value.detail == "room_access_changed"
+    send.assert_not_awaited()
+
+    async with factory.begin() as session:
+        await clear_active_turn(session, id=live.id)
+    following = await bind(second.admission)
+    assert following.ma_session_id != second.ma_session_id
+    assert following.snapshot.space_binding == "south"
+    assert (await rows())[1].status == "superseded"
 
 
 @pytest.mark.parametrize("place", ["open", "held", "dm"])
@@ -630,7 +793,9 @@ async def test_deciding_again_in_a_room_is_one_decision_from_one_snapshot(
     alone = await reauthorize(deps, admission)
     seen = []
 
-    def record(conn, _cursor, statement, *_rest):
+    def record(conn, _cursor, statement, parameters, *_rest):
+        if "FROM feature_values" in statement and "spaces" in str(parameters):
+            statement = "the Spaces switch"
         seen.append((conn.connection.driver_connection, conn.get_transaction(), statement))
 
     engine = db_committing_engine.sync_engine
@@ -660,6 +825,8 @@ async def test_deciding_again_in_a_room_is_one_decision_from_one_snapshot(
         assert reads("shared_channels") == snapshots
         assert reads("discord_guild_facts") == snapshots
         assert reads("space_rooms") == snapshots
+        switch = [(conn, tx) for conn, tx, statement in seen if statement == "the Spaces switch"]
+        assert switch == snapshots, "the Spaces switch is read once, in the snapshot"
 
 
 @pytest.mark.parametrize("place", ["room", "held", "dm"])

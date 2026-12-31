@@ -377,26 +377,17 @@ async def room_space_binding(
     It runs before each post and edit, so it is not a whole place decision: it reads the
     switch, the server's facts, the policy and the pins, on connections of its own as
     `decide_operation` does. The hold mode narrows what is read in a room, never its Space."""
-    if not await room_space_wanted(sessions, caller):
+    if not caller.known:
         return None
+    own = own_factory(sessions)
     try:
-        async with read_only_snapshot(own_factory(sessions)) as session:
+        if not await _switch_on(own, caller.tenant_id):
+            return None
+        async with read_only_snapshot(own) as session:
             return await room_space_in(session, caller, clock=clock)
     except Exception as err:  # boundary: any failure leaves the Space unknown, never ""
         log.warning("place_decision.room_space_unreadable", error_type=type(err).__name__)
         return None
-
-
-async def room_space_wanted(sessions: async_sessionmaker[AsyncSession], caller: CallPlace) -> bool:
-    """Whether a Space can be read for `caller` at all: its place is known and the switch is
-    On. Read on a connection of its own, before the snapshot `room_space_in` reads."""
-    if not caller.known:
-        return False
-    try:
-        return await _switch_on(own_factory(sessions), caller.tenant_id)
-    except Exception as err:  # boundary: an unread switch leaves the Space unknown
-        log.warning("place_decision.room_space_unreadable", error_type=type(err).__name__)
-        return False
 
 
 async def room_space_in(
@@ -727,6 +718,5 @@ __all__ = [
     "room_facts_for",
     "room_space_binding",
     "room_space_in",
-    "room_space_wanted",
     "rule_for",
 ]
