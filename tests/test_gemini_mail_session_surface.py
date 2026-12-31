@@ -187,6 +187,11 @@ async def test_serve_accepts_sample_receipt_once(monkeypatch: pytest.MonkeyPatch
             id="non-identifiers",
         ),
         pytest.param(
+            [{}, {"type": None}, {"name": "granted_tool"}],
+            (("other",), ()),
+            id="missing-type",
+        ),
+        pytest.param(
             [
                 {"type": "z_extra", "name": "z_tool", "arguments": {"name": "argument-marker"}},
                 {"type": "a_extra", "name": "a_tool", "text": "text-marker"},
