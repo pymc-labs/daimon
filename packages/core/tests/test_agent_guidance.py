@@ -945,3 +945,82 @@ async def test_saving_the_same_instructions_keeps_the_agent_and_conversation(
     assert second.reused is True
     assert second.ma_session_id == first.ma_session_id
     assert transport.creates == 1
+
+
+@pytest.mark.parametrize("owned", [False, True], ids=["managed", "owned"])
+async def test_fork_keeps_the_source_version_and_conversation(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    owned: bool,
+) -> None:
+    from daimon.core.agent_fork import copy_agent
+    from daimon.core.authz import Subject
+    from daimon.core.defaults.owned import create_owned_record, owned_scope
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.mux_compat import retrieve_agent
+    from daimon.core.turn.prepare import PreparedTurn
+    from daimon.testing.factories import make_account, make_tenant
+    from daimon.testing.ma_models import ma_agent
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec
+
+    from .test_session_preparation import (
+        _admission,  # pyright: ignore[reportPrivateUsage]
+        _deps,  # pyright: ignore[reportPrivateUsage]
+        _prepare,  # pyright: ignore[reportPrivateUsage]
+        _register,  # pyright: ignore[reportPrivateUsage]
+        _Transport,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    system = f"{SAFETY_BLOCK}\n\nKeep my instructions.\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    scope = resource_scope(tenant_id=str(tenant.id))
+    if owned:
+        source = await create_owned_record(
+            db_session_factory,
+            AgentSpec(
+                name="source", model=ModelRef(provider="openai", id="gpt-6-luna"), system=system
+            ),
+            scope=owned_scope(tenant.id, None),
+            tenant_id=tenant.id,
+        )
+    else:
+        source = ma_agent(id="ag_source", name="source", tenant_id=tenant.id, system=system)
+    assert source.version == 1
+    transport = _Transport()
+    _register(transport.state, source)
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(
+        deps, _admission(account=account, agent=source), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn)
+
+    copied = await copy_agent(
+        deps.anthropic,
+        db_session_factory,
+        tenant_id=tenant.id,
+        source=source,
+        new_name="copy",
+        settings=None,
+        subject=Subject(is_admin=True),
+        default_agent_name=None,
+        queue_face=False,
+    )
+    assert copied.agent.name == "copy"
+    assert copied.agent.system == system
+    current = await retrieve_agent(
+        deps.anthropic, source.id, scope=scope, records=db_session_factory
+    )
+    assert current.version == 1
+    assert current.system == system
+    assert transport.paths("POST", f"/v1/agents/{source.id}") == []
+
+    follow_up = await _prepare(
+        deps, _admission(account=account, agent=current), tenant=tenant, account=account
+    )
+    assert isinstance(follow_up, PreparedTurn)
+    assert follow_up.reused is True
+    assert follow_up.ma_session_id == first.ma_session_id
+    assert transport.creates == 1

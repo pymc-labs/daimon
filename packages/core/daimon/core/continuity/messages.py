@@ -455,8 +455,7 @@ def render_fresh_start(target_name: str) -> str:
         [
             "Starting fresh from your next message here.",
             "Leaves behind: this task's working files and unfinished work.",
-            f"Keeps: everything already posted here, and {target_name}'s saved memory, "
-            "keys and connections.",
+            f"Keeps: everything already posted here, and {target_name}'s keys and connections.",
             "Nothing is removed until the new working files are ready.",
         ]
     )

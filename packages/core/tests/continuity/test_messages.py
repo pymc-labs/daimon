@@ -304,8 +304,7 @@ def test_render_fresh_start() -> None:
     assert render_fresh_start("Ada") == (
         "Starting fresh from your next message here.\n"
         "Leaves behind: this task's working files and unfinished work.\n"
-        "Keeps: everything already posted here, and Ada's saved memory, "
-        "keys and connections.\n"
+        "Keeps: everything already posted here, and Ada's keys and connections.\n"
         "Nothing is removed until the new working files are ready."
     ), "fresh start copy is fixed four lines naming the target"
 

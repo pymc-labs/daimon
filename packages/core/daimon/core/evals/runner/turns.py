@@ -1,7 +1,7 @@
 """The production turn port: each item runs as a real turn in the eval tenant.
 
 An item gets its own fork of the arm's agent, its own sandbox pod serving the worker's eval
-environment, a channel naming both, the case's people as principals, its recorded memory and
+environment, a channel naming both, the case's people as principals and
 context, and then turns through the same admit, bind and run path as a chat. The fork's MCP
 tools are custom tools the worker runs (`runner.tools`); tokens minted in its turns carry its
 id, so the world answers their calls.

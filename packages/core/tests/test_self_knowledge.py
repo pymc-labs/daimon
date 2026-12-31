@@ -277,3 +277,22 @@ def test_search_walks_the_tree_once_per_root_and_skips_links_as_it_walks(tmp_pat
     )
     (library.source / "packages/core/later.py").write_text("needle\n")
     assert "later.py" not in library.search_source("needle"), "the image is immutable: no rewalk"
+
+
+def test_self_knowledge_search_omits_retired_agent_memory_claims() -> None:
+    root = Path(__file__).resolve().parents[3]
+    library = Library(root / "docs", root, "", "", "", False)
+    claims = (
+        "Memory across replies",
+        "Memory and web fetch with nobody in the conversation",
+        "Memory moves only to or from self-hosted",
+        "| Shared memory store |",
+        "| Personal memory store |",
+        "OAuth grants, personal memory,",
+        "agents keep normal memory and sessions and can recall information in other channels",
+    )
+    assert [
+        claim
+        for claim in claims
+        if not library.search_docs(claim).partition("\n\n")[2].startswith("Nothing matches ")
+    ] == []

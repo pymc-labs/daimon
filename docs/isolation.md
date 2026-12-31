@@ -36,8 +36,6 @@ uses the same one.
 | Session outputs | own | own | own | **own** | own | own |
 | Chat attachments | n/a | visible to channel readers | **shared, by design** | posted by the caller | n/a | not delivered |
 | Published notebooks | own | shared by link | shared by link | managed by the publisher | n/a | shared by link |
-| Shared memory store | own | **shared** | **shared** | **shared** | **own** | shared, optionally read-only |
-| Personal memory store | own | follows the caller | follows the caller | **own** | **own** | the caller's own |
 | Agent keys (`.env`) | own | shared | shared | **shared** | **own** | shared |
 | Token MCP credentials | own | shared | shared | **shared** | **own** | shared |
 | OAuth MCP credentials | own | shared | shared | **own** | own | own |
@@ -95,7 +93,8 @@ earlier messages by any author, within bounds:
 
 ## Agent memory
 
-Agents do not keep notes between conversations.
+Agents do not keep notes between conversations when agent memory is switched off.
+This release locks it off by default.
 
 An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connection or MCP server,
@@ -286,5 +285,5 @@ paths still carry something from one person to the other.
    waits for the other's. Queued messages stay grouped by author.
 
 What does not cross: the session and transcript, the sandbox, the output
-listing, carried work on replacement, OAuth grants, personal memory, the Daimon
+listing, carried work on replacement, OAuth grants, the Daimon
 MCP vault, notebook listing and deletion, allowances and routines.

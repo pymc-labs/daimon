@@ -572,6 +572,42 @@ def test_guidance_scan_follows_aliases_helpers_and_other_callers() -> None:
     ) == {"memory_personal"}
 
 
+def _guidance_resolution_is_exact(source: str, *, writes: int) -> bool:
+    # Each writer must call the resolver directly with a literal one-key tuple.
+    # An indirect lookup or an unpacked collection can hide extra feature reads.
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "resolve_agent_features"
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "resolve_agent_features"
+        )
+    ]
+    return len(calls) == writes and all(
+        [ast.dump(keyword.value) for keyword in call.keywords if keyword.arg == "keys"]
+        == ["Tuple(elts=[Constant(value='guidance')], ctx=Load())"]
+        and not any(keyword.arg is None for keyword in call.keywords)
+        for call in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from daimon.core.features.session_identity import IDENTITY_KEYS as more\n"
+        "await resolve_agent_features(keys=('guidance', *more))",
+        "from local_helpers import guidance_keys\n"
+        "await resolve_agent_features(keys=guidance_keys())",
+        "from local_helpers import load_guidance\nasync def write(): return await load_guidance()",
+    ],
+)
+def test_guidance_resolution_rejects_indirect_feature_keys(source: str) -> None:
+    assert _guidance_resolution_is_exact(source, writes=1) is False
+
+
 def test_memory_mount_path_is_only_in_mount_and_archive_code() -> None:
     allowed = {
         "packages/core/daimon/core/checkpoint_prompt.py": "excludes the mount from archives",
@@ -606,7 +642,9 @@ def test_every_guidance_writer_asks_the_one_predicate() -> None:
     }
     for path, calls in writers.items():
         assert "guidance_applies" in _calls(path), f"{path.name} must use guidance_applies"
-        assert not _guidance_memory_references(path.read_text()), path.name
+        source = path.read_text()
+        assert _guidance_resolution_is_exact(source, writes=len(calls)), path.name
+        assert not _guidance_memory_references(source), path.name
         for call in calls:
             assert any(k.arg == "guidance" for k in call.keywords), (
                 f"{path.name}:{call.lineno} must pass guidance="

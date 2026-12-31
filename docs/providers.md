@@ -17,8 +17,7 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
-| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, in Daimon's own database |
-| Memory and web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
+| Web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | Where the gateway has a search tool, as the model list shows; Daimon runs none; unattended, only in routines with sandbox tools |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
@@ -125,9 +124,8 @@ An admin runs it. Without `--to` it picks the first keyed provider. A move to
 OpenAI, Gemini or the default self-hosted model keeps the agent's name, owner,
 channels and rules. Custom and office skills come along; others are named. `--to
 anthropic` makes it a Claude agent again with the same owner, threads,
-routines, settings and grants. Memory moves only to or from self-hosted; the
-receipt names it. Both are safe to re-run, refused while the agent has
-queued wakes, pending approvals or running jobs.
+routines, settings and grants. Both are safe to re-run. Daimon refuses a move
+while the agent has queued wakes, pending approvals or running jobs.
 
 ## Run without an Anthropic key
 
