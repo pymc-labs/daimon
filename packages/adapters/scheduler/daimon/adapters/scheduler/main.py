@@ -150,6 +150,7 @@ from daimon.core.stores.github_issued_tokens import (
     select_due_superseded_tokens,
     select_stale_tokens,
     session_token_needs_rotation,
+    tokens_wider,
     touch_running_mcp_app_session,
 )
 from daimon.core.stores.github_router_sessions import close_for_ma_session
@@ -169,6 +170,7 @@ from daimon.core.stores.worker_ownership import (
     OWNER_RETRY_BUDGET_S,
 )
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
 from daimon.core.usage_sweep import sweep_headless_usage
@@ -1035,44 +1037,53 @@ async def _sweep_github_app_tokens(
         for candidate in stale:
             if stopping():
                 return
-            async with (
-                session_mutation_fence(sm, candidate.session_id, check=False),
-                sm.begin() as session,
-            ):
-                checked = await recheck_token_revoke_due(
-                    session, token_id=candidate.token_id, now=datetime.now(UTC)
-                )
-                if checked is None:
-                    continue
-                row, naturally_expired = checked
-                if not naturally_expired:
-                    token = decrypt_issued_token(row, fernet=fernet)
-                    if token is None:
+            try:
+                async with (
+                    session_mutation_fence(sm, candidate.session_id, check=False),
+                    sm.begin() as session,
+                ):
+                    checked = await recheck_token_revoke_due(
+                        session, token_id=candidate.token_id, now=datetime.now(UTC)
+                    )
+                    if checked is None:
                         continue
-                    try:
-                        await revoke_token(github, token)
-                    except httpx.HTTPError:
-                        await record_revoke_attempt(session, token_id=row.token_id)
-                        log.exception(
-                            "scheduler.github_token_revoke.failed", token_id=str(row.token_id)
-                        )
-                        continue
-                await mark_revoked(session, token_id=row.token_id)
-                await append_github_token_event(
-                    session,
-                    tenant_id=row.tenant_id,
-                    agent_id=row.agent_id,
-                    account_id=row.requester_account_id,
-                    kind="github_token_revoke",
-                    outcome="allowed",
-                    reason="stale access",
-                    token_id=row.token_id,
-                    session_id=row.session_id,
-                    installation_id=row.installation_id,
-                    repo_ids=row.repo_ids,
-                    permissions=row.permissions,
-                    expires_at=row.expires_at,
-                    grant_versions=row.grant_versions,
+                    row, naturally_expired = checked
+                    if not naturally_expired:
+                        token = decrypt_issued_token(row, fernet=fernet)
+                        if token is None:
+                            continue
+                        try:
+                            await revoke_token(github, token)
+                        except httpx.HTTPError:
+                            await record_revoke_attempt(session, token_id=row.token_id)
+                            log.exception(
+                                "scheduler.github_token_revoke.failed", token_id=str(row.token_id)
+                            )
+                            continue
+                    await mark_revoked(session, token_id=row.token_id)
+                    await append_github_token_event(
+                        session,
+                        tenant_id=row.tenant_id,
+                        agent_id=row.agent_id,
+                        account_id=row.requester_account_id,
+                        kind="github_token_revoke",
+                        outcome="allowed",
+                        reason="stale access",
+                        token_id=row.token_id,
+                        session_id=row.session_id,
+                        installation_id=row.installation_id,
+                        repo_ids=row.repo_ids,
+                        permissions=row.permissions,
+                        expires_at=row.expires_at,
+                        grant_versions=row.grant_versions,
+                    )
+            except SessionBusyError:
+                # We could not acquire the session lock within its budget.
+                # The token stays due. Continue with the other candidates.
+                log.warning(
+                    "scheduler.github_token_revoke.deferred",
+                    token_id=str(candidate.token_id),
+                    session_id=candidate.session_id,
                 )
 
 
@@ -1331,13 +1342,7 @@ async def _refresh_github_app_sessions(
                     )
                     _app_refresh_failures.pop(session_id, None)
                     continue
-                level = {"none": 0, "read": 1, "write": 2}
-                narrowed = any(
-                    level.get(desired_permissions.get(repo_id, {}).get(key, "none"), 0)
-                    < level.get(value, 0)
-                    for repo_id, current in item.permissions_by_repo.items()
-                    for key, value in current.items()
-                )
+                narrowed = tokens_wider(item.permissions_by_repo, desired_permissions)
                 async with sm() as session:
                     changed_token = await session_token_needs_rotation(
                         session, session_id=session_id
@@ -1481,13 +1486,7 @@ async def _refresh_github_app_sessions(
                 if desired_urls != current.repo_urls and not active_turn:
                     await _retire_mcp_app_session(anthropic_client, sm, current, fernet=fernet)
                     continue
-                level = {"none": 0, "read": 1, "write": 2}
-                narrowed = any(
-                    level.get(desired_permissions.get(repo_id, {}).get(key, "none"), 0)
-                    < level.get(value, 0)
-                    for repo_id, permissions in current.permissions_by_repo.items()
-                    for key, value in permissions.items()
-                )
+                narrowed = tokens_wider(current.permissions_by_repo, desired_permissions)
                 async with sm() as session:
                     changed_token = await session_token_needs_rotation(
                         session, session_id=current.session_id
