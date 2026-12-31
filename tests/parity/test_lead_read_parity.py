@@ -2102,14 +2102,12 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         ("active", "named"),
         ("crm_paused", "named"),
         ("active", "no-owner"),
-        ("active", "unknown"),
         ("active", "other"),
         ("active", "routine"),
         ("active", "undeliverable"),
         ("active", "interrupted"),
         ("active", "retry-clear"),
         ("active", "retry-name"),
-        ("active", "null"),
     ],
 )
 async def test_named_mail_decision_paths(
@@ -2181,9 +2179,9 @@ async def test_named_mail_decision_paths(
     draft: dict[str, object] = {
         "classification": "other" if case == "other" else "needs_person",
         "reason": marker,
-        "held_kind": "tax" if case == "unknown" else "legal",
+        "held_kind": "legal",
     }
-    if case in {"other", "null"}:
+    if case == "other":
         draft["held_kind"] = None
     receipt: dict[str, object] = {
         "intake_id": None,
@@ -2259,53 +2257,6 @@ async def test_named_mail_decision_paths(
                                 {"name": f"{marker}.pdf", "kind": "application/pdf"}
                             ]
                         call["read"] = json.loads(text)["read"]
-                    if case == "unknown":
-                        for bad, classification in (
-                            ("LEGAL", "needs_person"),
-                            (" legal ", "needs_person"),
-                            ("tax", "needs_person"),
-                            (7, "needs_person"),
-                            ("legal", "other"),
-                        ):
-                            refused, text = await world.mcp(
-                                "decision",
-                                "lead_intake_decide",
-                                **(
-                                    call
-                                    | {
-                                        "draft": {
-                                            "classification": classification,
-                                            "held_kind": bad,
-                                        }
-                                    }
-                                ),
-                            )
-                            assert (refused, text) == (
-                                True,
-                                "Use `held_kind` exactly as the tool lists it and only with "
-                                "classification needs_person, or leave it out, then decide again.",
-                            )
-                            assert await world.store.existing(mail) is None
-                            assert await channel_view() == waiting_view
-                            async with sessions() as session:
-                                assert (
-                                    await session.scalar(
-                                        sql_text("SELECT count(*) FROM lead_named_holds")
-                                    )
-                                    == 0
-                                )
-                                assert (
-                                    await step_tools.recorded(
-                                        session,
-                                        run_id=run.id,
-                                        key=runs.key_of(item.step),
-                                        attempt_id=attempt.id,
-                                    )
-                                    is None
-                                )
-                                pending = await workflow_runs.get_step(session, item.step.id)
-                                assert pending is not None and pending.status == "running"
-                        call["draft"] = draft | {"held_kind": "legal"}
                     if case in {"retry-clear", "retry-name"}:
                         # Hold the real source lock between selecting the path and writing it.
                         lock_sessions = async_sessionmaker(
@@ -2356,6 +2307,22 @@ async def test_named_mail_decision_paths(
                         assert await world.store.existing(mail) is None
                         assert await channel_view() == waiting_view
                         async with sessions() as session:
+                            assert (
+                                await session.scalar(
+                                    sql_text("SELECT count(*) FROM lead_named_holds")
+                                )
+                                == 0
+                            )
+                            assert (
+                                await session.scalar(
+                                    sql_text(
+                                        "SELECT disposition FROM lead_mailbox_messages "
+                                        "WHERE source_digest = :digest"
+                                    ),
+                                    {"digest": digest},
+                                )
+                                == "discovered"
+                            )
                             pending_step = await workflow_runs.get_step(session, item.step.id)
                             assert pending_step is not None and pending_step.status == "running"
                             assert (
@@ -2387,9 +2354,9 @@ async def test_named_mail_decision_paths(
                         )
                     else:
                         assert not refused, text
-                        if case in {"no-owner", "retry-clear", "null"}:
+                        if case in {"no-owner", "retry-clear"}:
                             assert json.loads(text)["notes"] == []
-                        if case in {"named", "interrupted", "unknown", "retry-name"}:
+                        if case in {"named", "interrupted", "retry-name"}:
                             assert json.loads(text) == receipt
                             replay_refused, replay = await world.mcp(
                                 "decision", "lead_intake_decide", **call
@@ -2416,7 +2383,7 @@ async def test_named_mail_decision_paths(
                             None,
                             None,
                         )
-                if case in {"named", "interrupted", "unknown", "retry-name"}:
+                if case in {"named", "interrupted", "retry-name"}:
                     async with _running_step(world, flow_id, owner, "later", inputs) as (
                         run,
                         item,
@@ -2454,7 +2421,7 @@ async def test_named_mail_decision_paths(
         holds = (
             await session.execute(sql_text("SELECT kind, recipient_ids FROM lead_named_holds"))
         ).all()
-        if case in {"named", "interrupted", "unknown", "retry-name"}:
+        if case in {"named", "interrupted", "retry-name"}:
             assert holds == ([("legal", ["42"])] if case == "retry-name" else [("legal", ["43"])])
             assert record is None
             ledger = (
@@ -2486,7 +2453,7 @@ async def test_named_mail_decision_paths(
                 ), table
         else:
             assert holds == []
-    if case in {"named", "interrupted", "unknown", "retry-name", "undeliverable"}:
+    if case in {"named", "interrupted", "retry-name", "undeliverable"}:
         assert record is None
         captured = capsys.readouterr()
         assert marker not in captured.out + captured.err
@@ -2528,7 +2495,7 @@ async def test_named_mail_decision_paths(
         assert recovered_health["last_failed_submit"] is None
         assert await channel_view() == before
     assert [request for request in edge.sent if request[0] == "POST"] == []
-    if case in {"named", "interrupted", "unknown", "retry-name"}:
+    if case in {"named", "interrupted", "retry-name"}:
         assert await world.store.seen_source(config, message)
         assert await channel_view() == before
         stored_decision = await world.store.decided(digest)
@@ -2595,3 +2562,101 @@ async def test_named_mail_decision_paths(
                 "undecided for the next run.",
             )
             assert edge.sent == []
+
+
+async def test_lead_intake_decide_held_kind_invalid_leaves_the_step_open(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge
+) -> None:
+    from daimon.core.lead_intake import IntakePolicy
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import runs, step_tools
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    await world.store.set_policy(IntakePolicy(held_user_ids={"legal": ("43",)}))
+
+    @contextlib.asynccontextmanager
+    async def mail_step(
+        name: str, message: str
+    ) -> AsyncIterator[tuple[Any, Any, Any, dict[str, str], LeadSource]]:
+        edge.messages[message] = NEWSLETTER
+        await world.store.record_discovered(config, [message], uuid.uuid4())
+        digest = world.store.source_digest(config, message)
+        source = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message
+        )
+        async with _running_step(world, flow_id, owner, name, {"mails": [{"mail": digest}]}) as (
+            run,
+            item,
+            attempt,
+        ):
+            call = {"mail": digest, "step": str(attempt.id)}
+            refused, text = await world.mcp(name, "lead_intake_read_source", **call)
+            assert not refused, text
+            call["read"] = json.loads(text)["read"]
+            yield run, item, attempt, call, source
+
+    async with mail_step("invalid-kind", "18c2f0a1b2c3d4e5") as (run, item, attempt, call, source):
+        before = await world.store.health()
+        for value, classification in (
+            ("LEGAL", "needs_person"),
+            (" legal ", "needs_person"),
+            ("tax", "needs_person"),
+            (7, "needs_person"),
+            ("legal", "other"),
+        ):
+            assert await world.mcp(
+                "invalid-kind",
+                "lead_intake_decide",
+                **call,
+                draft={"classification": classification, "held_kind": value},
+            ) == (
+                True,
+                "Use `held_kind` exactly as the tool lists it and only with "
+                "classification needs_person, or leave it out, then decide again.",
+            )
+            assert await world.store.existing(source) is None
+            assert await world.store.health() == before
+            async with sessions() as session:
+                assert await session.scalar(sql_text("SELECT count(*) FROM lead_named_holds")) == 0
+                pending = await workflow_runs.get_step(session, item.step.id)
+                assert pending is not None and pending.status == "running"
+                assert (
+                    await step_tools.recorded(
+                        session, run_id=run.id, key=runs.key_of(item.step), attempt_id=attempt.id
+                    )
+                    is None
+                )
+
+        refused, text = await world.mcp(
+            "invalid-kind",
+            "lead_intake_decide",
+            **call,
+            draft={"classification": "needs_person", "held_kind": "legal"},
+        )
+        assert not refused, text
+        assert json.loads(text)["status"] == "held"
+        assert await world.store.existing(source) is None
+        async with sessions() as session:
+            assert list(
+                await session.scalars(sql_text("SELECT recipient_ids FROM lead_named_holds"))
+            ) == [["43"]]
+
+    for name, message, draft in (
+        ("omitted-kind", "18c2f0a1b2c3d4e6", {"classification": "needs_person"}),
+        ("null-kind", "18c2f0a1b2c3d4e7", {"classification": "needs_person", "held_kind": None}),
+    ):
+        async with mail_step(name, message) as (_, _, _, call, source):
+            refused, text = await world.mcp(name, "lead_intake_decide", **call, draft=draft)
+            assert not refused, text
+            assert json.loads(text)["status"] == "held"
+            record = await world.store.existing(source)
+            assert record is not None and record.submission is not None
+            assert (record.status, record.submission.needs_person) == ("rejected", True)
+            assert await world.store.named_receipt(world.store.digest_of(source)) is None
+        async with sessions() as session:
+            assert list(
+                await session.scalars(sql_text("SELECT recipient_ids FROM lead_named_holds"))
+            ) == [["43"]]

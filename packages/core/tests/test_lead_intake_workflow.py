@@ -2093,22 +2093,21 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
 
 
 @pytest.mark.parametrize(
-    ("case", "classification", "reason"),
+    ("case", "classification"),
     [
-        ("provider", "needs_person", "A notice from the mail provider about this account"),
-        ("elsewhere", "project", "A lead not sent to the intake addresses"),
-        ("long", "project", "A lead too long to record whole"),
-        ("unread", "other", "A mail part could not be read by lead intake"),
-        ("closed", "routed", "Daimon may not post in its team's channel"),
-        ("unverified", "project", "The lead's sender or company is not in the mail"),
-        ("enquiry", "project", None),
+        ("provider", "needs_person"),
+        ("elsewhere", "project"),
+        ("long", "project"),
+        ("unread", "other"),
+        ("closed", "routed"),
+        ("unverified", "project"),
+        ("enquiry", "project"),
     ],
 )
 async def test_only_the_steps_own_hold_classification_can_use_a_kind(
     lead_sessions: async_sessionmaker[AsyncSession],
     case: str,
     classification: str,
-    reason: str | None,
 ) -> None:
     store, _, ports = await setup(lead_sessions, "active")
     await store.set_policy(
@@ -2120,10 +2119,13 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
         )
     )
 
+    fetched: list[str] = []
+
     class MailPorts(FakePorts):
         async def source(
             self, config: IntakeConfig, source: LeadSource, actor_id: str | None
         ) -> VerifiedSource:
+            fetched.append(source.message_id)
             verified = await super().source(config, source, actor_id)
             return verified.model_copy(
                 update={
@@ -2149,24 +2151,28 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
     service = IntakeService(store, mail, guard, authorize_read=readable)
     classified = draft(classification).model_copy(
         update={
-            "held_kind": "legal",
             "route": "course",
             "thread_content": "A document is attached and was not read.\nDRAFT reply: Thank you.",
         }
     )
-    result = await service.decide(classified, "7", workflow=True)
-    assert isinstance(result, IntakeRecord)
-    assert result.submission is not None
-    assert (result.status, result.submission.reason, result.submission.needs_person) == (
-        ("rejected", reason, True) if reason else ("pending", None, False)
-    )
-    if case == "enquiry":
-        assert "A document is attached and was not read." in (
-            result.submission.thread_content or ""
-        )
+    assert classified.source is not None
+    if classification != "needs_person":
+        with pytest.raises(SubmitRefused) as refused:
+            await service.decide_in_step(classified, "7", "legal")
+        assert refused.value.code == "held_kind_invalid"
+        assert fetched == []
+        assert await store.existing(classified.source) is None
     else:
+        result = await service.decide_in_step(classified, "7", "legal")
+        assert isinstance(result, IntakeRecord)
+        assert result.submission is not None
+        assert (result.status, result.submission.reason, result.submission.needs_person) == (
+            "rejected",
+            "A notice from the mail provider about this account",
+            True,
+        )
         assert not result.archive_due
-    assert await store.named_receipt(store.digest_of(result.submission.source)) is None
+    assert await store.named_receipt(store.digest_of(classified.source)) is None
     assert mail.writes == []
 
 
