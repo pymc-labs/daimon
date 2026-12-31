@@ -336,29 +336,35 @@ async def test_selfhosted_store_retired_between_lookup_and_creation(
         assert result.id != original.id, "the unlocked path creates a replacement"
 
 
-def _selfhosted_store_creators(source: str) -> list[str]:
-    tree = ast.parse(source)
+def _selfhosted_store_creators(source: str, *, path: str) -> list[str]:
+    nodes = list(ast.walk(ast.parse(source)))
     aliases = {"selfhosted_store"}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ImportFrom):
             aliases.update(
                 item.asname or item.name for item in node.names if item.name == "selfhosted_store"
             )
+    direct_calls = {node.func: node for node in nodes if isinstance(node, ast.Call)}
     calls: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not any(
-            keyword.arg is None
-            or (keyword.arg == "create" and ast.unparse(keyword.value) != "False")
-            for keyword in node.keywords
+    for node in nodes:
+        if not (
+            isinstance(node, ast.Name)
+            and node.id in aliases
+            or isinstance(node, ast.Attribute)
+            and node.attr == "selfhosted_store"
         ):
             continue
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id in aliases
-            or isinstance(node.func, ast.Attribute)
-            and node.func.attr == "selfhosted_store"
+        # A callable that escapes a direct call can bind or forward create elsewhere.
+        name = ast.unparse(node)
+        call = direct_calls.get(node)
+        if call is None:
+            raise AssertionError(f"{path}:{node.lineno}: unclassified reference to {name}")
+        if any(
+            keyword.arg is None
+            or (keyword.arg == "create" and ast.unparse(keyword.value) != "False")
+            for keyword in call.keywords
         ):
-            calls.append(ast.unparse(node.func))
+            calls.append(name)
     return calls
 
 
@@ -384,7 +390,23 @@ def _selfhosted_store_creators(source: str) -> list[str]:
     ],
 )
 def test_selfhosted_creation_scan_detects_other_callers(source: str, expected: list[str]) -> None:
-    assert _selfhosted_store_creators(source) == expected
+    assert _selfhosted_store_creators(source, path="tests/fixture.py") == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "open_store = selfhosted_store\nopen_store(db, create=True)",
+        "partial(selfhosted_store, create=True)",
+    ],
+    ids=["assignment-alias", "partial"],
+)
+def test_selfhosted_creation_scan_rejects_an_indirect_reference(source: str) -> None:
+    with pytest.raises(AssertionError) as error:
+        _selfhosted_store_creators(source, path="packages/core/daimon/core/new_caller.py")
+    assert str(error.value) == (
+        "packages/core/daimon/core/new_caller.py:1: unclassified reference to selfhosted_store"
+    )
 
 
 def test_store_layer_creator_has_one_caller() -> None:
@@ -393,14 +415,15 @@ def test_store_layer_creator_has_one_caller() -> None:
     creators: list[tuple[str, str]] = []
     for tree in (root / "packages", root / "apps"):
         for path in tree.rglob("*.py"):
-            parts = path.relative_to(root).parts
+            relative = path.relative_to(root)
+            parts = relative.parts
             if "tests" in parts or "testing" in parts:
                 continue
             source = path.read_text()
             if "selfhosted_store" in source:
                 creators.extend(
-                    (str(path.relative_to(root)), name)
-                    for name in _selfhosted_store_creators(source)
+                    (relative.as_posix(), name)
+                    for name in _selfhosted_store_creators(source, path=relative.as_posix())
                 )
             for line in source.splitlines():
                 if re.search(r"\bensure_store\b", line):
@@ -414,7 +437,7 @@ def test_store_layer_creator_has_one_caller() -> None:
             ),
         ]
     ), mentions
-    assert creators == [("packages/core/daimon/core/host_memory.py", "selfhosted_store")]
+    assert creators == [("packages/core/daimon/core/host_memory.py", "selfhosted_store")], creators
 
 
 async def test_lost_race_deletes_orphan_store(
