@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -11,6 +12,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.agents import register_agent_tools
+from daimon.adapters.mcp.tools.helpers import register_helper_tools
 from daimon.adapters.mcp.tools.models import register_model_tools
 from daimon.adapters.mcp.tools.thread_model import register_thread_model_tools
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
@@ -19,6 +21,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import agent_backends
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.turn_origins import mark_serving_helpers
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
@@ -48,8 +51,15 @@ OFFERED = {
 #: The ways a person or `list_models` names it.
 NAMES = (FLASH, OFFERED[FLASH], "deepseek v4.1 flash")
 
+#: Every tool of the server, as `test_tool_schema_snapshot.py` records it.
+RECORDED = Path(__file__).parents[1] / "__snapshots__" / "test_tool_schema_snapshot"
+
 #: Each tool that takes a `model`, what else it is told, and whether it is a chat turn's.
 TOOLS: dict[str, tuple[dict[str, Any], bool]] = {
+    "ask_helper": (
+        {"helper": "new", "message": "What do you think?", "title": "Opinion", "wait": False},
+        True,
+    ),
     "create_agent": ({"name": "Scribe"}, True),
     "fork_agent": (
         {"source_name": "Daimon", "new_name": "Copy", "expected_ma_agent_id": "agent_daimon"},
@@ -81,6 +91,7 @@ class _As(Middleware):
 def _server(runtime: McpRuntime, auth: object) -> FastMCP:
     mcp = FastMCP("models", middleware=[_As(auth)])
     register_agent_tools(mcp, runtime)
+    register_helper_tools(mcp, runtime)
     register_model_tools(mcp, runtime)
     register_thread_model_tools(mcp, runtime)
     return mcp
@@ -94,6 +105,7 @@ async def chat(fresh_chat):
     fresh_chat.ma.add(writer)
     async with fresh_chat.runtime.session_factory.begin() as session:
         await offer_hosted_models(session, auth.tenant_id, dict.fromkeys(OFFERED), names=OFFERED)
+        await mark_serving_helpers(session, origin_id=fresh_chat.origin.id, folder_token="f")
     return replace(fresh_chat, auth=replace(auth, is_platform_admin=True))
 
 
@@ -121,9 +133,14 @@ async def _setting(chat, ma_agent_id: str):
 
 async def test_every_tool_that_takes_a_model_is_in_the_table(chat) -> None:
     async with Client(_server(chat.runtime, chat.auth)) as client:
-        listed = await client.list_tools()
-    taking = {tool.name for tool in listed if "model" in tool.input_schema["properties"]}
+        served = {tool.name for tool in await client.list_tools()}
+    taking: set[str] = set()
+    for path in RECORDED.glob("*.json"):
+        recorded = json.loads(path.read_text())
+        if isinstance(recorded, dict) and "model" in recorded["parameters"].get("properties", {}):
+            taking.add(path.stem.partition("[")[2].removesuffix("]"))
     assert taking == set(TOOLS), "a tool that takes a model must know a self-hosted one"
+    assert taking <= served
 
 
 @pytest.mark.parametrize("name", NAMES)

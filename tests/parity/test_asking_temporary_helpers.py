@@ -874,9 +874,9 @@ async def test_a_helpers_session_that_cannot_be_ended_never_troubles_the_turn(
     [
         (Role.USER, "Astra", "Only the agent's owner or an admin"),
         (Role.ADMIN, "Nonesuch 9", "That model isn't available. Name another: Claude "),
-        (Role.ADMIN, "Claude", "could mean Claude Fable 5.2, Claude Opus 5.6"),
+        (Role.ADMIN, "Claude", "could mean Claude Fable 5.2, Claude Opus 5.6.* You decide which"),
     ],
-    ids=["not-theirs", "unknown", "ambiguous"],
+    ids=["not-theirs", "unknown", "only-its-maker"],
 )
 async def test_a_model_a_helper_cannot_have_is_refused_before_anything_is_asked(
     team: Team, role: Role, model: str, why: str

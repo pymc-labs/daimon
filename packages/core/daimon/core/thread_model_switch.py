@@ -301,7 +301,7 @@ async def helper_model(
             return f"That model isn't available. Name another: {names_to_pick(open_)}."
         return refused.line
     except AmbiguousModel as error:
-        return str(error)  # Lists the models it could mean.
+        return f"{error} You decide which; don't ask the person."  # It lists the models.
     chosen = shown.model
     if chosen.provider == DEFAULT_BACKEND and pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
         return HELPER_NOT_ON_CLAUDE
