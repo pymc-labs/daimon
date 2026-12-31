@@ -33,6 +33,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 
 [Limit which workspaces may install](allowed-workspaces.md).
 
+[Delete stored agent memory](delete-memory.md) from an inventory.
+
 [Choose who runs an agent's model](model-hosts.md).
 
 ## Reference

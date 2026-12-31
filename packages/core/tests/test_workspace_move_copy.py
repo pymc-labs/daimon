@@ -34,6 +34,7 @@ from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
     list_response,
     make_fake_memory_store_handler,
+    not_found_response,
     skill_response,
 )
 
@@ -365,3 +366,600 @@ async def test_recopy_reads_a_store_text_only_when_its_hashes_changed() -> None:
         ("/notes/a.md", "alpha, edited"),
         ("/notes/b.md", "beta"),
     ], "the copy holds the edited text"
+
+
+@pytest.mark.parametrize(
+    "reply", ["malformed_deleted", "invalid_json_deleted", "malformed_kept", "redirect"]
+)
+async def test_retire_dropped_copy_uses_one_request_and_reconciles_the_missing_copy(
+    reply: str,
+) -> None:
+    from daimon.core.workspace_move_copy import (
+        SourceInventory,
+        copy_deployment,
+        retire_dropped_copies,
+    )
+    from mux.testing.drivers.anthropic.ma import combine_handlers
+
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    empty_routes = MARouter()
+    empty_routes.add_agent_list()
+    empty_routes.add_environment_list()
+    empty_routes.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    fallback = combine_handlers(memory, empty_routes.dispatch)
+    source = combine_handlers(make_fake_memory_store_handler(), empty_routes.dispatch)
+    requested = ""
+    other_id = ""
+    deletes: list[str] = []
+
+    def at_transport(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            deletes.append(request.url.path.rsplit("/", 1)[-1])
+            if request.url.path.endswith("/" + requested):
+                if reply == "redirect":
+                    return httpx.Response(
+                        307, headers={"Location": f"/v1/memory_stores/{other_id}"}
+                    )
+                if reply in {"malformed_deleted", "invalid_json_deleted"}:
+                    response = memory(request)
+                    assert response.status_code == 200
+                if reply == "invalid_json_deleted":
+                    return httpx.Response(
+                        200, content=b"{", headers={"Content-Type": "application/json"}
+                    )
+                return httpx.Response(200, json={"id": other_id, "type": "memory_store_deleted"})
+        return fallback(request)
+
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with (
+        build_fake_anthropic(at_transport) as base_client,
+        build_fake_anthropic(source) as source_client,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(at_transport), follow_redirects=True
+        ) as http,
+    ):
+        client = base_client.with_options(http_client=http)
+        requested = (await client.beta.memory_stores.create(name="DROP")).id
+        other_id = (await client.beta.memory_stores.create(name="KEEP")).id
+        workspace = Workspace.of(client)
+        row = WorkspaceMoveMapRow(
+            kind="memory_store", old_id="memstore_source", new_id=requested, source_version=None
+        )
+        empty = SourceInventory(
+            agents=[], environments=[], memory_stores=[], skill_ids=[], not_live={}
+        )
+        report = CopyReport()
+        if reply in {"malformed_kept", "redirect"}:
+            with pytest.raises(WorkspaceMoveError):
+                await retire_dropped_copies(
+                    Workspace.of(source_client),
+                    workspace,
+                    empty,
+                    copies=[row],
+                    record=record,
+                    report=report,
+                )
+            assert set(state.stores) == {requested, other_id}
+            assert recorded == []
+            assert report.retired == {}
+        else:
+            await retire_dropped_copies(
+                Workspace.of(source_client),
+                workspace,
+                empty,
+                copies=[row],
+                record=record,
+                report=report,
+            )
+            assert set(state.stores) == {other_id}
+            assert [item.source_version for item in recorded] == ["deleted"]
+            assert report.retired == {"memory_store": 1}
+            _, rerun = await copy_deployment(
+                Workspace.of(source_client),
+                workspace,
+                tenant_ids=set(),
+                referenced_ids=[],
+                copies=recorded[:],
+                record=record,
+                progress=lambda _: None,
+            )
+            assert rerun.retired == {}
+            assert len(recorded) == 1
+        assert deletes == [requested]
+
+
+@pytest.mark.parametrize(
+    ("evidence", "delete_count", "retirement", "error"),
+    [
+        ("live", 0, [], None),
+        ("archived", 1, ["deleted"], None),
+        (
+            "archived_listing_live",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
+        (
+            "archived_unlisted",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
+        ("absent", 1, ["deleted"], None),
+        (
+            "malformed_page_two",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
+        (
+            "fetch_503",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
+    ],
+)
+async def test_retirement_requires_proof_the_source_is_archived_or_gone(
+    evidence: str,
+    delete_count: int,
+    retirement: list[str],
+    error: str | None,
+) -> None:
+    from daimon.core.workspace_move_copy import SourceInventory, retire_dropped_copies
+
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    source_gets: list[str] = []
+    delete_requests: list[str] = []
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    def source(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores":
+            cursor = request.url.params.get("page")
+            source_gets.append(cursor or "list")
+            if evidence == "malformed_page_two":
+                return httpx.Response(
+                    200, json={"data": [], "next_page": "bad"} if cursor is None else {"error": "x"}
+                )
+            if evidence in {"archived", "archived_listing_live"}:
+                listed_at = "2026-01-01T00:00:00Z" if evidence == "archived" else None
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "memstore_source",
+                                "type": "memory_store",
+                                "archived_at": listed_at,
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": []})
+        assert request.url.path == "/v1/memory_stores/memstore_source"
+        source_gets.append("fetch")
+        if evidence == "fetch_503":
+            return httpx.Response(503, json={"type": "error"})
+        if evidence in {"absent", "malformed_page_two"}:
+            return not_found_response("x")
+        return httpx.Response(
+            200,
+            json={
+                "id": "memstore_source",
+                "type": "memory_store",
+                "archived_at": None if evidence == "live" else "2026-01-01T00:00:00Z",
+            },
+        )
+
+    def target(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            delete_requests.append(request.method)
+        return memory(request)
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with (
+        build_fake_anthropic(source) as source_client,
+        build_fake_anthropic(target) as target_client,
+    ):
+        copied = await target_client.beta.memory_stores.create(name="COPY")
+        item = WorkspaceMoveMapRow(
+            kind="memory_store",
+            old_id="memstore_source",
+            new_id=copied.id,
+            source_version=None,
+        )
+        empty = SourceInventory(
+            agents=[], environments=[], memory_stores=[], skill_ids=[], not_live={}
+        )
+        report = CopyReport()
+        run = retire_dropped_copies(
+            Workspace.of(source_client),
+            Workspace.of(target_client),
+            empty,
+            copies=[item],
+            record=record,
+            report=report,
+        )
+        if error is None:
+            await run
+        else:
+            with pytest.raises(WorkspaceMoveError) as failure:
+                await run
+            assert str(failure.value) == error
+    assert source_gets == (
+        ["list", "bad", "fetch"] if evidence == "malformed_page_two" else ["list", "fetch"]
+    )
+    assert len(delete_requests) == delete_count
+    assert [row.source_version for row in recorded] == retirement
+    assert report.retired == ({"memory_store": 1} if delete_count else {})
+
+
+async def test_target_redirects_cannot_prove_dropped_copy_retirement() -> None:
+    from daimon.core.workspace_move_copy import SourceInventory, retire_dropped_copies
+
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    requests: list[tuple[str, str]] = []
+    sent = False
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    def target(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        requests.append((request.method, request.url.path))
+        if request.method == "DELETE":
+            sent = True
+            return httpx.Response(503, json={"type": "error"})
+        if request.url.path == "/away/missing":
+            return not_found_response("x")
+        if request.url.path == "/away/empty":
+            return httpx.Response(200, json={"data": []})
+        if sent:
+            location = "/away/empty" if request.url.path == "/v1/memory_stores" else "/away/missing"
+            return httpx.Response(307, headers={"Location": location})
+        return memory(request)
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with (
+        build_fake_anthropic(make_fake_memory_store_handler()) as source,
+        build_fake_anthropic(target) as base,
+        httpx.AsyncClient(transport=httpx.MockTransport(target), follow_redirects=True) as http,
+    ):
+        client = base.with_options(http_client=http)
+        copied = await client.beta.memory_stores.create(name="COPY")
+        item = WorkspaceMoveMapRow(
+            kind="memory_store",
+            old_id="memstore_source",
+            new_id=copied.id,
+            source_version=None,
+        )
+        empty = SourceInventory(
+            agents=[], environments=[], memory_stores=[], skill_ids=[], not_live={}
+        )
+        with pytest.raises(
+            WorkspaceMoveError, match="The provider did not confirm the requested store deletion."
+        ):
+            await retire_dropped_copies(
+                Workspace.of(source),
+                Workspace.of(client),
+                empty,
+                copies=[item],
+                record=record,
+                report=CopyReport(),
+            )
+    assert requests == [
+        ("POST", "/v1/memory_stores"),
+        ("DELETE", f"/v1/memory_stores/{copied.id}"),
+        ("GET", f"/v1/memory_stores/{copied.id}"),
+        ("GET", "/v1/memory_stores"),
+    ]
+    assert recorded == []
+    assert copied.id in state.stores
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_source_inventory_requires_complete_memory_listing(malformed: bool) -> None:
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    router = MARouter()
+    router.add_agent_list()
+    router.add_environment_list()
+    router.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    pages: list[str | None] = []
+
+    def source(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores" and request.method == "GET":
+            cursor = request.url.params.get("page")
+            pages.append(cursor)
+            if malformed:
+                return httpx.Response(200, json={})
+            if cursor is None:
+                return httpx.Response(200, json={"data": [], "next_page": "2"})
+            return httpx.Response(200, json={"data": list(state.stores.values())})
+        if request.url.path == "/v1/memory_stores":
+            return memory(request)
+        return router.dispatch(request)
+
+    async with build_fake_anthropic(source) as native:
+        store = await native.beta.memory_stores.create(
+            name="SOURCE",
+            metadata={"daimon_tenant": TENANT},
+        )
+        if malformed:
+            with pytest.raises(
+                WorkspaceMoveError,
+                match="The provider's memory store listing could not be read completely.",
+            ):
+                await read_inventory(Workspace.of(native), tenant_ids={TENANT}, referenced_ids=[])
+            assert pages == [None]
+        else:
+            inv = await read_inventory(Workspace.of(native), tenant_ids={TENANT}, referenced_ids=[])
+            assert [entry.id for entry in inv.memory_stores] == [store.id]
+            assert pages == [None, "2"]
+
+
+@pytest.mark.parametrize(("status", "body"), [(404, {}), (503, {}), (200, None)])
+async def test_workspace_store_reader_refuses_unproven_store_with_workspace_error(
+    status: int,
+    body: object,
+) -> None:
+    async with build_fake_anthropic(
+        lambda _: httpx.Response(
+            status, content=json.dumps(body), headers={"Content-Type": "application/json"}
+        )
+    ) as native:
+        with pytest.raises(WorkspaceMoveError, match="A memory store could not be read."):
+            await Workspace.of(native).memory_store("memstore_source")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error", "target_requests", "deleted_records"),
+    [
+        (
+            "error-envelope",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
+            "false-archived",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
+            "accepted",
+            "The provider did not confirm the requested store deletion.",
+            ["delete", "fetch", "list"],
+            [],
+        ),
+        (
+            "repeated-delete-id",
+            "The provider did not confirm the requested store deletion.",
+            ["delete", "fetch", "list"],
+            [],
+        ),
+        (
+            "repeated-list-data",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
+            "invalid-offset",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
+            "later-source-unknown",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            ["delete"],
+            [("memstore_source", "deleted")],
+        ),
+    ],
+)
+async def test_copy_deployment_requires_checked_store_evidence(
+    scenario: str,
+    error: str,
+    target_requests: list[str],
+    deleted_records: list[tuple[str, str]],
+) -> None:
+    from daimon.core.workspace_move_copy import copy_deployment
+    from mux.testing.drivers.anthropic.ma import NotHandled, combine_handlers
+
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    routes = MARouter()
+    routes.add_agent_list()
+    routes.add_environment_list()
+    routes.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    source_requests: list[str] = []
+    observed_target: list[str] = []
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    def source_store(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores":
+            source_requests.append("list")
+            if scenario == "error-envelope" and source_requests == ["list", "list"]:
+                return httpx.Response(
+                    200, json={"type": "error", "error": {"message": "unavailable"}, "data": []}
+                )
+            if scenario == "repeated-list-data" and source_requests == ["list", "list"]:
+                return httpx.Response(
+                    200,
+                    content=b'{"data":[{"id":"memstore_source","type":"memory_store"}],"data":[]}',
+                    headers={"Content-Type": "application/json"},
+                )
+            return list_response([])
+        if request.url.path == "/v1/memory_stores/memstore_source":
+            source_requests.append("fetch")
+            if scenario == "false-archived":
+                return httpx.Response(
+                    200,
+                    json={"id": "memstore_source", "type": "memory_store", "archived_at": False},
+                )
+            if scenario == "invalid-offset":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "memstore_source",
+                        "type": "memory_store",
+                        "archived_at": "2026-01-01T10:00:00+00:99",
+                    },
+                )
+            return not_found_response("x")
+        if request.url.path == "/v1/memory_stores/memstore_second":
+            source_requests.append("fetch-second")
+            return httpx.Response(503, json={"type": "error"})
+        raise NotHandled
+
+    def target_store(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            observed_target.append("delete")
+            if scenario == "accepted":
+                return httpx.Response(
+                    202,
+                    json={
+                        "id": request.url.path.rsplit("/", 1)[-1],
+                        "type": "memory_store_deleted",
+                    },
+                )
+            if scenario == "repeated-delete-id":
+                store_id = request.url.path.rsplit("/", 1)[-1]
+                return httpx.Response(
+                    200,
+                    content=(
+                        '{"id":"memstore_other","id":"'
+                        + store_id
+                        + '","type":"memory_store_deleted"}'
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+        if (
+            scenario in {"accepted", "repeated-delete-id"}
+            and observed_target
+            and request.method == "GET"
+        ):
+            if request.url.path.startswith("/v1/memory_stores/"):
+                observed_target.append("fetch")
+                # The exact read cannot settle the attempt. The listing still shows the store.
+                return httpx.Response(503, json={"type": "error"})
+            if request.url.path == "/v1/memory_stores":
+                observed_target.append("list")
+        return memory(request)
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with (
+        build_fake_anthropic(combine_handlers(source_store, routes.dispatch)) as source,
+        build_fake_anthropic(combine_handlers(target_store, routes.dispatch)) as target,
+    ):
+        copied = await target.beta.memory_stores.create(name="COPY")
+        copies = [
+            WorkspaceMoveMapRow(
+                kind="memory_store", old_id="memstore_source", new_id=copied.id, source_version=None
+            )
+        ]
+        if scenario == "later-source-unknown":
+            second = await target.beta.memory_stores.create(name="SECOND COPY")
+            copies.append(
+                WorkspaceMoveMapRow(
+                    kind="memory_store",
+                    old_id="memstore_second",
+                    new_id=second.id,
+                    source_version=None,
+                )
+            )
+        with pytest.raises(WorkspaceMoveError) as failure:
+            await copy_deployment(
+                Workspace.of(source),
+                Workspace.of(target),
+                tenant_ids=set(),
+                referenced_ids=[],
+                copies=copies,
+                record=record,
+                progress=lambda _: None,
+            )
+    assert str(failure.value) == error
+    assert observed_target == target_requests
+    assert [(row.old_id, row.source_version) for row in recorded] == deleted_records
+    if scenario == "later-source-unknown":
+        assert source_requests == ["list", "list", "fetch", "fetch-second"]
+        assert set(state.stores) == {copies[1].new_id}
+    else:
+        assert source_requests == ["list", "list", "fetch"]
+        assert set(state.stores) == {copied.id}
+
+
+async def test_copy_deployment_copies_a_repeated_listed_store_once() -> None:
+    from daimon.core.workspace_move_copy import copy_deployment
+    from mux.testing.drivers.anthropic.ma import combine_handlers
+
+    source_state, target_state = FakeMemoryStoreState(), FakeMemoryStoreState()
+    source_memory = make_fake_memory_store_handler(source_state)
+    target_memory = make_fake_memory_store_handler(target_state)
+    routes = MARouter()
+    routes.add_agent_list()
+    routes.add_environment_list()
+    routes.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    pages: list[str | None] = []
+    creates: list[str] = []
+    mappings: dict[str, WorkspaceMoveMapRow] = {}
+
+    def source(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/memory_stores":
+            cursor = request.url.params.get("page")
+            pages.append(cursor)
+            stores = list(source_state.stores.values())
+            if cursor is None:
+                return httpx.Response(200, json={"data": stores, "next_page": "second"})
+            return list_response(stores)
+        return source_memory(request)
+
+    def target(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/memory_stores":
+            creates.append(request.url.path)
+        return target_memory(request)
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        mappings[row.old_id] = row
+
+    async with (
+        build_fake_anthropic(combine_handlers(source, routes.dispatch)) as native_source,
+        build_fake_anthropic(combine_handlers(target, routes.dispatch)) as native_target,
+    ):
+        store = await native_source.beta.memory_stores.create(
+            name="SOURCE", metadata={"daimon_tenant": TENANT}
+        )
+
+        async def run() -> CopyReport:
+            _, report = await copy_deployment(
+                Workspace.of(native_source),
+                Workspace.of(native_target),
+                tenant_ids={TENANT},
+                referenced_ids=[],
+                copies=list(mappings.values()),
+                record=record,
+                progress=lambda _: None,
+            )
+            return report
+
+        assert (await run()).created == {"memory_store": 1}
+        assert creates == ["/v1/memory_stores"]
+        assert len(mappings) == 1
+        assert list(mappings) == [store.id]
+        assert list(target_state.stores) == [mappings[store.id].new_id]
+        assert (await run()).unchanged == {"memory_store": 1}
+        assert creates == ["/v1/memory_stores"]
+        assert pages == [None, "second", None, "second"]
