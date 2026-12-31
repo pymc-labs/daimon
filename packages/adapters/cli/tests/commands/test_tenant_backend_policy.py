@@ -50,7 +50,7 @@ async def policy_cli(db_preflight, db_nullpool_engine, db_clean, tmp_path):
     )
     rt = build_cli_runtime(sm, settings=settings)
     facts = {
-        "guild": {"id": GUILD, "owner_id": "1533287901595435002"},
+        "guild": {"id": GUILD, "owner_id": "100000000000000004"},
         "roles": [{"id": GUILD, "permissions": "0"}, {"id": ROLE, "permissions": "32"}],
         "member": {"user": {"id": USER}, "roles": [ROLE]},
         "fault": None,
