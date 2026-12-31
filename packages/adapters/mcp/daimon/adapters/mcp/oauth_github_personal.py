@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import html
 import logging
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 
@@ -18,22 +20,28 @@ from daimon.adapters.mcp.branded_pages import branded_page
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
+from daimon.core.card_step import NotShown, as_notice
 from daimon.core.config import Settings
-from daimon.core.github_app_session import effective_repo_state
+from daimon.core.db_transient import sqlstate
 from daimon.core.github_connect_views import host_cookie
 from daimon.core.github_credentials import decrypt_token, encrypt_token
+from daimon.core.github_person_answers import reach_for_request
 from daimon.core.github_request_cards import RequestCard
-from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
     list_asker_requests,
-    ready_and_continue,
+)
+from daimon.core.stores.github_linked_request_outcomes import (
+    LinkedOutcome,
+    commit_linked_request,
 )
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
-from daimon.core.stores.github_person_identity import GitHubNumberHeld
+from daimon.core.stores.github_person_identity import GitHubIdentity, GitHubNumberHeld
+from daimon.core.stores.github_person_identity import resolve as resolve_identity
 from daimon.core.stores.github_personal_links import digest, find_by_state, get_intent, mint_link
 from daimon.core.stores.security_audit import append_event
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
@@ -78,43 +86,88 @@ def _back(platform: str, workspace_id: str) -> str:
     return "In Slack, run <code>/github</code>."
 
 
-async def _resume_linked_requests(
+async def _decide_linked_request(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     settings: Settings,
     fernet: MultiFernet,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
-) -> tuple[list[AccessRequest], set[uuid.UUID]]:
-    async with sessionmaker() as session:
-        pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
-        repos = await list_authorized_repos(session, tenant_id=tenant_id)
-    by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
-    ready: set[uuid.UUID] = set()
-    for request in pending:
+    request: AccessRequest,
+    linked_identity: GitHubIdentity | None,
+) -> LinkedOutcome:
+    """Retry a snapshot aborted by a simultaneous switch commit."""
+    if request.waits_for == "person":
+        with suppress(httpx.HTTPError):
+            await reach_for_request(
+                sessionmaker,
+                settings,
+                fernet,
+                tenant_id,
+                request.agent_id,
+                account_id,
+                wait=0,
+            )
+    for attempt in range(3):
         try:
-            state = await effective_repo_state(
+            return await commit_linked_request(
                 sessionmaker,
                 tenant_id=tenant_id,
-                agent_id=request.agent_id,
                 account_id=account_id,
-                config=settings.github_app,
-                fernet=fernet,
+                request=request,
+                linked_identity=linked_identity,
             )
-        except (ValueError, httpx.HTTPError):
-            continue
-        available = {name.removeprefix("https://github.com/").casefold() for name in state.urls}
-        if not all(name.casefold() in available for name in request.repo_names):
-            continue
-        if request.required_ability == "write" and not all(
-            state.permissions.get(by_name.get(name.casefold(), -1), {}).get("contents") == "write"
-            for name in request.repo_names
-        ):
-            continue
-        async with sessionmaker.begin() as session:
-            if await ready_and_continue(session, tenant_id=tenant_id, request_id=request.id):
-                ready.add(request.id)
-    return pending, ready
+        except DBAPIError as error:
+            if sqlstate(error) not in ("40001", "40P01") or attempt == 2:
+                raise
+    raise AssertionError("unreachable snapshot retry")
+
+
+def _linked_request_card(
+    request: AccessRequest, *, login: str, resumed: bool
+) -> tuple[RequestCard, bool]:
+    """The card after sign-in, and whether it needs another sign-in link."""
+    if resumed:
+        return RequestCard(f"✓ Linked as @{login}", None), False
+    if request.waits_for == "person":
+        return (
+            RequestCard(
+                f"✓ Linked as @{login}. Daimon is checking your GitHub access.",
+                None,
+                ("Cancel request",),
+            ),
+            False,
+        )
+    return (
+        RequestCard(
+            "This GitHub account doesn't have access to what this request needs.",
+            "Use another GitHub account",
+            ("Cancel request",),
+        ),
+        True,
+    )
+
+
+def _linked_page_message(
+    login: str,
+    *,
+    continuing: bool,
+    checking: bool,
+    no_access: bool,
+    ask_again: bool,
+) -> str:
+    if continuing:
+        return f"Linked as @{login}. You can close this tab; your request is continuing."
+    if checking:
+        return (
+            f"Linked as @{login}. Daimon is checking your access; "
+            "your request continues when that is done."
+        )
+    if no_access:
+        return "This GitHub account doesn't have access to what this request needs."
+    if ask_again:
+        return f"Linked as @{login}. Ask again in your thread to continue your request."
+    return f"Linked as @{login}."
 
 
 def build_personal_link_routes(
@@ -164,9 +217,9 @@ def build_personal_link_routes(
     ) -> None:
         if runtime is None or link_url is None:
             return
-        async with sessionmaker() as session:
-            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
-        for waiting in pending:
+        chat = runtime
+
+        async def show(waiting: AccessRequest) -> None:
             async with sessionmaker() as session:
                 delivery = await get_delivery(
                     session,
@@ -175,9 +228,9 @@ def build_personal_link_routes(
                     recipient_account_id=account_id,
                 )
             if delivery is None or delivery.message_id is None:
-                continue
+                return
             await deliver_private_request_card(
-                runtime,
+                chat,
                 tenant_id=tenant_id,
                 platform=platform,
                 workspace_id=workspace_id,
@@ -187,6 +240,19 @@ def build_personal_link_routes(
                 card=RequestCard(message, action_label, ("Cancel request",)),
                 link_url=link_url,
             )
+
+        async def waits() -> list[AccessRequest]:
+            async with sessionmaker() as session:
+                return await list_asker_requests(
+                    session, tenant_id=tenant_id, account_id=account_id
+                )
+
+        # Only the cards need the list; the page that follows does not.
+        pending = await as_notice(waits, call="github_sign_in.failed_cards")
+        if isinstance(pending, NotShown):
+            return
+        for waiting in pending:
+            await as_notice(functools.partial(show, waiting), call="github_sign_in.failed_card")
 
     async def start(request: Request) -> Response:
         token = request.path_params["token"]
@@ -489,6 +555,7 @@ def build_personal_link_routes(
                     refresh_expires_in=refresh_expires_in,
                     fernet=fernet,
                 )
+                linked_identity = await resolve_identity(session, account_id=intent.account_id)
                 intent.phase = "used"
                 await append_event(
                     session,
@@ -507,15 +574,26 @@ def build_personal_link_routes(
         except ValueError:
             _log.exception("Personal GitHub link failed")
             return _page("GitHub didn't answer. Try again in a minute.", status=502)
-        pending, resumed_ids = await _resume_linked_requests(
-            sessionmaker,
-            settings=settings,
-            fernet=fernet,
-            tenant_id=intent.tenant_id,
-            account_id=intent.account_id,
-        )
+        async with sessionmaker() as session:
+            pending = await list_asker_requests(
+                session, tenant_id=intent.tenant_id, account_id=intent.account_id
+            )
+        outcomes = {
+            waiting.id: await _decide_linked_request(
+                sessionmaker,
+                settings=settings,
+                fernet=fernet,
+                tenant_id=intent.tenant_id,
+                account_id=intent.account_id,
+                request=waiting,
+                linked_identity=linked_identity,
+            )
+            for waiting in pending
+        }
         if runtime is not None:
-            for waiting in pending:
+            chat = runtime
+
+            async def show_linked(waiting: AccessRequest) -> None:
                 async with sessionmaker() as session:
                     delivery = await get_delivery(
                         session,
@@ -524,10 +602,12 @@ def build_personal_link_routes(
                         recipient_account_id=intent.account_id,
                     )
                 if delivery is None or delivery.message_id is None:
-                    continue
+                    return
+                card, needs_link = _linked_request_card(
+                    waiting, login=login, resumed=outcomes[waiting.id] == "resumed"
+                )
                 link_url: str | None = None
-                card = RequestCard(f"✓ Linked as @{login}", None)
-                if waiting.id not in resumed_ids:
+                if needs_link:
                     async with sessionmaker.begin() as session:
                         link_url = await mint_link(
                             session,
@@ -537,13 +617,8 @@ def build_personal_link_routes(
                             platform_user_id=intent.platform_user_id,
                             root_url=str(root),
                         )
-                    card = RequestCard(
-                        "This GitHub account doesn't have access to what this request needs.",
-                        "Use another GitHub account",
-                        ("Cancel request",),
-                    )
                 await deliver_private_request_card(
-                    runtime,
+                    chat,
                     tenant_id=intent.tenant_id,
                     platform=intent.platform,
                     workspace_id=workspace_id,
@@ -553,12 +628,18 @@ def build_personal_link_routes(
                     card=card,
                     link_url=link_url,
                 )
-        message = (
-            f"Linked as @{login}. You can close this tab; your request is continuing."
-            if resumed_ids
-            else "This GitHub account doesn't have access to what this request needs."
-            if pending
-            else f"Linked as @{login}."
+
+            for waiting in pending:
+                if outcomes[waiting.id] not in ("ask_again", "gone"):
+                    await as_notice(
+                        functools.partial(show_linked, waiting), call="github_sign_in.linked_card"
+                    )
+        message = _linked_page_message(
+            login,
+            continuing="resumed" in outcomes.values(),
+            checking="checking" in outcomes.values(),
+            no_access="no_access" in outcomes.values(),
+            ask_again="ask_again" in outcomes.values(),
         )
         response = _page(
             message,

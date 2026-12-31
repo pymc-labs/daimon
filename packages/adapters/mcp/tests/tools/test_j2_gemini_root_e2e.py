@@ -437,7 +437,7 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         assert [tool.get("name") for tool in posts[-1]["tools"]] == ["daimon_no_tools"]
 
 
-SUMMARY = "Carlos asked for a copy on Carbon to compare answers; nothing else is open."
+SUMMARY = "Sam asked for a copy on Carbon to compare answers; nothing else is open."
 
 
 #: Credential shapes an independent review found the first redactor let through.

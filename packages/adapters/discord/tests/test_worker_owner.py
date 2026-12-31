@@ -406,6 +406,30 @@ async def test_runtime_owner_leaves_the_turn_pool_capacity_available(worker_sett
             assert await owner_is_alive(session, runtime.owner_key)
 
 
+@pytest.mark.parametrize(
+    ("last_seen", "alive"),
+    [
+        ("clock_timestamp()", True),
+        ("clock_timestamp() - interval '120 seconds'", True),
+        ("clock_timestamp() - interval '181 seconds'", False),
+        ("NULL", False),
+    ],
+)
+async def test_a_registered_message_worker_is_alive_inside_its_grace(
+    db_nullpool_engine: AsyncEngine, owner_key: int, last_seen: str, alive: bool
+) -> None:
+    async with async_sessionmaker(db_nullpool_engine)() as session:
+        assert not await owner_is_alive(session, owner_key)
+        await session.execute(
+            text(
+                "INSERT INTO message_workers (owner_key, platform, mode, last_seen_at) "
+                f"VALUES (:key, 'teams', 'reader', {last_seen})"
+            ),
+            {"key": owner_key},
+        )
+        assert await owner_is_alive(session, owner_key) is alive
+
+
 @pytest.mark.parametrize("fault", [None, "unlock", "commit", "close"])
 async def test_owner_teardown_frees_the_owner_key_even_when_a_step_fails(
     db_nullpool_engine, owner_key, owner_probe, monkeypatch, fault

@@ -21,6 +21,7 @@ class ConnectNotice(BaseModel):
     agent_name: str | None
     origin_parent_channel_id: str | None = None
     origin_thread_id: str | None = None
+    requested_repo: str | None = None
     encrypted_origin_followup: bytes | None = None
     origin_followup_expires_at: datetime | None = None
     connected_repos: list[dict[str, str]]

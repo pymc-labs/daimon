@@ -204,7 +204,7 @@ class World:
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
             github_app=GithubAppSettings(
-                app_id="1", app_slug="pymc-daimon", private_key=SecretStr(_KEY)
+                app_id="1", app_slug="example-daimon", private_key=SecretStr(_KEY)
             ),
             github_reviews=GithubReviewsSettings(
                 workspace_id=self.tenant_id, owners=("acme",), **limits
@@ -1739,7 +1739,7 @@ async def test_someone_who_cannot_push_stops_nothing(world: World) -> None:
 
 async def test_the_model_reads_what_people_said_and_not_its_own_posts(world: World) -> None:
     world.github.author = "eve"  # an outsider's pull request goes in as text
-    world.github.said = [("ana", "Is sigma right?"), ("pymc-daimon[bot]", "Wrong sign")]
+    world.github.said = [("ana", "Is sigma right?"), ("example-daimon[bot]", "Wrong sign")]
     await world.ask()
     model = Model([review_text()])
     await world.drain(world.runner(model))
@@ -1987,7 +1987,9 @@ async def test_saved_delivery_and_lost_ask_drop_run_context(world: World) -> Non
 
 
 async def test_nul_in_comment_and_saved_paths_is_removed(world: World) -> None:
-    ask = read_ask("issue_comment", comment_event("@pymc-daimon why\x00?"), slug="pymc-daimon")
+    ask = read_ask(
+        "issue_comment", comment_event("@example-daimon why\x00?"), slug="example-daimon"
+    )
     assert ask is not None
     async with world.sm.begin() as db:
         assert await store.add(db, tenant_id=world.tenant_id, values=row_values(ask))
@@ -2440,14 +2442,14 @@ async def test_a_saved_review_beyond_ten_pages_is_found(world: World) -> None:
     mark = f"<!-- daimon-ask:{ask_id} -->"
     world.github.reviews = [
         {
-            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "user": {"id": 1, "login": "example-daimon[bot]"},
             "body": "earlier review",
             "html_url": f"https://r/{i}",
         }
         for i in range(1000)
     ] + [
         {
-            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "user": {"id": 1, "login": "example-daimon[bot]"},
             "body": mark,
             "html_url": "https://r/saved",
         }
@@ -2463,7 +2465,7 @@ async def test_an_incomplete_review_search_never_causes_another_post(world: Worl
     ask_id = await world.ask()
     world.github.reviews = [
         {
-            "user": {"id": 1, "login": "pymc-daimon[bot]"},
+            "user": {"id": 1, "login": "example-daimon[bot]"},
             "body": "earlier review",
             "html_url": f"https://r/{i}",
         }

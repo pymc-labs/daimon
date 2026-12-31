@@ -98,6 +98,7 @@ from microsoft_teams.api import MessageActivity, MessageActivityInput, SentActiv
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Read by `test_a_removed_member_ends_running_credentials_or_the_gap_is_recorded`.
 TEAMS_DELIBERATE_GAPS = {
+    "github_person_request": "Teams has no request cards; it asks an admin to connect the username",
     "member_removal_revocation": "a reading of the rosters finds who left, not an event",
 }
 TENANT = "00000000-0000-0000-0000-000000000001"

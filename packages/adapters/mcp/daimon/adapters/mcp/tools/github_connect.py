@@ -19,6 +19,7 @@ from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
 )
+from daimon.adapters.mcp.tools.github_request_delivery import slack_workspace_name
 from daimon.adapters.mcp.tools.setup_target import (
     origin_channel_id,
     refuse_helper,
@@ -39,13 +40,15 @@ from daimon.core.github_connect_cards import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_panel import connect_root, requester_manages_agent
+from daimon.core.github_request_cards import server_line, slack_dm_connect_card
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.notice_facts import fact_lines
-from daimon.core.stores.accounts import get_account
+from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.github_access import (
     Asker,
+    AuthorizedRepo,
     agent_repository_inventory,
     list_authorized_repos,
+    lock_agent_grants,
     request_repositories,
     stage_grant,
 )
@@ -61,6 +64,7 @@ from daimon.core.stores.github_connect import (
     set_invitation_encrypted_token,
 )
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.security_audit import append_event
 from daimon.core.teams_threads import conversation_of
 from fastmcp import Context, FastMCP
@@ -92,6 +96,21 @@ async def _agent_has_repo(
         if repo.repo_full_name.casefold() == wanted:
             return repo.repo_full_name
     return None
+
+
+async def _active_repo_named(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, name: str
+) -> AuthorizedRepo | None:
+    wanted = name.strip().casefold()
+    repos = await list_authorized_repos(session, tenant_id=tenant_id, agent_id=agent_id)
+    return next(
+        (
+            repo
+            for repo in repos
+            if repo.status == "active" and repo.repo_full_name.casefold() == wanted
+        ),
+        None,
+    )
 
 
 async def _post_discord_connect_card(
@@ -171,7 +190,7 @@ async def _post_discord_dm_connect_card(
         if found.dm_server is None:
             # Whoever holds the link can use it, so it is never posted where others read.
             raise ToolError("GitHub setup requires the requester's own private chat.")
-        server = fact_lines(("Server", discord.utils.escape_markdown(found.dm_server)))
+        server = server_line(found.dm_server, escape=discord.utils.escape_markdown)
         parts["footer"] = "\n".join(line for line in (server, parts["footer"]) if line)
         await found.send(view=card_view(**parts, controls=card_rows([button])))
 
@@ -201,6 +220,10 @@ async def _post_slack_connect_card(
         requested_repo=requested_repo,
     )
     client = await slack_web_client(runtime, team_id=auth.external_id)
+    if thread_id.startswith(DM_SCOPE_PREFIX) and requested_repo is not None:
+        server = await slack_workspace_name(client)
+        # Its words name the requested repo.
+        card = slack_dm_connect_card(card, server=server, repo=None)
     await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
         channel=channel_id,
         thread_ts=real_thread_id(thread_id),
@@ -274,6 +297,20 @@ async def _github_connect_impl(
     agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     requested_repo: str | None = None
     async with runtime.session_factory.begin() as session:
+        locked_repo_id = None
+        if repo_name is not None:
+            await acquire_github_locks(
+                session, tenant_id=auth.tenant_id, workspace="share", grants=True
+            )
+            candidate = await _active_repo_named(
+                session, tenant_id=auth.tenant_id, agent_id=agent_id, name=repo_name
+            )
+            if candidate is not None:
+                locked_repo_id = candidate.repo_id
+                await acquire_github_locks(
+                    session, tenant_id=auth.tenant_id, repository_ids=frozenset({locked_repo_id})
+                )
+            await lock_agent_grants(session, tenant_id=auth.tenant_id, agent_id=agent_id)
         try:
             await require_app_eligible_agent(
                 session,
@@ -283,7 +320,9 @@ async def _github_connect_impl(
             )
         except PinnedAgentConnectionError as exc:
             return ConnectResult(status="client_agent", message=str(exc))
-        account = await get_account(session, auth.account_id)
+        account = await get_account_with_tenant(
+            session, account_id=auth.account_id, lock_role=repo_name is not None
+        )
         if account is None or account.tenant_id != auth.tenant_id:
             raise ToolError("GitHub setup is unavailable for this account.")
         is_admin = await current_admin(session, auth)
@@ -343,19 +382,12 @@ async def _github_connect_impl(
             requested_repo = repo_name.strip()
             if requested_repo.count("/") != 1 or any(c.isspace() for c in requested_repo):
                 raise ToolError("Name one repo as owner/repo.")
-            # A clear ask is enough (Derick, 2026-10-10): no separate "say yes" turn.
-            repos = await list_authorized_repos(
-                session, tenant_id=auth.tenant_id, agent_id=agent_id
+            # A clear ask is enough (2026-10-10): no separate "say yes" turn.
+            repo = await _active_repo_named(
+                session, tenant_id=auth.tenant_id, agent_id=agent_id, name=requested_repo
             )
-            repo = next(
-                (
-                    row
-                    for row in repos
-                    if row.repo_full_name.casefold() == requested_repo.casefold()
-                    and row.status == "active"
-                ),
-                None,
-            )
+            if (None if repo is None else repo.repo_id) != locked_repo_id:
+                raise ToolError("The agent's repos changed. Ask again.")
             if repo is not None:
                 installation = await get_app_installation(
                     session, installation_id=repo.installation_id
