@@ -23,8 +23,14 @@ from mux.contracts.resources import (
     WorkspaceSource,
 )
 from mux.drivers.gemini import GeminiManagedAgents, resources
+from mux.drivers.gemini.catalog_transport import SDKAgentCatalogTransport
 from mux.drivers.gemini.storage import ArtifactRecord
-from mux.drivers.gemini.transport import EnvironmentListing, SDKTransport, Transport
+from mux.drivers.gemini.transport import (
+    EnvironmentListing,
+    SDKTransport,
+    Transport,
+    close_iterator,
+)
 from mux.errors import ContinuityLost, ProviderError
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
@@ -604,19 +610,39 @@ async def test_an_id_that_is_not_one_path_segment_never_reaches_the_provider(ide
                     await transport.delete_interaction(identity)
                 with pytest.raises(ValueError, match="^a stored run id is required$"):
                     await transport.cancel(identity)
+                with pytest.raises(ValueError, match="^a stored run id is required$"):
+                    await transport.get(identity)
+                with pytest.raises(ValueError, match="^a stored run id is required$"):
+                    await transport.open_stream(identity)
     assert asked == []
     assert (fake.deleted_environments, fake.deleted_interactions) == ([], [])
-    assert (fake.uploads, fake.opened, fake.cancelled) == ([], [], [])
+    assert (fake.uploads, fake.opened, fake.cancelled, fake.read_requests) == ([], [], [], [])
 
 
-async def test_a_run_id_is_one_path_segment_of_its_cancel() -> None:
-    asked: list[str] = []
+async def test_a_run_id_is_one_path_segment_of_every_request_that_names_it() -> None:
+    asked: list[tuple[str, str]] = []
 
     def reply(request: httpx.Request) -> httpx.Response:
-        asked.append(request.url.raw_path.decode())
+        asked.append((request.method, request.url.raw_path.decode().split("?")[0]))
+        if request.headers.get("accept") == "text/event-stream":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="")
         return httpx.Response(200, json={"id": "a/b", "status": "cancelled"})
 
     with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
         async with client.aio:
-            await SDKTransport(client).cancel("a/b")
-    assert asked == ["/v1beta/interactions/a%2Fb/cancel"]
+            transport = SDKTransport(client)
+            await transport.cancel("a/b")
+            await transport.get("a/b")
+            await close_iterator(await transport.open_stream("a/b"))
+            await transport.delete_interaction("a/b")
+            await SDKAgentCatalogTransport(client).get_agent("a/b")
+            for identity in ("", ".", ".."):
+                with pytest.raises(ValueError, match="^an agent id is required$"):
+                    await SDKAgentCatalogTransport(client).get_agent(identity)
+    assert asked == [
+        ("POST", "/v1beta/interactions/a%2Fb/cancel"),
+        ("GET", "/v1beta/interactions/a%2Fb"),
+        ("GET", "/v1beta/interactions/a%2Fb"),
+        ("DELETE", "/v1beta/interactions/a%2Fb"),
+        ("GET", "/v1beta/agents/a%2Fb"),
+    ]

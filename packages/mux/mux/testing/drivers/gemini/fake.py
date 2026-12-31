@@ -273,6 +273,7 @@ class FakeTransport:
         return deepcopy(response)
 
     async def get(self, interaction_id: str) -> Object:
+        path_segment(interaction_id, "a stored run")
         self.read_requests.append(interaction_id)
         queued = self.reads.get(interaction_id)
         if queued:
@@ -302,6 +303,8 @@ class FakeTransport:
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None
     ) -> AsyncIterator[Object]:
+        path_segment(interaction_id, "a stored run")
+
         async def events() -> AsyncIterator[Object]:
             try:
                 skipping = after is not None

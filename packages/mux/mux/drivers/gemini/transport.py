@@ -1132,7 +1132,7 @@ class SDKTransport:
     async def get(self, interaction_id: str) -> Object:
         response = await provider_call(
             self._interactions.with_raw_response.get(
-                id=interaction_id,
+                id=path_segment(interaction_id, "a stored run"),
                 extra_headers={"Api-Revision": API_REVISION},
             )
         )
@@ -1161,7 +1161,7 @@ class SDKTransport:
 
         source = await stream_open_call(
             self._interactions.get(
-                id=interaction_id,
+                id=path_segment(interaction_id, "a stored run"),
                 stream=True,
                 last_event_id=after if after is not None else omit,
                 extra_headers={"Api-Revision": API_REVISION},

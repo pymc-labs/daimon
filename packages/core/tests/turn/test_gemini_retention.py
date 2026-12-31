@@ -998,6 +998,55 @@ async def test_stopping_the_scan_stops_the_call_it_waits_for(
     assert [row.provider_id for row in await _pending(sessions)] == ["run-one"]
 
 
+async def test_a_stopped_scan_starts_no_write_of_what_it_counted(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "current-key")
+    await _queue(
+        sessions, scope, "run-old", stored_key="storing-key", due=NOW - timedelta(minutes=1)
+    )
+    await _queue(sessions, scope, "run-one", stored_key="current-key", session_id="s1")
+    started = asyncio.Event()
+
+    class Waiting(Ordered):
+        async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    fake = Waiting()
+    with capture_logs() as logs:
+        scan = asyncio.create_task(
+            retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake)
+        )
+        async with hang_limit("the scan to reach the call it is stopped in"):
+            await started.wait()
+            scan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scan
+    await drain_ops_events()
+
+    assert [
+        (entry["event"], entry.get("count"), entry.get("error_class"), entry.get("events"))
+        for entry in logs
+        if entry["event"] in ("provider.delete_key_changed", "ops.event_unrecorded")
+    ] == [
+        ("provider.delete_key_changed", 1, None, None),
+        ("ops.event_unrecorded", None, "CancelledError", 1),
+    ]
+    async with sessions() as db:
+        assert (
+            list(
+                await db.scalars(
+                    select(OpsEvent).where(OpsEvent.code == "provider.delete_key_changed")
+                )
+            )
+            == []
+        )
+
+
 async def test_a_call_that_fails_as_the_scan_is_stopped_is_still_collected(
     postgres_state,  # noqa: F811
     monkeypatch,
@@ -1034,6 +1083,115 @@ async def test_a_call_that_fails_as_the_scan_is_stopped_is_still_collected(
     loop.set_exception_handler(None)
     assert unretrieved == []
     assert fake.calls == []
+
+
+async def test_a_call_cancelled_by_something_else_is_a_failed_call_and_the_scan_goes_on(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    for hours, run in ((3, "run-one"), (2, "run-two"), (1, "run-three")):
+        await _queue(sessions, scope, run, session_id="s1", due=NOW - timedelta(hours=hours))
+
+    class Dropped(Ordered):
+        # A cancelled request: the call ends cancelled though nobody cancelled the scan.
+        async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+            if interaction_id == "run-one":
+                self.calls.append(("cancel", interaction_id))
+                raise asyncio.CancelledError
+            return await super().cancel(interaction_id)
+
+        async def delete_interaction(self, interaction_id: str) -> None:
+            if interaction_id == "run-two":
+                self.calls.append(("delete_interaction", interaction_id))
+                raise asyncio.CancelledError
+            await super().delete_interaction(interaction_id)
+
+    fake = Dropped()
+    for run in ("run-one", "run-two", "run-three"):
+        fake.saved[run] = {"id": run}
+
+    with capture_logs() as logs:
+        assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+            "pending_deleted": 2,
+            "pending_waiting": 1,
+        }
+    assert fake.calls == [
+        ("cancel", "run-one"),
+        ("delete_interaction", "run-one"),
+        ("cancel", "run-two"),
+        ("delete_interaction", "run-two"),
+        ("cancel", "run-three"),
+        ("delete_interaction", "run-three"),
+    ]
+    assert [
+        (entry["event"], entry["provider_id"])
+        for entry in logs
+        if entry["event"] in ("provider.cancel_unsettled", "provider.delete_failed")
+    ] == [("provider.cancel_unsettled", "run-one"), ("provider.delete_failed", "run-two")]
+    assert [row.provider_id for row in await _pending(sessions)] == ["run-two"]
+
+
+async def test_a_read_that_answers_after_its_time_starts_no_delete(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "environment-one", kind="environment", session_id="s1")
+    release = asyncio.Event()
+    left: list[asyncio.Task[object]] = []
+
+    class Late(Ordered):
+        async def see_environment(self, environment_id: str) -> None:
+            # Swallows its cancellation, then answers 200 after the scan has gone.
+            self.calls.append(("see_environment", environment_id))
+            task = asyncio.current_task()
+            assert task is not None
+            left.append(task)
+            with suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+            await release.wait()
+
+    fake = Late()
+    fake.environment_files["environment-one"] = {}
+
+    async with hang_limit("the scan to pass a read that does not answer"):
+        # sleep-ok: the read must run out of time; the scan gives it this and no more
+        found = await retry_pending_deletes(
+            sessions, now=NOW, transport_factory=lambda _: fake, delete_deadline_s=0.3
+        )
+    assert found == {"pending_waiting": 1}
+    release.set()
+    await left[0]
+    assert left[0].exception() is None, "the read answered, late"
+    assert fake.calls == [("see_environment", "environment-one")]
+    assert fake.deleted_environments == []
+    assert [row.provider_id for row in await _pending(sessions)] == ["environment-one"]
+
+
+async def test_a_call_that_would_start_after_the_rows_time_is_not_made(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "environment-one", kind="environment", session_id="s1")
+    (row,) = await pending_store.due(sessions, now=NOW, limit=10)
+    fake = Ordered()
+    fake.environment_files["environment-one"] = {}
+    # The clock a busy loop would show: in time when the read is asked for and when it
+    # starts, in time when the delete is asked for, late when the delete starts.
+    readings = iter((0.0, 0.0, 0.0, 0.0, 6.0))
+
+    with pytest.raises(TimeoutError):
+        await gemini_retention._remove(  # pyright: ignore[reportPrivateUsage]
+            fake, row, deadline_s=5.0, now=lambda: next(readings)
+        )
+    assert fake.calls == [("see_environment", "environment-one")]
+    assert fake.deleted_environments == []
+    assert list(readings) == []
 
 
 async def test_a_due_environment_never_precedes_its_stored_runs(

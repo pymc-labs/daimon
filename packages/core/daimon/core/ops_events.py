@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final
@@ -33,7 +33,7 @@ from daimon.core.ops_catalog import (
 )
 from daimon.core.release import current_release
 from daimon.core.stores.ops_events import OpsEventRecord, record_ops_events
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -41,7 +41,6 @@ log = structlog.get_logger(__name__)
 #: Repeats of one issue within this long share a row.
 COALESCE_S: Final = 10.0
 _MAX_PENDING: Final = 256
-_COUNT_BATCH: Final = 100
 # The writer is detached from its caller; a wedged database must not hold it forever.
 _WRITE_TIMEOUT_S: Final = 10.0
 
@@ -237,48 +236,65 @@ def report_ops_event(
         log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
 
 
+def leave_ops_counts(counted: Sequence[tuple[OpsEvent, int]], *, error_class: str) -> None:
+    """Say once that these counted events were not written, and how many."""
+    if counted:
+        log.warning(
+            "ops.event_unrecorded",
+            code=counted[0][0].code,
+            error_class=error_class,
+            events=len(counted),
+        )
+
+
 async def record_ops_counts(
-    sm: async_sessionmaker[AsyncSession], counted: Sequence[tuple[OpsEvent, int]]
+    sm: async_sessionmaker[AsyncSession],
+    counted: Sequence[tuple[OpsEvent, int]],
+    *,
+    start_within_s: float = _WRITE_TIMEOUT_S,
+    now: Callable[[], float] | None = None,
 ) -> None:
-    """Write events a caller already counted, now and in bounded batches. Never raises.
+    """Write events a caller already counted, now. Raises only its caller's cancellation.
 
     For a caller that holds the counts when it ends: the queue takes a bounded number of
-    groups and drops the rest."""
-    for start in range(0, len(counted), _COUNT_BATCH):
-        batch = counted[start : start + _COUNT_BATCH]
-        at = datetime.now(UTC)
-        rows: list[tuple[uuid.UUID, OpsEventRecord]] = []
-        for event, count in batch:
-            if event.tenant_id is None or count <= 0:
-                continue
-            try:
-                rows.append((event.tenant_id, replace(record_of(event, at=at), count=count)))
-            except Exception as exc:
-                # Boundary: one event that cannot be built loses only itself.
-                log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
-        if not rows:
-            continue
-        try:
-            async with asyncio.timeout(_WRITE_TIMEOUT_S):
-                async with sm() as session, session.begin():
-                    for tenant_id, row in rows:
-                        try:
-                            async with session.begin_nested():
-                                await record_ops_events(session, tenant_id=tenant_id, events=[row])
-                        except IntegrityError:
-                            # A workspace removed since it was counted: only its own
-                            # event is lost, as when each group was written alone.
-                            log.warning(
-                                "ops.event_unrecorded",
-                                code=row.code,
-                                error_class="IntegrityError",
-                            )
-        except Exception as exc:
-            # Boundary: reporting must never break the path that called it.
-            # Never log DB exception strings: SQL parameters can contain identifiers.
-            log.warning(
-                "ops.event_unrecorded", code=rows[0][1].code, error_class=type(exc).__name__
-            )
+    groups and drops the rest. Each event goes through `_write`, the writer every reported
+    event uses: its own connection and transaction, its retry, its time limit and its log.
+    So one event's failure is that event's alone, whatever failed.
+
+    Writes only START within `start_within_s`, so a caller that holds a lock is held for
+    that window plus one write at most. The events it did not start, for time or because
+    its caller was cancelled, are said once with their number (`leave_ops_counts`). A write
+    that cancellation interrupts is neither: it is said by itself, since it may have been
+    written, and `_write` has already said so when its commit was under way."""
+    clock = now or asyncio.get_running_loop().time
+    stop_at = clock() + start_within_s
+    at = datetime.now(UTC)
+    todo = [(event, count) for event, count in counted if count > 0]
+    started = 0
+    why = "TimeoutError"
+    try:
+        for event, count in todo:
+            if event.tenant_id is not None:
+                if clock() >= stop_at:
+                    break
+                started += 1
+                try:
+                    record = record_of(event, at=at)
+                except Exception as exc:
+                    # Boundary: one event that cannot be built loses only itself.
+                    log.warning(
+                        "ops.event_unrecorded", code=event.code, error_class=type(exc).__name__
+                    )
+                else:
+                    await _write(sm, event.tenant_id, _Window(event, record, count=count))
+            else:
+                started += 1
+    except asyncio.CancelledError:
+        why = "CancelledError"
+        log.warning("ops.event_write_interrupted", code=todo[started - 1][0].code, error_class=why)
+        raise
+    finally:
+        leave_ops_counts(todo[started:], error_class=why)
 
 
 async def drain_ops_events() -> None:

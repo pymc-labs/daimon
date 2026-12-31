@@ -9,7 +9,7 @@ reads as lost and starts a new conversation.
 import asyncio
 import os
 from collections import Counter
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
@@ -19,7 +19,12 @@ from uuid import UUID
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import PENDING_DELETE_RETENTION_DAYS_DEFAULT
-from daimon.core.ops_events import OpsEvent, record_ops_counts, report_ops_event
+from daimon.core.ops_events import (
+    OpsEvent,
+    leave_ops_counts,
+    record_ops_counts,
+    report_ops_event,
+)
 from daimon.core.stores import gemini_pending_deletes as pending_store
 from daimon.core.stores import gemini_retention as store
 from daimon.core.stores.gemini_retention import ListedRow, Owner, RowId, SessionFacts, StoredRow
@@ -107,47 +112,82 @@ def _retry_after(attempts: int) -> timedelta:
 _LEFT: set[asyncio.Task[object]] = set()
 
 
+class CallStopped(Exception):
+    """A provider call that something other than this scan cancelled: it gave no answer."""
+
+
 def _collect(task: asyncio.Task[object]) -> None:
     _LEFT.discard(task)
     if not task.cancelled():
         task.exception()
 
 
-async def _within(call: Coroutine[object, object, object], seconds: float) -> None:
-    """Run `call` for at most `seconds`, then raise TimeoutError without waiting for it.
+async def _within(
+    call: Callable[[str], Awaitable[object]],
+    provider_id: str,
+    ends: float,
+    now: Callable[[], float],
+) -> None:
+    """Make ONE provider call and wait for it until `ends` on the clock `now`.
 
-    `asyncio.wait_for` waits for a cancelled call to unwind, so a client that stalls
-    while closing would hold the scan past every deadline. Here the call is cancelled
-    and left to finish alone. The caller's own cancellation cancels it too.
+    It only bounds the call and says how it ended; the scan decides what follows, so
+    nothing is ever started from a call that was left behind.
+
+    - answered: returns, or raises what the call raised;
+    - out of time: TimeoutError. The call is cancelled and left to unwind alone, where
+      `asyncio.wait_for` would wait for it and a stalled client would hold the scan.
+      With no time left the call is not made: that is read here and again when the
+      call starts, since a busy loop can start it late;
+    - cancelled by something else (a cancelled request, not this scan): CallStopped;
+    - the scan itself cancelled: CancelledError, and the call is cancelled too.
     """
-    task = asyncio.create_task(call, name="provider.pending_delete_call")
+    left = ends - now()
+    if left <= 0:
+        raise TimeoutError
+
+    async def started() -> object:
+        if now() >= ends:
+            raise TimeoutError
+        return await call(provider_id)
+
+    task = asyncio.create_task(started(), name="provider.pending_delete_call")
     # Collected whatever happens next: a call can fail in the same moment the scan is stopped.
     _LEFT.add(task)
     task.add_done_callback(_collect)
     try:
-        done, _ = await asyncio.wait({task}, timeout=seconds)
+        done, _ = await asyncio.wait({task}, timeout=left)
     finally:
         if not task.done():
             task.cancel()
     if not done:
         raise TimeoutError
+    if task.cancelled():
+        raise CallStopped
     task.result()
 
 
 async def _remove(
-    transport: ScanTransport, row: pending_store.PendingDelete, *, deadline_s: float
+    transport: ScanTransport,
+    row: pending_store.PendingDelete,
+    *,
+    deadline_s: float,
+    now: Callable[[], float] | None = None,
 ) -> None:
+    """Remove one row's object at the provider, every call within the row's one deadline."""
+    now = now or asyncio.get_running_loop().time
+    started = now()
+    ends = started + deadline_s
     if row.kind == "environment":
         # A delete answers 200 for an environment this key cannot reach, so the read
         # decides: its `not_found` is handled as a stored run's is.
-        await transport.see_environment(row.provider_id)
-        await transport.delete_environment(row.provider_id)
+        await _within(transport.see_environment, row.provider_id, ends, now)
+        await _within(transport.delete_environment, row.provider_id, ends, now)
         return
     if row.session_id is not None:
         # Best effort: it stops a run that is still generating. The delete decides the row,
         # so a cancel that does not answer gets a third of the row's time and no more.
         try:
-            await _within(transport.cancel(row.provider_id), deadline_s / 3)
+            await _within(transport.cancel, row.provider_id, started + deadline_s / 3, now)
         except ProviderError:
             pass  # the usual answer for a run that already ended
         except Exception as error:
@@ -160,7 +200,7 @@ async def _remove(
                 provider_id=row.provider_id,
                 error_class=type(error).__name__,
             )
-    await transport.delete_interaction(row.provider_id)
+    await _within(transport.delete_interaction, row.provider_id, ends, now)
 
 
 async def retry_pending_deletes(
@@ -179,6 +219,7 @@ async def retry_pending_deletes(
     changed: Counter[tuple[UUID, str, str]] = Counter()
     changed_causes: dict[tuple[UUID, str, str], list[dict[str, object]]] = {}
     stop_at = clock() + pass_budget_s
+    stopped = False
     try:
         for row in await pending_store.due(sessions, now=now, limit=DELETE_BATCH):
             if clock() >= stop_at:
@@ -230,9 +271,7 @@ async def retry_pending_deletes(
                 counts["pending_waiting"] += 1
                 continue
             try:
-                await _within(
-                    _remove(transport, row, deadline_s=delete_deadline_s), delete_deadline_s
-                )
+                await _remove(transport, row, deadline_s=delete_deadline_s)
             except ProviderError as error:
                 if error.category == "not_found":
                     # Assume a stored id is unique across provider projects; this is unverified.
@@ -284,6 +323,9 @@ async def retry_pending_deletes(
                 continue
             if await pending_store.complete(sessions, row):
                 counts["pending_deleted"] += 1
+    except asyncio.CancelledError:
+        stopped = True
+        raise
     finally:
         for (tenant, project, kind), count in changed.items():
             log.warning(
@@ -295,22 +337,24 @@ async def retry_pending_deletes(
                 status="404",
                 causes=changed_causes[(tenant, project, kind)],
             )
-        # Written now, not queued: the queue drops a group past its limit.
-        await record_ops_counts(
-            sessions,
-            [
-                (
-                    OpsEvent(
-                        "provider.delete_key_changed",
-                        tenant,
-                        reason="404",
-                        subject_key=f"{project}:{kind}",
-                    ),
-                    count,
-                )
-                for (tenant, project, kind), count in changed.items()
-            ],
-        )
+        counted = [
+            (
+                OpsEvent(
+                    "provider.delete_key_changed",
+                    tenant,
+                    reason="404",
+                    subject_key=f"{project}:{kind}",
+                ),
+                count,
+            )
+            for (tenant, project, kind), count in changed.items()
+        ]
+        if stopped:
+            # A scan that is being stopped starts no write; the log lines above hold the counts.
+            leave_ops_counts(counted, error_class="CancelledError")
+        else:
+            # Written now, not queued: the queue drops a group past its limit.
+            await record_ops_counts(sessions, counted)
     return dict(counts)
 
 
