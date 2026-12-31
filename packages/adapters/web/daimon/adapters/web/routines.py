@@ -8,6 +8,8 @@ manage their own routines, admins all of them.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Annotated, Literal
 
@@ -20,8 +22,10 @@ from daimon.adapters.web.channel_visibility import postable_channels
 from daimon.adapters.web.directory import chattable
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import credit_views, routine_service
+from daimon.core.agent_names import same_configured_agent
 from daimon.core.authz import Action, Place, Surface, authorize
 from daimon.core.cron_words import schedule_words
+from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_names import UNNAMED_CHANNEL
@@ -38,11 +42,18 @@ from daimon.core.routine_service import (
     RoutineRefused,
     UnknownAgent,
 )
+from daimon.core.scope import ChannelConfigRow, ChannelScopeRef, TenantConfigRow, TenantScopeRef
 from daimon.core.stores import platform_names as names_store
 from daimon.core.stores import routines as routines_store
+from daimon.core.stores import web_workspace_settings
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import answering
+from daimon.core.stores.direct_messages import get_dm_agent_name
 from daimon.core.stores.domain import CatchUpPolicy, RoutineDestinationKind, RoutineRow
+from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.who_answers import NoAnswer
+from daimon.core.who_answers import Place as AnswerPlace
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +64,12 @@ Manager = Annotated[WebCaller, Depends(requires("routines.manage"))]
 GONE = "This routine isn't here."
 BAD_SCHEDULE = "That schedule or time zone isn't valid."
 PICK_AGENT = "Pick an agent from the list."
+DAIMON_PICKS = "Daimon now chooses the agent for a new routine. Reload the page and try again."
+KEEPS_AGENT = "You can't change this routine's agent. Ask an admin."
+PLACE_AGENT = (
+    "Daimon picks the agent for a routine from where it posts, and that agent isn't "
+    "available to you here. Ask an admin."
+)
 PICK_CHANNEL = "Pick a channel from the list."
 UNAVAILABLE = "Routines are not available right now."
 
@@ -108,6 +125,9 @@ class Routine(BaseModel):
 
 
 class Choices(BaseModel):
+    #: An admin's; a member's routine gets the agent of the place it posts to.
+    can_pick_agent: bool
+    #: Empty for a member.
     agents: list[Choice]
     destinations: list[Destination]
     can_create: bool
@@ -116,7 +136,8 @@ class Choices(BaseModel):
 
 
 class NewBody(BaseModel):
-    agent_id: str
+    #: An admin's pick. A member's routine gets the agent of the place it posts to.
+    agent_id: str | None = None
     name: str | None = Field(default=None, max_length=TITLE_MAX)
     cron: str = Field(min_length=1, max_length=120)
     timezone: str = Field(min_length=1, max_length=64)
@@ -218,6 +239,59 @@ async def reachable_channels_of(
     }
 
 
+async def place_agent(
+    db: AsyncSession,
+    runtime: WebRuntime,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    kind: RoutineDestinationKind | None,
+    destination_id: str | None,
+    agents: Sequence[BetaManagedAgentsAgent],
+) -> BetaManagedAgentsAgent | None:
+    """The one of the workspace's `agents` that answers where a routine posts, or None.
+
+    With no destination that is the web chat agent an admin chose, else the workspace's
+    default. Asked with no person: it is the place's agent, and whether this person may
+    use it is the caller's check.
+    """
+    channel: ChannelConfigRow | None = None
+    dm_agent: str | None = None
+    web_agent_id: str | None = None
+    if kind == "dm":
+        place = AnswerPlace("dm", platform)
+        dm_agent = await get_dm_agent_name(db, tenant_id=tenant_id)
+    elif destination_id is not None:
+        place = AnswerPlace("room", platform, destination_id)
+        scope = ChannelScopeRef(tenant_id=tenant_id, channel_id=destination_id)
+        found = await get_scope(db, scope=scope)
+        channel = found if isinstance(found, ChannelConfigRow) else None
+    else:
+        place = AnswerPlace("web", "web")
+        chosen = await web_workspace_settings.get_settings(db, tenant_id=tenant_id)
+        web_agent_id = chosen.default_agent or None
+    workspace = await get_scope(db, scope=TenantScopeRef(tenant_id=tenant_id))
+    default = runtime.turns.deps.deployment_default if runtime.turns else runtime.deployment_default
+    answer = await answering(
+        db,
+        tenant_id=tenant_id,
+        place=place,
+        person=None,
+        channel=channel,
+        workspace=workspace if isinstance(workspace, TenantConfigRow) else None,
+        deployment_agent=default.agent_name,
+        dm_agent=dm_agent,
+        web_agent=web_agent_id,
+    )
+    if isinstance(answer, NoAnswer):
+        return None
+    if web_agent_id is not None:
+        # The web's own default is stored as an agent's id; every other one is a name.
+        return next((a for a in agents if a.id == answer.agent_name), None)
+    named = [a for a in agents if same_configured_agent(answer.agent_name, _agent_name(a))]
+    return named[0] if len(named) == 1 else None
+
+
 def routines_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/routines")
 
@@ -294,6 +368,14 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         )
         return env, acting, principal.platform
 
+    def require_allowed(acting: RoutineCaller) -> None:
+        """One who may not use routines at all hears only that, before any agent is looked
+        at: never whether an agent they named exists or answers somewhere."""
+        try:
+            routine_service.require_allowed(acting)
+        except RoutineRefused as refused:
+            raise _refusal(refused) from refused
+
     def require_linked(chat_platform: str, linked_platform: str) -> None:
         """A routine runs as its owner's chat account, so only a linked one can own it."""
         if linked_platform != chat_platform:
@@ -302,11 +384,57 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                 detail=f"Link your {chat_platform.title()} account to schedule routines.",
             )
 
-    async def agent_named(db: AsyncSession, caller: WebCaller, agent_id: str) -> str:
+    async def agent_named(db: AsyncSession, caller: WebCaller, agent_id: str | None) -> str:
         agent = next((a for a in await usable_agents(db, caller) if a.id == agent_id), None)
         if agent is None:
             raise HTTPException(status_code=422, detail=PICK_AGENT)
         return _agent_name(agent)
+
+    async def placed(
+        env: RoutineEnv,
+        acting: RoutineCaller,
+        caller: WebCaller,
+        *,
+        kind: RoutineDestinationKind | None,
+        destination_id: str | None,
+        asked: str | None,
+    ) -> tuple[str, RoutineCaller]:
+        """The agent a member's new routine gets from where it posts, and the member as
+        the service sees them: allowed to save that one agent, whatever its name finds."""
+        tenant_id = acting.tenant_id
+        try:
+            await routine_service.check_destination(
+                env, acting, kind=kind, destination_id=destination_id
+            )
+        except RoutineRefused as refused:
+            raise _refusal(refused) from refused
+        listed = await runtime.agents.agents(anthropic(), tenant_id, records=runtime.sessionmaker)
+        # One snapshot: the channel's and the workspace's settings are read as they stood
+        # together, never one from before a change and one from after.
+        async with read_only_snapshot(runtime.sessionmaker) as db:
+            agent = await place_agent(
+                db,
+                runtime,
+                tenant_id=tenant_id,
+                platform=acting.platform,
+                kind=kind,
+                destination_id=destination_id,
+                agents=listed,
+            )
+        if agent is None:
+            raise HTTPException(status_code=422, detail=PLACE_AGENT)
+        async with runtime.sessionmaker() as db:
+            # Read again: a grant may have been taken away since `acting` was built.
+            principal = await caller.principal(db)
+            still = await chattable(
+                db, [agent], person=caller.person, role=caller.role, principal=principal
+            )
+        only = frozenset({derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)})
+        if not still or not only <= acting.own_agent_ids:
+            raise HTTPException(status_code=422, detail=PLACE_AGENT)
+        if asked not in (None, agent.id):
+            raise HTTPException(status_code=422, detail=DAIMON_PICKS)
+        return _agent_name(agent), replace(acting, own_agent_ids=only)
 
     async def shown(
         caller: WebCaller, rows: list[RoutineRow], acting: RoutineCaller
@@ -420,9 +548,10 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
     async def choices(caller: Viewer) -> Choices:  # pyright: ignore[reportUnusedFunction]
         _, acting, linked = await service(caller)
         async with runtime.sessionmaker() as db:
-            agents = await usable_agents(db, caller)
+            agents = await usable_agents(db, caller) if acting.is_admin else []
             channels = await reachable_channels(db, caller, acting.platform)
         return Choices(
+            can_pick_agent=acting.is_admin,
             agents=[Choice(id=a.id, name=_agent_name(a)) for a in agents],
             destinations=[Destination(id=i, name=n) for i, n in channels.items()],
             can_create=linked == acting.platform,
@@ -434,8 +563,16 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
     async def create(body: NewBody, caller: Manager) -> Routine:  # pyright: ignore[reportUnusedFunction]
         env, acting, linked = await service(caller)
         require_linked(acting.platform, linked)
-        async with runtime.sessionmaker() as db:
-            name = await agent_named(db, caller, body.agent_id)
+        require_allowed(acting)
+        kind = _kind(body.dm, body.destination)
+        destination_id = None if body.dm else body.destination
+        if acting.is_admin:
+            async with runtime.sessionmaker() as db:
+                name = await agent_named(db, caller, body.agent_id)
+        else:
+            name, acting = await placed(
+                env, acting, caller, kind=kind, destination_id=destination_id, asked=body.agent_id
+            )
         try:
             row = await routine_service.create_routine(
                 env,
@@ -448,10 +585,13 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                     trigger_message=body.message,
                     enabled=body.enabled,
                     catch_up_policy=body.catch_up,
-                    destination_kind=_kind(body.dm, body.destination),
-                    destination_id=None if body.dm else body.destination,
+                    destination_kind=kind,
+                    destination_id=destination_id,
                 ),
             )
+        except UnknownAgent as gone:
+            detail = PICK_AGENT if acting.is_admin else PLACE_AGENT
+            raise HTTPException(status_code=422, detail=detail) from gone
         except RoutineRefused as refused:
             raise _refusal(refused) from refused
         return (await shown(caller, [row], acting))[0]
@@ -461,11 +601,17 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         env, acting, linked = await service(caller)
         # A changed routine runs as whoever changed it, so that must be a linked account.
         require_linked(acting.platform, linked)
+        require_allowed(acting)
         name = None
-        if body.agent_id is not None:
+        if body.agent_id is not None and acting.is_admin:
             async with runtime.sessionmaker() as db:
                 name = await agent_named(db, caller, body.agent_id)
         try:
+            if body.agent_id is not None and not acting.is_admin:
+                # A member's edit keeps the agent; read first, so a hidden routine stays missing.
+                current = await routine_service.get_routine(env, acting, routine_id)
+                if body.agent_id != current.agent_id:
+                    raise HTTPException(status_code=422, detail=KEEPS_AGENT)
             row = await routine_service.update_routine(
                 env,
                 acting,
