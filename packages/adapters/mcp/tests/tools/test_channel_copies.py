@@ -14,6 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import channel_copies as channel_copy_tools
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.adapters.mcp.tools.channel_copies import (
     _archive_channel_copy_impl,  # pyright: ignore[reportPrivateUsage]
@@ -24,7 +25,7 @@ from daimon.adapters.mcp.tools.channel_rules import (
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
-from daimon.core.channel_copies import ChannelCopyArchiveRefused
+from daimon.core.channel_copies import ChannelCopyArchiveRefused, archive_refusal
 from daimon.core.channel_settings import retire_channel_copy
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL_COPY,
@@ -36,7 +37,11 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import access_policy
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    PolicyBusyError,
+    load_access_policy,
+)
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
@@ -259,7 +264,48 @@ async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
     assert not world.archived(COPY)
     async with committing_sessionmaker() as session:
         stored = await load_access_policy(session, tenant_id=world.tenant_id)
+        tenant, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
     assert stored.spaces == named["spaces"]
+    copy = next(agent for agent in world.state.agents.values() if agent["name"] == COPY)
+    assert (
+        archive_refusal(
+            name=COPY,
+            metadata=copy["metadata"],
+            policy=stored,
+            tenant=tenant,
+            channels=channels,
+            default=runtime.deployment_default,
+            closing_channel_id=ROOM,
+        )
+        == "space_agent"
+    )
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+async def test_archive_channel_copy_tool_refuses_an_unavailable_policy(
+    kind: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    error = (
+        AccessPolicyUnreadable(tenant_id=world.tenant_id)
+        if kind == "unreadable"
+        else PolicyBusyError()
+    )
+
+    async def unavailable(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(channel_copy_tools, "archive_channel_copy", unavailable)
+    with pytest.raises(ToolError) as refused:
+        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+    assert str(refused.value) == (
+        "The access settings here could not be read, so nothing was changed. "
+        "Ask an admin to check them."
+        if kind == "unreadable"
+        else str(error)
+    )
 
 
 async def test_a_channel_retires_only_its_own_copy(

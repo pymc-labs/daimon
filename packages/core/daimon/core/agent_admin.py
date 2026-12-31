@@ -28,10 +28,11 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends, web_people
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import ValidationError
 
@@ -163,6 +164,10 @@ async def archive(
             scope=actor.scope(),
         )
     except AgentArchiveChanged as exc:
+        raise AgentEditError(str(exc), kind="conflict") from exc
+    except (AccessPolicyUnreadable, PolicyBusyError) as exc:
+        raise AgentEditError(str(exc), kind="unavailable") from exc
+    except UserFacingError as exc:
         raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():

@@ -70,6 +70,7 @@ from daimon.core.agent_ownership import (
     lock_agent_names,
     lock_member_copies,
 )
+from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.agent_servers import definition_servers
 from daimon.core.authz import Surface
 from daimon.core.backend_refusals import refusal_card
@@ -83,7 +84,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SETUP_HIDDEN,
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles, resolve_skill_names
-from daimon.core.errors import DaimonError, DefaultsError
+from daimon.core.errors import DaimonError, DefaultsError, UserFacingError
 from daimon.core.features import model_input
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_connection_names import (
@@ -102,6 +103,7 @@ from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.routing_facts import build_unrouted_note
 from daimon.core.skill_sync import SyncRepoFailure, sync_agent_skills, sync_report_failures
 from daimon.core.specs import AgentSpec, SkillRepo, merge_default_agent_toolset
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, TurnOriginRow
 from daimon.core.stores.scoped_config_read import is_agent_reachable_in_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -1533,6 +1535,12 @@ async def _archive_agent_impl(
             scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
         )
     except AgentArchiveChanged as exc:
+        raise ToolError(str(exc)) from exc
+    except AccessPolicyUnreadable as exc:
+        raise ToolError(POLICY_UNREADABLE_REFUSAL) from exc
+    except PolicyBusyError as exc:
+        raise ToolError(str(exc)) from exc
+    except UserFacingError as exc:
         raise ToolError(str(exc)) from exc
 
 

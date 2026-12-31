@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from daimon.adapters.web import channel_settings as channel_settings_module
 from daimon.adapters.web import channels as channels_module
 from daimon.core import routine_service
 from daimon.core.authz import Subject
+from daimon.core.channel_copies import ChannelCopyArchiveRefused
 from daimon.core.config import Settings, TurnSettings
 from daimon.core.routine_service import RoutineRefused
 from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.builders import new_routine
 from daimon.testing.turn_router import AGENT_ID
+from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from . import conftest
 from .agent_support import provider_choice
 from .conftest import WebClientFactory
 from .test_channels_routes import _channels  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +39,47 @@ _WRITES: list[tuple[str, dict[str, object]]] = [
     ),
     ("/api/channel-defaults/agent", {"agent": None, "expected": None}),
 ]
+
+
+@pytest.mark.parametrize("kind", ["space", "unreadable", "busy"])
+async def test_channel_copy_retire_refusals_use_the_channel_error_response(
+    kind: str,
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_app = conftest.create_app
+    async with build_stub_anthropic() as anthropic:
+        monkeypatch.setattr(
+            conftest,
+            "create_app",
+            lambda runtime: create_app(replace(runtime, anthropic=anthropic)),
+        )
+        async with _channels(web_client, db_session_factory, tmp_path) as admin:
+            error = {
+                "space": ChannelCopyArchiveRefused(
+                    "space_agent",
+                    message="helper answers for clients. Give those Spaces another agent first.",
+                ),
+                "unreadable": AccessPolicyUnreadable(tenant_id=admin.ws.tenant_id),
+                "busy": PolicyBusyError(),
+            }[kind]
+
+            async def unavailable(*_args: object, **_kwargs: object) -> None:
+                raise error
+
+            monkeypatch.setattr(channel_settings_module, "retire_channel_copy", unavailable)
+            response = await admin.client.post(
+                "/api/channels/c1/channel-copy/retire",
+                json={"name": "helper", "agent_id": "ag_w"},
+            )
+    assert response.status_code == (422 if kind == "space" else 503)
+    assert response.json()["detail"] == (
+        "The access settings could not be read. Try again later."
+        if kind == "unreadable"
+        else str(error)
+    )
 
 
 async def test_members_read_settings_but_never_write(

@@ -34,6 +34,7 @@ from daimon.adapters.mcp.tools.agents import (
 from daimon.core import agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
+from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.config import McpIdentitySettings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
@@ -44,8 +45,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.routing_facts import UNROUTED_LINE
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.specs import AgentSpec, SkillRef, SkillRepo
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    PolicyBusyError,
+    load_access_policy,
+    set_access_policy,
+)
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
@@ -1833,6 +1840,100 @@ async def test_archive_agent_impl_calls_ma_archive(
     await _archive_agent_impl(_runtime(client, session_factory=db_session_factory), auth, "doomed")
 
     assert archived == ["ag_d"], "should archive the correct MA agent"
+
+
+async def test_archive_agent_tool_names_a_blocking_space(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    account_id = uuid.uuid4()
+    named = from_yaml_spaces(
+        {"clients": {"guest_roles": ["456"], "agent": "ＤＯＯＭＥＤ"}}, strict_ids=False
+    )
+    async with db_session_factory.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy.model_validate({"spaces": named["spaces"]}),
+        )
+    archived: list[str] = []
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _req, _match: list_response(
+            [
+                ma_agent_payload(
+                    id="ag_d",
+                    name="doomed",
+                    metadata={
+                        "daimon_tenant": str(tenant.id),
+                        "daimon_name": "doomed",
+                        "daimon_account": str(account_id),
+                    },
+                )
+            ]
+        ),
+    )
+
+    def on_archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        archived.append(match.group(1))
+        return httpx.Response(200, json=ma_agent_payload(id=match.group(1)))
+
+    router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
+    client = build_fake_anthropic(router.dispatch)
+    auth = auth_identity(account_id, tenant.id)
+    with pytest.raises(ToolError, match="doomed answers for clients") as refused:
+        await _archive_agent_impl(
+            _runtime(client, session_factory=db_session_factory), auth, "doomed"
+        )
+    assert "Give those Spaces another agent first." in str(refused.value)
+    token = "archive-space-agent"
+    app = _agents_mcp_app(
+        client,
+        token,
+        {
+            "sub": str(account_id),
+            "tenant_id": str(tenant.id),
+            "role": "admin",
+            "client_id": "test",
+        },
+        db_session_factory,
+    )
+    response = await call_mcp_tool(
+        app, token=token, name="archive_agent", arguments={"name": "doomed"}
+    )
+    assert response["result"]["isError"] is True
+    assert "doomed answers for clients" in str(response["result"]["content"])
+    assert archived == []
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+async def test_archive_agent_tool_refuses_an_unavailable_policy(
+    kind: str,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    account_id = uuid.uuid4()
+    client = build_fake_anthropic(_archive_router(tenant.id, account_id).dispatch)
+    error = (
+        AccessPolicyUnreadable(tenant_id=tenant.id) if kind == "unreadable" else PolicyBusyError()
+    )
+
+    async def unavailable(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(agents_mod, "archive_agent_and_cleanup", unavailable)
+    with pytest.raises(ToolError) as refused:
+        await _archive_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth_identity(account_id, tenant.id),
+            "doomed",
+        )
+    assert str(refused.value) == (POLICY_UNREADABLE_REFUSAL if kind == "unreadable" else str(error))
 
 
 async def test_archive_agent_impl_succeeds_when_store_archive_fails(

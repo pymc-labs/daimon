@@ -99,6 +99,10 @@ ARCHIVE_CALLERS = {
         "renamed",
         "Retires seeded provider records after the rename has moved their references.",
     ),
+    ("agent_convert.py", "convert_agent_to_daimon", "agents.archive"): (
+        "conversion",
+        "Retires the old provider resource after converting its agent id.",
+    ),
     ("channel_copies.py", "archive_channel_copy", "archive_agent"): (
         "guarded",
         "Archives an existing copy only after checking stored Spaces.",
@@ -123,6 +127,30 @@ ARCHIVE_CALLERS = {
         "tenant deletion",
         "Retires all agents as their entire tenant and policy are deleted.",
     ),
+    ("ma.py", "delete_entire_workspace_for_testing", "agents.archive"): (
+        "test cleanup",
+        "Removes agents in a disposable test workspace.",
+    ),
+    ("mux_compat.py", "archive_agent", "agents.archive"): (
+        "provider bridge",
+        "Implements the provider archive primitive inventoried at its callers.",
+    ),
+    ("workspace_move_copy.py", "archive_agent", "archive_agent"): (
+        "provider bridge",
+        "Forwards a workspace-copy retirement to the provider port.",
+    ),
+    ("workspace_move_copy.py", "retire_dropped_copies", "archive_agent"): (
+        "copy cleanup",
+        "Retires copies dropped while moving a workspace.",
+    ),
+    ("evals/runner/turns.py", "_opened", "partial:archive_agent"): (
+        "evaluation cleanup",
+        "Registers cleanup of a disposable evaluation agent.",
+    ),
+    ("evals/runner/turns.py", "_own", "partial:archive_agent"): (
+        "evaluation cleanup",
+        "Registers cleanup of a disposable evaluation fork.",
+    ),
 }
 
 
@@ -145,18 +173,44 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
             self._function(node)
 
         def visit_Call(self, node: ast.Call) -> None:
+            name = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            )
             if (
-                self.functions
-                and isinstance(node.func, ast.Name)
-                and node.func.id
+                name == "archive"
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "agents"
+            ):
+                name = "agents.archive"
+            if (
+                name == "partial"
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id
                 in {
                     "archive_agent",
-                    "without_agent_rules",
-                    "space_archive_refusal",
-                    "_forget_archived_agent",
+                    "archive_agent_and_cleanup",
+                    "archive_channel_copy",
                 }
             ):
-                found.setdefault((".".join(self.functions), node.func.id), []).append(node.lineno)
+                name = f"partial:{node.args[0].id}"
+            if self.functions and name in {
+                "archive_agent",
+                "without_agent_rules",
+                "space_archive_refusal",
+                "archive_refusal",
+                "_forget_archived_agent",
+                "archive_agent_and_cleanup",
+                "archive_channel_copy",
+                "agents.archive",
+                "partial:archive_agent",
+                "partial:archive_agent_and_cleanup",
+                "partial:archive_channel_copy",
+            }:
+                found.setdefault((".".join(self.functions), name), []).append(node.lineno)
             self.generic_visit(node)
 
     Walker().visit(ast.parse(source))
@@ -175,36 +229,63 @@ def _archive_import_aliases(source: str) -> set[str]:
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.ImportFrom)
         for imported in node.names
-        if imported.name in {"archive_agent", "without_agent_rules"} and imported.asname is not None
+        if imported.name
+        in {
+            "archive_agent",
+            "without_agent_rules",
+            "archive_agent_and_cleanup",
+            "archive_channel_copy",
+        }
+        and imported.asname is not None
     }
 
 
 def test_every_agent_archive_and_rule_clear_has_a_space_decision() -> None:
     core = ROOT / "packages/core/daimon/core"
     aliases: dict[str, set[str]] = {}
-    for path in core.rglob("*.py"):
+    for path in (ROOT / "packages").rglob("*.py"):
         if "tests" in path.parts:
             continue
         if hidden := _archive_import_aliases(path.read_text()):
-            aliases[path.relative_to(core).as_posix()] = hidden
+            aliases[path.relative_to(ROOT).as_posix()] = hidden
     assert not aliases, f"archive primitive aliases bypass the caller inventory: {aliases}"
     calls = {
         (path.relative_to(core).as_posix(), owner, primitive): lines
         for path in core.rglob("*.py")
         if "tests" not in path.parts
         for (owner, primitive), lines in _archive_calls(path.read_text()).items()
-        if primitive in {"archive_agent", "without_agent_rules"}
+        if primitive
+        in {
+            "archive_agent",
+            "without_agent_rules",
+            "agents.archive",
+            "partial:archive_agent",
+        }
     }
     assert calls.keys() == ARCHIVE_CALLERS.keys(), (
         f"unclassified archive paths: {calls.keys() - ARCHIVE_CALLERS.keys()}; "
         f"gone: {ARCHIVE_CALLERS.keys() - calls.keys()}"
     )
+    adapter_primitives = {
+        (path.relative_to(ROOT).as_posix(), owner, primitive)
+        for base in (ROOT / "packages/adapters", ROOT / "packages/testing")
+        for path in base.rglob("*.py")
+        if "tests" not in path.parts
+        for (owner, primitive) in _archive_calls(path.read_text())
+        if primitive in {"archive_agent", "without_agent_rules", "partial:archive_agent"}
+    }
+    assert not adapter_primitives, "an adapter or test helper bypasses the core archive guard"
     for (path, owner, primitive), (decision, reason) in ARCHIVE_CALLERS.items():
         assert reason
         if decision != "guarded":
             continue
         sites = _archive_calls((core / path).read_text())
-        assert _guarded_archive(sites, owner, primitive), (path, owner, primitive)
+        if path == "channel_copies.py":
+            assert sites[(owner, "archive_refusal")][0] < sites[(owner, primitive)][0]
+        else:
+            assert _guarded_archive(sites, owner, primitive), (path, owner, primitive)
+    pure = _archive_calls((core / "channel_copies.py").read_text())
+    assert ("archive_refusal", "space_archive_refusal") in pure
     lifecycle = _archive_calls((core / "agent_lifecycle.py").read_text())
     callers = {owner for owner, name in lifecycle if name == "_forget_archived_agent"}
     assert callers == {"archive_agent_and_cleanup"}
@@ -230,6 +311,138 @@ def test_every_agent_archive_and_rule_clear_has_a_space_decision() -> None:
     assert _archive_import_aliases(
         "from daimon.core.mux_compat import archive_agent as hidden"
     ) == {"hidden"}
+    assert _archive_calls("def cleanup():\n    partial(archive_agent, client, id)\n") == {
+        ("cleanup", "partial:archive_agent"): [2]
+    }
+    assert _archive_calls("async def cleanup():\n    await backend.agents.archive(id)\n") == {
+        ("cleanup", "agents.archive"): [2]
+    }
+
+
+# Every product caller of the two guarded archive functions has an outward
+# refusal path. The two testing helpers are not person-facing surfaces.
+ARCHIVE_ENTRIES = {
+    ("packages/core/daimon/core/agent_admin.py", "archive", "archive_agent_and_cleanup"): (
+        "web agent editor",
+        "AgentEditError becomes HTTP 409 for a Space and 503 for unavailable policy.",
+    ),
+    (
+        "packages/adapters/cli/daimon/adapters/cli/commands/agents.py",
+        "agents_archive",
+        "archive_agent_and_cleanup",
+    ): ("CLI", "run_cli prints each DaimonError and exits 1."),
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py",
+        "_archive_agent_impl",
+        "archive_agent_and_cleanup",
+    ): ("agent tool", "ToolError carries the Space sentence or policy refusal."),
+    (
+        "packages/adapters/slack/daimon/adapters/slack/agent_setup/write.py",
+        "delete_agent",
+        "archive_agent_and_cleanup",
+    ): (
+        "dormant Slack write helper",
+        "No product caller; if used, the three DaimonErrors reach Slack's error-card renderer.",
+    ),
+    (
+        "packages/core/daimon/core/channel_settings.py",
+        "retire_channel_copy",
+        "archive_channel_copy",
+    ): (
+        "web channel editor",
+        "channel_refusals gives HTTP 422 for a Space and 503 for unavailable policy.",
+    ),
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/channel_copies.py",
+        "_archive_channel_copy_impl",
+        "archive_channel_copy",
+    ): ("channel-copy tool", "ToolError carries the Space sentence or policy refusal."),
+    (
+        "packages/testing/daimon/testing/anthropic_admin.py",
+        "_archive_fork",
+        "archive_channel_copy",
+    ): ("test cleanup", "Retires a disposable fork; no person-facing surface."),
+    (
+        "packages/testing/daimon/testing/admin_resources.py",
+        "_archive",
+        "archive_channel_copy",
+    ): ("test cleanup", "Retires a disposable resource; no person-facing surface."),
+}
+
+
+def test_every_archive_entry_has_a_refusal_boundary() -> None:
+    found = {
+        (path.relative_to(ROOT).as_posix(), owner, action)
+        for path in (ROOT / "packages").rglob("*.py")
+        if "tests" not in path.parts
+        for (owner, action) in _archive_calls(path.read_text())
+        if action
+        in {
+            "archive_agent_and_cleanup",
+            "archive_channel_copy",
+            "partial:archive_agent_and_cleanup",
+            "partial:archive_channel_copy",
+        }
+    }
+    assert found == ARCHIVE_ENTRIES.keys(), (
+        f"unclassified archive entries: {found - ARCHIVE_ENTRIES.keys()}; "
+        f"gone: {ARCHIVE_ENTRIES.keys() - found}"
+    )
+    assert all(surface and reason for surface, reason in ARCHIVE_ENTRIES.values())
+    assert _archive_calls(
+        "def missed():\n    partial(archive_channel_copy, client, sessions)\n"
+    ) == {("missed", "partial:archive_channel_copy"): [2]}
+    assert _archive_calls(
+        "async def missed():\n    await service.archive_agent_and_cleanup()\n"
+    ) == {("missed", "archive_agent_and_cleanup"): [2]}
+    assert (
+        "except (AccessPolicyUnreadable, PolicyBusyError)"
+        in (ROOT / "packages/core/daimon/core/agent_admin.py").read_text()
+    )
+    assert (
+        "except UserFacingError" in (ROOT / "packages/core/daimon/core/agent_admin.py").read_text()
+    )
+    for path in (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py",
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/channel_copies.py",
+    ):
+        source = (ROOT / path).read_text()
+        assert "except AccessPolicyUnreadable" in source
+        assert "except PolicyBusyError" in source
+        assert "ToolError" in source
+    assert (
+        "except UserFacingError"
+        in (ROOT / "packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py").read_text()
+    )
+    assert (
+        "except ChannelCopyArchiveRefused"
+        in (ROOT / "packages/adapters/mcp/daimon/adapters/mcp/tools/channel_copies.py").read_text()
+    )
+    assert (
+        "with channel_refusals():\n            await retire_channel_copy("
+        in (ROOT / "packages/adapters/web/daimon/adapters/web/channel_settings.py").read_text()
+    )
+    web_channels = (ROOT / "packages/adapters/web/daimon/adapters/web/channels.py").read_text()
+    assert "except PolicyBusyError" in web_channels
+    assert "except AccessPolicyUnreadable" in web_channels
+    assert "except DaimonError" in web_channels
+    assert (
+        "run_cli(_with_defaults(), console=console)"
+        in (ROOT / "packages/adapters/cli/daimon/adapters/cli/commands/agents.py").read_text()
+    )
+    assert (
+        "except DaimonError"
+        in (ROOT / "packages/adapters/cli/daimon/adapters/cli/errors.py").read_text()
+    )
+    slack = ROOT / "packages/adapters/slack/daimon/adapters/slack"
+    assert not any(
+        "delete_agent(" in path.read_text()
+        for path in slack.rglob("*.py")
+        if path.name != "write.py"
+    ), "the dormant Slack delete helper gained a product caller without a surface check"
+    slack_errors = (slack / "errors.py").read_text()
+    assert "isinstance(exc, UserFacingError)" in slack_errors
+    assert "isinstance(exc, (PolicyBusyError, FenceUnavailable))" in slack_errors
 
 
 def test_spaces_apply_reads_the_catalog_only_under_agent_then_policy_locks() -> None:

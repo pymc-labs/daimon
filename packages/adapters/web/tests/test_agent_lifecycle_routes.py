@@ -8,10 +8,19 @@ from typing import Any
 import httpx
 import pytest
 from daimon.adapters.web import agent_lifecycle as web_lifecycle
+from daimon.core import agent_admin
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import agent_owners, agent_tool_rules, web_audit
+from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
+    PolicyBusyError,
+    load_access_policy,
+    set_access_policy,
+)
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -80,6 +89,62 @@ async def test_an_admin_archives_an_agent(
     async with db_session_factory() as session:
         rows = await web_audit.list_recent(session, tenant_id=owner.tenant_id)
     assert [(r.action, r.target) for r in rows] == [("Archived agent", "helper")]
+
+
+async def test_archive_names_the_space_and_does_not_call_the_provider(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    agents, owner, other = await agent_people(db_session)
+    await make_admin(db_session_factory, other)
+    named = from_yaml_spaces(
+        {"clients": {"guest_roles": ["456"], "agent": "ＨＥＬＰＥＲ"}}, strict_ids=False
+    )
+    async with db_session_factory.begin() as session:
+        policy = await load_access_policy(session, tenant_id=owner.tenant_id)
+        await set_access_policy(
+            session,
+            tenant_id=owner.tenant_id,
+            policy=TenantAccessPolicy.model_validate(
+                {**policy.model_dump(mode="json"), "spaces": named["spaces"]}
+            ),
+        )
+    archived = _archiving(agents)
+    token = await sign_in_token(db_session_factory, other)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        res = await client.post("/api/agents/ag_w/archive", headers=OWN)
+    assert res.status_code == 409
+    assert res.json()["detail"] == (
+        "helper answers for clients. Give those Spaces another agent first."
+    )
+    assert archived == []
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+async def test_archive_policy_unavailable_is_a_web_refusal(
+    kind: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, owner, other = await agent_people(db_session)
+    await make_admin(db_session_factory, other)
+    archived = _archiving(agents)
+    error = (
+        AccessPolicyUnreadable(tenant_id=owner.tenant_id)
+        if kind == "unreadable"
+        else PolicyBusyError()
+    )
+
+    async def unavailable(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(agent_admin, "archive_agent_and_cleanup", unavailable)
+    token = await sign_in_token(db_session_factory, other)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        res = await client.post("/api/agents/ag_w/archive", headers=OWN)
+    assert res.status_code == 503
+    assert res.json()["detail"] == str(error)
+    assert archived == []
 
 
 async def test_an_owner_who_is_not_an_admin_cannot_archive_or_copy(

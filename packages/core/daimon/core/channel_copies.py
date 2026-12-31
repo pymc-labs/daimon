@@ -124,6 +124,8 @@ def archive_refusal(
     if closing_channel_id is not None and closing_channel_id != made_for:
         return "other_channel"
     names = {n for n in agent_pin_names(name, metadata) if n}
+    if space_archive_refusal(policy, name=name, aliases=names) is not None:
+        return "space_agent"
     if any(
         same_configured_agent(alias, configured)
         for alias in names
@@ -216,8 +218,6 @@ async def archive_channel_copy(
             raise ChannelCopyArchiveRefused(
                 "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
             )
-        if refusal := space_archive_refusal(policy, name=name, aliases=names):
-            raise ChannelCopyArchiveRefused("space_agent", message=refusal)
         tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
         refusal = archive_refusal(
             name=name,
@@ -229,7 +229,12 @@ async def archive_channel_copy(
             closing_channel_id=closing_channel_id,
         )
         if refusal is not None:
-            raise ChannelCopyArchiveRefused(refusal)
+            message = (
+                space_archive_refusal(policy, name=name, aliases=names)
+                if refusal == "space_agent"
+                else None
+            )
+            raise ChannelCopyArchiveRefused(refusal, message=message)
         await archive_agent(client, live.id, scope=owned_scope(tenant_id, None), records=records)
         await revoke_agent_tokens(
             session,
