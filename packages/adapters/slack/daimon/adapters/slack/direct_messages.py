@@ -1091,10 +1091,15 @@ async def _pick(
     if conversation is None and not burst.stopped:
         await runtime.dm_bursts.end(burst)
     if conversation is None and not (burst.stopped or burst.refused):
-        with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+        try:
             await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                 channel=key[1], ts=str(posted.get("ts") or ""), **notice_fields(PICK_EXPIRED)
             )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError):
+            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                    channel=key[1], **notice_fields(PICK_EXPIRED)
+                )
     return conversation
 
 
@@ -1118,6 +1123,7 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
     if client is None:
         return
     late = not until.isdigit() or int(until) < time()
+    claimed_refusal = False
     try:
         if message_ts:
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
@@ -1139,8 +1145,10 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
         route = decision.route
         if not decision.may_use(agent):
             refusal = _UNCHECKED if isinstance(route, DmUnchecked) else DM_AGENT_REFUSED
-            if held is not None and not runtime.dm_bursts.refuse_card(card, held):
-                return
+            if held is not None:
+                claimed_refusal = runtime.dm_bursts.refuse_card(card, held)
+                if not claimed_refusal:
+                    return
             await client.chat_postMessage(channel=channel_id, **notice_fields(refusal))  # pyright: ignore[reportUnknownMemberType]
             return
         started = await _start_cold(
@@ -1172,7 +1180,11 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
             causes=backend_refusal_causes(exc),
             error_type=type(exc).__name__,
         )
-        if held is not None and not runtime.dm_bursts.refuse_card(card, held):
+        if (
+            held is not None
+            and not claimed_refusal
+            and not runtime.dm_bursts.refuse_card(card, held)
+        ):
             return
         with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]

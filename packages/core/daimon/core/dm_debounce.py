@@ -107,6 +107,8 @@ class DmBurst[T]:
 
     def stop(self) -> None:
         """Skip every wait from now on: the process is stopping."""
+        if self.closed:
+            return
         self._stopped = True
         self._wake.set()
 
@@ -116,7 +118,8 @@ class DmBurst[T]:
 
     def wake(self) -> None:
         """Look again now: a pick was made."""
-        self._wake.set()
+        if not self.closed:
+            self._wake.set()
 
     def refuse(self) -> None:
         """End the hold now: the pick was refused, and its refusal speaks for the burst."""
@@ -135,9 +138,11 @@ class DmBurst[T]:
 
     def _transition(self, phase: BurstPhase) -> bool:
         """The only place a burst changes phase; an ended burst never reopens."""
-        if self._phase is BurstPhase.ENDED:
-            return False
-        if phase is BurstPhase.ANSWERING and self._phase is not BurstPhase.WAITING:
+        if (self._phase, phase) not in {
+            (BurstPhase.WAITING, BurstPhase.ANSWERING),
+            (BurstPhase.WAITING, BurstPhase.ENDED),
+            (BurstPhase.ANSWERING, BurstPhase.ENDED),
+        }:
             return False
         self._phase = phase
         if phase is BurstPhase.ENDED:
@@ -165,7 +170,11 @@ class DmBurst[T]:
         `wake` or a message joining, else within `RECHECK_S`. What was held is then
         answered in one turn without a further wait, even when the wait is 0.
         """
+        if self.phase is not BurstPhase.WAITING:
+            return None
         await self.mark(self.unanswered[0], react)
+        if self.phase is not BurstPhase.WAITING:
+            return None
         deadline = monotonic() + seconds
         while not (self._stopped or self.closed):
             if self._refused or self.closed:
@@ -186,6 +195,8 @@ class DmBurst[T]:
 
     async def mark(self, item: T, react: React[T]) -> None:
         """Mark a held message, and unmark it at once if its turn already ended."""
+        if self.closed:
+            return
         await react(item, True)
         if any(held is item for held in self.unanswered):
             self._marks.append((item, react))
@@ -205,7 +216,7 @@ class DmBurst[T]:
         handler's to report; anything it raises ends the burst with the rest unanswered.
         `finish` is given the messages a running reply took (`offer`).
         """
-        if self.closed:
+        if self.phase is not BurstPhase.WAITING:
             return
         self.seconds = seconds
         if seconds > 0 and not (self._flush or self._stopped):
@@ -240,6 +251,8 @@ class DmBurst[T]:
         What the stopped reply took while it ran (`offer`) was not answered either: it joins
         `group`. Call from `answer_group`, between the two replies.
         """
+        if self.closed:
+            return
         assert self._key_of is not None, "only a burst that can steer has a reply to replace"
         waiting = self.unanswered[len(group) :]
         taken = {id(item) for item in waiting if await steering.took(self._key_of(item))}
@@ -251,7 +264,7 @@ class DmBurst[T]:
     async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
         """Steer a joined message, and the files `load` reads, into the running reply; call
         right after `join`, with no await between. True shows it was taken."""
-        if self._key_of is None:
+        if self.closed or self._key_of is None:
             return False
         return await steering.offer(
             self.reply, person, self._text_of(item), self._key_of(item), load
@@ -259,6 +272,8 @@ class DmBurst[T]:
 
     def discard_started(self, group: list[T]) -> None:
         """A shutdown interrupted this group. Keep only the messages still waiting."""
+        if self.closed:
+            return
         del self.unanswered[: len(group)]
         if (key_of := self._key_of) is not None:
             self.unanswered = [
@@ -339,12 +354,10 @@ class DmBursts[K: Hashable, T]:
         return True
 
     def _remove(self, burst: DmBurst[T]) -> bool:
+        self._cards = {card: held for card, held in self._cards.items() if held is not burst}
         for key, current in self._open.items():
             if current is burst:
                 del self._open[key]
-                self._cards = {
-                    card: held for card, held in self._cards.items() if held is not burst
-                }
                 return True
         return False
 
@@ -386,10 +399,13 @@ class DmBursts[K: Hashable, T]:
         if burst.phase is BurstPhase.WAITING:
             burst.refuse()
             self._remove(burst)
+        elif burst.closed:
+            self._remove(burst)
 
     def refuse_card(self, card: Hashable, burst: DmBurst[T]) -> bool:
         """A card may refuse only the waiting burst still bound to that card."""
         if self.card_burst(card) is not burst:
+            self.forget_card(card, burst)
             return False
         self.refuse(burst)
         return True
@@ -404,6 +420,7 @@ class DmBursts[K: Hashable, T]:
         if was_waiting:
             burst.refuse()
         elif not burst.end():
+            self._remove(burst)
             return None
         self._remove(burst)
         return burst
@@ -411,6 +428,7 @@ class DmBursts[K: Hashable, T]:
     def detach_card(self, card: Hashable, burst: DmBurst[T]) -> DmBurst[T] | None:
         """Release a lost pick only while its card still owns a waiting burst."""
         if self.card_burst(card) is not burst:
+            self.forget_card(card, burst)
             return None
         burst.refuse()
         self._remove(burst)

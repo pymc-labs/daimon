@@ -84,6 +84,50 @@ SETTLEMENT_ORIGINS = {
     f"{TEAMS}:TeamsApp.refuse_dm_pick": ("self._dm_bursts.refuse_card((chat, pick_id), burst)",),
 }
 
+
+def _flow(owner: str, target: str, source: str, path: str = DISCORD) -> str:
+    return f"{path}:{owner}->{path}:{target}:{source}"
+
+
+# These are the argument edges between a held object's open/card binding and
+# every helper that can end it. The scan below discovers the target methods
+# from their DmBurst parameter, so a new forwarding call needs a row.
+BURST_FORWARDING = Counter(
+    {
+        _flow("DirectMessageCog._discover", "DirectMessageCog._offer", "burst"): 1,
+        _flow(
+            "DirectMessageCog._settle", "DirectMessageCog._settle_lost_start", "pending.burst"
+        ): 1,
+        _flow("DirectMessageCog._make_move", "DirectMessageCog._settle_lost_start", "burst"): 1,
+        _flow("DirectMessageCog.on_message", "DirectMessageCog._open", "burst"): 1,
+        _flow("DirectMessageCog.on_message.answer", "DirectMessageCog._answer", "burst"): 1,
+        _flow("DirectMessageCog.on_message", "DirectMessageCog._settle_lost_start", "burst"): 2,
+        _flow("DirectMessageCog._open", "DirectMessageCog._discover", "burst"): 1,
+        _flow("DirectMessageCog._answer", "DirectMessageCog._reply", "burst"): 1,
+        _flow("DirectMessageCog._reply", "DirectMessageCog._settle_lost_start", "burst"): 2,
+        _flow("DirectMessageCog._reply", "DirectMessageCog._turns", "burst"): 1,
+        _flow("DirectMessageCog._turns", "DirectMessageCog._make_move", "burst"): 1,
+        _flow("handle_direct_message", "_answer_burst", "burst", SLACK): 1,
+        _flow("_answer_burst", "_pick", "burst", SLACK): 1,
+        _flow("_answer_burst", "_tell_lost_cold_start", "burst", SLACK): 1,
+        _flow("handle_dm_agent_pick", "_tell_lost_cold_start", "held", SLACK): 1,
+        f"{TEAMS}:TeamsApp._answer_burst->{TEAMS_PICK}:route_personal_chat:burst": 1,
+    }
+)
+OMITTED_BURST_ARGUMENTS = {
+    (f"{DISCORD}:DirectMessageCog._pick", f"{DISCORD}:DirectMessageCog._make_move"),
+    (f"{DISCORD}:DirectMessageCog.start_private_answer", f"{DISCORD}:DirectMessageCog._turns"),
+}
+BURST_BINDINGS = {
+    f"{DISCORD}:DirectMessageCog.on_message": {
+        "burst := self._bursts.join(burst_key, message)",
+        "burst = self._bursts.open(burst_key, message)",
+    },
+    f"{SLACK}:handle_direct_message": {"burst = bursts.open(key, event)"},
+    f"{SLACK}:handle_dm_agent_pick": {"held = runtime.dm_bursts.card_burst(card)"},
+    f"{TEAMS}:TeamsApp._answer_burst": {"burst = self._dm_bursts.open(key, held[0])"},
+}
+
 # Every end is verified below against its actual handling code. A new caller
 # must be classified before it can silently drop a lost result.
 CALLER_ENDS = {
@@ -450,9 +494,96 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
     return actual
 
 
+def _burst_parameter(node: ast.AST) -> int | None:
+    assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    positional = node.args.posonlyargs + node.args.args
+    all_args = positional + node.args.kwonlyargs
+    if not any(
+        arg.arg == "burst"
+        and arg.annotation is not None
+        and "DmBurst" in ast.unparse(arg.annotation)
+        for arg in all_args
+    ):
+        return None
+    return next((index for index, arg in enumerate(positional) if arg.arg == "burst"), -1)
+
+
+def _burst_argument(call: Call, node: ast.AST) -> ast.expr | None:
+    named = next((kw.value for kw in call.node.keywords if kw.arg == "burst"), None)
+    if named is not None:
+        return named
+    index = _burst_parameter(node)
+    if index is None or index < 0:
+        return None
+    if (
+        isinstance(call.node.func, ast.Attribute)
+        and isinstance(call.node.func.value, ast.Name)
+        and call.node.func.value.id in {"self", "cls"}
+    ):
+        index -= 1  # a bound method does not pass its self argument
+    return call.node.args[index] if 0 <= index < len(call.node.args) else None
+
+
+def _burst_assignments(node: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for item in _local_nodes(node):
+        if isinstance(item, ast.NamedExpr) and isinstance(item.target, ast.Name):
+            if item.target.id in {"burst", "held"}:
+                found.add(f"{item.target.id} := {ast.unparse(item.value)}")
+        elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+            targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+            if any(
+                isinstance(target, ast.Name) and target.id in {"burst", "held"}
+                for target in targets
+            ):
+                found.add(ast.unparse(item))
+    return found
+
+
+def _assert_burst_flow(funcs: Mapping[str, ast.AST], calls: list[Call]) -> None:
+    actual: Counter[str] = Counter()
+    omitted: set[tuple[str, str]] = set()
+    for call in calls:
+        target = funcs.get(call.target)
+        if target is None or _burst_parameter(target) is None:
+            continue
+        if not call.owner.startswith((f"{DISCORD}:", f"{SLACK}:", f"{TEAMS}:", f"{TEAMS_PICK}:")):
+            continue
+        argument = _burst_argument(call, target)
+        if argument is None:
+            omitted.add((call.owner, call.target))
+        else:
+            actual[f"{call.owner}->{call.target}:{ast.unparse(argument)}"] += 1
+    expected = Counter(
+        {
+            edge: count
+            for edge, count in BURST_FORWARDING.items()
+            if edge.split(":", 1)[0] in {path.split(":", 1)[0] for path in funcs}
+        }
+    )
+    assert actual == expected, (
+        f"held-burst forwarding changed: {actual - expected}, {expected - actual}"
+    )
+    assert omitted == {
+        edge
+        for edge in OMITTED_BURST_ARGUMENTS
+        if edge[0].split(":", 1)[0] in {path.split(":", 1)[0] for path in funcs}
+    }
+    owners = {edge.split("->", 1)[0] for edge in actual}
+    for owner in owners:
+        assert _burst_assignments(funcs[owner]) == BURST_BINDINGS.get(owner, set()), owner
+    # A pick's pending object is built from the offered burst and is the same
+    # object handed into the settle helper after its click.
+    if f"{DISCORD}:DirectMessageCog._offer" in funcs:
+        offer = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._offer"])
+        assert "_PendingSelection(message, monotonic() + SELECTION_SECONDS, burst=burst)" in offer
+        assert "self._settle(pending, row)" in offer
+
+
 def test_every_burst_settlement_holds_its_own_object() -> None:
     funcs, calls, _ = _inventory()
     assert _settlement_calls(calls) == BURST_SETTLEMENTS
+    _assert_burst_flow(funcs, calls)
     owners = {
         entry.rsplit(":", 1)[0]
         for entry in _settlement_calls(calls)
@@ -508,6 +639,22 @@ def test_a_by_person_slack_pick_lookup_fails_the_source_scan() -> None:
         _assert_slack_card_origin(funcs[f"{SLACK}:handle_dm_agent_pick"])
 
 
+@pytest.mark.parametrize("forwarder", ["_reply", "_answer"])
+def test_a_discord_registry_lookup_cannot_replace_the_forwarded_burst(forwarder: str) -> None:
+    source = (ROOT / DISCORD).read_text(encoding="utf-8")
+    if forwarder == "_reply":
+        old = "burst=burst,\n                )\n                return expected_scope_id, tenant_id"
+        new = "burst=self._bursts._open.get((message.author.id, message.channel.id)),\n                )\n                return expected_scope_id, tenant_id"
+    else:
+        old = "burst=burst,\n                follow=follow,"
+        new = "burst=self._bursts._open.get((first.author.id, first.channel.id)),\n                follow=follow,"
+    mutated = source.replace(old, new, 1)
+    assert mutated != source
+    funcs, calls, _ = _analyze({DISCORD: mutated})
+    with pytest.raises(AssertionError):
+        _assert_burst_flow(funcs, calls)
+
+
 def test_a_settled_burst_cannot_dispatch_another_selected_group() -> None:
     funcs, _, _ = _inventory()
     join = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.join"])
@@ -515,7 +662,10 @@ def test_a_settled_burst_cannot_dispatch_another_selected_group() -> None:
     assert "burst.closed" in join
     assert "if self.closed:" in add
     transition = ast.unparse(funcs[f"{DEBOUNCE}:DmBurst._transition"])
-    assert "self._phase is BurstPhase.ENDED" in transition
+    assert "(self._phase, phase) not in" in transition
+    assert "(BurstPhase.WAITING, BurstPhase.ANSWERING)" in transition
+    assert "(BurstPhase.WAITING, BurstPhase.ENDED)" in transition
+    assert "(BurstPhase.ANSWERING, BurstPhase.ENDED)" in transition
     assert "self._phase = phase" in transition
     card_burst = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.card_burst"])
     refuse_card = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.refuse_card"])

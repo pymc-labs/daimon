@@ -605,7 +605,8 @@ async def test_lost_switch_releases_burst_before_its_card_edit(real_dm, dropped)
     assert answers(held) == []
 
 
-async def test_lost_picker_fallback_failure_keeps_the_burst_released(real_dm):
+@pytest.mark.parametrize("fallback_fails", [False, True], ids=["fallback-posts", "post-also-fails"])
+async def test_lost_picker_edit_failure_uses_one_fallback_notice(real_dm, fallback_fails):
     first = _typed("first question", 101)
     key = (999, 555)
     pending = module._PendingSelection(first, 9999999999)
@@ -617,13 +618,16 @@ async def test_lost_picker_fallback_failure_keeps_the_burst_released(real_dm):
     pending.burst = burst
     refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "gone")
     first.channel.screen.refuse = refused
-    first.channel.send.side_effect = refused
+    if fallback_fails:
+        first.channel.send.side_effect = refused
     with capture_logs() as logs:
         await real_dm.cog._settle(pending, SimpleNamespace(name="daimon", server="Server"))
     assert pending not in real_dm.cog._bursts._open
     assert key not in real_dm.cog._pending
     assert burst.closed and burst.refused
     assert first.channel.send.await_count == 1  # attempted fallback, without escaping
+    if not fallback_fails:
+        assert sent_text(first.channel.send.await_args) == module._DROPPED_NOTICE
     assert (
         sum(
             row.get("event") == "discord.dm.dropped" and row.get("reason") == "pick_failed"
@@ -631,3 +635,26 @@ async def test_lost_picker_fallback_failure_keeps_the_burst_released(real_dm):
         )
         == 1
     )
+
+
+async def test_lost_switch_card_edit_failure_posts_one_fallback_notice(real_dm):
+    first = _typed("held question", 101)
+    burst = real_dm.cog._bursts.open((999, 555), first)
+    move = SimpleNamespace(messages=(first.channel.get_partial_message(888),), told=False)
+    first.channel.screen.refuse = discord.HTTPException(
+        SimpleNamespace(status=404, reason="Not Found"), "gone"
+    )
+    with capture_logs() as logs:
+        await real_dm.cog._settle_lost_start(
+            first,
+            reason="switch_failed",
+            tenant_id=real_dm.tenants[0].id,
+            burst=burst,
+            move=move,
+            notice=module._DROPPED_NOTICE,
+        )
+    assert burst.closed and burst.refused
+    assert [sent_text(call) for call in first.channel.send.await_args_list] == [
+        module._DROPPED_NOTICE
+    ]
+    assert len([row for row in logs if row.get("event") == "discord.dm.dropped"]) == 1

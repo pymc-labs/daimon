@@ -9,6 +9,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import httpx
 import pytest
 from aioresponses import CallbackResult
@@ -17,6 +18,7 @@ from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core.config import TurnSettings
 from daimon.core.direct_messages import (
     COLD_DM_START_LOST,
+    DM_AGENT_REFUSED,
     admit_cold_dm,
     cold_dm_text,
     start_cold_dm,
@@ -275,6 +277,115 @@ async def allow_picker(world) -> None:
                 set_by=None,
                 now=datetime.now(UTC),
             )
+
+
+async def test_failed_refusal_send_uses_the_same_claim_for_its_fallback(real_slack_dm):
+    world = real_slack_dm
+    await allow_picker(world)
+    offered = asyncio.Event()
+    delivered: list[str] = []
+    failed_refusals: list[str] = []
+    failure = aiohttp.ClientConnectionError("post failed")
+
+    async def post(_url, **kwargs):
+        payload = kwargs["json"]
+        if "blocks" in payload:
+            offered.set()
+        elif shown_text(payload) == DM_AGENT_REFUSED:
+            failed_refusals.append(DM_AGENT_REFUSED)
+            raise failure
+        else:
+            delivered.append(shown_text(payload))
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    respond_with(world.fake, "chat.postMessage", post)
+    async with hang_limit("Slack refused pick fallback"):
+        holding = asyncio.create_task(
+            dm_module.handle_direct_message(world.runtime, event("first", "1.1"), team_id=TEAM)
+        )
+        await offered.wait()
+        old = world.runtime.dm_bursts._open[KEY]
+        async with world.factory.begin() as session:
+            await set_grant(
+                session,
+                tenant_id=world.tenants[0].id,
+                agent_name="daimon",
+                who="listed",
+                user_ids=[],
+                group_ids=[],
+                set_by=None,
+                now=datetime.now(UTC),
+            )
+        await dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
+        await holding
+    assert old.closed and old.refused
+    assert failed_refusals == [DM_AGENT_REFUSED]
+    assert len(delivered) == 1
+    lead, marker, ref = delivered[0].partition("\n\n_Ref ")
+    assert (lead, marker, len(ref), ref.endswith("_")) == (
+        "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin.",
+        "\n\n_Ref ",
+        7,
+        True,
+    )
+    assert answers(world) == []
+
+
+async def test_lost_picker_edit_failure_posts_one_fallback_notice(real_slack_dm):
+    world = real_slack_dm
+    card = (*KEY, "5.5")
+    burst = world.runtime.dm_bursts.open(KEY, event("first", "1.1"))
+    world.runtime.dm_bursts.remember_card(card, burst)
+    delivered: list[str] = []
+    attempted: list[str] = []
+
+    async def update(_url, **kwargs):
+        attempted.append(shown_text(kwargs["json"]))
+        raise aiohttp.ClientConnectionError("edit failed")
+
+    async def post(_url, **kwargs):
+        delivered.append(shown_text(kwargs["json"]))
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    respond_with(world.fake, "chat.update", update)
+    respond_with(world.fake, "chat.postMessage", post)
+    with capture_logs() as logs:
+        await dm_module._tell_lost_cold_start(
+            world.runtime, world.client, KEY, burst=burst, card=card, message_ts="5.5"
+        )  # pyright: ignore[reportPrivateUsage]
+    assert burst.closed and burst.refused
+    assert world.runtime.dm_bursts.join(KEY, event("retry", "1.2")) is None
+    assert attempted == [COLD_DM_START_LOST]
+    assert delivered == [COLD_DM_START_LOST]
+    assert len([row for row in logs if row.get("event") == "slack.dm.start_lost"]) == 1
+
+
+async def test_expired_picker_edit_failure_posts_one_fallback_notice(real_slack_dm, monkeypatch):
+    world = real_slack_dm
+    monkeypatch.setattr(dm_module, "PICK_SECONDS", 0)
+    burst = world.runtime.dm_bursts.open(KEY, event("first", "1.1"))
+    delivered: list[str] = []
+    attempted: list[str] = []
+
+    async def post(_url, **kwargs):
+        payload = kwargs["json"]
+        if "blocks" not in payload:
+            delivered.append(shown_text(payload))
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    async def update(_url, **kwargs):
+        attempted.append(shown_text(kwargs["json"]))
+        raise aiohttp.ClientConnectionError("edit failed")
+
+    async def react(_item, _on):
+        return None
+
+    respond_with(world.fake, "chat.postMessage", post)
+    respond_with(world.fake, "chat.update", update)
+    await dm_module._pick(world.runtime, world.client, burst, KEY, ("daimon", "maya"), react)  # pyright: ignore[reportPrivateUsage]
+    assert burst.closed and not burst.refused
+    assert attempted == [dm_module.PICK_EXPIRED]
+    assert delivered == [dm_module.PICK_EXPIRED]
 
 
 @pytest.mark.parametrize("other_workspace", [False, True], ids=["winner", "no-winner"])
