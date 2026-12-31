@@ -1,0 +1,1 @@
+- **Private-message choices show one result.** The first accepted click decides who answers the held messages. Discord and Slack post the result in the chat if they cannot update the choice card.

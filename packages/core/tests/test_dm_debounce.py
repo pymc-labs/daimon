@@ -7,7 +7,14 @@ import inspect
 
 import pytest
 from daimon.core import dm_debounce
-from daimon.core.dm_debounce import BurstPhase, DmBurst, DmBursts, debounce_seconds, split_approvals
+from daimon.core.dm_debounce import (
+    BurstPhase,
+    DmBurst,
+    DmBursts,
+    PickOutcome,
+    debounce_seconds,
+    split_approvals,
+)
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -21,6 +28,11 @@ BURST_ARGS: dict[str, tuple[object, ...]] = {
     "stop": (),
     "wake": (),
     "refuse": (),
+    "claim_pick": (PickOutcome.REFUSED,),
+    "begin_pick": (),
+    "wait_for_pick": (),
+    "complete_pick": (),
+    "release": (),
     "end": (),
     "hold": (),  # supplied with callbacks below
     "mark": (),
@@ -36,6 +48,10 @@ REGISTRY_ARGS: dict[str, tuple[object, ...]] = {
     "rekey": ("key", "other"),
     "remember_card": ("card",),
     "card_burst": ("card",),
+    "card_ended": ("card",),
+    "claim_card": (),
+    "begin_card_pick": (),
+    "complete_card_pick": (),
     "forget_card": ("card",),
     "end": (),
     "wake": ("key",),
@@ -111,17 +127,20 @@ async def test_every_burst_method_obeys_its_phase(
     result = getattr(burst, method)(*args)
     if inspect.isawaitable(result):
         await result
+    if method == "claim_pick":
+        assert result is (phase_name == "waiting")
+        assert burst.pick_outcome is (PickOutcome.REFUSED if result else None)
     if phase_name in {"closed", "refused"}:
         assert burst.phase is BurstPhase.ENDED
         assert marks == [] and groups == [] and picks == []
     elif phase_name == "answering":
         assert burst.phase is (
-            BurstPhase.ENDED if method in {"end", "close"} else BurstPhase.ANSWERING
+            BurstPhase.ENDED if method in {"end", "close", "release"} else BurstPhase.ANSWERING
         )
     else:
         assert burst.phase is (
             BurstPhase.ENDED
-            if method in {"answer", "close", "end", "refuse"}
+            if method in {"answer", "close", "end", "refuse", "release"}
             else BurstPhase.WAITING
         )
 
@@ -136,8 +155,7 @@ async def test_every_registry_method_obeys_the_held_phase(
     registry = DmBursts(str)
     burst = registry.open("key", "first")
     registry.remember_card("card", burst)
-    if replaced:
-        registry.open("key", "newer")
+    newer = registry.open("key", "newer") if replaced else None
     if phase_name == "answering":
         assert burst._transition(BurstPhase.ANSWERING)
     elif phase_name == "closed":
@@ -146,6 +164,9 @@ async def test_every_registry_method_obeys_the_held_phase(
         burst.refuse()
     args = {
         "rekey": ("key", "other", burst),
+        "claim_card": ("card", burst, PickOutcome.REFUSED),
+        "begin_card_pick": ("card", burst),
+        "complete_card_pick": ("card", burst),
         "remember_card": ("card", burst),
         "forget_card": ("card", burst),
         "end": (burst,),
@@ -157,6 +178,12 @@ async def test_every_registry_method_obeys_the_held_phase(
     result = getattr(registry, method)(*args)
     if inspect.isawaitable(result):
         await result
+    if method == "claim_card":
+        assert result is (phase_name == "waiting")
+        assert registry.card_ended("card") is result
+        assert burst.pick_outcome is (PickOutcome.REFUSED if result else None)
+        if newer is not None:
+            assert newer.pick_outcome is None
     if phase_name in {"closed", "refused"}:
         assert burst.phase is BurstPhase.ENDED
         assert registry.card_burst("card") is None
@@ -580,3 +607,43 @@ async def test_a_refused_pick_ends_the_hold_at_once() -> None:
 
 async def _found(pick: list[str]) -> str | None:
     return pick[0] if pick else None
+
+
+@pytest.mark.parametrize("holder_first", [False, True], ids=["click-first", "last-read-first"])
+async def test_selected_click_wins_against_the_holder_deadline(holder_first: bool) -> None:
+    expected = "scope-1"
+    burst = DmBurst("held", str)
+    marked, reading, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    available: str | None = None
+
+    async def react(_item: str, on: bool) -> None:
+        if on:
+            marked.set()
+
+    async def read() -> str | None:
+        result = available
+        if not reading.is_set():
+            reading.set()
+            await release.wait()
+        return result
+
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            if not holder_first:
+                assert burst.begin_pick()
+            holding = tasks.create_task(burst.hold(read, react, 10))
+            await clock.finish(marked.wait())
+            if holder_first:
+                await clock.finish(reading.wait())
+                assert burst.begin_pick()
+            else:
+                assert not reading.is_set()
+            try:
+                await clock.advance(10)
+                assert not holding.done()
+                available = "scope-1"
+                assert burst.claim_pick(PickOutcome.SELECTED, clicked=True)
+                burst.complete_pick()
+            finally:
+                release.set()
+            assert await clock.finish(holding) == expected

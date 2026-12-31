@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -172,6 +173,7 @@ class AgentPicker(CardView):
         self.rows = list(rows)
         self.owner = owner
         self.message: discord.PartialMessage | None = None
+        self.write_lock = asyncio.Lock()
         self.settled = False
         """Set once a press decided the form; a second press that was on its way does nothing."""
         self._heading = heading
@@ -231,12 +233,16 @@ class AgentPicker(CardView):
 
     async def _draw(self, interaction: discord.Interaction) -> None:
         """Put the form on its message: as the bot once the press can no longer change it."""
-        try:
-            await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
-        except (discord.HTTPException, discord.InteractionResponded):
-            if self.message is None:
-                raise
-            await self.message.edit(view=self, allowed_mentions=_NONE)
+        async with self.write_lock:
+            if self._leave is None and self.settled:
+                await interaction.response.defer()
+                return
+            try:
+                await interaction.response.edit_message(view=self, allowed_mentions=_NONE)
+            except (discord.HTTPException, discord.InteractionResponded):
+                if self.message is None:
+                    raise
+                await self.message.edit(view=self, allowed_mentions=_NONE)
 
     def _result(self, count: int) -> str:
         query = f"“{discord.utils.escape_markdown(self._query)}”"

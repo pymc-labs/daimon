@@ -548,7 +548,7 @@ def create_teams_http_service(
     )
     teams_app.on_card_action_execute(thread_handoff.VERB, handover.on_action)
     dm_pick = personal_chat.TeamsDmPick(
-        runtime, held=turns.held_dm_pick, refuse=turns.refuse_dm_pick
+        runtime, held=turns.held_dm_pick, begin=turns.begin_dm_pick, finish=turns.finish_dm_pick
     )
     teams_app.on_card_action_execute(personal_chat.VERB, dm_pick.on_action)
     teams_app.on_dialog_open(routines_card.CREATE_DIALOG, routines.on_dialog_open)

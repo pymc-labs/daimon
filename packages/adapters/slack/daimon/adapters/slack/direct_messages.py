@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
@@ -15,7 +16,7 @@ import anthropic
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
-from daimon.adapters.slack.blockkit import notice_fields
+from daimon.adapters.slack.blockkit import notice_fields, notice_update_fields
 from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_error
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
@@ -66,7 +67,14 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     lookup_dm_groups,
 )
-from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounce_seconds
+from daimon.core.dm_debounce import (
+    PICK_EXPIRED,
+    PICK_SECONDS,
+    DmBurst,
+    PickOutcome,
+    debounce_seconds,
+    retain_pick,
+)
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
@@ -438,7 +446,9 @@ async def handle_direct_message(
         )
     finally:
         # An error no turn handled, or a cancellation: nothing left goes unheard.
-        if left := await bursts.end(burst):
+        await burst.wait_for_pick()
+        left = await bursts.end(burst) if burst.pick_outcome in (None, PickOutcome.SELECTED) else []
+        if left:
             tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
             log.warning(
                 "slack.dm.not_sent",
@@ -570,36 +580,81 @@ async def _tell_lost_cold_start(
     key: tuple[str, str, str],
     *,
     burst: DmBurst[dict[str, Any]] | None = None,
-    message_ts: str = "",
-    card: tuple[str, str, str, str] | None = None,
     thread: dict[str, Any] | None = None,
 ) -> None:
     """Release a lost start's messages before its one notice is posted."""
     team_id, channel_id, user_id = key
-    # Detach and refuse without yielding: a resend cannot join while marks clear.
-    detached = (
-        runtime.dm_bursts.detach_card(card, burst)
-        if card is not None and burst is not None
-        else runtime.dm_bursts.detach(burst)
-        if burst is not None
-        else None
-    )
-    if burst is not None and detached is None:
-        return
-    if detached is not None:
+    if burst is not None:
+        detached = runtime.dm_bursts.detach(burst)
+        if detached is None:
+            return
         await detached.close()
     log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
-    if message_ts:
-        try:
-            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                channel=channel_id, ts=message_ts, **notice_fields(COLD_DM_START_LOST)
-            )
-            return
-        except (SlackApiError, aiohttp.ClientError, TimeoutError):
-            pass  # the picker card may have gone; post the same notice below
     with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
         await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
             channel=channel_id, **notice_fields(COLD_DM_START_LOST), **(thread or {})
+        )
+
+
+async def _finish_picker(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    card: tuple[str, str, str, str],
+    burst: DmBurst[dict[str, Any]] | None,
+    outcome: PickOutcome,
+    text: str,
+    *,
+    clicked: bool = False,
+) -> None:
+    team_id, _, user_id, message_ts = card
+    bursts = runtime.dm_bursts
+    if (burst is not None or message_ts) and not bursts.claim_card(
+        card, burst, outcome, clicked=clicked
+    ):
+        return
+    if burst is not None and outcome is not PickOutcome.SELECTED:
+        if outcome is not PickOutcome.EXPIRED:
+            bursts.detach(burst)
+        burst.release()
+
+    async def deliver() -> None:
+        try:
+            if outcome is PickOutcome.LOST:
+                log.warning("slack.dm.start_lost", team_id=team_id, user_id=user_id)
+            await _deliver_picker(client, card, text, neutral=outcome is PickOutcome.SELECTED)
+            if outcome is PickOutcome.INTERRUPTED:
+                await _report_dm_failed(
+                    runtime.sessionmaker,
+                    derive_tenant_uuid(platform="slack", workspace_id=team_id),
+                    team_id=team_id,
+                    channel_id=card[1],
+                    user_id=user_id,
+                )
+        finally:
+            if burst is not None and outcome is not PickOutcome.SELECTED:
+                await bursts.end(burst)
+
+    if clicked:
+        await deliver()
+    else:
+        await retain_pick(deliver())
+
+
+async def _deliver_picker(
+    client: AsyncWebClient, card: tuple[str, str, str, str], text: str, *, neutral: bool
+) -> None:
+    _, channel_id, _, message_ts = card
+    if message_ts:
+        try:
+            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
+                channel=channel_id, ts=message_ts, **notice_update_fields(text, neutral=neutral)
+            )
+            return
+        except (SlackApiError, aiohttp.ClientError, OSError):
+            pass
+    with contextlib.suppress(SlackApiError, aiohttp.ClientError, OSError):
+        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel_id, **notice_fields(text, neutral=neutral)
         )
 
 
@@ -1086,21 +1141,31 @@ async def _pick(
         conversation = await burst.hold(
             partial(_find_conversation, runtime, key), react, PICK_SECONDS
         )
-    finally:
-        runtime.dm_bursts.forget_card(card, burst)
-    if conversation is None and not burst.stopped:
-        await runtime.dm_bursts.end(burst)
-    if conversation is None and not (burst.stopped or burst.refused):
-        try:
-            await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                channel=key[1], ts=str(posted.get("ts") or ""), **notice_fields(PICK_EXPIRED)
-            )
-        except (SlackApiError, aiohttp.ClientError, TimeoutError):
-            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
-                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                    channel=key[1], **notice_fields(PICK_EXPIRED)
-                )
-    return conversation
+        if conversation is not None:
+            return conversation
+        outcome = PickOutcome.INTERRUPTED if burst.stopped else PickOutcome.EXPIRED
+        await _finish_picker(
+            runtime,
+            client,
+            card,
+            burst,
+            outcome,
+            _NOT_SENT if burst.stopped else PICK_EXPIRED,
+        )
+        return None
+    except TURN_ERRORS as exc:
+        await _finish_picker(
+            runtime,
+            client,
+            card,
+            burst,
+            PickOutcome.INTERRUPTED,
+            _error_message(exc, settings=runtime.settings, team_id=key[0]),
+        )
+        return None
+    except asyncio.CancelledError:
+        await _finish_picker(runtime, client, card, burst, PickOutcome.INTERRUPTED, _NOT_SENT)
+        raise
 
 
 async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
@@ -1118,39 +1183,41 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
     if not team_id or not user_id or not channel_id:
         return
     card = (team_id, channel_id, user_id, message_ts)
-    held = runtime.dm_bursts.card_burst(card)
+    bursts = runtime.dm_bursts
     client = await resolve_web_client(runtime, team_id=team_id)
     if client is None:
         return
-    late = not until.isdigit() or int(until) < time()
-    claimed_refusal = False
+    held = bursts.card_burst(card)
+    if not until.isdigit() or int(until) < time():
+        await _finish_picker(runtime, client, card, held, PickOutcome.EXPIRED, PICK_EXPIRED)
+        return
+    if not bursts.begin_card_pick(card, held):
+        return
+
+    async def complete() -> None:
+        try:
+            outcome, text = await _start_dm_pick(runtime, client, card, agent)
+            await _finish_picker(runtime, client, card, held, outcome, text, clicked=True)
+        finally:
+            bursts.complete_card_pick(card, held)
+
+    await retain_pick(complete())
+
+
+async def _start_dm_pick(
+    runtime: SlackRuntime, client: AsyncWebClient, card: tuple[str, str, str, str], agent: str
+) -> tuple[PickOutcome, str]:
+    team_id, channel_id, user_id, _ = card
     try:
-        if message_ts:
-            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
-                await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel_id,
-                    ts=message_ts,
-                    **(
-                        notice_fields(PICK_EXPIRED)
-                        if late
-                        else notice_fields(f"You chose {agent}.", neutral=True)
-                    ),
-                )
-        if late:
-            return
         role = await _live_role(client, user_id=user_id, team_id=team_id)
         decision, groups = await _decide_cold(
             runtime, client, team_id=team_id, user_id=user_id, role=role
         )
         route = decision.route
         if not decision.may_use(agent):
-            refusal = _UNCHECKED if isinstance(route, DmUnchecked) else DM_AGENT_REFUSED
-            if held is not None:
-                claimed_refusal = runtime.dm_bursts.refuse_card(card, held)
-                if not claimed_refusal:
-                    return
-            await client.chat_postMessage(channel=channel_id, **notice_fields(refusal))  # pyright: ignore[reportUnknownMemberType]
-            return
+            return PickOutcome.REFUSED, _UNCHECKED if isinstance(
+                route, DmUnchecked
+            ) else DM_AGENT_REFUSED
         started = await _start_cold(
             runtime,
             client,
@@ -1162,32 +1229,13 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
             groups=groups,
             remember_pick=True,
         )
-        if started is None:
-            await _tell_lost_cold_start(
-                runtime,
-                client,
-                (team_id, channel_id, user_id),
-                burst=held,
-                message_ts=message_ts,
-                card=card,
-            )
-            return
-        if held is not None:
-            held.wake()
-    except TURN_ERRORS as exc:
+    except Exception as exc:
         log.warning(
             "slack.dm.pick_failed",
             causes=backend_refusal_causes(exc),
             error_type=type(exc).__name__,
         )
-        if (
-            held is not None
-            and not claimed_refusal
-            and not runtime.dm_bursts.refuse_card(card, held)
-        ):
-            return
-        with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
-            await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                channel=channel_id,
-                **notice_fields(_error_message(exc, settings=runtime.settings, team_id=team_id)),
-            )
+        return PickOutcome.REFUSED, _error_message(exc, settings=runtime.settings, team_id=team_id)
+    if started is None:
+        return PickOutcome.LOST, COLD_DM_START_LOST
+    return PickOutcome.SELECTED, f"You chose {agent}."

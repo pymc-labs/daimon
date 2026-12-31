@@ -461,9 +461,10 @@ async def test_multiple_tenants_hold_every_message_for_the_pick_and_answer_once(
     await answer_question(view, tenants[1])
     assert reply.await_count == 1
     assert msg.channel.screen.said() == [
-        "Asking **private-1** in **Server 700000102**…",
         "You're talking to **private-1** in **Server 700000102**",
     ], "the question becomes the card"
+    click.response.defer.assert_awaited_once()
+    click.response.edit_message.assert_not_awaited()
     assert is_card(shown(click), "private-1")
     assert not any(is_card(c.kwargs.get("view"), "private-1") for c in msg.channel.send.mock_calls)
     assert view.is_finished()

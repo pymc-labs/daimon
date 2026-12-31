@@ -129,7 +129,7 @@ from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
 from daimon.core.dm_access import private_chat_over
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, PickOutcome, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import FULL_HISTORY, HistoryDepth
@@ -1606,7 +1606,7 @@ class TeamsApp:
                 mark=mark,
             )
             if not routed:
-                if not burst.stopped:  # one notice speaks for the whole burst
+                if burst.refused or not burst.stopped:  # one notice speaks for the whole burst
                     await self._finish(await self._dm_bursts.end(burst))
                 return
             seconds = await debounce_seconds(
@@ -1614,17 +1614,29 @@ class TeamsApp:
             )
             await burst.answer(seconds, mark, answer, steered)
         finally:
+            await burst.wait_for_pick()
             left = await self._dm_bursts.end(burst)
-            if left := [item for item in left if id(item) not in taken]:
+            if left and burst.refused:
+                await self._finish(left)
+            elif left := [item for item in left if id(item) not in taken]:
                 self._pending.setdefault(key, []).extend(left)
 
     def held_dm_pick(self, chat: str, pick_id: str) -> DmBurst[TeamsInbound] | None:
         """Return only the burst that posted this pick card on this process."""
         return self._dm_bursts.card_burst((chat, pick_id))
 
-    def refuse_dm_pick(self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound]) -> bool:
-        """Refuse the card's burst only while it is still waiting for that card."""
-        return self._dm_bursts.refuse_card((chat, pick_id), burst)
+    def begin_dm_pick(self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound] | None) -> bool:
+        return self._dm_bursts.begin_card_pick((chat, pick_id), burst)
+
+    def finish_dm_pick(
+        self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound] | None, outcome: PickOutcome
+    ) -> None:
+        """Publish the outcome before the holder can return or requeue the messages."""
+        card = (chat, pick_id)
+        claimed = self._dm_bursts.claim_card(card, burst, outcome, clicked=True)
+        if claimed and burst is not None and outcome is not PickOutcome.SELECTED:
+            self._dm_bursts.refuse(burst)
+        self._dm_bursts.complete_card_pick(card, burst)
 
     def _burst_mark(self, tenant_id: uuid.UUID) -> BurstMark[TeamsInbound]:
         """A burst's 👀, only where admission would let the message start a turn."""

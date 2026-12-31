@@ -13,7 +13,7 @@ import anthropic
 import httpx
 import pytest
 from daimon.adapters.slack import direct_messages as dm_module
-from daimon.adapters.slack.blockkit import notice_fields
+from daimon.adapters.slack.blockkit import notice_fields, notice_update_fields
 from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core import dm_debounce
 from daimon.core.authz import AgentRef
@@ -414,14 +414,15 @@ async def test_cold_dm_when_nobody_picks_then_the_choice_expires_and_a_late_clic
     block = await _offered(client)
 
     assert client.chat_update.await_args.kwargs == {
-        "channel": "D_COLD", "ts": "5.5", **notice_fields(PICK_EXPIRED),
+        "channel": "D_COLD", "ts": "5.5", **notice_update_fields(PICK_EXPIRED),
     }, "the choice says it expired, and nothing says not sent"  # fmt: skip
     assert [c for c in client.chat_postMessage.await_args_list if "blocks" not in c.kwargs] == []
     await dm_module.handle_dm_agent_pick(runtime, _pick("ada", str(int(block["block_id"]) - 1)))
     assert start.await_count == 0 and reply.await_count == 0, "a late click starts nothing"
     assert client.chat_update.await_args.kwargs == {
-        "channel": "D_COLD", "ts": "9.9", **notice_fields(PICK_EXPIRED),
-    }, "the late click is told it expired"  # fmt: skip
+        "channel": "D_COLD", "ts": "9.9", **notice_update_fields(PICK_EXPIRED),
+    }  # fmt: skip
+    client.chat_postMessage.assert_awaited_once()
 
 
 async def test_cold_dm_when_the_process_stops_during_the_pick_then_the_held_are_not_sent(
@@ -429,6 +430,7 @@ async def test_cold_dm_when_the_process_stops_during_the_pick_then_the_held_are_
 ) -> None:
     tenant = await _dms_on(db_session_factory)
     client = _client(monkeypatch)
+    client.chat_postMessage.return_value = {"ts": "5.5"}
     runtime = _runtime(db_session_factory)
     _picking(monkeypatch, db_session_factory, tenant.tenant_id)
     held = asyncio.create_task(
@@ -439,10 +441,10 @@ async def test_cold_dm_when_the_process_stops_during_the_pick_then_the_held_are_
     runtime.dm_bursts.stop()
     await asyncio.wait_for(held, 2)
 
-    assert client.chat_postMessage.await_args.kwargs == {
-        "channel": "D_COLD",
-        **notice_fields(dm_module._NOT_SENT),  # pyright: ignore[reportPrivateUsage]
-    }
+    client.chat_postMessage.assert_awaited_once()
+    client.chat_update.assert_awaited_once_with(
+        channel="D_COLD", ts="5.5", **notice_update_fields(dm_module._NOT_SENT)
+    )
 
 
 async def test_agent_pick_when_access_changed_meanwhile_then_refused_and_the_hold_ends(
@@ -465,12 +467,10 @@ async def test_agent_pick_when_access_changed_meanwhile_then_refused_and_the_hol
     await asyncio.wait_for(held, 2)
 
     assert start.await_count == 0 and reply.await_count == 0, "a lock set meanwhile wins"
-    assert client.chat_postMessage.await_args.kwargs == {
-        "channel": "D_COLD",
-        **notice_fields(DM_AGENT_REFUSED),
-    }, "the person is told to ask an admin"
-    updated = [c.kwargs["ts"] for c in client.chat_update.await_args_list]
-    assert updated == ["5.5"], "the refusal speaks for the burst: the choice never expires"
+    client.chat_postMessage.assert_awaited_once()
+    client.chat_update.assert_awaited_once_with(
+        channel="D_COLD", ts="5.5", **notice_update_fields(DM_AGENT_REFUSED)
+    )
 
 
 def _pick(agent: str, until: str = "9999999999") -> dict[str, Any]:

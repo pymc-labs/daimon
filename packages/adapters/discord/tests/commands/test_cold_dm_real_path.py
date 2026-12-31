@@ -506,7 +506,7 @@ async def test_waiting_messages_follow_only_the_selected_scope(real_dm, monkeypa
                 elif outcome == "refused":
                     real_dm.fetch.return_value = Membership(is_member=False)
                 elif outcome == "interrupted":
-                    click.response.edit_message.side_effect = RuntimeError("interrupted pick")
+                    click.response.defer.side_effect = RuntimeError("interrupted pick")
                 await answer_question(view, target, click=click)
             if outcome == "stopped":
                 await real_dm.cog.on_drain()
@@ -638,7 +638,7 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
 
     monkeypatch.setattr(module, "claim_message", seen)
     click = interaction()
-    click.response.edit_message.side_effect = close_question
+    click.response.defer.side_effect = close_question
     with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
         async with asyncio.TaskGroup() as tasks:
             picked = tasks.create_task(answer_question(view, target, click=click))
@@ -648,8 +648,6 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
             await clock.finish(marked.wait())
             if cancelled:
                 waiting.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await clock.finish(waiting)
                 real_dm.fetch.return_value = Membership()
             else:
                 real_dm.fetch.side_effect = lambda _tenant, workspace, _user: (
@@ -659,7 +657,10 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
                 )
             release.set()
             await clock.finish(picked)
-            if not cancelled:
+            if cancelled:
+                with pytest.raises(asyncio.CancelledError):
+                    await clock.finish(waiting)
+            else:
                 await clock.finish(waiting)
 
     assert await active(real_dm) is None
@@ -669,10 +670,9 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
     (question,) = opened.channel.screen.said()
     assert question.endswith(module._DROPPED_NOTICE)
     assert real_dm.fetch.await_args.args[1] == target.external_id
-    if cancelled:  # the burst ended first, before the pick could say so
-        assert said == [module._DROPPED_NOTICE] and question.startswith(_not_checked(target))
-    else:
-        assert not said
+    assert not said
+    if cancelled:
+        assert question.startswith(_not_checked(target))
 
 
 async def moved_chat(real_dm, *context):
