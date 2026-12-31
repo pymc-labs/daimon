@@ -19,11 +19,13 @@ from daimon.adapters.mcp.tools.setup_target import (
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.github_panel import requester_manages_agent
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.accounts import get_account
+from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.github_access import (
+    lock_agent_grants,
     remove_agent_repo,
     repo_id_for_agent_removal,
 )
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
@@ -71,7 +73,18 @@ async def remove_repo_impl(
         raise ToolError("Name one repo as owner/repo.")
     agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     async with runtime.session_factory.begin() as session:
-        account = await get_account(session, auth.account_id)
+        await acquire_github_locks(
+            session, tenant_id=auth.tenant_id, workspace="share", grants=True
+        )
+        locked_repo_id = await repo_id_for_agent_removal(
+            session, tenant_id=auth.tenant_id, agent_id=agent_id, repo_name=requested
+        )
+        if locked_repo_id is not None:
+            await acquire_github_locks(
+                session, tenant_id=auth.tenant_id, repository_ids=frozenset({locked_repo_id})
+            )
+        await lock_agent_grants(session, tenant_id=auth.tenant_id, agent_id=agent_id)
+        account = await get_account_with_tenant(session, account_id=auth.account_id, lock_role=True)
         if account is None or account.tenant_id != auth.tenant_id:
             raise ToolError("GitHub setup is unavailable for this account.")
         is_admin = await current_admin(session, auth)
@@ -95,6 +108,8 @@ async def remove_repo_impl(
         )
         if repo_id is None:
             raise ToolError("That repo is not on this agent's list.")
+        if repo_id != locked_repo_id:
+            raise ToolError("The agent's repos changed. Ask again.")
         # A clear ask is enough (2026-10-10): no separate "say yes" turn.
         removed = await remove_agent_repo(
             session,

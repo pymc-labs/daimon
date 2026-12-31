@@ -16,6 +16,7 @@ from daimon.core.stores.github_connect import (
     require_app_eligible_agent,
 )
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.security_audit import append_event
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -152,7 +153,7 @@ async def stage_panel_grant(
     is_working_repo: bool,
 ) -> None:
     """Keep an active agent's changes separate from its current live grants."""
-    await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     baseline_access = "write"
     ceiling_access = "write"
     authorized = await github_access.repo_for_agent(
@@ -203,7 +204,7 @@ async def remove_panel_grant(
     repo_id: int,
     account_id: uuid.UUID | None,
 ) -> None:
-    await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     row = await session.get(AgentGitHubGrantDraft, (tenant_id, agent_id, repo_id))
     if row is None:
         row = AgentGitHubGrantDraft(tenant_id=tenant_id, agent_id=agent_id, repo_id=repo_id)
@@ -238,10 +239,19 @@ async def activate_grants(
     agent_name: str,
 ) -> bool:
     """Apply the panel's draft changes to live App grants."""
-    await github_access.lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     await require_app_eligible_agent(
         session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
     )
+    draft_ids = set(
+        await session.scalars(
+            select(AgentGitHubGrantDraft.repo_id).where(
+                AgentGitHubGrantDraft.tenant_id == tenant_id,
+                AgentGitHubGrantDraft.agent_id == agent_id,
+            )
+        )
+    )
+    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=frozenset(draft_ids))
     drafts = list(
         await session.scalars(
             select(AgentGitHubGrantDraft)
@@ -251,9 +261,6 @@ async def activate_grants(
             )
             .with_for_update()
         )
-    )
-    await github_access.lock_repo_grants_batch(
-        session, tenant_id=tenant_id, repo_ids={draft.repo_id for draft in drafts}
     )
     for draft in sorted(drafts, key=lambda item: item.repo_id):
         if draft.operation == "remove":

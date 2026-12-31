@@ -6,7 +6,7 @@ import asyncio
 import html
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -603,6 +603,7 @@ async def test_requested_repo_picker_posts_only_selected_repo(
 async def test_connection_happy_path_and_rechecks(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    record_confirm: Callable[[Awaitable[httpx.Response]], Awaitable[httpx.Response]] | None = None,
 ) -> None:
     sessionmaker = committing_sessionmaker
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
@@ -879,7 +880,7 @@ async def test_connection_happy_path_and_rechecks(
         async with sessionmaker() as session:
             assert await github_access.list_authorized_repos(session, tenant_id=tenant_id) == []
         installation_available = True
-        confirmed = await browser.post(
+        confirm_request = browser.post(
             "/oauth/github/confirm",
             data={
                 "state": state,
@@ -887,6 +888,7 @@ async def test_connection_happy_path_and_rechecks(
                 "access": "read",
             },
         )
+        confirmed = await (record_confirm(confirm_request) if record_confirm else confirm_request)
         assert confirmed.status_code == 200 and "2 repos connected." in confirmed.text
         async with sessionmaker() as session:
             repos = await github_access.list_authorized_repos(session, tenant_id=tenant_id)

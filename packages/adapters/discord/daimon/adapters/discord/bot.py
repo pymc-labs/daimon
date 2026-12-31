@@ -157,6 +157,7 @@ from daimon.core.audience_refusal import (
 from daimon.core.authz import build_agent_ref
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
+from daimon.core.card_step import as_notice
 from daimon.core.channel_audience import requester_standing
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import drain_budget_notices, run_budget_alert_poller
@@ -5116,7 +5117,10 @@ class DaimonBot(commands.Bot):
 
         async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
             if row.reason == "github_access_ready":
-                await show_ready(self, self.runtime, row.idempotency_key)
+                await as_notice(
+                    lambda: show_ready(self, self.runtime, row.idempotency_key),
+                    call="discord.ready_card",
+                )
             confirmed = row.reason == "confirmed_call"
             async with send_prefix(
                 self._confirmed_call_prefix(row.tenant_id, row) if confirmed else None

@@ -7,7 +7,7 @@ from typing import Any
 
 from daimon.adapters.discord.card import card_view
 from daimon.core.github_connect_cards import ConnectCard, discord_card_parts
-from daimon.core.notice_facts import fact_lines
+from daimon.core.github_request_cards import ShownServer, server_line
 
 import discord
 
@@ -17,7 +17,7 @@ def connect_card(
     *,
     controls: Sequence[discord.ui.Item[Any]] = (),
     lead: str | None = None,
-    server: str | None = None,
+    server: str | ShownServer | None = None,
 ) -> discord.ui.LayoutView:
     """The shared connection card; its button (a link or a press) rides in ``controls``.
 
@@ -28,6 +28,6 @@ def connect_card(
     if lead:
         parts["text"] = f"{lead}\n{parts['text']}"
     if server:
-        line = fact_lines(("Server", discord.utils.escape_markdown(server)))
+        line = server_line(server, escape=discord.utils.escape_markdown)
         parts["footer"] = "\n".join(part for part in (line, parts["footer"]) if part)
     return card_view(**parts, controls=controls)
