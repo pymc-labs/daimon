@@ -3308,7 +3308,7 @@ class McpIdentitySettings(BaseModel):
             "session per channel turn and no handoffs, because the server answers with what "
             "the channel's readers can read. Set channel_scoped to false for a server that "
             "checks each call's asker and place itself: its agents then get their normal "
-            "memory and sessions, so what they learn can surface in their other channels. "
+            "sessions and handoffs, so what they read can surface in their other channels. "
             "A requester_meta server may list wake_tools: a person's call to one carries "
             "params._meta.wake_url, a private callback watch link for that conversation; "
             "each POST of the work's outcome to it wakes the conversation once. Each call "

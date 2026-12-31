@@ -53,7 +53,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
-from daimon.core.features.model_input import MEMORY_KEYS, guidance_applies, memory_applies
+from daimon.core.features.model_input import guidance_applies
 from daimon.core.features.snapshot import resolve_agent_features
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_connection_names import definition_may_hold
@@ -425,7 +425,7 @@ async def _copy_managed_agent(
         None,
         tenant_id=tenant_id,
         agent_id=source_ma.id,
-        keys=("guidance", *MEMORY_KEYS),
+        keys=("guidance",),
     )
     isolated = source_ma.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     fork_params["system"] = apply_credential_guidance(
@@ -433,7 +433,6 @@ async def _copy_managed_agent(
         guidance=guidance_applies(isolated=isolated, features=features),
         isolated=isolated,
         new_tools=has_new_own_tools_in(fork_params["tools"]),
-        memory=memory_applies(features),
     )
     split = await _split_scoped_skills(
         anthropic,
@@ -553,7 +552,7 @@ async def _copy_owned_agent(
     servers = tuple(s for s in spec.mcp_servers or () if definition_may_hold(s.url, settings))
     kept = {server.name for server in servers}
     features = await resolve_agent_features(
-        sessionmaker, None, tenant_id=tenant_id, agent_id=source.id, keys=("guidance", *MEMORY_KEYS)
+        sessionmaker, None, tenant_id=tenant_id, agent_id=source.id, keys=("guidance",)
     )
     isolated = (spec.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
     copy = spec.model_copy(
@@ -567,7 +566,6 @@ async def _copy_owned_agent(
                 new_tools=has_new_own_tools_in(
                     [tool.model_dump(mode="json") for tool in spec.tools or ()]
                 ),
-                memory=memory_applies(features),
             ),
             "mcp_servers": servers or None,
             # An emptied list stays a list: no list at all would allow every built-in tool.
