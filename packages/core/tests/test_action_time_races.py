@@ -10,6 +10,7 @@ from daimon.core.features.service import set_workspace_feature
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     mark_turn_active,
@@ -19,7 +20,6 @@ from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _replace_dead_session
-from daimon.core.turn_hold import TurnHold
 from daimon.testing.turn_fakes import run_prepared
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -60,6 +60,7 @@ async def setup(db_session, db_committing_engine):
             thread_id="thread-1",
             is_dm=is_dm,
             human_invocation=True,
+            platform="discord",
         )
         return replace(
             _admission(account=account, agent=agent),
@@ -319,12 +320,17 @@ async def test_recovery_adoption_checks_private_shared_memory(
         await give_writable_store(factory, transport, second, tenant=tenant, account=account)
     assert not second.snapshot.memory_read_only and not second.snapshot.shared_memory_read_only
 
-    current = replace(
-        first.admission,
-        grant=None,
-        private_dm_id="dm:thread-1" if private == "dm" else None,
-        origin_channel_id="web:person" if private == "web" else first.admission.origin_channel_id,
-    )
+    current = first.admission
+    if private == "dm":
+        current = _in_dm(current)
+    elif private == "web":
+        current = replace(
+            current,
+            grant=replace(
+                current.grant, platform="web", surface=Surface.WEB, channel_id="web:person"
+            ),
+            origin_channel_id="web:person",
+        )
 
     async def recover():
         return await _replace_dead_session(
@@ -346,7 +352,6 @@ async def test_recovery_adoption_checks_private_shared_memory(
         assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
 
 
-_HOLD = TurnHold(platform="discord", channel_id="vault", client=False)
 _SCOPE = "channel:discord:vault"
 _SHARED, _PERSONAL = (
     {"memory_store_id": "memstore_old"},
@@ -368,7 +373,7 @@ async def _raced_turns(db_session, db_committing_engine):
             session, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW
         )
 
-    async def recover(admission):
+    async def recover(admission, space_check=None):
         return await _replace_dead_session(
             deps,
             replace(first, admission=admission),
@@ -378,6 +383,7 @@ async def _raced_turns(db_session, db_committing_engine):
             dead_session_id=first.ma_session_id,
             dead_mapping_id=first.mapping_id,
             active_turn_message_id="card-1",
+            space_check=space_check,
         )
 
     async def rows():
@@ -390,25 +396,20 @@ async def _raced_turns(db_session, db_committing_engine):
     return tenant, account, factory, transport, deps, admitted, bind, first, second, recover, rows
 
 
-def _held_from(monkeypatch, call: int) -> None:
-    """Every authorization from the `call`th on finds the room held."""
-    from daimon.core.turn import run
-
-    original, calls = run.reauthorize, 0
-
-    async def reauthorize(deps, admission):
-        nonlocal calls
-        calls += 1
-        current = await original(deps, admission)
-        return replace(current, hold=_HOLD) if calls >= call else current
-
-    monkeypatch.setattr(run, "reauthorize", reauthorize)
+async def _mark_shared(factory, tenant):
+    async with factory.begin() as session:
+        await mark_channel_shared(
+            session, tenant_id=tenant.id, platform="discord", channel_id="vault", source="client"
+        )
 
 
-def _place(admission, place):
-    if place != "dm":
-        return admission
-    return replace(admission, grant=None, private_dm_id="dm:thread-1")
+def _in_dm(admission):
+    """The same person's turn in a Discord DM, with its own recorded grant."""
+    return replace(
+        admission,
+        grant=replace(admission.grant, is_dm=True, surface=Surface.DM),
+        private_dm_id="dm:thread-1",
+    )
 
 
 @pytest.mark.parametrize(
@@ -429,7 +430,7 @@ def _place(admission, place):
     ],
 )
 async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
-    db_session, db_committing_engine, monkeypatch, place, recorded, pointer
+    db_session, db_committing_engine, place, recorded, pointer
 ):
     tenant, account, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
         db_session, db_committing_engine
@@ -462,11 +463,11 @@ async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
                 },
             )
     if place == "held":
-        _held_from(monkeypatch, 2)
+        await _mark_shared(factory, tenant)
     before, calls = await rows(), len(transport.calls)
 
     with pytest.raises(SessionBusyError) as busy:
-        await recover(_place(first.admission, place))
+        await recover(_in_dm(first.admission) if place == "dm" else first.admission)
 
     assert busy.value.pending_reasons == ("seal",)
     assert transport.calls[calls:] == [], "the replacement is neither updated nor sent to"
@@ -474,11 +475,36 @@ async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
     assert before[0].active_turn_message_id == "card-1"
 
 
+async def test_recovery_refuses_a_room_marked_shared_during_the_space_lookup(
+    db_session, db_committing_engine
+):
+    """The authorization is read after the lookup. There is no opposite case: a hold is never
+    relaxed."""
+    tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine
+    )
+    assert first.admission.hold is None and second.snapshot.memory_scope is None
+    assert second.snapshot.memory_store_id is second.snapshot.personal_memory_store_id is None
+    before, calls = await rows(), len(transport.calls)
+
+    async def space():
+        await _mark_shared(factory, tenant)
+        return second.snapshot.space_binding
+
+    with pytest.raises(SessionBusyError) as busy:
+        await recover(first.admission, space)
+
+    assert busy.value.pending_reasons == ("seal",)
+    assert transport.calls[calls:] == []
+    assert await rows() == before
+    assert before[0].active_turn_message_id == "card-1"
+
+
 @pytest.mark.parametrize("place", ["room", "held", "dm"])
 async def test_recovery_adopts_a_replacement_without_memory_in_its_own_scope(
-    db_session, db_committing_engine, monkeypatch, place
+    db_session, db_committing_engine, place
 ):
-    _, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+    tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
         db_session, db_committing_engine
     )
     if place == "held":
@@ -492,12 +518,12 @@ async def test_recovery_adopts_a_replacement_without_memory_in_its_own_scope(
                     ).model_dump_json(),
                 },
             )
-        _held_from(monkeypatch, 1)
+        await _mark_shared(factory, tenant)
     creates = transport.creates
 
     recovered = await recover(
         replace(
-            _place(first.admission, place),
+            _in_dm(first.admission) if place == "dm" else first.admission,
             origin_seal_ids=frozenset({"vault"}),
             memory_read_only=True,
         )

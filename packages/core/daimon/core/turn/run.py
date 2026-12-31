@@ -1197,12 +1197,15 @@ async def _replace_dead_session_locked(
                 raise SessionRetired("This conversation moved. Continue in the new one.")
 
             if live is not None and live.id != dead_mapping_id:
-                # The lock wait above can be long: decide again before adopting
-                # another turn's replacement. A pin raises `AdmissionDenied`; a
-                # seal added since, or a replacement that holds a memory store or
-                # belongs to another memory scope, makes this turn wait. Preparation
-                # alone decides memory, so the next turn goes through it.
-                current = await reauthorize(deps, admission)
+                # The waits above can be long: decide again before adopting another
+                # turn's replacement. The authorization is the last read, and no check
+                # below waits, so each one uses it. The Space is read one wait earlier,
+                # on the earlier authorization: a room's Space is decided by the room
+                # alone (channel, parent, public thread), never by the hold or the asker.
+                # A pin raises `AdmissionDenied`; a seal added since, or a replacement
+                # that holds a memory store or belongs to another memory scope, refuses
+                # this turn. Preparation alone decides memory, so the next turn goes
+                # through it.
                 snapshot = live.effective_config
                 dead_snapshot = dead_row.effective_config if dead_row is not None else None
                 recorded_space = (
@@ -1215,12 +1218,13 @@ async def _replace_dead_session_locked(
                     if space_check is not None
                     else room_space_for_turn(
                         deps,
-                        current,
+                        admission,
                         tenant_id=tenant_id,
                         platform=platform,
                         now=lambda: datetime.now(UTC),
                     )
                 )
+                current = await reauthorize(deps, admission)
                 live_space = snapshot.space_binding if snapshot is not None else None
                 if space_binding_changed(live_space, current_space) or (
                     live_space is None and space_binding_changed(recorded_space, current_space)
