@@ -15,7 +15,10 @@ vi.mock("./util", async (original) => ({
 
 const server = setupServer(...routinesHandlers, ...adminHandlers, ...channelsHandlers)
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }))
-afterEach(() => localStorage.clear())
+afterEach(async () => {
+  await startingDefaults()
+  localStorage.clear()
+})
 afterAll(() => server.close())
 
 const as = (role: string) => session.signIn(PEOPLE.find((p) => p.role === role)!.email)
@@ -24,6 +27,21 @@ async function send(method: string, path: string, body: object) {
   return { status: res.status, body: await res.json() as Routine & { detail?: string } }
 }
 const NEW = { cron: "0 9 * * *", timezone: "UTC", message: "post the numbers" }
+async function choose(path: string, body: object, method = "PATCH") {
+  const res = await fetch(new URL(path, location.href), { method, body: JSON.stringify(body) })
+  expect(res.status).toBe(200)
+}
+const workspaceAgent = async (agent: string) => {
+  const now = await (await fetch(new URL("/api/channel-defaults", location.href))).json() as { agent: { value: string | null; source: string } }
+  await choose("/api/channel-defaults/agent", { agent, expected: now.agent.source === "workspace" ? now.agent.value : null }, "PUT")
+}
+/** Who answers where is kept outside the browser's storage, so each test hands back what the mock starts with. */
+async function startingDefaults() {
+  as("owner")
+  await workspaceAgent("default")
+  await choose("/api/admin/settings", { default_agent: "ag_default" })
+  await choose("/api/admin/dm", { default_agent: "Daimon" })
+}
 const PICK_CHANNEL = { status: 422, body: { detail: "Pick a channel from the list." } }
 
 it("chooses a member's agent and refuses another, an empty id included", async () => {
@@ -43,10 +61,6 @@ it("chooses a member's agent and refuses another, an empty id included", async (
 it("gives a member's routine the agent of the place it posts to", async () => {
   as("member")
   const agentAt = async (place: object) => (await send("POST", "", { ...NEW, ...place })).body.agent?.id
-  const choose = async (path: string, body: object, method = "PATCH") => {
-    const res = await fetch(new URL(path, location.href), { method, body: JSON.stringify(body) })
-    expect(res.status).toBe(200)
-  }
   expect(await agentAt({ destination: "d_mmm" })).toBe("ag_mmm")
   expect(await agentAt({ destination: "d_pricing" })).toBe("ag_pricing")
   expect([await agentAt({ destination: "d_eng" }), await agentAt({ dm: true }), await agentAt({})]).toEqual(["ag_default", "ag_default", "ag_default"])
@@ -56,7 +70,7 @@ it("gives a member's routine the agent of the place it posts to", async () => {
   expect([await agentAt({ dm: true }), await agentAt({})]).toEqual(["ag_mmm", "ag_pricing"])
 
   as("owner")
-  await choose("/api/channel-defaults/agent", { agent: "clv", expected: "default" }, "PUT")
+  await workspaceAgent("clv")
   as("member")
   await choose("/api/admin/dm", { default_agent: null })
   expect([await agentAt({ destination: "d_eng" }), await agentAt({ dm: true })]).toEqual(["ag_mmm", "ag_mmm"])
@@ -69,17 +83,19 @@ it("gives a member's routine the agent of the place it posts to", async () => {
 })
 
 it("refuses a member when two agents carry the default's name, however capitalised", async () => {
+  const unavailable = { status: 422, body: { detail: "Daimon picks the agent for a routine from where it posts, and that agent isn't available to you here. Ask an admin." } }
+  as("owner")
+  await workspaceAgent("MMM Analyst")
+  await choose("/api/admin/dm", { default_agent: "MMM Analyst" })
   as("member")
-  const dm = async (name: string | null) => {
-    const res = await fetch(new URL("/api/admin/dm", location.href), { method: "PATCH", body: JSON.stringify({ default_agent: name }) })
-    expect(res.status).toBe(200)
-  }
-  await dm("MMM Analyst")
-  expect((await send("POST", "", { ...NEW, dm: true })).body.agent?.id).toBe("ag_mmm")
+  const dm = { ...NEW, dm: true }, room = { ...NEW, destination: "d_eng" }
+  expect([(await send("POST", "", dm)).body.agent?.id, (await send("POST", "", room)).body.agent?.id]).toEqual(["ag_mmm", "ag_mmm"])
   const twin = roster.copy(roster.all().find((r) => r.id === "ag_mmm")!, "mmm analyst", "Mia")
-  expect(await send("POST", "", { ...NEW, dm: true })).toEqual({ status: 422, body: { detail: "Daimon picks the agent for a routine from where it posts, and that agent isn't available to you here. Ask an admin." } })
-  roster.remove(twin.id)
-  await dm(null)
+  try {
+    expect([await send("POST", "", dm), await send("POST", "", room)]).toEqual([unavailable, unavailable])
+  } finally {
+    roster.remove(twin.id)
+  }
 })
 
 it("takes only a listed channel, and changes nothing when it refuses", async () => {
