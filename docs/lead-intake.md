@@ -1,10 +1,10 @@
 # Lead intake
 
-Lead intake records project enquiries from Gmail or an explicit Discord request. The `lead-intake` skill helps classify messages and prepare a dossier. Draft replies stay in the lead's private Discord thread.
+Lead intake records project enquiries from Gmail or explicit Discord requests. The `lead-intake` skill helps classify them and prepare dossiers. Drafts stay in private lead threads.
 
 ## Operator setup
 
-Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials use the deployment's MultiFernet key ring. Keep retired keys until data expires or is rotated.
+Apply migrations and set `DAIMON_CRYPTO__KEYS` to encrypt lead evidence and credentials. Keep retired keys until data expires or is rotated.
 
 Create two operator-owned JSON files (mode 0600), then configure the tenant:
 
@@ -12,15 +12,15 @@ Create two operator-owned JSON files (mode 0600), then configure the tenant:
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-Configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and CRM pipeline and stage. It can name a routine, notice owners, resolver users, field mappings and an attribution property. Values must match configured accounts. `gmail_mailbox` is required to track discoveries and scan coverage per mailbox.
+Match the intake agent, Discord server and channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, pipeline and stage to configured accounts. Optional settings cover the routine, notice owners, resolvers, field mappings and attribution. Set `gmail_mailbox` to track discoveries and scan coverage.
 
-For attribution, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim source quote. Daimon checks visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without the property, supplied attribution is ignored.
+Configure the CRM attribution property and accepted values first. Give a value and verbatim source quote. Before creating a deal, Daimon checks options and holds missing properties, hidden options or invalid values for review. With no property configured, it ignores attribution.
 
 Set `reconciliation_start` to a timestamp with timezone; use the current time to skip historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-Keep Gmail and CRM credentials out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
+Keep credentials out of chat and the agent vault. The command stores them locally. Portal and CRM property checks precede processing.
 
-Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create unique identity properties before processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+Gmail needs profile, message, list and modify access. Intake never sends mail. Give the CRM company, contact and deal access. Create unique identity properties. Writes require verified uniqueness and portal.
 
 Policy can keep sender mail unread, mark deals from posts, or route enquiries to another private channel:
 
@@ -49,7 +49,7 @@ Adoption records the old and new configuration in encrypted audit, makes no prov
 
 ## Run intake as a workflow
 
-A routine can be converted to a workflow so each message is decided in its own step. The source routine must be paused and its last run complete.
+Pause the routine and let its last run finish. The workflow decides each message in its own step.
 
 1. Convert the routine:
 
@@ -64,7 +64,7 @@ A routine can be converted to a workflow so each message is decided in its own s
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
    ```
 
-3. Have the workflow owner publish it. Publishing approves the three Daimon actions and the two waivers the message-read and web-research steps need. Every run then acts as the owner.
+3. The owner publishes and approves three actions and two waivers for mail reading and web research. Every run acts as the owner.
 
    ```bash
    daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
@@ -137,7 +137,9 @@ daimon leads policy TENANT_UUID --held-owner legal=USER_ID[,USER_ID]
 Clear the list with `--held-owner legal=`. With no recipients, the usual owners get the notice.
 Routine submissions use the ordinary hold path.
 
-Name recipients only after every worker runs a release with this option. An older worker ignores the list and stores a legal review as an ordinary hold, which readers of the configured channel can see. Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+Switch this on in this order. 1. Every worker and server runs a release with this option. 2. The workspace has the updated lead-intake skill. 3. Republish the lead intake workflow: a published workflow keeps the skill version it was published with, and the earlier version never asks for a private hold. 4. Let runs started before the republish finish, or cancel them. 5. Name the recipients.
+
+If you name recipients earlier, legal reviews stay ordinary holds that readers of the configured channel can see, until step 3 and 4 are done. An older worker ignores the list in the same way. Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
 
 Each claim spends one of five attempts, including a stop before sending. Retries reuse the delivery identifier. Final refusals and five unconfirmed attempts appear in this list.
 

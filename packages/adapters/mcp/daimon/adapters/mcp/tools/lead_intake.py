@@ -1170,6 +1170,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 # checked as any record's; a mail gone, or one this caller may not read,
                 # ends the step as failed, in fixed words.
                 record = await intake.service.store.decided(mail)
+                if isinstance(record, NamedHoldReceipt):
+                    try:
+                        async with intake.reads() as check:
+                            await check(discovery_target(config, auth.tenant_id))
+                    except FailedForNow:
+                        raise
+                    except (LeadReadDenied, ToolError):
+                        record = None
                 if record is None or (
                     isinstance(record, IntakeRecord) and not await intake.visible([record])
                 ):

@@ -125,6 +125,9 @@ _REFUSALS: dict[str, str] = {
     ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
+    "mail_already_settled": (
+        "This mail has already been handled or has expired. Do not submit it again."
+    ),
     # One sentence whatever check refused, so a step learns nothing about why.
     "workflow_not_authorized": (
         "Lead intake refused this call. A workflow's step only reads and decides the mail"

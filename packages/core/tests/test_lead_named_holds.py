@@ -1777,14 +1777,12 @@ async def test_overlapping_policy_edits_both_land(decision_store: IntakeStore) -
             )
         )
         await wait_for_pg_blocker(
-            store.sessions, blocker=holder, work=first, boundary="owner edit waits for policy lock"
-        )
-        await wait_for_pg_blocker(
             store.sessions,
             blocker=holder,
-            work=second,
-            boundary="recipient edit waits for policy lock",
+            count=2,
+            boundary="both policy edits wait for the policy lock",
         )
+        assert not first.done() and not second.done()
     policy = await store.policy()
     assert policy.owner_user_ids == ("400",)
     assert policy.held_user_ids == {"legal": ("42",)}
@@ -1821,7 +1819,7 @@ async def test_settled_mail_without_a_record_has_one_submit_answer(
             await service.submit(LeadDraft(message_id=message, classification="needs_person"), "7")
         assert refused.value.code == "mail_already_settled"
         assert refused.value.sentence == (
-            "Lead intake could not take this mail just now, and the mail stays undecided for the next run."
+            "This mail has already been handled or has expired. Do not submit it again."
         )
         assert ports.fetched == []
         assert await store.health() == before

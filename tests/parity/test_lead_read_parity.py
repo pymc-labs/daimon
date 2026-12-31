@@ -1385,7 +1385,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         refused, text = await world.mcp("deleted", "lead_intake_read_source", **call)
         assert refused and "can no longer be decided" in text and "gone" not in text, text
         refused, text = await world.mcp("deleted", "lead_intake_decide", **call, draft=decision)
-        assert refused and "Read this mail" in text, text
+        assert refused and text == refusal, text
         async with sessions() as session:
             ended = await step_tools.recorded(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
@@ -2124,6 +2124,7 @@ async def test_named_mail_decision_paths(
     from daimon.core.lead_intake_notices import due_lead_notices
     from daimon.core.logging_setup import clear_process_state, configure_logging
     from daimon.core.stores import workflow_runs
+    from daimon.core.stores.workflow_run_events import step_events
     from daimon.core.workflows import run_views, runs, step_tools
     from daimon.testing.eventually import eventually
     from daimon.testing.hang_limit import hang_limit
@@ -2340,6 +2341,38 @@ async def test_named_mail_decision_paths(
                             "This mail could not be decided. The next run tries it again; "
                             "if this keeps happening, ask an admin. The step has ended."
                         ), text
+                        fetched = len(edge.sent)
+                        assert await world.mcp(
+                            "decision",
+                            "lead_intake_decide",
+                            **(call | {"draft": {"classification": "needs_person"}}),
+                        ) == (
+                            True,
+                            "Lead intake refused this call. A workflow's step only reads and "
+                            "decides the mail its item names, with the step id its brief gives, "
+                            "and only in a live run of the workflow lead intake is bound to, "
+                            "run as that workflow's owner while it is on. If your call named "
+                            "your own mail and step, stop here and say lead intake refused this run.",
+                        )
+                        assert len(edge.sent) == fetched
+                        assert await world.store.existing(mail) is None
+                        async with sessions() as session:
+                            args = {"digest": digest}
+                            assert (
+                                await session.scalar(
+                                    sql_text(
+                                        "SELECT disposition FROM lead_mailbox_messages "
+                                        "WHERE source_digest = :digest"
+                                    ),
+                                    args,
+                                )
+                                == "discovered"
+                            )
+                            for query in (
+                                "SELECT count(*) FROM lead_named_holds WHERE source_digest = :digest",
+                                "SELECT count(*) FROM lead_intake_failures WHERE source_digest = :digest",
+                            ):
+                                assert await session.scalar(sql_text(query), args) == 0
                         assert await channel_view() == waiting_view
                         failed_health = await world.store.health()
                         assert (
@@ -2369,6 +2402,19 @@ async def test_named_mail_decision_paths(
                             key=runs.key_of(item.step),
                             attempt_id=attempt.id,
                         )
+                        if case in {"undeliverable", "named"}:
+                            events = await step_events(
+                                session,
+                                run.id,
+                                step_key=runs.key_of(item.step),
+                                types=[step_tools.RECORDED],
+                            )
+                            expected = ["fail"] if case == "undeliverable" else ["complete"]
+                            assert [
+                                event.data["result"]
+                                for event in events
+                                if event.data.get("attempt") == str(attempt.id)
+                            ] == expected
                     assert ended is not None
                     if case == "undeliverable":
                         assert (ended.result, ended.kind, ended.reason) == (
@@ -2558,8 +2604,7 @@ async def test_named_mail_decision_paths(
                 draft={"message_id": message_id, "classification": "needs_person"},
             ) == (
                 True,
-                "Lead intake could not take this mail just now, and the mail stays "
-                "undecided for the next run.",
+                "This mail has already been handled or has expired. Do not submit it again.",
             )
             assert edge.sent == []
 
@@ -2660,3 +2705,81 @@ async def test_lead_intake_decide_held_kind_invalid_leaves_the_step_open(
             assert list(
                 await session.scalars(sql_text("SELECT recipient_ids FROM lead_named_holds"))
             ) == [["43"]]
+
+
+async def test_unreadable_settled_mail_has_one_workflow_refusal(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core.lead_intake import IntakePolicy, LeadClassification
+    from daimon.core.workflows import runs, step_tools
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, None, "mails", "mail")
+    config, _ = await world.store.configuration()
+    await world.store.set_policy(IntakePolicy(held_user_ids={"legal": ("43",)}))
+    ordinary, expired, named = "ordinary-hold", "expired-mail", "named-hold"
+    await world.store.record_discovered(config, [ordinary, expired, named], uuid.uuid4())
+    await world.store.accept(
+        config,
+        LeadSubmission(
+            source=LeadSource(
+                kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=ordinary
+            ),
+            evidence=LeadEvidence(original_text="Ordinary review."),
+            classification=LeadClassification.OTHER,
+            opportunity_description="Review",
+            thread_title="Review",
+            thread_content="Review",
+            needs_person=True,
+        ),
+        BOTH,
+    )
+    async with sessions.begin() as session:
+        await session.execute(
+            sql_text(
+                "UPDATE lead_mailbox_messages SET expires_at = :at WHERE source_digest = :digest"
+            ),
+            {
+                "at": dt.datetime(1970, 1, 1, tzinfo=dt.UTC),
+                "digest": world.store.source_digest(config, expired),
+            },
+        )
+    await world.store.capture_named_hold(
+        config,
+        LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=named),
+        "legal",
+    )
+
+    monkeypatch.setitem(
+        CHANNELS,
+        A,
+        {
+            **CHANNELS[A],
+            "permission_overwrites": [*CHANNELS[A]["permission_overwrites"], _deny(BOTH, HISTORY)],
+        },
+    )
+    for message in (ordinary, expired, named):
+        digest = world.store.source_digest(config, message)
+        async with _running_step(world, flow_id, owner, message, {"mails": [{"mail": digest}]}) as (
+            run,
+            item,
+            attempt,
+        ):
+            assert await world.mcp(
+                message,
+                "lead_intake_decide",
+                step=str(attempt.id),
+                mail=digest,
+                draft={"classification": "needs_person"},
+            ) == (True, "This mail can no longer be decided here. The step has ended."), message
+            async with sessions() as session:
+                ended = await step_tools.recorded(
+                    session, run_id=run.id, key=runs.key_of(item.step), attempt_id=attempt.id
+                )
+            assert ended is not None
+            assert (ended.result, ended.kind, ended.reason) == (
+                "fail",
+                "missing_data",
+                "Mail decision failed.",
+            )

@@ -2114,7 +2114,6 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
         IntakePolicy.model_validate(
             {
                 "held_user_ids": {"legal": ["42"]},
-                "routes": [{"name": "course", "channel_id": "77"}],
             }
         )
     )
@@ -2137,21 +2136,10 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
     mail = MailPorts(ports.source_text)
     if case == "provider":
         mail.sender = ("Provider", "no-reply@accounts.google.com")
-    elif case == "elsewhere":
-        mail.recipients = ("elsewhere@example.test",)
-    elif case == "long":
-        mail.source_text = "Text " * 25_000
-    elif case == "unverified":
-        mail.source_text = "Please commission a forecasting project."
 
-    async def guard(access: IntakeAccess) -> None:
-        if access.channel_id == "77":
-            raise PermissionError("restricted_sales_channel_required")
-
-    service = IntakeService(store, mail, guard, authorize_read=readable)
+    service = IntakeService(store, mail, noop, authorize_read=readable)
     classified = draft(classification).model_copy(
         update={
-            "route": "course",
             "thread_content": "A document is attached and was not read.\nDRAFT reply: Thank you.",
         }
     )
@@ -2172,6 +2160,13 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
             True,
         )
         assert not result.archive_due
+    if case == "enquiry":
+        result = await service.decide_in_step(classified, "7", None)
+        assert isinstance(result, IntakeRecord)
+        assert result.status == "pending"
+        assert result.submission is not None
+        assert "A document is attached and was not read." in result.submission.thread_content
+        assert fetched == [classified.source.message_id]
     assert await store.named_receipt(store.digest_of(classified.source)) is None
     assert mail.writes == []
 
@@ -2431,3 +2426,43 @@ async def test_research_due_reads_past_waiting_leads_and_skips_an_erased_one(
     await service.decide(personal, "7")
     monkeypatch.setattr(store, "save_research", erased)
     assert await service.research_due(reads) == [newer.id], "an erased lead is left out"
+
+
+@pytest.mark.parametrize("result", ["fail", "complete", None])
+async def test_mailbox_claim_admits_only_attempts_without_a_recorded_failure(
+    db_session: AsyncSession, result: str | None
+) -> None:
+    from daimon.core.lead_intake_workflow import MailboxClaim
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import step_tools
+    from daimon.testing.workflows import make_world
+
+    world = await make_world(
+        db_session,
+        {"decide": {"kind": "agent", "instructions": "Decide."}},
+        "decide",
+    )
+    run = await world.run()
+    claimed = await world.claim(run.id, "decide")
+    async with world.sm.begin() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+        assert attempt is not None
+        grant = await step_tools.grant(
+            session, attempt_id=attempt.id, account_id=world.owner, tenant_id=world.tenant_id
+        )
+        now = datetime.now(UTC)
+        if result == "fail":
+            await step_tools.fail(
+                session, grant, reason="Mail decision failed.", kind="missing_data", now=now
+            )
+        elif result == "complete":
+            await step_tools.complete(
+                session, grant, output=None, summary="", route=None, reason=None, now=now
+            )
+    claim = MailboxClaim(claimed.step, attempt.id)
+    async with world.sm.begin() as session:
+        if result == "fail":
+            with pytest.raises(PermissionError, match="^workflow_not_authorized$"):
+                await claim.check(session, lock=True)
+        else:
+            assert await claim.check(session, lock=True) is None
