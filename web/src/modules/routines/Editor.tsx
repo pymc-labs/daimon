@@ -101,16 +101,17 @@ export function Editor({ routine, choices, onDone }: { routine?: Routine; choice
     setDest(first.dest); setMessage(first.message); setCatchUp(first.catchUp)
   }
 
+  const picksAgent = choices.can_pick_agent
   // The agent and destination a routine already has stay pickable even if the lists no longer hold them.
   const agents = routine && !choices.agents.some((a) => a.id === routine.agent.id) ? [routine.agent, ...choices.agents] : choices.agents
   const dests = routine?.destination && !choices.destinations.some((d) => d.id === routine.destination!.id) ? [routine.destination, ...choices.destinations] : choices.destinations
 
   const save = useMutation({
     mutationFn: () => {
-      if (!routine) return api.post<Routine>("/api/routines", { name: name.trim() || undefined, agent_id: agent, cron, timezone: zone, message: message.trim(), catch_up: catchUp, destination: dest === NONE || dest === DM ? null : dest, dm: dest === DM })
+      if (!routine) return api.post<Routine>("/api/routines", { name: name.trim() || undefined, agent_id: picksAgent ? agent : undefined, cron, timezone: zone, message: message.trim(), catch_up: catchUp, destination: dest === NONE || dest === DM ? null : dest, dm: dest === DM })
       const change: RoutineChange = {}
       if (name.trim() !== first.name) change.name = name.trim()
-      if (agent !== first.agent) change.agent_id = agent
+      if (picksAgent && agent !== first.agent) change.agent_id = agent
       if (cron !== first.cron) change.cron = cron
       if (zone !== first.zone) change.timezone = zone
       if (message.trim() !== first.message) change.message = message.trim()
@@ -120,19 +121,21 @@ export function Editor({ routine, choices, onDone }: { routine?: Routine; choice
     },
     onSuccess: (saved) => { void qc.invalidateQueries({ queryKey: ["routines"] }); toast(saved.became_shared_because_owner_changed ? "This job became shared because its owner changed." : routine ? "Saved" : "Routine added"); onDone(saved.id) },
   })
-  const ready = !!agent && !!message.trim() && !!cron && !!zone
+  const ready = (!picksAgent || agents.some((a) => a.id === agent)) && !!message.trim() && !!cron && !!zone
 
   return (
     <form className="flex flex-1 flex-col" onSubmit={(e) => { e.preventDefault(); if (ready && dirty) save.mutate() }}>
       <PanelSection title="Routine">
         <div className="space-y-2.5">
           <SettingRow label="Name"><Input aria-label="Name" className="h-8" placeholder="Optional" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} /></SettingRow>
-          <SettingRow label="Agent">
-            <Select value={agent} onValueChange={setAgent}>
-              <SelectTrigger aria-label="Agent" className="h-8 w-full"><SelectValue placeholder="Choose" /></SelectTrigger>
-              <SelectContent>{agents.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
-            </Select>
-          </SettingRow>
+          {picksAgent && (
+            <SettingRow label="Agent">
+              <Select value={agent} onValueChange={setAgent}>
+                <SelectTrigger aria-label="Agent" className="h-8 w-full"><SelectValue placeholder="Choose" /></SelectTrigger>
+                <SelectContent>{agents.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
+              </Select>
+            </SettingRow>
+          )}
           <SettingRow label="Post to">
             <Select value={dest} onValueChange={setDest}>
               <SelectTrigger aria-label="Post to" className="h-8 w-full"><SelectValue /></SelectTrigger>

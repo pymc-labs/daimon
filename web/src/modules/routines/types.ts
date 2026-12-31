@@ -34,8 +34,8 @@ export type Routine = {
   workflow: Choice | null
 }
 
-/** What the editor may pick from. */
-export type Choices = { agents: Choice[]; destinations: Destination[]; can_create: boolean; can_dm: boolean; platform: string }
+/** What the editor may pick from. Only an admin picks an agent: a member's routine gets the one of the place it posts to. */
+export type Choices = { can_pick_agent: boolean; agents: Choice[]; destinations: Destination[]; can_create: boolean; can_dm: boolean; platform: string }
 
-export type NewRoutine = { name?: string; agent_id: string; cron: string; timezone: string; message: string; catch_up: CatchUp; destination: string | null; dm?: boolean }
+export type NewRoutine = { name?: string; agent_id?: string; cron: string; timezone: string; message: string; catch_up: CatchUp; destination: string | null; dm?: boolean }
 export type RoutineChange = Partial<Omit<NewRoutine, "destination">> & { destination?: string | null; clear_destination?: boolean }

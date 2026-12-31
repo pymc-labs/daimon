@@ -13,6 +13,9 @@ const DESTINATIONS: Destination[] = [
   { id: "d_promo", name: "Promo test", kind: "thread" as const },
 ]
 
+/** Threads keep the routines they have; a new one posts to a channel. */
+const CHANNELS = DESTINATIONS.filter((d) => d.kind !== "thread")
+
 type Stored = Omit<Routine, "title"> & { owner_id: string }
 const titleOf = (name: string | null, message: string) => name || (message.split("\n")[0] ?? "").slice(0, 60)
 const routines: Stored[] = [
@@ -43,7 +46,7 @@ const view = (r: Stored): Routine => {
 }
 const visible = () => {
   const m = me()
-  return m ? routines.filter((r) => m.role === "owner" || m.role === "admin" || r.owner_id === m.id) : []
+  return m ? routines.filter((r) => admin() || r.owner_id === m.id) : []
 }
 const next = (cron: string) => (fromCron(cron).kind === "custom" ? hours(6) : hours(18))
 const words = (cron: string, tz: string) => {
@@ -54,6 +57,10 @@ const words = (cron: string, tz: string) => {
   return s.kind === "custom" ? text : `${text} ${tz}`
 }
 const dest = (id: string | null | undefined) => (id ? DESTINATIONS.find((d) => d.id === id) ?? null : null)
+const admin = () => me()?.role === "owner" || me()?.role === "admin"
+/** The agent every place answers with here; a member's routine gets it. */
+const PLACE_AGENT = AGENTS[0]!
+const offered = (b: { destination?: string | null; dm?: boolean }) => b.dm || b.destination == null || CHANNELS.some((d) => d.id === b.destination)
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
 
 export const routinesHandlers: HttpHandler[] = [
@@ -66,7 +73,7 @@ export const routinesHandlers: HttpHandler[] = [
     const m = me()
     if (!m) return unauthorized()
     const body: Choices = {
-      agents: AGENTS.map((a) => ({ id: a.id, name: a.name })), destinations: DESTINATIONS,
+      can_pick_agent: admin(), agents: admin() ? AGENTS.map((a) => ({ id: a.id, name: a.name })) : [], destinations: CHANNELS,
       can_create: m.capabilities.includes("routines.manage"), can_dm: m.workspace.platform === "discord", platform: m.workspace.platform,
     }
     return HttpResponse.json(body)
@@ -77,7 +84,9 @@ export const routinesHandlers: HttpHandler[] = [
     if (!m?.capabilities.includes("routines.manage")) return forbidden()
     const b = (await request.json()) as NewRoutine
     if (!b.cron.trim() || b.cron.trim().split(/\s+/).length !== 5) return invalid("That schedule or time zone isn't valid.")
-    const a = AGENTS.find((x) => x.id === b.agent_id)
+    if (!offered(b)) return invalid("Pick a channel from the list.")
+    if (!admin() && b.agent_id != null && b.agent_id !== PLACE_AGENT.id) return invalid("Daimon chooses the agent for a new routine. Leave the agent out and try again.")
+    const a = admin() ? AGENTS.find((x) => x.id === b.agent_id) : PLACE_AGENT
     if (!a) return invalid("Pick an agent from the list.")
     const r: Stored = {
       id: `r${Date.now()}`, name: b.name?.trim() || null, owner_id: m.id, owner: m.name, mine: true, agent: { id: a.id, name: a.name }, cron: b.cron, timezone: b.timezone,
@@ -95,7 +104,11 @@ export const routinesHandlers: HttpHandler[] = [
     if (!r) return notFound()
     if (r.workflow) return invalid(MOVED)
     const b = (await request.json()) as RoutineChange
-    if (b.agent_id) {
+    if (b.clear_destination && (b.dm || b.destination != null)) return invalid("clear_destination cannot be combined with a new destination")
+    if (!offered(b)) return invalid("Pick a channel from the list.")
+    if (b.agent_id != null && !admin()) {
+      if (b.agent_id !== r.agent.id) return invalid("You can't change this routine's agent. Ask an admin.")
+    } else if (b.agent_id != null) {
       const a = AGENTS.find((x) => x.id === b.agent_id)
       if (!a) return invalid("Pick an agent from the list.")
       r.agent = { id: a.id, name: a.name }

@@ -32,6 +32,7 @@ from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
+from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -49,6 +50,11 @@ from .conftest import PUBLIC_URL, FakeUpstream, WebClientFactory, discord_settin
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _CHANNEL = "123456789012345678"
+DAIMON_PICKS = "Daimon chooses the agent for a new routine. Leave the agent out and try again."
+PLACE_AGENT = (
+    "Daimon picks the agent for a routine from where it posts, and that agent isn't available "
+    "to you here. Ask an admin."
+)
 _NEW: dict[str, Any] = {
     "agent_id": AGENT_ID,
     "cron": "0 9 * * *",
@@ -83,6 +89,19 @@ async def _member(
             workspace_name="Acme",
             email=f"{name.lower()}@example.com",
             new_person_id=person_id,
+        )
+
+
+async def link_discord(
+    factory: async_sessionmaker[AsyncSession], person: WebPersonRow, discord_id: str
+) -> None:
+    async with factory.begin() as db:
+        await make_platform_principal(
+            db,
+            platform="discord",
+            external_id=discord_id,
+            tenant=await tenants_store.get_tenant(db, person.tenant_id),
+            account=await accounts_store.get_account(db, person.account_id),
         )
 
 
@@ -122,6 +141,7 @@ class Rig:
         discord_id: str | None = "m-1",
         provider: FakeUpstream | None = None,
         settings: Settings | None = None,
+        router: MARouter | None = None,
     ) -> AsyncIterator[tuple[httpx.AsyncClient, Workspace, WebPersonRow]]:
         ws = await funded_workspace(self.factory)
         member = await _member(self.factory, ws.tenant_id, "Mia", discord_id=discord_id)
@@ -136,7 +156,9 @@ class Rig:
         person = {"owner": ws.person, "member": member}.get(as_) or await visitor_of(
             self.factory, ws
         )
-        turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
+        turns = build_turns(
+            self.factory, router or build_turn_router(str(ws.tenant_id)), self.tmp_path
+        )
         token = await signed_in(self.factory, person)
         async with self.web_client(
             web_settings(),
@@ -412,7 +434,7 @@ async def test_creating_needs_a_linked_chat_account(rig: Rig) -> None:
     [
         ({"cron": "not a cron"}, "That schedule or time zone isn't valid."),
         ({"timezone": "Mars/Phobos"}, "That schedule or time zone isn't valid."),
-        ({"agent_id": "agent_missing"}, "Pick an agent from the list."),
+        ({"agent_id": "agent_missing"}, DAIMON_PICKS),
         ({"destination": "999"}, "Pick a channel from the list."),
     ],
 )
@@ -424,6 +446,21 @@ async def test_bad_input_is_refused_in_plain_words(
         async with rig.factory() as db:
             assert await list_routines_for_tenant(db, tenant_id=ws.tenant_id) == []
     assert (res.status_code, res.json()["detail"]) == (422, detail)
+
+
+@pytest.mark.parametrize(
+    "picked",
+    [{"agent_id": "agent_missing"}, {"agent_id": None}, {}],
+    ids=["unknown", "null", "left-out"],
+)
+async def test_an_admin_must_pick_an_agent_from_the_list(rig: Rig, picked: dict[str, Any]) -> None:
+    body = {key: value for key, value in _NEW.items() if key != "agent_id"} | picked
+    async with rig.open(as_="owner", discord_id=None) as (client, ws, _):
+        await link_discord(rig.factory, ws.person, "333333333333333333")
+        res = await client.post("/api/routines", json=body)
+        async with rig.factory() as db:
+            assert await list_routines_for_tenant(db, tenant_id=ws.tenant_id) == []
+    assert (res.status_code, res.json()["detail"]) == (422, "Pick an agent from the list.")
 
 
 async def test_a_member_may_deliver_only_to_a_channel_their_platform_shows_them(
@@ -520,16 +557,8 @@ async def test_changing_a_routine_needs_a_linked_chat_account(rig: Rig) -> None:
 
 async def test_web_admin_edit_makes_a_newer_private_job_shared(rig: Rig) -> None:
     async with rig.open(as_="owner") as (client, ws, _):
+        await link_discord(rig.factory, ws.person, "333333333333333333")
         async with rig.factory.begin() as db:
-            tenant = await tenants_store.get_tenant(db, ws.tenant_id)
-            admin = await accounts_store.get_account(db, ws.person.account_id)
-            await make_platform_principal(
-                db,
-                platform="discord",
-                external_id="333333333333333333",
-                tenant=tenant,
-                account=admin,
-            )
             row = await new_routine(
                 db,
                 ws.tenant_id,
@@ -556,12 +585,12 @@ _VIEW_CHANNEL = 1 << 10
 _SEND_MESSAGES = 1 << 11
 
 
-def _discord_guild(everyone_permissions: int) -> FakeUpstream:
+def discord_guild(everyone_permissions: int) -> FakeUpstream:
     """A Discord server where `_CHANNEL` exists and @everyone holds `everyone_permissions`."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path.endswith("/members/m-1"):
+        if "/members/" in path:
             return httpx.Response(200, json={"roles": []})
         if path.endswith("/channels"):
             return httpx.Response(
@@ -581,7 +610,7 @@ async def _create_routine_to_channel(rig: Rig, *, everyone_permissions: int) -> 
         discord=DiscordSettings(bot_token=SecretStr("token")),
     )
     forget_visibility()
-    async with rig.open(provider=_discord_guild(everyone_permissions), settings=settings) as (
+    async with rig.open(provider=discord_guild(everyone_permissions), settings=settings) as (
         client,
         ws,
         _,
