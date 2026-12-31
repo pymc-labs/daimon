@@ -46,6 +46,7 @@ from daimon.core.turn.output import OutputGate
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _install_audience_gate, _replace_dead_session
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from sqlalchemy import event, text
@@ -322,7 +323,8 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
             # second try from here belongs to an attempt that began after the seal.
             for _ in range(2):
                 entered.clear()
-                await asyncio.wait_for(entered.wait(), 5)
+                async with hang_limit("the next try for the preparation lock"):
+                    await entered.wait()
     if change == "seal" and not stored:
         adopted = await task
         assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
