@@ -20,6 +20,7 @@ from anthropic import AnthropicError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsURLMCPServerParams
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import agent_name_lock, lock_agent_names
+from daimon.core.agent_record_facts import agent_facts
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_space_references import (
     archive_routing_names,
@@ -48,7 +49,6 @@ from daimon.core.mux_compat import (
     archive_agent,
     create_agent,
     retrieve_agent,
-    sdk_agent,
     source_agent_record,
 )
 from daimon.core.routine_sandbox import clear_agent_opt_ins
@@ -228,7 +228,7 @@ async def convert_agent_to_anthropic(
             if exc.category != "not_found":
                 raise
             raise UserFacingError(f"No Daimon agent named {name}.") from exc
-        source = sdk_agent(record)
+        source = agent_facts(record, tenant_id=str(tenant_id))
         await lock_agent_names(locked, tenant_id=tenant_id, names=archive_routing_names(source))
         await require_agent_unclaimed_by_spaces(locked, tenant_id=tenant_id, agent=source)
         _refuse_a_reader(name, record.spec.metadata or {})

@@ -16,10 +16,9 @@ from typing import Any, Literal, cast, get_args
 
 from daimon.core._models import Base, TenantAccessPolicyRecord
 from daimon.core.access_policy import SPACE_POLICY_KEY
-from daimon.core.agent_names import same_configured_agent
+from daimon.core.agent_names import normalize_agent_name, same_configured_agent
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.stores.access_policy import record_policy_revision
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.workflow_agent_rename import (
     count_workflow_agents,
@@ -68,7 +67,6 @@ _LIVE_NAME_COLUMNS: tuple[tuple[str, str], ...] = (
     ("watches", "agent_name"),
     ("long_job", "agent_name"),
     ("compute_sessions", "agent_name"),
-    ("web_workspace_settings", "default_agent"),
     ("web_threads", "agent_name"),
     ("dm_agent_picks", "agent_name"),
     ("dm_carry_overs", "agent_name"),

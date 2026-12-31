@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from daimon.core._models import Base, TenantAccessPolicyRecord
@@ -23,6 +24,7 @@ from daimon.core.stores.agent_rename import (
     rename_selfhosted_agent,
 )
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.web_workspace_settings import get_settings, save_settings
 from daimon.testing.factories import (
     make_account,
     make_routine,
@@ -52,6 +54,20 @@ async def test_rename_references_when_names_differ_in_case_then_renames_only_tha
     assert names[mine.id] == "default", "a live reference matches case-insensitively"
     assert names[copy.id] == "daimon-copy", "a copy with a longer name keeps it"
     assert names[theirs.id] == "daimon", "another tenant's references are untouched"
+
+
+async def test_rename_keeps_the_web_default_even_if_its_id_matches_the_old_name(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await save_settings(
+        db_session, tenant_id=tenant.id, default_agent="agent_web", now=datetime.now(UTC)
+    )
+
+    await rename_agent_references(db_session, tenant_id=tenant.id, old="agent_web", new="support")
+
+    chosen = await get_settings(db_session, tenant_id=tenant.id)
+    assert chosen.default_agent == "agent_web"
 
 
 @pytest.mark.fresh_schema
@@ -318,8 +334,9 @@ async def test_rename_selfhosted_when_agents_exist_then_reports_outcome(
     assert list(revisions) == [1], "the rename keeps the revision a running turn pinned"
 
 
-# Columns that name an agent but keep the name they hold, with why.
+# Name-like columns that rename leaves alone, with why.
 _KEPT_NAME_COLUMNS = {
+    ("web_workspace_settings", "default_agent"): "configuration holds an id, not a name",
     ("agent_tool_rule_history", "before_agent_name"): "history keeps the name it recorded",
     ("agent_tool_rule_history", "after_agent_name"): "history keeps the name it recorded",
     ("security_audit_events", "agent_name"): "audit keeps the name it recorded",
@@ -366,12 +383,13 @@ def test_agent_name_columns_when_schema_walked_then_each_is_renamed_or_kept() ->
         and not column.name.endswith("_id")
         and (_AGENT_LIKE.search(column.name) or (column.name == "name" and "agent" in table.name))
     }
-    handled = {
+    renamed = {
         *_LIVE_NAME_COLUMNS,
         *((table, column) for table, column, _ in _KEYED_NAME_COLUMNS),
         *_OTHER_RENAMED,
-        *_KEPT_NAME_COLUMNS,
     }
+    assert not renamed & _KEPT_NAME_COLUMNS.keys(), "kept columns must not be renamed"
+    handled = renamed | _KEPT_NAME_COLUMNS.keys()
     assert found <= handled, f"rename or keep each agent-name column: {found - handled}"
     assert handled <= found, f"drop entries for columns that are gone: {handled - found}"
 

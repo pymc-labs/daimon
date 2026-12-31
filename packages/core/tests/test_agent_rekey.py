@@ -35,6 +35,7 @@ from daimon.core.stores import (
     ops_events,
     routines,
     thread_sessions,
+    web_workspace_settings,
 )
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_rekey import (
@@ -443,6 +444,43 @@ async def test_a_converted_agents_model_pick_moves_with_its_id(
         anthropic_backend=True,
     )
     assert applied.model_override == "claude-haiku-5-5" and not applied.fell_back
+
+
+async def test_conversion_moves_the_web_default_to_the_new_agent_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    fake = _FakeMA()
+    fake.seed("agent_ma1", "analyst", tenant.id)
+    record = await convert_agent_to_daimon(
+        fake.client(), db_session_factory, tenant_id=tenant.id, name="analyst", subject=_ADMIN
+    )
+    async with db_session_factory.begin() as session:
+        await web_workspace_settings.save_settings(
+            session, tenant_id=tenant.id, default_agent=record.agent.id, now=datetime.now(UTC)
+        )
+    # A previous conversion attempt already created the destination at the provider.
+    fake.state.agents["agent_converted"] = ma_agent(
+        id="agent_converted",
+        name="analyst",
+        tenant_id=tenant.id,
+        metadata={MA_METADATA_KEY_CONVERTED_FROM: record.agent.id},
+    ).model_dump(mode="json")
+
+    converted = await convert_agent_to_anthropic(
+        fake.client(),
+        db_session_factory,
+        tenant_id=tenant.id,
+        name="analyst",
+        subject=_ADMIN,
+        public_url=None,
+    )
+
+    assert converted.agent.id == "agent_converted"
+    async with db_session_factory() as session:
+        chosen = await web_workspace_settings.get_settings(session, tenant_id=tenant.id)
+    assert chosen.default_agent == "agent_converted"
 
 
 async def test_round_trip_keeps_name_owner_threads_routines_and_rules(

@@ -436,6 +436,12 @@ REFERENCE_ROWS = (
     ),
     (
         2,
+        "packages/core/daimon/core/stores/agent_rekey.py",
+        '("web_workspace_settings", "default_agent"),',
+        "The web default is configured by id. Conversion moves it and rename leaves it alone.",
+    ),
+    (
+        2,
         "packages/adapters/cli/daimon/adapters/cli/commands/who_answers.py",
         "binding.responder_ma_agent_id",
         "An existing private conversation selects its saved responder by id.",
@@ -638,6 +644,16 @@ def test_reference_table_covers_every_scanned_site() -> None:
         )
     } <= present
     assert len(reference_table().splitlines()) >= len(REFERENCE_ROWS) + 2
+
+
+def test_web_default_is_configuration_stored_by_agent_id() -> None:
+    assert ("web_workspace_settings", "default_agent") in REKEYED
+    assert ("web_workspace_settings", "default_agent") not in KEPT
+    assert (
+        2,
+        "packages/core/daimon/core/stores/agent_rekey.py",
+        '("web_workspace_settings", "default_agent"),',
+    ) in {(kind, path, marker) for kind, path, marker, _ in REFERENCE_ROWS}
 
 
 def test_every_chat_offer_supplies_the_configured_answer_lookup() -> None:

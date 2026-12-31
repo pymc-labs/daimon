@@ -123,6 +123,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("web_agent_grants", "agent_id"),
         ("web_invite_agents", "agent_id"),
         ("web_threads", "agent_id"),
+        ("web_workspace_settings", "default_agent"),
     }
 )
 
@@ -155,7 +156,6 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("security_audit_events", "agent_id"): "audit trail",
     ("neutral_agent_revisions", "agent"): "per-account native catalog, keyed by name",
     ("channel_config_revision", "agent_backend_ref"): "a kept revision re-resolves by name",
-    ("web_workspace_settings", "default_agent"): "an agent name",
 }
 
 # Names and versions follow the agent by name, so they never need a move.
