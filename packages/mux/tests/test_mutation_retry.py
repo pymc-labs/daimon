@@ -78,6 +78,11 @@ def normalized(error: anthropic.AnthropicError) -> ProviderError:
         ({"retry-after": "-4"}, 0.0),
         ({"retry-after": "soon"}, None),
         ({"retry-after": "nan"}, None),
+        ({"retry-after": "1e100"}, None),
+        ({"retry-after": "1_000_000"}, None),
+        ({"retry-after-ms": "1e9", "retry-after": "2"}, 2.0),
+        ({"retry-after": "+5"}, None),
+        ({"retry-after": " 7 "}, 7.0),
         ({}, None),
     ],
 )
