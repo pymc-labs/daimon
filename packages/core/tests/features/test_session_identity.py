@@ -180,3 +180,9 @@ def test_with_nothing_dynamic_a_session_is_built_as_before() -> None:
             assert fit == fit_skills(held, many, key), f"same trim: {values}"
     dumped = SessionSnapshot.model_fields.get("loadable_skills")
     assert dumped is not None and dumped.default == (), "absent from every older snapshot"
+
+
+def test_frozen_identity_drops_unknown_keys_and_keeps_registered_values() -> None:
+    identity = SessionIdentity.frozen((("memory_shared", "off"), ("no_such_feature", "x")))
+    assert identity.stored() == (("memory_shared", "off"),)
+    assert identity.values == {"memory_shared": "off"}
