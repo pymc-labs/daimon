@@ -472,7 +472,9 @@ async def test_space_agent_uses_shared_slot_only_when_it_is_room_agent(
     admission = _admission(account.id, agent, env, revision)
     same = replace(
         admission,
-        config=admission.config.model_copy(update={"agent_name_tier": "space"}),
+        config=admission.config.model_copy(
+            update={"agent_name_tier": "space", "answer_source": "space"}
+        ),
     )
     different = replace(
         same,
@@ -489,6 +491,16 @@ async def test_space_agent_uses_shared_slot_only_when_it_is_room_agent(
             deps, different, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
         )
         is None
+    )
+    explicit = replace(
+        different,
+        config=different.config.model_copy(update={"answer_source": "explicit"}),
+    )
+    assert (
+        await _shared_thread(
+            deps, explicit, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is not None
     )
 
 
@@ -515,7 +527,10 @@ async def test_two_agents_in_one_shared_thread_keep_separate_sessions(
     outside_turn = replace(
         _admission(outside.id, other_agent, env, revision),
         config=ResolvedConfig(
-            agent_name="agent-b", agent_name_tier="space", environment_name="default"
+            agent_name="agent-b",
+            agent_name_tier="space",
+            answer_source="space",
+            environment_name="default",
         ),
     )
     turns = (

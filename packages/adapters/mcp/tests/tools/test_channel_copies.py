@@ -21,7 +21,7 @@ from daimon.adapters.mcp.tools.channel_copies import (
 from daimon.adapters.mcp.tools.channel_rules import (
     _set_channel_rule_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.access_policy import AgentRule, ChannelRule
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
@@ -34,6 +34,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role
@@ -235,6 +236,32 @@ async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
     assert {row.channel_id: row.agent_name for row in channels}[ROOM] == COPY
 
 
+async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world, runtime = await _own_copy(committing_sessionmaker)
+    async with committing_sessionmaker.begin() as session:
+        policy = await load_access_policy(session, tenant_id=world.tenant_id)
+        named = from_yaml_spaces(
+            {"clients": {"guest_roles": ["456"], "agent": "ＣＨＡＮＮＥＬ-１１１１１１"}},
+            strict_ids=False,
+        )
+        await access_policy.set_access_policy(
+            session,
+            tenant_id=world.tenant_id,
+            policy=TenantAccessPolicy.model_validate(
+                {**policy.model_dump(mode="json"), "spaces": named["spaces"]}
+            ),
+        )
+
+    with pytest.raises(ToolError, match="channel-111111 answers for clients"):
+        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+    assert not world.archived(COPY)
+    async with committing_sessionmaker() as session:
+        stored = await load_access_policy(session, tenant_id=world.tenant_id)
+    assert stored.spaces == named["spaces"]
+
+
 async def test_a_channel_retires_only_its_own_copy(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -309,7 +336,7 @@ async def test_a_copy_made_the_workspace_default_is_refused(
             session,
             scope=TenantScopeRef(tenant_id=world.tenant_id),
             tenant_id=world.tenant_id,
-            agent_name=COPY,
+            agent_name="ＣＨＡＮＮＥＬ-１１１１１１",
             mode="agent",
         )
     with pytest.raises(ToolError, match="default for everyone here"):

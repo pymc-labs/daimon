@@ -4,3 +4,4 @@
   A queued follow-up runs unless that person asks again. If its message history
   exceeds the read limit, the follow-up ends without running. Operators can check the answer with
   `daimon who-answers`.
+  An admin moves an agent out of every Space that names it before archiving it.

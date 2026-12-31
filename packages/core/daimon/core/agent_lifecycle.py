@@ -26,13 +26,13 @@ import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_names import same_configured_agent
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
     own_agent_names,
     record_agent_creator,
 )
+from daimon.core.agent_space_references import space_archive_refusal
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
@@ -60,7 +60,6 @@ from daimon.core.stores import (
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
-    compiled_spaces,
     load_access_policy,
     lock_access_policy,
     lock_policy_writes_exclusive_retrying,
@@ -426,15 +425,8 @@ async def archive_agent_and_cleanup(
         await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        held_by = sorted(
-            space.name
-            for space in compiled_spaces(policy).values()
-            if any(same_configured_agent(space.agent, alias) for alias in names)
-        )
-        if held_by:
-            raise UserFacingError(
-                f"{name} answers for {', '.join(held_by)}. Give those Spaces another agent first."
-            )
+        if refusal := space_archive_refusal(policy, name=name, aliases=names):
+            raise UserFacingError(refusal)
         used = {
             alias
             for other in active

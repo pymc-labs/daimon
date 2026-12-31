@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import click
+import httpx
 import pytest
 import yaml
 from click.testing import Result
@@ -40,10 +41,14 @@ from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core import spaces
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy, is_discord_snowflake
+from daimon.core.agent_lifecycle import archive_agent_and_cleanup
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+from daimon.core.defaults.owned import resource_scope
+from daimon.core.errors import UserFacingError
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
 from daimon.core.spaces import CARRIED_KEYS, WORKSPACE, Audience, Call, spaces_of
@@ -82,10 +87,17 @@ from daimon.testing.factories import (
     make_tenant_config,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from hypothesis import given
 from hypothesis import strategies as st
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    list_response,
+    make_archive_agent_handler,
+)
+from mux.testing.isolated_sdk import build_async_anthropic
 from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -574,21 +586,20 @@ async def test_apply_reports_verification_failure_after_commit(
     doc["spaces"]["north"]["mcp_servers"] = {"records": {"options": {"shared": False}}}
     path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
     base = _base(await _check(w, path))
-    write = spaces_cmd.policy_write_transaction
 
     async def unavailable(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
         raise OperationalError(None, None, OSError("test read failure"))
 
     @asynccontextmanager
-    async def write_then_drift(sessions: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID):
-        async with write(sessions, tenant_id=tenant_id) as write_session:
+    async def write_then_drift():
+        async with w.sessions.begin() as write_session:
             yield write_session
-        async with sessions.begin() as session:
-            policy, stored = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+        async with w.sessions.begin() as session:
+            policy, stored = await load_access_policy_and_revision(session, tenant_id=w.tenant)
             assert stored.rev == 1, "the apply committed before the intervening change"
             match drift:
                 case "revision":
-                    await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+                    await set_access_policy(session, tenant_id=w.tenant, policy=policy)
                 case "policy" | "nested-type" | "space-order" | "unreadable-policy":
                     key, value = {
                         "policy": (["excluded_room_ids"], [OPEN_ROOM]),
@@ -605,12 +616,12 @@ async def test_apply_reports_verification_failure_after_commit(
                             "SET policy = jsonb_set(policy, CAST(:key AS text[]), CAST(:value AS jsonb)) "
                             "WHERE tenant_id = :tenant"
                         ),
-                        {"key": key, "value": json.dumps(value), "tenant": tenant_id},
+                        {"key": key, "value": json.dumps(value), "tenant": w.tenant},
                     )
                 case "missing-space":
                     await session.execute(
                         text("DELETE FROM spaces WHERE tenant_id = :tenant AND id = :id"),
-                        {"tenant": tenant_id, "id": named_space_id(tenant_id, "north")},
+                        {"tenant": w.tenant, "id": named_space_id(w.tenant, "north")},
                     )
                 case "missing-pin" | "extra-pin" | "wrong-pin":
                     rooms = {
@@ -618,13 +629,22 @@ async def test_apply_reports_verification_failure_after_commit(
                         "extra-pin": {"north": (NORTH_ROOM,), "south": (SOUTH_ROOM,)},
                         "wrong-pin": {"north": (SOUTH_ROOM,), "south": ()},
                     }[drift]
-                    await space_store.put_named_spaces(session, tenant_id=tenant_id, rooms=rooms)
+                    await space_store.put_named_spaces(session, tenant_id=w.tenant, rooms=rooms)
                 case "database-error":
                     monkeypatch.setattr(spaces_cmd, "load_access_policy_and_revision", unavailable)
 
-    monkeypatch.setattr(spaces_cmd, "policy_write_transaction", write_then_drift)
+    class DriftSessions:
+        def __call__(self) -> AsyncSession:
+            return w.sessions()
+
+        def begin(self):
+            return write_then_drift()
+
+    drift_world = World(
+        cast("async_sessionmaker[AsyncSession]", DriftSessions()), w.tenant, w.person
+    )
     invoke = _spaces_runner(monkeypatch)
-    result = await invoke(w, "apply", str(path), "--base", base, "--stage-only")
+    result = await invoke(drift_world, "apply", str(path), "--base", base, "--stage-only")
     async with w.sessions() as session:
         revisions = await session.scalars(
             text("SELECT rev FROM access_policy_revisions WHERE tenant_id = :tenant ORDER BY rev"),
@@ -1344,7 +1364,83 @@ async def test_apply_stores_one_catalog_spelling_for_two_space_spellings(
     assert stored["north"]["agent"] == stored["south"]["agent"] == "support"
 
 
-def test_case_only_space_agent_edit_keeps_role_effects_and_finds_the_rule() -> None:
+async def test_apply_holds_the_agent_name_while_it_reads_and_writes(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """An archive started after the catalog read cannot retire the new Space's agent."""
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: support\n"))
+    base = _base(await _check(w, path))
+    agent = ma_agent(id="ag_support", tenant_id=w.tenant, name="support")
+    listed, release, archive_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    archive = make_archive_agent_handler(name=agent.name)
+    archived = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal archived
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            if not listed.is_set():
+                listed.set()
+                await release.wait()
+            return list_response([] if archived else [agent.model_dump(mode="json")])
+        if request.method == "POST" and request.url.path.endswith("/archive"):
+            archived = True
+            return archive(request)
+        raise AssertionError(f"unexpected provider request: {request.method} {request.url.path}")
+
+    async with (
+        build_async_anthropic(transport=httpx.MockTransport(handler)) as client,
+        hang_limit("the apply/archive name-lock interleaving"),
+        asyncio.TaskGroup() as tasks,
+    ):
+
+        async def retire() -> str | None:
+            try:
+                archive_started.set()
+                await archive_agent_and_cleanup(
+                    client,
+                    w.sessions,
+                    tenant_id=w.tenant,
+                    name=agent.name,
+                    agent=agent,
+                    scope=resource_scope(tenant_id=str(w.tenant)),
+                )
+            except UserFacingError as err:
+                return str(err)
+            return None
+
+        applying = tasks.create_task(
+            spaces_apply(
+                sessions=w.sessions,
+                console=Console(file=StringIO(), width=400),
+                selector=w.selector,
+                path=path,
+                base=base,
+                stage_only=True,
+                why=None,
+                approved_by=None,
+                os_user="operator",
+                anthropic=client,
+            )
+        )
+        await listed.wait()
+        # A second database session cannot take the name lock once the
+        # catalog is read. The old pre-lock read makes this assertion fail.
+        async with w.sessions.begin() as observer:
+            available = await observer.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"agent_name:{w.tenant}:{normalize_agent_name(agent.name)}"},
+            )
+        assert available is False
+        retiring = tasks.create_task(retire())
+        await archive_started.wait()
+        release.set()
+        await applying
+        assert "support answers for south" in (await retiring or "")
+    assert not archived
+
+
+def test_case_only_space_agent_edit_uses_exact_authorization_rule_key() -> None:
     before = {"outside": spaces.SpaceSpec("outside", guest_roles=("456",), agent="Support")}
     after = {"outside": spaces.SpaceSpec("outside", guest_roles=("456",), agent="support")}
     policy = TenantAccessPolicy(agent_rules={"SUPPORT": AgentRule(runs_in=("room",))})
@@ -1352,7 +1448,14 @@ def test_case_only_space_agent_edit_keeps_role_effects_and_finds_the_rule() -> N
     effects = spaces_cmd._agent_effects(before, after, policy)  # pyright: ignore[reportPrivateUsage]
 
     assert not any("will let" in line for line in effects)
-    assert any("only in room" in line for line in effects)
+    assert not any("only in" in line or "does not admit" in line for line in effects)
+    both = TenantAccessPolicy(
+        agent_rules={
+            "Support": AgentRule(runs_in=("room",)),
+            "support": AgentRule(runs_in=None),
+        }
+    )
+    assert not spaces_cmd._agent_effects(before, after, both)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_check_shows_why_a_workspace_must_be_prepared_again(

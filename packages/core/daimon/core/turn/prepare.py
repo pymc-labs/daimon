@@ -97,7 +97,6 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
-from daimon.core.stores.thread_models import get_thread_choice
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
     get_live_thread_session,
@@ -1041,12 +1040,7 @@ async def record_changed_answer_notices(
 ) -> None:
     """Tell a replacement agent what changed, whichever provider runs its next turn."""
     notices = [RESPONDER_CHANGED_NOTICE]
-    if (
-        admission.model_override is None
-        and admission.backend_thread_id is None
-        and await get_thread_choice(db, tenant_id=tenant_id, platform=platform, thread_id=thread_id)
-        is not None
-    ):
+    if admission.model_fell_back:
         notices.append(MODEL_RESTART_NOTICE)
     await record_agent_notices(
         db,

@@ -60,6 +60,7 @@ from daimon.core.agent_names import (
     catalog_agent_spelling,
     same_configured_agent,
 )
+from daimon.core.agent_ownership import agent_records_in_transaction, lock_agent_names
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
@@ -97,7 +98,7 @@ from daimon.core.stores.access_policy import (
     PolicyBase,
     audience_mode,
     load_access_policy_and_revision,
-    policy_write_transaction,
+    lock_policy_writes_exclusive_retrying,
     set_access_policy,
     spaces_on,
 )
@@ -679,20 +680,15 @@ def _agent_effects(
                 f'The Space "{space.name}" will let agent "{space.agent}" answer outside '
                 f"people with roles {', '.join(gained)} in rooms and DMs, when access allows."
             )
-        try:
-            rule_name = catalog_agent_spelling(space.agent, policy.agent_rules)
-        except AgentNameResolutionError as err:
-            if err.reason != "not found":
-                raise SpacesRefused(str(err)) from err
-            rule_name = None
-        restrictions = agent_invoker_roles(policy, (rule_name,))
+        # Authorization indexes agent rules by the catalog's exact spelling.
+        restrictions = agent_invoker_roles(policy, (space.agent,))
         refused = [role for role in roles if any(role not in allowed for allowed in restrictions)]
         if refused:
             lines.append(
                 f'Agent "{space.agent}" does not admit a person with only '
                 f"roles {', '.join(refused)}."
             )
-        rule = policy.agent_rules.get(rule_name) if rule_name is not None else None
+        rule = policy.agent_rules.get(space.agent)
         if rule is not None and rule.runs_in is not None:
             rooms = ", ".join(rule.runs_in) if rule.runs_in else "no rooms"
             lines.append(f'Agent "{space.agent}" answers these people only in {rooms} and in a DM.')
@@ -1466,18 +1462,36 @@ async def spaces_apply(
     """Write the Spaces of the file at `path` as the next settings revision; that number."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
-    known_agents = (
-        await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
-        if anthropic is not None
-        else None
-    )
-    agent_names = (
-        frozenset(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents)
-        if known_agents is not None
-        else None
-    )
+    try:
+        lock_names = tuple(
+            space.agent
+            for space in spaces_of(load_yaml_spaces_doc(doc, strict_repo_ids=False).policy).values()
+            if space.agent is not None
+        )
+    except ValueError as err:
+        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
-    async with policy_write_transaction(sessions, tenant_id=tenant_id) as session:
+    async with sessions.begin() as session:
+        # Archive takes these locks before the policy lock. Read the catalog
+        # only after acquiring them, so an archive cannot invalidate the plan.
+        await lock_agent_names(session, tenant_id=tenant_id, names=lock_names)
+        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
+        known_agents = (
+            await list_agents_by_tenant(
+                anthropic,
+                tenant_id=tenant_id,
+                records=await agent_records_in_transaction(session),
+            )
+            if anthropic is not None
+            else None
+        )
+        agent_names = (
+            frozenset(
+                agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents
+            )
+            if known_agents is not None
+            else None
+        )
         plan = await _plan(
             session, tenant_id, doc, raw, datetime.now(UTC), agent_names, known_agents
         )

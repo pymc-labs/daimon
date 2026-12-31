@@ -17,6 +17,10 @@ NAME_READERS = (
     "packages/core/daimon/core/who_answers.py",
     "packages/core/daimon/core/turn/prepare.py",
     "packages/core/daimon/core/agent_lifecycle.py",
+    "packages/core/daimon/core/agent_space_references.py",
+    "packages/core/daimon/core/channel_copies.py",
+    "packages/core/daimon/core/answering_map.py",
+    "packages/core/daimon/core/stores/answering.py",
     "packages/core/daimon/core/scope.py",
     "packages/core/daimon/core/stores/agent_rename.py",
     "packages/core/daimon/core/turn/admission.py",
@@ -59,17 +63,224 @@ LOOKUP_EXCEPTIONS = {
     ("packages/core/daimon/core/channel_rules.py", "policy.agent_rules[name]"),
     ("packages/core/daimon/core/channel_rules.py", "policy.agent_rules.get(name"),
     ("packages/core/daimon/core/channel_rules.py", "updated.agent_rules.get(agent_name"),
-    # `rule_name` is the result of catalog_agent_spelling in _agent_effects.
+    # Preview reads the same exact authorization key as runtime. A Space's
+    # configured name has already been resolved to the catalog spelling.
     (
         "packages/adapters/cli/daimon/adapters/cli/commands/spaces.py",
-        "policy.agent_rules.get(rule_name)",
+        "policy.agent_rules.get(space.agent)",
     ),
+    ("packages/core/daimon/core/channel_copies.py", "policy.agent_rules.get(each)"),
     # Main's authorization gates use exact policy keys and retain their
     # separate inputs. Routing's normalized answer may not change those gates.
     ("packages/core/daimon/core/access_policy.py", "policy.agent_rules.get(name)"),
     ("packages/core/daimon/core/permissions.py", "policy.agent_rules[name]"),
     ("packages/core/daimon/core/agent_view.py", "policy.agent_rules.get(name)"),
 }
+
+
+# Every direct caller of the provider archive primitive or the policy-rule
+# clearer has a decision. Only the two live, person-facing archive paths can
+# retire an agent that a stored Space currently names. Maintenance paths have
+# the stated, narrower lifecycle; adding another caller fails this inventory.
+ARCHIVE_CALLERS = {
+    ("agent_lifecycle.py", "_discard_created", "archive_agent"): (
+        "unpublished",
+        "Discards a creation that did not publish an agent.",
+    ),
+    ("agent_lifecycle.py", "archive_agent_and_cleanup", "archive_agent"): (
+        "guarded",
+        "Archives an existing agent only after checking stored Spaces.",
+    ),
+    ("agent_lifecycle.py", "_forget_archived_agent", "without_agent_rules"): (
+        "guarded caller",
+        "Only archive_agent_and_cleanup calls this policy cleanup after its Space guard.",
+    ),
+    ("agent_rename.py", "_archive_retired", "archive_agent"): (
+        "renamed",
+        "Retires seeded provider records after the rename has moved their references.",
+    ),
+    ("channel_copies.py", "archive_channel_copy", "archive_agent"): (
+        "guarded",
+        "Archives an existing copy only after checking stored Spaces.",
+    ),
+    ("channel_copies.py", "archive_channel_copy", "without_agent_rules"): (
+        "guarded",
+        "Clears the copy's rule only after the same Space guard.",
+    ),
+    ("defaults/preflight.py", "check_model_accepted", "archive_agent"): (
+        "probe",
+        "Retires its temporary provider probe, which is not a tenant answer.",
+    ),
+    ("defaults/reconcile_agents.py", "reconcile_agent", "archive_agent"): (
+        "duplicate",
+        "Retires a duplicate while keeping the canonical agent under the configured name.",
+    ),
+    ("defaults/sweep.py", "sweep_removed_agents", "archive_agent"): (
+        "unused sweep",
+        "No product caller invokes this defaults sweep; only isolated maintenance tests do.",
+    ),
+    ("tenant_retirement.py", "deleters.agents", "archive_agent"): (
+        "tenant deletion",
+        "Retires all agents as their entire tenant and policy are deleted.",
+    ),
+}
+
+
+def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
+    found: dict[tuple[str, str], list[int]] = {}
+
+    class Walker(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.functions: list[str] = []
+
+        def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.functions.append(node.name)
+            self.generic_visit(node)
+            self.functions.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._function(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._function(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if (
+                self.functions
+                and isinstance(node.func, ast.Name)
+                and node.func.id
+                in {
+                    "archive_agent",
+                    "without_agent_rules",
+                    "space_archive_refusal",
+                    "_forget_archived_agent",
+                }
+            ):
+                found.setdefault((".".join(self.functions), node.func.id), []).append(node.lineno)
+            self.generic_visit(node)
+
+    Walker().visit(ast.parse(source))
+    return found
+
+
+def _guarded_archive(calls: dict[tuple[str, str], list[int]], owner: str, primitive: str) -> bool:
+    guard = calls.get((owner, "space_archive_refusal"))
+    action = calls.get((owner, primitive))
+    return bool(guard and action and guard[0] < action[0])
+
+
+def _archive_import_aliases(source: str) -> set[str]:
+    return {
+        imported.asname
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.ImportFrom)
+        for imported in node.names
+        if imported.name in {"archive_agent", "without_agent_rules"} and imported.asname is not None
+    }
+
+
+def test_every_agent_archive_and_rule_clear_has_a_space_decision() -> None:
+    core = ROOT / "packages/core/daimon/core"
+    aliases: dict[str, set[str]] = {}
+    for path in core.rglob("*.py"):
+        if "tests" in path.parts:
+            continue
+        if hidden := _archive_import_aliases(path.read_text()):
+            aliases[path.relative_to(core).as_posix()] = hidden
+    assert not aliases, f"archive primitive aliases bypass the caller inventory: {aliases}"
+    calls = {
+        (path.relative_to(core).as_posix(), owner, primitive): lines
+        for path in core.rglob("*.py")
+        if "tests" not in path.parts
+        for (owner, primitive), lines in _archive_calls(path.read_text()).items()
+        if primitive in {"archive_agent", "without_agent_rules"}
+    }
+    assert calls.keys() == ARCHIVE_CALLERS.keys(), (
+        f"unclassified archive paths: {calls.keys() - ARCHIVE_CALLERS.keys()}; "
+        f"gone: {ARCHIVE_CALLERS.keys() - calls.keys()}"
+    )
+    for (path, owner, primitive), (decision, reason) in ARCHIVE_CALLERS.items():
+        assert reason
+        if decision != "guarded":
+            continue
+        sites = _archive_calls((core / path).read_text())
+        assert _guarded_archive(sites, owner, primitive), (path, owner, primitive)
+    lifecycle = _archive_calls((core / "agent_lifecycle.py").read_text())
+    callers = {owner for owner, name in lifecycle if name == "_forget_archived_agent"}
+    assert callers == {"archive_agent_and_cleanup"}
+    sweep_callers = [
+        path
+        for base in (ROOT / "packages/core/daimon", ROOT / "packages/adapters")
+        for path in base.rglob("*.py")
+        if path != core / "defaults/sweep.py"
+        and "tests" not in path.parts
+        and any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "sweep_removed_agents"
+            for node in ast.walk(ast.parse(path.read_text()))
+        )
+    ]
+    assert not sweep_callers, "a product sweep would need the live Space guard"
+    assert not _guarded_archive(
+        _archive_calls("async def bad():\n    await archive_agent(client, id)\n"),
+        "bad",
+        "archive_agent",
+    )
+    assert _archive_import_aliases(
+        "from daimon.core.mux_compat import archive_agent as hidden"
+    ) == {"hidden"}
+
+
+def test_spaces_apply_reads_the_catalog_only_under_agent_then_policy_locks() -> None:
+    source = ROOT / "packages/adapters/cli/daimon/adapters/cli/commands/spaces.py"
+    apply = next(
+        node
+        for node in ast.walk(ast.parse(source.read_text()))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "spaces_apply"
+    )
+    order = (
+        "lock_agent_names",
+        "lock_policy_writes_exclusive_retrying",
+        "list_agents_by_tenant",
+        "_plan",
+        "set_access_policy",
+    )
+    lines = {
+        name: [
+            node.lineno
+            for node in ast.walk(apply)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        ]
+        for name in order
+    }
+    assert all(len(lines[name]) == 1 for name in order), lines
+    assert [lines[name][0] for name in order] == sorted(lines[name][0] for name in order)
+
+
+def test_replacement_notice_uses_admissions_ownership_decision() -> None:
+    source = ROOT / "packages/core/daimon/core/turn/prepare.py"
+    tree = ast.parse(source.read_text())
+    notice = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "record_changed_answer_notices"
+    )
+    assert any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "admission"
+        and node.attr == "model_fell_back"
+        for node in ast.walk(notice)
+    )
+    assert not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "get_thread_choice"
+        for node in ast.walk(tree)
+    ), "preparation must use admission's owned-pick decision"
 
 
 def _name_value(node: ast.AST) -> bool:
@@ -143,6 +354,20 @@ def _raw_name_lookups(source: str) -> list[str]:
 
 
 def test_configured_name_comparisons_have_one_rule() -> None:
+    discovered = {
+        path.relative_to(ROOT).as_posix()
+        for base in (
+            ROOT / "packages/core/daimon/core",
+            ROOT / "packages/adapters/cli/daimon/adapters/cli/commands",
+        )
+        for path in base.rglob("*.py")
+        if path.name != "agent_names.py"
+        and any(
+            token in path.read_text()
+            for token in ("space.agent", "same_configured_agent", "catalog_agent_spelling")
+        )
+    }
+    assert discovered <= set(NAME_READERS), sorted(discovered - set(NAME_READERS))
     unreviewed = {
         (path, expression)
         for path in NAME_READERS
@@ -245,6 +470,12 @@ REFERENCE_ROWS = (
     ),
     (
         1,
+        "packages/core/daimon/core/answering_map.py",
+        "agent_name=space.agent,",
+        "The answer map carries the Space's configured name.",
+    ),
+    (
+        1,
         "packages/core/daimon/core/turn/prepare.py",
         "same_configured_agent(room_config",
         "A Space answer shares a room slot only for the same configured agent.",
@@ -306,8 +537,20 @@ REFERENCE_ROWS = (
     (
         1,
         "packages/core/daimon/core/agent_lifecycle.py",
+        "space_archive_refusal(policy",
+        "Agent archive checks the shared Space refusal before the provider write.",
+    ),
+    (
+        1,
+        "packages/core/daimon/core/agent_space_references.py",
         "same_configured_agent(space.agent",
-        "Archive refuses while any stored Space names the agent.",
+        "One core reader finds stored Spaces naming the agent under any spelling.",
+    ),
+    (
+        1,
+        "packages/core/daimon/core/channel_copies.py",
+        "space_archive_refusal(policy",
+        "Channel-copy archive uses the same Space refusal before the provider write.",
     ),
     (
         1,

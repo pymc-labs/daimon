@@ -42,6 +42,7 @@ FENCED = {
     "discord/daimon/adapters/discord/bot.py",
     "discord/daimon/adapters/discord/commands/direct_messages.py",
     "slack/daimon/adapters/slack/app.py",
+    "slack/daimon/adapters/slack/direct_messages.py",
     "teams/daimon/adapters/teams/app.py",
 }
 
@@ -207,6 +208,7 @@ def test_the_paths_that_never_steer_still_hold_their_reason() -> None:
     for platform in ("cli", "scheduler"):
         for path in (ADAPTERS / platform).glob("daimon/**/*.py"):
             assert not _calls(_tree(path), "offer"), NOT_STEERED["cli and scheduler"]
+            assert not _calls(_tree(path), "offer_for_answer"), NOT_STEERED["cli and scheduler"]
     bursts: DmBursts[str, str] = DmBursts(str, str)
     bursts.open("chat", "first").seconds = 0
     assert bursts.join("chat", "second") is None, NOT_STEERED["dm wait off"]

@@ -1139,6 +1139,7 @@ async def test_live_conversation_choice_keeps_record_validation(selector_host):
             thread_id="chosen-thread",
             provider="openai",
             model="gpt-6-luna",
+            agent_id=agent_id,
         )
         await put_thread_consent(db, platform="slack", thread_id="chosen-thread", revision=choice)
 

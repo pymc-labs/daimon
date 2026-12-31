@@ -21,12 +21,14 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_names import same_configured_agent
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
     own_agent_names,
 )
 from daimon.core.agent_pins import agent_pin_names
+from daimon.core.agent_space_references import space_archive_refusal
 from daimon.core.authz import Action, AgentRef, Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
@@ -64,6 +66,7 @@ ArchiveRefusal = Literal[
     "default_agent",
     "has_rule",
     "channel_default",
+    "space_agent",
 ]
 
 _REFUSALS: dict[ArchiveRefusal, str] = {
@@ -85,14 +88,15 @@ _REFUSALS: dict[ArchiveRefusal, str] = {
         "That agent is still a channel's default. Name the channel being closed, or change "
         "the default first."
     ),
+    "space_agent": "Give the Spaces that name this agent another agent first.",
 }
 
 
 class ChannelCopyArchiveRefused(DaimonError):
     """The archive was refused; the message is person-facing."""
 
-    def __init__(self, reason: ArchiveRefusal) -> None:
-        super().__init__(_REFUSALS[reason])
+    def __init__(self, reason: ArchiveRefusal, *, message: str | None = None) -> None:
+        super().__init__(message or _REFUSALS[reason])
         self.reason: ArchiveRefusal = reason
 
 
@@ -120,7 +124,11 @@ def archive_refusal(
     if closing_channel_id is not None and closing_channel_id != made_for:
         return "other_channel"
     names = {n for n in agent_pin_names(name, metadata) if n}
-    if names & {tenant.agent_name if tenant is not None else None, default.agent_name}:
+    if any(
+        same_configured_agent(alias, configured)
+        for alias in names
+        for configured in (tenant.agent_name if tenant is not None else None, default.agent_name)
+    ):
         return "default_agent"
     closing: set[str] = {closing_channel_id} if closing_channel_id is not None else set()
     for each in names:
@@ -128,7 +136,11 @@ def archive_refusal(
         runs_in = rule.runs_in if rule is not None else None
         if runs_in is not None and (not closing or set(runs_in) - closing):
             return "has_rule"
-    if any(row.agent_name in names and row.channel_id not in closing for row in channels):
+    if any(
+        row.channel_id not in closing
+        and any(same_configured_agent(row.agent_name, alias) for alias in names)
+        for row in channels
+    ):
         return "channel_default"
     return None
 
@@ -204,6 +216,8 @@ async def archive_channel_copy(
             raise ChannelCopyArchiveRefused(
                 "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
             )
+        if refusal := space_archive_refusal(policy, name=name, aliases=names):
+            raise ChannelCopyArchiveRefused("space_agent", message=refusal)
         tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
         refusal = archive_refusal(
             name=name,

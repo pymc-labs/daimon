@@ -4847,21 +4847,23 @@ async def test_changed_room_agent_starts_a_fresh_conversation_in_place(
     assert again.ma_session_id == handed.ma_session_id, "later messages stay with research-bot"
 
 
-async def test_changed_answer_reports_an_unavailable_model_pick_once(
+async def test_deleted_agents_model_pick_sends_no_fallback_to_its_replacement(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores.agent_notices import take_agent_notices
-    from daimon.core.stores.thread_models import set_thread_model
-    from daimon.core.turn.agent_notices import (
-        MODEL_RESTART_NOTICE,
-        RESPONDER_CHANGED_NOTICE,
+    from daimon.core.stores.thread_models import (
+        delete_consents_for_agent,
+        get_thread_model_agent,
+        set_thread_model,
     )
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
 
     tenant, _, deps, admission_deps, first = await _changed_channel_agent(
         db_session, db_session_factory
     )
+    former_owner = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=first.admission.agent.id)
     async with db_session_factory.begin() as session:
         await set_thread_model(
             session,
@@ -4870,7 +4872,14 @@ async def test_changed_answer_reports_an_unavailable_model_pick_once(
             thread_id="thread-1",
             model="gpt-6-luna",
             provider="openai",
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=first.admission.agent.id),
+            agent_id=former_owner,
+        )
+        await delete_consents_for_agent(session, agent_id=former_owner)
+        assert (
+            await get_thread_model_agent(
+                session, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+            )
+            == former_owner
         )
     account = await _account_of(db_session_factory, first.admission.account_id)
     next_turn = await _admit_next(admission_deps, tenant)
@@ -4890,10 +4899,7 @@ async def test_changed_answer_reports_an_unavailable_model_pick_once(
             agent_id="ag_research",
             since=_NOW,
         )
-    assert len(notices) == 2 and set(notices) == {
-        RESPONDER_CHANGED_NOTICE,
-        MODEL_RESTART_NOTICE,
-    }
+    assert notices == [RESPONDER_CHANGED_NOTICE]
     again = await _prepare(
         deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
     )
