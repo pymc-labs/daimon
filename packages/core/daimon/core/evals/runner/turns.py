@@ -1,7 +1,7 @@
 """The production turn port: each item runs as a real turn in the eval tenant.
 
 An item gets its own fork of the arm's agent, its own sandbox pod serving the worker's eval
-environment, a channel naming both, the case's people as principals, its recorded memory and
+environment, a channel naming both, the case's people as principals and
 context, and then turns through the same admit, bind and run path as a chat. The fork's MCP
 tools are custom tools the worker runs (`runner.tools`); tokens minted in its turns carry its
 id, so the world answers their calls.
@@ -73,14 +73,11 @@ from daimon.core.evals.sandbox.runtime import (
     wait_ready,
 )
 from daimon.core.evals.world.dispatch import DAIMON_SERVER, FakeWorld
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import current_eval_item
-from daimon.core.memory_resource import ensure_memory_store_and_mount
 from daimon.core.mux_backend import TurnRuntime, resource_scope
 from daimon.core.mux_compat import (
     archive_agent,
     create_agent,
-    create_memory,
     create_owned_agent,
     create_owned_environment,
     retrieve_agent,
@@ -498,8 +495,6 @@ class EvalTurns:
                     config=ProviderConfig(endpoint=_EVAL_CONTEXT, enabled=True),
                     actor=Subject(is_admin=True),
                 )  # fmt: skip
-        if shared:
-            await self._seed_memory(item)
         return item
 
     async def _own(self, request: TurnRequest, name: str, metadata: Mapping[str, str],
@@ -584,23 +579,6 @@ class EvalTurns:
                    config: Mapping[str, str]) -> PodHandle:  # fmt: skip
         return await start_pod(self.pods, self.world, request, executor, config,
                                control_plane=CONTROL_PLANE_HOSTS[executor])  # fmt: skip
-
-    async def _seed_memory(self, item: _Item) -> None:
-        memory = (item.case.agent_context and item.case.agent_context.memory) or []
-        if not memory:
-            return
-        deps = self.deps
-        mount = await ensure_memory_store_and_mount(
-            deps.anthropic, deps.sessionmaker, tenant_id=item.tenant_id, agent_name=item.name,
-            agent_id=derive_agent_uuid(tenant_id=item.tenant_id, ma_agent_id=item.agent_id),
-            settings=deps.settings,
-        )  # fmt: skip
-        if mount is None:
-            return
-        scope = resource_scope(tenant_id=str(item.tenant_id))
-        for entry in memory:
-            await create_memory(deps.anthropic, mount["memory_store_id"], entry.path,
-                                entry.content, scope=scope)  # fmt: skip
 
     async def _turn(self, item: _Item, request: TurnRequest) -> None:
         deps, case = self.deps, item.case

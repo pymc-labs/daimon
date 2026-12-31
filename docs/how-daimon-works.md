@@ -33,7 +33,7 @@ Use [`daimon workflows verify`](workflows.md#cli) to check the run record. The d
 ## Workspace
 
 A **workspace** is one Discord server, Slack workspace or Microsoft 365
-organisation. Agents, channels, keys, memory, credit and settings all belong to
+organisation. Agents, channels, keys, credit and settings all belong to
 one workspace, and one workspace never reads another's. People in it are members
 or **admins**. See [Isolation](isolation.md) for what each scope owns and
 [Admins](admins.md) for who counts as an admin.
@@ -106,8 +106,7 @@ Forget on your profile.
 <!-- /knowledge -->
 
 **Repository memory** holds notes about a GitHub repo that every agent working on
-it shares. See [Isolation](isolation.md#agent-memory) and
-[Repository memory](context.md#what-it-holds).
+it shares. See [Repository memory](context.md#what-it-holds).
 
 ## Keys and MCP servers
 

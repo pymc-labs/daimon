@@ -8,7 +8,7 @@ has a different id and cannot receive a handoff.
 
 Neither tool writes channel or workspace routing. A handoff binds one thread;
 who answers everywhere else is untouched. But the thread then runs as the
-destination, with its repo, keys, connectors and memory, so a member may only
+destination, with its repo, keys and connectors, so a member may only
 hand a thread to an agent of this channel: the one it answers with, one pinned
 to it, or one of an isolated channel's own agents. Bringing in any other agent
 channels can't be brought in at all. `daimon.core.thread_handoff` decides and
@@ -799,8 +799,8 @@ def register_task_continuity_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         this channel (the one it answers with, or one pinned to it); any other
         needs an admin.
 
-        That agent answers here from now on, with its own keys, connections and
-        memory; conversation, decisions and files move with the requester. When
+        That agent answers here from now on with its own keys and connections.
+        Conversation, decisions and files move with the requester. When
         the person's own message asked for the hand-off, it answers right away (one
         billed turn); otherwise (a routine, a wake, an agent key, a provider switch)
         from their next message.
@@ -844,9 +844,8 @@ def register_task_continuity_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         From the next message here, the agent works in a new empty workspace. It leaves
         behind this task's working files and unfinished work. It keeps everything
-        already posted in this thread, and the agent's saved memory, keys and
-        connections. Nothing is removed until the new working files are ready. Who answers
-        here does not change.
+        already posted in this thread and the agent's keys and connections. Nothing is
+        removed until the new working files are ready. Who answers here does not change.
         """  # noqa: E501
         return await _start_fresh_task_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id

@@ -207,7 +207,14 @@ class SDKCase:
             key=key,
         )
 
-    async def send(self, driver: GeminiManagedAgents, session: Session, key: str) -> None:
+    async def send(
+        self,
+        driver: GeminiManagedAgents,
+        session: Session,
+        key: str,
+        *,
+        environment_id: str | None = None,
+    ) -> None:
         stamp = datetime.now(UTC).isoformat()
         self.trace.queue(
             ScriptedReply(
@@ -220,7 +227,7 @@ class SDKCase:
                         "created": stamp,
                         "updated": stamp,
                         "status": "completed",
-                        "environment_id": "workspace:" + key,
+                        "environment_id": environment_id or "workspace:" + key,
                         "steps": [],
                         "usage": None,
                     },
@@ -556,3 +563,57 @@ async def test_host_sdk_refuses_tls_proxy_and_keylog_before_any_client_effect(
     assert os.environ[name] == value
     assert not keylog.exists()
     assert not case.trace.requests
+
+
+async def test_neutral_fork_keeps_the_source_revision_and_conversation(setup: Setup) -> None:
+    from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
+
+    case = SDKCase(setup)
+    system = f"{SAFETY_BLOCK}\n\nHelp this workspace.\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    async with case.driver() as driver:
+        source = await case.seed(driver, spec().model_copy(update={"system": system}))
+        first = await case.session(driver, source, "source-conversation")
+        await case.send(driver, first, "first-message")
+
+        copy = await fork_host_agent(
+            case.host(driver, "confirmed-copy"),
+            case.sessions,
+            source_name="source",
+            new_name="copy",
+            subject=Subject(is_admin=True, operator=True),
+            default_agent_name=None,
+        )
+        assert copy.agent.revision.agent.spec.name == "copy"
+        assert copy.agent.revision.agent.spec.system == system
+        current = await case.catalog.get_agent(case.scope, "source")
+        assert current is not None
+        assert current.local_revision == 1
+        assert current.agent == source
+        assert current.agent.spec.system == system
+
+        stamp = datetime.now(UTC).isoformat()
+        completed: dict[str, object] = {
+            "id": "first-message",
+            "created": stamp,
+            "updated": stamp,
+            "status": "completed",
+            "environment_id": "workspace:first-message",
+            "steps": [],
+            "usage": None,
+        }
+        case.trace.queue(
+            *(
+                ScriptedReply(
+                    "GET", "/v1beta/interactions/first-message", httpx.Response(200, json=completed)
+                )
+                for _ in range(2)
+            )
+        )
+        follow_up = await driver.sessions.retrieve(case.scope, first.ref, for_reuse=True)
+        assert follow_up.ref.id == first.ref.id
+        assert follow_up.effective_revision == source.revision
+        await case.send(
+            driver, follow_up, "follow-up-message", environment_id="workspace:first-message"
+        )
+    case.trace.assert_consumed()
+    assert json.loads(case.trace.requests[-1].body)["previous_interaction_id"] == "first-message"

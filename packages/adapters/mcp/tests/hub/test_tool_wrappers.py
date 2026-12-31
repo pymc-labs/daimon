@@ -4,6 +4,7 @@ foreign daimon ids the same way ask does -- driven over the wire, not called dir
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -19,7 +20,13 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic, list_response, session_response
+from mux.testing.drivers.anthropic.ma import (
+    build_fake_anthropic,
+    json_body,
+    list_response,
+    make_fake_memory_store_handler,
+    session_response,
+)
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -52,6 +59,8 @@ async def _hub_app(
     *,
     funded: bool = True,
     policy: TenantAccessPolicy | None = None,
+    session_requests: list[dict[str, Any]] | None = None,
+    personal_memory_requests: list[str] | None = None,
 ) -> tuple[Any, str, HubTenant]:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g1")
     principal = await make_platform_principal(
@@ -79,7 +88,13 @@ async def _hub_app(
     def _owner(session_id: str) -> str:
         return _OTHER_ACCOUNT if session_id == _THEIR_HANDLE else mine
 
-    router = build_turn_router(str(tenant.id))
+    echo = {
+        "id": "sevt_wrap_boundary",
+        "type": "user.message",
+        "content": [{"type": "text", "text": "hi"}],
+        "processed_at": datetime(2026, 9, 6, tzinfo=UTC).isoformat(),
+    }
+    router = build_turn_router(str(tenant.id), send_events_data=[echo])
     router.add(
         "GET",
         r"/v1/sessions/([^/]+)$",
@@ -118,6 +133,26 @@ async def _hub_app(
             ]
         ),
     )
+    if session_requests is not None and personal_memory_requests is not None:
+        memory = make_fake_memory_store_handler()
+
+        def create_store(req: httpx.Request, _match: object) -> httpx.Response:
+            name = json_body(req)["name"]
+            if name.startswith("personal "):
+                personal_memory_requests.append(name)
+            return memory(req)
+
+        def create_session(req: httpx.Request, _match: object) -> httpx.Response:
+            session_requests.append(json_body(req))
+            return session_response(
+                session_id=_HANDLE,
+                status="idle",
+                agent_id=AGENT_ID,
+                metadata={"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: mine},
+            )
+
+        router.add("POST", r"/v1/memory_stores$", create_store)
+        router.add("POST", r"/v1/sessions$", create_session)
     runtime = _runtime(build_fake_anthropic(router.dispatch), db_session_factory)
     mcp = build_hub_app(platform="discord", runtime=runtime, auth=auth, billing_config=None)
     daimon_id = str(derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=AGENT_ID))
@@ -372,22 +407,25 @@ async def test_billed_tools_are_refused_for_a_member_outside_the_invoker_allowli
 
 
 @pytest.mark.parametrize("tool", ["ask", "start_turn"])
-async def test_a_hub_turn_mounts_the_callers_personal_memory(
+async def test_a_hub_turn_starts_without_personal_memory(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tool: str
 ) -> None:
-    """A hub caller is a person, verified by their platform login, and only their
-    account can use the handle: their new session carries their personal memory."""
-    from unittest.mock import AsyncMock, patch
-
-    mcp, daimon_id, _hub_tenant = await _hub_app(db_session, db_session_factory)
+    session_requests: list[dict[str, Any]] = []
+    personal_memory_requests: list[str] = []
+    mcp, daimon_id, _hub_tenant = await _hub_app(
+        db_session,
+        db_session_factory,
+        session_requests=session_requests,
+        personal_memory_requests=personal_memory_requests,
+    )
     app = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
-    target = "_ask_impl" if tool == "ask" else "_start_turn_impl"
-    impl = AsyncMock(side_effect=RuntimeError("stop after the call"))
+    result = await _call_tool(
+        app, "/mcp", _TOKEN, name=tool, arguments={"daimon_id": daimon_id, "message": "hi"}
+    )
 
-    with patch(f"daimon.adapters.mcp.tools.hub.{target}", new=impl):
-        await _call_tool(
-            app, "/mcp", _TOKEN, name=tool, arguments={"daimon_id": daimon_id, "message": "hi"}
-        )
-
-    assert impl.await_args is not None, f"{tool} reached the turn implementation"
-    assert impl.await_args.kwargs["personal_memory"] is True
+    [session] = session_requests
+    assert session["agent"] == "ag_parity_test"
+    assert personal_memory_requests == []
+    payload = result["result"]
+    assert not payload.get("isError"), payload
+    assert payload["structuredContent"]["handle"] == "ses_wrap_001"

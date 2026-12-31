@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from daimon.core.features.model_input import SessionToolset
+from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.features.tool_gate import SELF_KNOWLEDGE_TOOLS, server_gate_key
@@ -277,3 +278,36 @@ def test_search_walks_the_tree_once_per_root_and_skips_links_as_it_walks(tmp_pat
     )
     (library.source / "packages/core/later.py").write_text("needle\n")
     assert "later.py" not in library.search_source("needle"), "the image is immutable: no rewalk"
+
+
+def test_self_knowledge_search_omits_retired_agent_memory_claims() -> None:
+    root = Path(__file__).resolve().parents[3]
+    library = Library(root / "docs", root, "", "", "", False)
+    claims = (
+        "Memory across replies",
+        "Memory and web fetch with nobody in the conversation",
+        "Memory moves only to or from self-hosted",
+        "| Shared memory store |",
+        "| Personal memory store |",
+        "OAuth grants, personal memory,",
+        "agents keep normal memory and sessions and can recall information in other channels",
+    )
+    assert [
+        claim
+        for claim in claims
+        if not library.search_docs(claim).partition("\n\n")[2].startswith("Nothing matches ")
+    ] == []
+
+
+def test_setup_guidance_description_does_not_name_memory() -> None:
+    assert "memory" not in FEATURES["guidance"].doc
+
+
+def test_isolation_docs_do_not_claim_release_locks_memory_off() -> None:
+    root = Path(__file__).resolve().parents[3]
+    assert "locks it off by default" not in (root / "docs/isolation.md").read_text()
+
+
+def test_overview_does_not_list_agent_memory_as_a_workspace_resource() -> None:
+    root = Path(__file__).resolve().parents[3]
+    assert "keys, memory, credit" not in (root / "docs/how-daimon-works.md").read_text()
