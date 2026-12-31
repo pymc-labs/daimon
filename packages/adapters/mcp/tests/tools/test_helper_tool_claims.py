@@ -15,7 +15,6 @@ from typing import Any
 
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.core.features.registry import FEATURES
-from daimon.core.self_helpers import TURN_BUDGET_USD
 from fastmcp import FastMCP
 
 _ROOT = Path(__file__).resolve().parents[5]
@@ -129,6 +128,6 @@ async def test_every_sentence_the_agent_reads_about_helpers_is_backed_or_advice(
         assert _exists(node_id), f"{node_id} backs {key!r} but does not exist"
 
 
-def test_a_wait_ends_before_a_minute_and_the_setting_names_the_limit_it_enforces() -> None:
+def test_a_wait_ends_before_a_minute_and_the_setting_names_its_limit() -> None:
     assert tool.WAIT_S < 60, "wait_for_helpers says it returns after under a minute"
-    assert f"${TURN_BUDGET_USD} a message" in FEATURES["ask_agents"].doc, "the setting's limit"
+    assert "share $10 a message" in FEATURES["ask_agents"].doc

@@ -26,7 +26,6 @@ from daimon.core.features.registry import BUILTIN_TOOLS
 from daimon.core.helper_spend import (
     BUDGET_SPENT,
     UNPRICED,
-    UNREPORTED_USD,
     HelperBudget,
     HelperPrice,
     helper_price,
@@ -34,7 +33,6 @@ from daimon.core.helper_spend import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.pricing import MODEL_PRICING, provider_prices
 from daimon.core.scope import HelperTarget
-from daimon.core.self_helpers import TURN_BUDGET_USD
 from daimon.core.stores import agent_owners
 from daimon.core.stores.domain import FeatureTarget, HelperSetup, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -535,22 +533,22 @@ async def test_a_running_helper_is_priced_from_what_it_used(
         observed_at=NOW, id="lost", completeness="unknown", input_tokens=None, output_tokens=None
     )
     assert other.cost(used(known, lost), ended=False) == counted, "it may still be reported"
-    assert other.cost(used(known, lost), ended=True) == counted + UNREPORTED_USD
+    assert other.cost(used(known, lost), ended=True) == counted + 1
     lite = ("gemini", "gemini-3.5-flash-lite")
     third = HelperPrice("gemini", provider_prices("gemini.inline_reuse")[lite])
     odd = used(observation("gemini", observed_at=NOW, input_cache_write_tokens=1))
     assert third.cost(odd, ended=False) == 0, "its price list has no rate for that"
-    assert third.cost(odd, ended=True) == UNREPORTED_USD
+    assert third.cost(odd, ended=True) == 1
     said: list[Any] = [TextBlock(kind="text", text="Half an answer")]
     for each in (price, other):
         assert each.cost(TurnState(content=said), ended=False) == 0
-        assert each.cost(TurnState(content=said), ended=True) == UNREPORTED_USD, "never free"
+        assert each.cost(TurnState(content=said), ended=True) == 1, "never free"
         assert each.cost(TurnState(), ended=True) == 0, "a provider that was down cost nothing"
-        assert each.cost(TurnState(), ended=True, stopped=True) == UNREPORTED_USD
+        assert each.cost(TurnState(), ended=True, stopped=True) == 1
 
 
 def test_helpers_share_one_budget_and_a_cost_never_shrinks() -> None:
-    budget, half = HelperBudget(), TURN_BUDGET_USD / 2
+    budget, half = HelperBudget(), Decimal(5)
     budget.note("copy", half)
     budget.note("copy", half + 1)
     assert budget.refusal() is None, "a run's newer cost replaces its older one"

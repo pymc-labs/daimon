@@ -15,7 +15,6 @@ from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnSt
 from daimon.core.turn.status_lines import (
     CARD_SECTIONS,
     DRAFT_LOG_LINES,
-    MAX_HELPER_LINES,
     MAX_PLAN_LINES,
     draft_log,
     format_draft,
@@ -576,7 +575,6 @@ def test_too_many_helpers_keep_the_running_ones_in_view() -> None:
     helpers = [_helper(f"H{i}", "done") for i in range(6)]
     helpers += [_helper("Late", "running"), _helper("Queued", "queued")]
     lines = format_helper_lines(helpers)
-    assert len(lines) == MAX_HELPER_LINES
     assert lines == (
         "☑️ H0",
         "☑️ H1",

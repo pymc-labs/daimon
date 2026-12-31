@@ -325,10 +325,10 @@ async def test_parallel_asks_cannot_pass_the_cap_and_never_share_a_lane(
             return None
         return row.lane
 
-    lanes = await asyncio.gather(*(ask(at) for at in range(helper_asks.MAX_ASKS + 5)))
+    lanes = await asyncio.gather(*(ask(at) for at in range(25)))
 
     made = [lane for lane in lanes if lane is not None]
-    assert sorted(made) == sorted(f"self~{n}" for n in range(1, helper_asks.MAX_ASKS + 1))
+    assert sorted(made) == sorted(f"self~{n}" for n in range(1, 21))
     assert lanes.count(None) == 5, "the rest were refused"
 
 

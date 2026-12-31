@@ -3,18 +3,21 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
-from daimon.core.helper_folder import FOLDER_FULL
+from daimon.core.helper_folder import FOLDER_FULL, MAX_FOLDER_BYTES, MAX_FOLDER_FILES
+from daimon.core.helper_spend import UNREPORTED_USD
 from daimon.core.helpers import (
     MAX_REPLY_CHARS,
     MAX_RUNNING,
     _Desk,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.output_runtime import SessionOutput
+from daimon.core.self_helpers import TURN_BUDGET_USD
 from daimon.core.stores import helper_asks, helper_folder
 from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
@@ -772,3 +775,18 @@ async def test_two_outputs_with_one_name_are_both_kept(db_committing_engine: Asy
 async def _files(entries: dict[str, bytes]):
     for path, content in entries.items():
         yield path, content
+
+
+def test_the_limits_the_docs_promise_are_the_ones_enforced() -> None:
+    page = " ".join((Path(__file__).resolve().parents[3] / "docs/helpers.md").read_text().split())
+    for promise, limit, enforced in (
+        ("Three helpers run at once", 3, MAX_RUNNING),
+        ("at most 20 asks", 20, helper_asks.MAX_ASKS),
+        ("The folder holds 200 MB", 200_000_000, MAX_FOLDER_BYTES),
+        ("and 1,000 files", 1_000, MAX_FOLDER_FILES),
+        ("at most 24 MB a file", 24_000_000, MAX_UPLOAD_BYTES),
+        ("share a $10 budget", 10, TURN_BUDGET_USD),
+        ("counts as $1.", 1, UNREPORTED_USD),
+    ):
+        assert promise in page, f"docs/helpers.md no longer says {promise!r}"
+        assert enforced == limit, promise
