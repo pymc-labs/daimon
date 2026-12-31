@@ -50,7 +50,7 @@ from .conftest import PUBLIC_URL, FakeUpstream, WebClientFactory, discord_settin
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
 _CHANNEL = "123456789012345678"
-DAIMON_PICKS = "Daimon chooses the agent for a new routine. Leave the agent out and try again."
+DAIMON_PICKS = "Daimon now chooses the agent for a new routine. Reload the page and try again."
 PLACE_AGENT = (
     "Daimon picks the agent for a routine from where it posts, and that agent isn't available "
     "to you here. Ask an admin."

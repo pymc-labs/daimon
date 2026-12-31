@@ -96,6 +96,19 @@ class Office:
                 now=_NOW,
             )
 
+    async def hold(self, role: str) -> None:
+        """Rooms are held to their insiders, and Mia has only `role`."""
+        async with self.factory.begin() as db:
+            await hold_audience(db, self.tenant_id)
+            await upsert_member(
+                db,
+                tenant_id=self.tenant_id,
+                platform_user_id=MIA,
+                is_admin=False,
+                now=_NOW,
+                role_ids=[role],
+            )
+
     async def seed(self, *, owner: str = MIA, **fields: Any) -> RoutineRow:
         """A routine saved with W before this change, under the name W had then."""
         async with self.factory.begin() as db:
@@ -326,11 +339,19 @@ async def test_a_routine_a_member_may_not_see_stays_missing(office: Any, agent_i
     [
         (INTERNAL_ROLE, True, IN_ROOM, (200, "ag_x")),
         (INTERNAL_ROLE, False, IN_ROOM, (422, PLACE_AGENT)),
-        ("9002", True, IN_ROOM, (422, "Pick a channel from the list.")),
-        ("9002", False, IN_ROOM, (422, "Pick a channel from the list.")),
+        ("9002", True, IN_ROOM, (422, HELD)),
+        ("9002", False, IN_ROOM, (422, HELD)),
+        ("9002", True, IN_DM, (422, HELD)),
         ("9002", True, {}, (422, HELD)),
     ],
-    ids=["internal", "internal-unlisted", "outside", "outside-unlisted", "outside-nowhere"],
+    ids=[
+        "internal",
+        "internal-unlisted",
+        "outside",
+        "outside-unlisted",
+        "outside-dm",
+        "outside-nowhere",
+    ],
 )
 async def test_a_member_with_no_internal_role_saves_no_routine(
     office: Any, role: str, listed: bool, place: dict[str, Any], answer: tuple[int, str]
@@ -338,16 +359,7 @@ async def test_a_member_with_no_internal_role_saves_no_routine(
     """On Discord with `audience_hold` on. So asking the place with no person never gives
     an outside person the staff's agent, even one their web grant lists."""
     async with office() as here:
-        async with here.factory.begin() as db:
-            await hold_audience(db, here.tenant_id)
-            await upsert_member(
-                db,
-                tenant_id=here.tenant_id,
-                platform_user_id=MIA,
-                is_admin=False,
-                now=_NOW,
-                role_ids=[role],
-            )
+        await here.hold(role)
         if not listed:
             await here.web_off(X)
         res = await here.create(**place)
@@ -355,6 +367,28 @@ async def test_a_member_with_no_internal_role_saves_no_routine(
     said = res.json()["agent"]["id"] if res.status_code == 200 else res.json()["detail"]
     assert (res.status_code, said) == answer
     assert saved == (["ag_x"] if answer[0] == 200 else [])
+
+
+@pytest.mark.parametrize("who", ["member", "owner"])
+async def test_a_held_person_learns_nothing_from_the_agent_they_name(office: Any, who: str) -> None:
+    """DMs go to D, so naming D, naming another, naming one that does not exist and naming
+    none must read the same. An owner on the web can be held on Discord like anyone."""
+    held = (
+        "this conversation is held to the channel it runs in, so it can't use routines. "
+        "Tell the caller. Do not retry."
+    )
+    async with office(who) as here:
+        await here.hold("9002")
+        named = [
+            await here.create(**IN_DM, **pick)
+            for pick in ({"agent_id": D}, {"agent_id": W}, {"agent_id": "ag_none"}, {})
+        ]
+        assert await here.saved() == []
+        row = await here.seed()
+        path = f"/api/routines/{row.id}"
+        edits = [await here.client.patch(path, json={"agent_id": agent}) for agent in (W, X)]
+    assert [refused(res) for res in named] == [(422, held)] * 4
+    assert [refused(res) for res in edits] == [(422, held)] * 2
 
 
 async def test_an_admin_picks_and_changes_the_agent(office: Any) -> None:

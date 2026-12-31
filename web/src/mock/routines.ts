@@ -3,6 +3,9 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { CatchUp, Choices, Destination, NewRoutine, Routine, RoutineChange } from "@/modules/routines/types"
 import { fromCron } from "@/modules/routines/cron"
+import { chosen, onWebForMe } from "./admin"
+import { roster } from "./agents"
+import { fallbackAgent } from "./channels"
 import { forbidden, notFound, unauthorized, wait } from "./util"
 import { AGENTS, me } from "./world"
 
@@ -58,8 +61,28 @@ const words = (cron: string, tz: string) => {
 }
 const dest = (id: string | null | undefined) => (id ? DESTINATIONS.find((d) => d.id === id) ?? null : null)
 const admin = () => me()?.role === "owner" || me()?.role === "admin"
-/** The agent every place answers with here; a member's routine gets it. */
-const PLACE_AGENT = AGENTS[0]!
+/** The agent of the place a member's new routine posts to, as the server picks it; null when it isn't theirs to use here. */
+function placeAgent(b: NewRoutine): { id: string; name: string } | null {
+  type Rec = ReturnType<typeof roster.all>[number]
+  const config = (r: Rec) => r.versions.at(-1)!.config
+  const named = (test: (r: Rec) => boolean) => {
+    const r = roster.all().find(test)
+    return r && { id: r.id, name: config(r).name }
+  }
+  const gone = { id: null, name: null }
+  const channel = dest(b.destination)?.name
+  // A default kept as a name is one agent only when exactly one carries it, however it is capitalised.
+  const same = (x: string, y: string) => x.trim().toLowerCase() === y.trim().toLowerCase()
+  const byName = (name: string) => {
+    const found = roster.all().filter((r) => same(config(r).name, name))
+    return found.length === 1 ? { id: found[0]!.id, name: config(found[0]!).name } : gone
+  }
+  const own = b.dm ? chosen.dm() && byName(chosen.dm()!)
+    : channel ? named((r) => !!config(r).places?.some((p) => p.kind === "channel" && p.default && p.name === channel))
+      : named((r) => r.id === chosen.web()) ?? gone
+  const { id, name } = own || fallbackAgent()
+  return id && name && onWebForMe(id) ? { id, name } : null
+}
 const offered = (b: { destination?: string | null; dm?: boolean }) => b.dm || b.destination == null || CHANNELS.some((d) => d.id === b.destination)
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
 
@@ -85,9 +108,9 @@ export const routinesHandlers: HttpHandler[] = [
     const b = (await request.json()) as NewRoutine
     if (!b.cron.trim() || b.cron.trim().split(/\s+/).length !== 5) return invalid("That schedule or time zone isn't valid.")
     if (!offered(b)) return invalid("Pick a channel from the list.")
-    if (!admin() && b.agent_id != null && b.agent_id !== PLACE_AGENT.id) return invalid("Daimon chooses the agent for a new routine. Leave the agent out and try again.")
-    const a = admin() ? AGENTS.find((x) => x.id === b.agent_id) : PLACE_AGENT
-    if (!a) return invalid("Pick an agent from the list.")
+    const a = admin() ? AGENTS.find((x) => x.id === b.agent_id) : placeAgent(b)
+    if (!a) return invalid(admin() ? "Pick an agent from the list." : "Daimon picks the agent for a routine from where it posts, and that agent isn't available to you here. Ask an admin.")
+    if (!admin() && b.agent_id != null && b.agent_id !== a.id) return invalid("Daimon now chooses the agent for a new routine. Reload the page and try again.")
     const r: Stored = {
       id: `r${Date.now()}`, name: b.name?.trim() || null, owner_id: m.id, owner: m.name, mine: true, agent: { id: a.id, name: a.name }, cron: b.cron, timezone: b.timezone,
       schedule: words(b.cron, b.timezone), message: b.message, enabled: true, catch_up: b.catch_up as CatchUp, destination: b.dm ? null : dest(b.destination), dm: !!b.dm, sandbox_tools: false,

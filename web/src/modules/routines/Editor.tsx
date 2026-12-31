@@ -101,7 +101,7 @@ export function Editor({ routine, choices, onDone }: { routine?: Routine; choice
     setDest(first.dest); setMessage(first.message); setCatchUp(first.catchUp)
   }
 
-  const picksAgent = choices.can_pick_agent
+  const picksAgent = choices.can_pick_agent ?? true
   // The agent and destination a routine already has stay pickable even if the lists no longer hold them.
   const agents = routine && !choices.agents.some((a) => a.id === routine.agent.id) ? [routine.agent, ...choices.agents] : choices.agents
   const dests = routine?.destination && !choices.destinations.some((d) => d.id === routine.destination!.id) ? [routine.destination, ...choices.destinations] : choices.destinations

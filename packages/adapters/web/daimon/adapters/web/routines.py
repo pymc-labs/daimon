@@ -25,6 +25,7 @@ from daimon.core import credit_views, routine_service
 from daimon.core.agent_names import same_configured_agent
 from daimon.core.authz import Action, Place, Surface, authorize
 from daimon.core.cron_words import schedule_words
+from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_names import UNNAMED_CHANNEL
@@ -63,7 +64,7 @@ Manager = Annotated[WebCaller, Depends(requires("routines.manage"))]
 GONE = "This routine isn't here."
 BAD_SCHEDULE = "That schedule or time zone isn't valid."
 PICK_AGENT = "Pick an agent from the list."
-DAIMON_PICKS = "Daimon chooses the agent for a new routine. Leave the agent out and try again."
+DAIMON_PICKS = "Daimon now chooses the agent for a new routine. Reload the page and try again."
 KEEPS_AGENT = "You can't change this routine's agent. Ask an admin."
 PLACE_AGENT = (
     "Daimon picks the agent for a routine from where it posts, and that agent isn't "
@@ -367,6 +368,14 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         )
         return env, acting, principal.platform
 
+    def require_allowed(acting: RoutineCaller) -> None:
+        """One who may not use routines at all hears only that, before any agent is looked
+        at: never whether an agent they named exists or answers somewhere."""
+        try:
+            routine_service.require_allowed(acting)
+        except RoutineRefused as refused:
+            raise _refusal(refused) from refused
+
     def require_linked(chat_platform: str, linked_platform: str) -> None:
         """A routine runs as its owner's chat account, so only a linked one can own it."""
         if linked_platform != chat_platform:
@@ -400,7 +409,9 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         except RoutineRefused as refused:
             raise _refusal(refused) from refused
         listed = await runtime.agents.agents(anthropic(), tenant_id, records=runtime.sessionmaker)
-        async with runtime.sessionmaker() as db:
+        # One snapshot: the channel's and the workspace's settings are read as they stood
+        # together, never one from before a change and one from after.
+        async with read_only_snapshot(runtime.sessionmaker) as db:
             agent = await place_agent(
                 db,
                 runtime,
@@ -410,8 +421,9 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                 destination_id=destination_id,
                 agents=listed,
             )
-            if agent is None:
-                raise HTTPException(status_code=422, detail=PLACE_AGENT)
+        if agent is None:
+            raise HTTPException(status_code=422, detail=PLACE_AGENT)
+        async with runtime.sessionmaker() as db:
             # Read again: a grant may have been taken away since `acting` was built.
             principal = await caller.principal(db)
             still = await chattable(
@@ -551,6 +563,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
     async def create(body: NewBody, caller: Manager) -> Routine:  # pyright: ignore[reportUnusedFunction]
         env, acting, linked = await service(caller)
         require_linked(acting.platform, linked)
+        require_allowed(acting)
         kind = _kind(body.dm, body.destination)
         destination_id = None if body.dm else body.destination
         if acting.is_admin:
@@ -588,6 +601,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         env, acting, linked = await service(caller)
         # A changed routine runs as whoever changed it, so that must be a linked account.
         require_linked(acting.platform, linked)
+        require_allowed(acting)
         name = None
         if body.agent_id is not None and acting.is_admin:
             async with runtime.sessionmaker() as db:

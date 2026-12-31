@@ -60,6 +60,23 @@ describe("routine editor", () => {
     expect(screen.getByText("Add routine")).toBeDisabled()
   })
 
+  it("lets a person pick from an older server's agents, which says nothing of who picks", async () => {
+    const { agents, destinations } = ADMIN
+    const { onDone, sent } = open({ agents, destinations, can_create: true, can_dm: true, platform: "discord" })
+    expect(screen.getByLabelText("Agent")).toBeInTheDocument()
+    write("post the numbers")
+    fireEvent.click(screen.getByText("Add routine"))
+    await waitFor(() => expect(onDone).toHaveBeenCalledWith("job-2"))
+    expect(sent()).toMatchObject({ agent_id: "agent-1" })
+  })
+
+  it("adds nothing on an older server that lists no agent, since that server needs one", () => {
+    open({ agents: [], destinations: [], can_create: true, can_dm: true, platform: "discord" })
+    expect(screen.getByLabelText("Agent")).toBeInTheDocument()
+    write("post the numbers")
+    expect(screen.getByText("Add routine")).toBeDisabled()
+  })
+
   it("sends nothing once the agent an admin had picked is gone", async () => {
     const fetched = vi.fn().mockResolvedValue(json({ id: "job-2" }))
     vi.stubGlobal("fetch", fetched)
