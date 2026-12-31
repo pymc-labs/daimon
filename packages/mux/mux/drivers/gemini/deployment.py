@@ -25,6 +25,7 @@ from mux.drivers.clients import LoopClients, key_digest
 from mux.drivers.gemini.catalog_transport import AgentCatalogTransport, SDKAgentCatalogTransport
 from mux.drivers.gemini.mcp_auth import RedactedCredential
 from mux.drivers.gemini.transport import (
+    DispatchCheck,
     EnvironmentListing,
     MountEchoBook,
     Object,
@@ -216,9 +217,11 @@ class _ConfiguredTransport:
         *,
         protect_storage_credentials: bool = False,
         clients: GeminiClients | None = None,
+        dispatch_check: DispatchCheck | None = None,
     ) -> None:
         self._api_key = api_key
         self._clients = clients
+        self._dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = set()
         # Interaction id -> digests of mount and MCP headers sent (never the token).
@@ -240,6 +243,7 @@ class _ConfiguredTransport:
             storage_tokens=self._storage_tokens,
             mount_echoes=self._mount_echoes,
             mcp_tokens=self._mcp_tokens,
+            dispatch_check=self._dispatch_check,
         )
 
     @asynccontextmanager

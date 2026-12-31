@@ -11,6 +11,7 @@ import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from collections.abc import Set as AbstractSet
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, NoReturn, Protocol, cast, runtime_checkable
@@ -23,6 +24,7 @@ from google.genai._interactions import APIConnectionError, APIError, APIStatusEr
 from pydantic import JsonValue
 
 from mux.contracts.errors import ProviderErrorCategory, bounded_retry_after, redact_native_text
+from mux.contracts.ids import SkillRef
 from mux.drivers.gemini.mcp_auth import (
     RedactedCredential,
     contains_secret,
@@ -53,6 +55,25 @@ PATH_NOT_FOUND = "path_not_found"
 """The `native_code` of a `not_found` for a path in an environment that does exist."""
 log = logging.getLogger(__name__)
 type Object = dict[str, JsonValue]
+
+
+class DispatchCheck(Protocol):
+    """Raise ContainmentRefused to stop the dispatch. Report only ids, kinds, counts or digests."""
+
+    async def request(self, final: Mapping[str, JsonValue]) -> None: ...
+    async def environment(self, config: Mapping[str, JsonValue]) -> None: ...
+    async def upload(self, environment_id: str, path: str, archive: bytes) -> None: ...
+
+
+@dataclass(frozen=True)
+class DispatchFacts:
+    session_id: str
+    environment_id: str | None
+    previous_interaction_id: str | None
+    pin: SkillRef | None = None
+
+
+dispatch_facts: ContextVar[DispatchFacts | None] = ContextVar("dispatch_facts", default=None)
 
 
 @dataclass(frozen=True)
@@ -784,7 +805,9 @@ class SDKTransport:
         storage_tokens: set[RedactedCredential] | None = None,
         mount_echoes: MountEchoBook | None = None,
         mcp_tokens: set[RedactedCredential] | None = None,
+        dispatch_check: DispatchCheck | None = None,
     ) -> None:
+        self._dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = (
             storage_tokens if storage_tokens is not None else set()
@@ -856,11 +879,14 @@ class SDKTransport:
         return f"{prefix}/{self._raw.api_version}/environments/{name}{tail}"
 
     async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
+        body = dict(config)
+        if self._dispatch_check is not None:
+            await self._dispatch_check.environment(body)
         response = await provider_call(
             self._raw.post(
                 f"/{self._raw.api_version}/environments",
                 cast_to=httpx.Response,
-                body=dict(config),
+                body=body,
                 options={"headers": {"Api-Revision": API_REVISION}},
             )
         )
@@ -892,6 +918,8 @@ class SDKTransport:
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
     ) -> None:
         params = {"extract": "true", **({"overwrite": "true"} if overwrite else {})}
+        if self._dispatch_check is not None:
+            await self._dispatch_check.upload(environment_id, path, archive)
         await provider_call(
             self._raw.put(
                 # A trailing slash names the directory the archive unpacks into.
@@ -1061,10 +1089,21 @@ class SDKTransport:
             or bool(self._mcp_tokens)
             or network_transform_present(bounded)
         )
-        if model_request(bounded):
+        capped = model_request(bounded)
+        selector = string(bounded["model" if capped else "agent"])
+        if self._dispatch_check is not None:
+            # Include the SDK's default fields in its merge order, so the check
+            # sees the full body even when a caller omitted one of them.
+            if capped:
+                body: Object = {"input": [], "model": selector, "background": True, "store": True}
+            else:
+                body = {"input": [], "background": True, "store": True, "agent": selector}
+            bounded = {**body, **bounded}
+            await self._dispatch_check.request(bounded)
+        if capped:
             response = await provider_call(
                 self._interactions.with_raw_response.create(
-                    model=string(bounded["model"]),
+                    model=selector,
                     input=[],
                     background=True,
                     store=True,
@@ -1075,7 +1114,7 @@ class SDKTransport:
         else:
             response = await provider_call(
                 self._interactions.with_raw_response.create(
-                    agent=string(bounded["agent"]),
+                    agent=selector,
                     input=[],
                     background=True,
                     store=True,

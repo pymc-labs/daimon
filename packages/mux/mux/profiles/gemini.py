@@ -22,6 +22,8 @@ INLINE_REUSE_ID: Final[InlineReuseId] = "gemini.inline_reuse"
 SESSION_NAMESPACE: Final = "gemini.session"
 WITHHOLD_BUILTINS: Final = "withhold_builtins"
 """A `gemini.session` key: True runs the session without its agent's built-in tools."""
+CONTAINED_TOOLS: Final = "contained_tools"
+"""A `gemini.session` key mapping declared server names to allowed tools."""
 
 #: Opt-in models, defined once: each is its own single attempt, never the Flash
 #: fallback chain, and is selectable only while the host holds a current price.

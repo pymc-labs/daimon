@@ -21,7 +21,7 @@ from mux.drivers.gemini.transport import (
     object_value,
     string,
 )
-from mux.errors import ProviderError, UnsupportedCapability
+from mux.errors import ContainmentRefused, ProviderError, UnsupportedCapability
 from mux.profiles.gemini import OPT_IN_MODELS
 
 log = logging.getLogger(__name__)
@@ -39,8 +39,7 @@ class FlashAttempt:
     outcome: Literal["accepted", "refused", "unknown"]
     http_status: int | None = None
     interaction_id: str | None = None
-    # False only when the create provably never reached Google (its connection
-    # failed): nothing was sent, so its hold is freed at once.
+    # False when dispatch was refused locally or the connection never opened.
     sent: bool = True
     # The wait Google named for a rate limit, in seconds.
     retry_after_s: float | None = None
@@ -187,6 +186,9 @@ class FlashTransport:
                 model=model, attempt=attempt, outcome="accepted", interaction_id=interaction
             )
             return reply
+        except ContainmentRefused:
+            receipt = FlashAttempt(model=model, attempt=attempt, outcome="refused", sent=False)
+            raise
         except ProviderError as error:
             refused = error.category == "overloaded" and error.native_code == "503"
             rejected = definite_rejection(error)

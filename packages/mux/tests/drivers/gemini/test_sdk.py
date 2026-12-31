@@ -2,7 +2,7 @@
 
 import contextlib
 import json
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -24,7 +24,7 @@ from mux.drivers.gemini.transport import (
     SDKTransport,
     close_iterator,
 )
-from mux.errors import ProviderError
+from mux.errors import ContainmentRefused, ProviderError
 from pydantic import JsonValue
 
 
@@ -98,6 +98,12 @@ async def test_sdk_submits_documented_antigravity_extra_body_and_reads_steps() -
             }
         )
         assert response["id"] == "i1" and response["steps"] == []
+        assert captured[0].content == (
+            b'{"input":[{"type":"text","text":"hello"}],"background":true,"store":true,'
+            b'"agent":"antigravity-preview-05-2026",'
+            b'"agent_config":{"type":"antigravity","model":"gemini-3.8-flash"},'
+            b'"environment":"remote","tools":[]}'
+        )
         posted = json.loads(captured[0].content)
         assert posted["tools"] == []
         assert posted["agent_config"]["type"] == "antigravity"
@@ -974,6 +980,11 @@ async def test_sdk_effort_when_a_model_interaction_then_rides_generation_config(
         stack.callback(client.close)
         stack.push_async_callback(client.aio.aclose)
         await SDKTransport(client).create(body)
+    assert captured[0].content == (
+        b'{"input":[{"type":"text","text":"question"}],"model":"gemini-3.8-flash",'
+        b'"background":true,"store":true,'
+        b'"generation_config":{"max_output_tokens":4096,"thinking_level":"low"},"tools":[]}'
+    )
     posted = json.loads(captured[0].content)
     assert posted["generation_config"]["thinking_level"] == "low", (
         "a model interaction sends effort in generation_config"
@@ -1012,3 +1023,36 @@ async def test_an_event_stream_waits_twenty_minutes_between_bytes_a_plain_read_d
     assert timeouts["get"] == {"connect": None, "read": None, "write": None, "pool": None}, (
         "a plain read is unchanged"
     )
+
+
+async def test_dispatch_check_precedes_environment_post() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"id": "workspace"})
+
+    class Check:
+        async def request(self, final: Mapping[str, JsonValue]) -> None:
+            pytest.fail("unexpected interaction")
+
+        async def environment(self, config: Mapping[str, JsonValue]) -> None:
+            assert config == {"network": {"mode": "disabled"}}
+            raise ContainmentRefused("session", "environment")
+
+        async def upload(self, environment_id: str, path: str, archive: bytes) -> None:
+            pytest.fail("unexpected upload")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = genai.Client(
+            api_key="offline-fixture",
+            http_options=HttpOptions(httpx_async_client=http),
+        )
+        try:
+            with pytest.raises(ContainmentRefused):
+                await SDKTransport(client, dispatch_check=Check()).create_environment(
+                    {"network": {"mode": "disabled"}}
+                )
+        finally:
+            await client.aio.aclose()
+    assert captured == []
