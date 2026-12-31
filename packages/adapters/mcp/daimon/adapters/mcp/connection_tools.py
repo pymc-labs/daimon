@@ -99,7 +99,8 @@ class Connection:
     """One connection `caller` reaches. `only` is all a workflow step's tool list, or a
     private job's, leaves of it: no other tool, and no skill or knowledge. `refusal` is what a
     call to any other is told. `mark` is said in a list of a connection that not everyone in the
-    room has."""
+    room has. `contained` is one whose `only` a contained run's grant cut: nothing outside it is
+    named."""
 
     deps: CallDeps
     caller: Caller
@@ -109,6 +110,7 @@ class Connection:
     only: frozenset[str] | None = None
     refusal: str = f"Refused: {LISTED_ONLY}"
     mark: str = ""
+    contained: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -178,7 +180,8 @@ class Connection:
                 else:
                     shown = (f"{t.name} ({_kind(t)})" for t in tools)
                     lines.append(f"  Tools: {', '.join(shown)}")
-            if not describe and (chat_only := await calls.only_in_chat(*use)):
+            told = not describe and not self.contained
+            if told and (chat_only := await calls.only_in_chat(*use)):
                 lines.append(f"  Only in a Daimon chat: {', '.join(chat_only)}")
             if self.only is None and (said := await calls.instructions(*use)):
                 lines.append(f"  {INSTRUCTIONS}: {said}")

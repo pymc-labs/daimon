@@ -4,164 +4,218 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
-from urllib.parse import urlsplit
 
 import httpx
+import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
-from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
-from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
+from daimon.adapters.mcp.contained_access import decision_claims
+from daimon.adapters.mcp.identity_relay import SignedServers
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
-from daimon.core._models import SelfHostedAgentRecord, TurnOrigin
-from daimon.core.config import McpIdentitySettings, McpSettings
-from daimon.core.connections.deps import build as build_connection_deps
+from daimon.adapters.mcp.server import create_mcp_app
+from daimon.core._models import HostCallCard, SelfHostedAgentRecord, TaskContinuation, TurnOrigin
+from daimon.core.config import McpIdentitySettings, McpSettings, SignedIdentityServer
 from daimon.core.connector_relay import relay_url
-from daimon.core.contained_run import ContainedGrant, ContainedRun
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
-from daimon.core.lead_intake_execution import (
-    current_intake_execution,
-    current_routine_start_private,
+from daimon.core.contained_run import (
+    _KINDS,  # pyright: ignore[reportPrivateUsage]
+    ContainedGrant,
+    ContainedRun,
+    declares_servers,
 )
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED, MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import bind_execution_session, mint_agent_mcp_token
+from daimon.core.mcp_auth import (
+    OPENAI_TEMPLATE_MCP_LABEL,
+    bind_execution_session,
+    mint_agent_mcp_token,
+)
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon.core.mcp_identity import relay_url as signed_relay_url
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession, mcp_tool_session
-from daimon.core.private_job import tools_digest
-from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import create_connection, delete_connection
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget, Role
-from daimon.core.stores.feature_values import get_feature_value, set_feature_value
-from daimon.core.stores.routines import get_routine
-from daimon.core.stores.turn_origins import create_origin, get_session_origin
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.runtime_manifest import relayed_connectors
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import execution_origin
-from daimon.testing.asgi import mcp_session
-from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.connection_server import ConnectionServer, public_address, tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
-from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import door_settings
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.profiles import PERSISTENT_WORKSPACE
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, JsonValue, SecretStr
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.applications import Starlette
+from starlette.routing import Route
 
-from packages.adapters.mcp.tests.harness import production_identity_middleware
+from packages.adapters.mcp.tests.test_door_relay import call_log as call_log
+from packages.adapters.mcp.tests.test_door_relay import private_run
+from packages.adapters.mcp.tests.test_door_relay import signed_call as signed_call
+from packages.adapters.mcp.tests.test_door_relay import wire as wire
 
-from .test_contained_entrances import _watch_run  # pyright: ignore[reportPrivateUsage]
+from .test_contained_entrances import (
+    ALLOWED,
+    LiveProvider,
+    _watch_run,  # pyright: ignore[reportPrivateUsage]
+    provider_agent,
+    save_local_agent,
+)
+from .test_door_decision import ReadSetup
+from .test_door_decision import read_setup as read_setup
+from .test_signed_evidence import certified_room as certified_room
+from .test_signed_evidence import sessions as sessions
 
 _SECRET = b"d" * 32
 _STATES = (
     "tool_ask",
     "tool_disabled",
+    "server_removed",
+    "connection_tool_ask",
+    "connection_tool_disabled",
+    "connection_paused",
     "connection_removed",
+    "connection_yes_withdrawn",
     "isolated_connections_on",
     "isolated_connections_off",
     "tool_now_write",
+    "missing_origin",
 )
-_KINDS = ("private_job", "watch_report")
-_RECORDS = ("agent_", "local")
-_CONNECTORS = ("declared", "connection", "both")
-_CLAIMS = ("held", "shared", "eval")
-
-
-def _excluded(kind: str, record: str, connector: str, state: str, claim: str) -> str | None:
-    if kind == "private_job" and claim == "shared":
-        return "a private fire has one owner and no shared requester"
-    if connector == "declared" and state == "connection_removed":
-        return "a declared-only server has no connection row to remove"
-    if record == "agent_" and state in {"tool_ask", "tool_disabled"} and connector == "declared":
-        return "a first-provider definition is held as prepared during this run"
-    return None
-
-
-_GRID = tuple(product(_KINDS, _RECORDS, _CONNECTORS, _STATES, _CLAIMS))
-_BASELINE = tuple(product(_KINDS, _RECORDS, _CONNECTORS, _STATES, ("plain",)))
-_EXCLUDED = {
-    case: reason for case in (*_GRID, *_BASELINE) if (reason := _excluded(*case)) is not None
+_CLOSES_BOTH = frozenset(
+    {"tool_ask", "tool_disabled", "server_removed", "missing_origin", "agent_renamed"}
+)
+# Where only the contained credential is refused, and why. What an admin does to the workspace
+# connection changes neither credential's way to the agent's own server.
+_CLOSES_CONTAINED = {
+    "isolated_connections_off": "a session is cut when prepared, so an ordinary turn keeps them",
+    "tool_now_write": "a watch only reads; an ordinary call follows the deployment's tool policy",
+    "agent_archived": "only where an ordinary call reads the agent by its id (`signed`)",
+    "twin_newer": "the same: elsewhere both find the agent by its name",
+    "shared": "the live asker must be the person the run belongs to",
+    "eval": "an eval turn has no live asker",
 }
-assert len(_GRID) == 216
+_RECORDS = ("agent_", "local")
+_CONNECTORS = ("declared", "both")
+_CLAIMS = ("plain", "held", "shared", "eval")
+_GRID = tuple(product(_RECORDS, _CONNECTORS, _STATES, _CLAIMS))
+_EXCLUDED = {
+    case: "a server that is only the agent's own has no connection row"
+    for case in _GRID
+    if case[1] == "declared" and case[2].startswith("connection_")
+}
+_SOURCE_URL = "https://records.example.test/mcp"
+# The operator also signs in a server of that name. The agent has its own one at the same address
+# ("signed"), or has the signed one, by the address Daimon signs at ("signed_address"), which can
+# be a workspace connection too ("signed_both"). Daimon signs for a watch's report in a thread; on
+# a provider it signs for none in a direct message ("signed_dm"), contained or not.
+_AT_SIGNING_ADDRESS = ("signed_address", "signed_both", "signed_dm")
+_SIGNED_ROWS = (
+    ("agent_", "signed", "server_removed", "plain"),
+    ("agent_", "signed", "agent_archived", "plain"),
+    ("agent_", "signed", "twin_newer", "plain"),
+    *(
+        ("agent_", connector, state, "plain")
+        for connector in ("declared", "signed_address")
+        for state in ("twin_newer", "twin_older", "local_twin_newer", "local_twin_older")
+    ),
+    *(
+        ("local", connector, state, "plain")
+        for connector in ("declared", "signed_address")
+        for state in ("twin_newer", "twin_older")
+    ),
+    ("agent_", "declared", "agent_renamed", "plain"),
+    ("agent_", "signed_address", "agent_renamed", "plain"),
+    ("agent_", "signed_dm", "isolated_connections_on", "plain"),
+    ("local", "signed_dm", "isolated_connections_on", "plain"),
+    *(
+        (record, "signed_address", state, claim)
+        for record, state, claim in product(_RECORDS, (*_STATES, "agent_archived"), _CLAIMS)
+        if not state.startswith("connection_")
+    ),
+    *(
+        (record, "signed_both", state, "plain")
+        for record, state in product(_RECORDS, _STATES)
+        if state.startswith("connection_")
+    ),
+)
+# Another live agent of the same name, made after or before the turn's, with its own server.
+_TWIN_URL = "https://twin.example.test/mcp"
+_SIGNED_URL = signed_relay_url("https://x/mcp", "records")
+_SIGNED_SERVER = SignedIdentityServer(
+    name="records", url=_SOURCE_URL, issuer="example", audience="records", agents=("bound",)
+)
 
 
-def _rows() -> list[object]:
-    rows = [
-        pytest.param(
-            *case,
-            marks=pytest.mark.skip(reason=_EXCLUDED[case]) if case in _EXCLUDED else (),
-            id="-".join(case),
-        )
-        for case in (*_GRID, *_BASELINE)
-    ]
-    return [
-        *rows,
-        pytest.param(
-            "watch_report",
-            "local",
-            "declared",
-            "missing_origin",
-            "plain",
-            id="watch_report-local-declared-missing_origin-plain",
-        ),
-    ]
+def _signed(connector: str) -> list[dict[str, object]]:
+    if connector in _AT_SIGNING_ADDRESS:
+        return [_SIGNED_SERVER.model_dump(mode="json")]
+    if connector != "signed":
+        return []
+    (server,) = door_settings("records").mcp_identity.doors
+    return [server.model_dump(mode="json") | {"url": _SOURCE_URL}]
 
 
-def test_exclusions_name_each_impossible_cell() -> None:
-    assert all(reason and case in (*_GRID, *_BASELINE) for case, reason in _EXCLUDED.items())
-    assert len(_EXCLUDED) == sum(_excluded(*case) is not None for case in (*_GRID, *_BASELINE))
+_WHOLE_APP = ("agent_", "declared", "isolated_connections_on", "plain")
+_LEVELS: Mapping[str, Mapping[str, object]] = {
+    "tool_ask": {"enabled": True, "permission_policy": {"type": "always_ask"}},
+    "tool_disabled": {"enabled": False, "permission_policy": {"type": "always_allow"}},
+}
 
 
-@pytest.mark.parametrize("kind,record,connector,state,claim", _rows())
-async def test_live_turn_cut_by_real_grant(
+def test_only_a_watch_may_use_its_agents_own_servers() -> None:
+    """The kinds whose calls to a server's own relay address the watch rows below stand for."""
+    assert {kind for kind in _KINDS if declares_servers(kind)} == {"watch_report"}
+
+
+def test_the_grid_leaves_out_only_cells_that_cannot_exist() -> None:
+    assert (len(_GRID), len(_EXCLUDED), len(_SIGNED_ROWS)) == (192, 40, 93)
+
+
+@pytest.mark.parametrize(
+    "record,connector,state,claim",
+    [
+        pytest.param(*case, id="-".join(case))
+        for case in (*_GRID, *_SIGNED_ROWS)
+        if case not in _EXCLUDED
+    ],
+)
+async def test_live_watch_cut_by_real_grant(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
-    kind: str,
     record: str,
     connector: str,
     state: str,
     claim: str,
 ) -> None:
-    """The row state, grant, verifier and turn all belong to this generated cell."""
+    """Two credentials of one run call its declared server before and after one live change."""
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
     agent_id = "agent_differential" if record == "agent_" else "dm_agent_differential"
-    source_url = (
-        "https://receiver.example/mcp"
-        if kind == "private_job"
-        else "https://records.example.test/mcp"
-    )
-    base = door_settings("records")
-    if kind == "private_job":
-        door = base.mcp_identity.doors[0].model_dump(mode="json") | {"channel_scoped": False}
-        identity_settings = McpIdentitySettings.model_validate({"servers": [door]})
-    else:
-        identity_settings = McpIdentitySettings.model_validate({"servers": []})
-    settings = base.model_copy(
+    settings = door_settings("records").model_copy(
         update={
             "mcp": McpSettings(
                 jwt_secret=SecretStr(_SECRET.decode()), public_url=HttpUrl("https://x/mcp")
             ),
-            "mcp_identity": identity_settings,
-            "tool_safety": ToolSafetyPolicy(
-                enabled=True,
-                agent_rules=True,
-                effects={},
-            ),
+            "mcp_identity": McpIdentitySettings.model_validate({"servers": _signed(connector)}),
+            "tool_safety": ToolSafetyPolicy(enabled=True, agent_rules=True, effects={}),
         }
     )
+    daimon_signs, in_dm = connector in _AT_SIGNING_ADDRESS, connector == "signed_dm"
+    source_url = _SIGNED_URL if daimon_signs else _SOURCE_URL
+    own_url = "https://x/mcp"
     now = datetime.now(UTC)
     source = AgentSpec(
         name="bound",
@@ -170,78 +224,62 @@ async def test_live_turn_cut_by_real_grant(
             id="model",
         ),
         tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
-        mcp_servers=(MCPConnection(name="records", url=source_url),)
-        if connector in {"declared", "both"}
-        else (),
-        metadata={MA_METADATA_KEY_ISOLATED: "true"} if state.startswith("isolated_") else {},
+        mcp_servers=(MCPConnection(name="records", url=source_url),),
     )
     connection_id = None
-    origin_id = None
-    routine_fire = None
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(
-            session, workspace_id="example" if kind == "private_job" else None
-        )
+        tenant = await make_tenant(session)
         owner = await make_account(session, tenant=tenant)
         await make_platform_principal(
             session, platform=tenant.platform, external_id="42", tenant=tenant, account=owner
         )
         await set_role(session, owner.id, Role.ADMIN)
         requester = await make_account(session, tenant=tenant) if claim == "shared" else owner
-        if kind == "private_job":
-            routine = await new_routine(
-                session, tenant, agent_id=agent_id, created_by_user_id="42", destination_kind="dm"
+        run_id, channel, origin_id = await _watch_run(
+            session,
+            tenant.id,
+            owner.id,
+            tenant.platform,
+            now,
+            "new_thread" if claim == "shared" or (daimon_signs and not in_dm) else "dm",
+            agent_id,
+        )
+        if daimon_signs:
+            # Daimon signs for a report's turn alone: in the thread it made, under its live claim.
+            origin = await session.get(TurnOrigin, origin_id)
+            wake = await session.get(TaskContinuation, run_id)
+            assert origin is not None and wake is not None
+            origin.platform_channel_id = None if in_dm else channel
+            wake.status, wake.lease_owner, wake.attempts = "claimed", origin_id.hex, 1
+            wake.claimed_at = wake.started_at = now
+            wake.lease_expires_at = now + timedelta(minutes=5)
+        if claim == "shared":
+            await make_platform_principal(
+                session,
+                platform=tenant.platform,
+                external_id="43",
+                tenant=tenant,
+                account=requester,
             )
-            await set_routine_private(session, routine.id)
-            live_routine = await get_routine(session, routine.id, tenant_id=tenant.id)
-            assert live_routine is not None
-            run_id = await new_routine_execution(
+            shared_origin = await create_origin(
                 session,
                 tenant_id=tenant.id,
-                routine_id=routine.id,
-                revision=await revision_now(session, live_routine),
+                account_id=requester.id,
+                platform=tenant.platform,
+                parent_channel_id="4241",
+                thread_id=channel,
+                responder_ma_agent_id=agent_id,
+                responder_name="bound",
+                configuration_target_ma_agent_id=None,
+                configuration_target_name=None,
+                role=Role.USER,
                 expires_at=now + timedelta(minutes=5),
-                tools_digest=tools_digest(settings),
+                now=now,
+                sender_foreign=False,
+                shared_channel=True,
+                attended=False,
             )
-            routine_fire = (routine.id, run_id)
-            channel = "dm:differential"
-        else:
-            run_id, channel, origin_id = await _watch_run(
-                session,
-                tenant.id,
-                owner.id,
-                tenant.platform,
-                now,
-                "new_thread" if claim == "shared" else "dm",
-                agent_id,
-            )
-            if claim == "shared":
-                await make_platform_principal(
-                    session,
-                    platform=tenant.platform,
-                    external_id="43",
-                    tenant=tenant,
-                    account=requester,
-                )
-                shared_origin = await create_origin(
-                    session,
-                    tenant_id=tenant.id,
-                    account_id=requester.id,
-                    platform=tenant.platform,
-                    parent_channel_id="4241",
-                    thread_id=channel,
-                    responder_ma_agent_id=agent_id,
-                    responder_name="bound",
-                    configuration_target_ma_agent_id=None,
-                    configuration_target_name=None,
-                    role=Role.USER,
-                    expires_at=now + timedelta(minutes=5),
-                    now=now,
-                    sender_foreign=False,
-                    shared_channel=True,
-                    attended=False,
-                )
-                origin_id = shared_origin.id
+            origin_id = shared_origin.id
         if record == "local":
             session.add(
                 SelfHostedAgentRecord(
@@ -256,17 +294,18 @@ async def test_live_turn_cut_by_real_grant(
                     archived_at=None,
                 )
             )
-        if connector in {"connection", "both"}:
+        if connector in ("both", "signed_both"):
+            another = await make_account(session, tenant=tenant)
             connection = await create_connection(
                 session,
                 tenant_id=tenant.id,
                 key="records",
                 name="Records",
-                url=source_url,
-                sign_in="signed" if kind == "private_job" else "none",
-                signed_server="records" if kind == "private_job" else None,
-                added_by=owner.id,
-                preapproved=True,
+                url=_SOURCE_URL,
+                sign_in="none",
+                signed_server="records" if daimon_signs else None,
+                added_by=another.id if state == "connection_yes_withdrawn" else owner.id,
+                preapproved=state != "connection_yes_withdrawn",
             )
             connection_id = connection.id
             await connection_store.note_tools(
@@ -275,96 +314,85 @@ async def test_live_turn_cut_by_real_grant(
                 connection_id=connection.id,
                 listed=[connection_store.ToolNote("get_summary", "read", {})],
             )
-            if claim == "shared":
-                await connection_store.add_share(
+            await connection_store.add_share(
+                session,
+                tenant_id=tenant.id,
+                connection_id=connection.id,
+                audience="everyone",
+                requested_by=owner.id,
+            )
+            if state == "connection_yes_withdrawn":
+                await connection_approvals.approve(
                     session,
                     tenant_id=tenant.id,
+                    account_id=requester.id,
                     connection_id=connection.id,
-                    audience="everyone",
-                    requested_by=owner.id,
                 )
-        relayed = str(relay_url(str(settings.mcp.public_url), "records"))
-        own: frozenset[str] = (
-            frozenset({"now", "what_can_i_use", "use_tool"})
-            if kind == "private_job"
-            else frozenset()
-        )
         ceiling = ContainedRun(
-            kind,
-            own,
+            "watch_report",
+            frozenset(),
             frozenset(),
             (),
-            (("records", relayed),),
+            (("records", str(relay_url(own_url, "records"))),),
             (("records", frozenset({"get_summary"})),),
             agent_id,
-            str(settings.mcp.public_url),
+            own_url,
             definition_urls=(("records", source_url),),
-            connection_servers=("records",) if connector in {"connection", "both"} else (),
-            prepared_definition=source.model_dump(mode="json"),
+            connection_servers=("records",) if connection_id is not None else (),
         )
-        daimon = MCPConnection(
-            name="daimon-mcp",
-            url=str(settings.mcp.public_url),
-            tool_policy={"allowed_tools": list[JsonValue](sorted(own))},
-        )
+        daimon = MCPConnection(name="daimon-mcp", url=own_url, tool_policy={"allowed_tools": []})
         mounted = relayed_connectors(
             source,
             daimon,
             provider=PERSISTENT_WORKSPACE.provider,
             relay_on=True,
-            public_url=daimon.url,
+            public_url=own_url,
             contained=ceiling,
+            settings=settings,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+            thread_id=channel,
         )
-        assert len(mounted) == 1
-        assert mounted[0].tool_policy == {"allowed_tools": ["get_summary"]}
+        if in_dm:
+            # It is given no address. A grant that held one all the same reads nothing either.
+            assert mounted == ()
+            policy: dict[str, JsonValue] = {"allowed_tools": ["get_summary"]}
+            address = relay_url(own_url, "records")
+            mounted = (MCPConnection(name="records", url=address, tool_policy=policy),)
+        assert [(server.url, server.tool_policy) for server in mounted] == [
+            ("https://x/mcp/connectors/records", {"allowed_tools": ["get_summary"]})
+        ]
         grant = ceiling.granted(source.model_copy(update={"mcp_servers": (daimon, *mounted)}))
         derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
-        eval_item_id = uuid.uuid4() if claim == "eval" else None
-        context = current_intake_execution.set(routine_fire)
-        private_context = current_routine_start_private.set(True if routine_fire else None)
-        try:
-            token = await mint_agent_mcp_token(
-                session,
-                account_id=owner.id,
-                tenant_id=tenant.id,
-                agent_id=derived,
-                label="turn",
-                secret=_SECRET,
-                now=now,
-                ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
-                chat_execution=True,
-                surface="provider_turn",
-                platform=None if claim == "held" else tenant.platform,
-                channel_id=None if claim == "held" else channel,
-                contained_grant=grant,
-                contained_id=run_id,
-                routine_fire=routine_fire,
-                hold=TurnHold(tenant.platform, channel, False) if claim == "held" else None,
-                eval_item_id=eval_item_id,
-            )
-            ordinary_token = await mint_agent_mcp_token(
-                session,
-                account_id=owner.id,
-                tenant_id=tenant.id,
-                agent_id=derived,
-                label="turn",
-                secret=_SECRET,
-                now=now,
-                ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
-                chat_execution=True,
-                surface="provider_turn",
-                platform=None if claim == "held" else tenant.platform,
-                channel_id=None if claim == "held" else channel,
-                routine_fire=routine_fire,
-                hold=TurnHold(tenant.platform, channel, False) if claim == "held" else None,
-                eval_item_id=eval_item_id,
-            )
-        finally:
-            current_routine_start_private.reset(private_context)
-            current_intake_execution.reset(context)
-    if origin_id is not None:
+        minted: dict[str, object] = {
+            "account_id": owner.id,
+            "tenant_id": tenant.id,
+            "agent_id": derived,
+            "label": OPENAI_TEMPLATE_MCP_LABEL if daimon_signs else "turn",
+            "template_turn": daimon_signs,
+            "secret": _SECRET,
+            "now": now,
+            "ttl_days": 120 / 86400,
+            "chat_execution": True,
+            "surface": "provider_turn",
+            "platform": None if claim == "held" else tenant.platform,
+            "channel_id": None if claim == "held" else channel,
+            "hold": TurnHold(tenant.platform, channel, False) if claim == "held" else None,
+            "eval_item_id": uuid.uuid4() if claim == "eval" else None,
+        }
+        contained_token = await mint_agent_mcp_token(
+            session,
+            contained_grant=grant,
+            contained_id=run_id,
+            **minted,  # pyright: ignore[reportArgumentType]
+        )
+        ordinary_token = await mint_agent_mcp_token(
+            session,
+            **minted,  # pyright: ignore[reportArgumentType]
+        )
+
+    async def bound(token: str) -> str:
         with execution_origin(origin_id):
-            token = await bind_execution_session(
+            return await bind_execution_session(
                 db_session_factory,
                 token=token,
                 secret=_SECRET,
@@ -378,36 +406,18 @@ async def test_live_turn_cut_by_real_grant(
                 now=now,
                 requester_account_id=requester.id if claim == "shared" else None,
             )
-            ordinary_token = await bind_execution_session(
-                db_session_factory,
-                token=ordinary_token,
-                secret=_SECRET,
-                scope=Scope(
-                    tenant_id=str(tenant.id),
-                    account_id=str(requester.id),
-                    principal_id="turn",
-                    authorization_id="turn",
-                ),
-                agent_id=derived,
-                now=now,
-                requester_account_id=requester.id if claim == "shared" else None,
-            )
-    access = await DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory).verify_token(
-        token
-    )
-    assert access is not None
-    ordinary_access = await DaimonJWTVerifier(
-        secret=_SECRET, sessionmaker=db_session_factory
-    ).verify_token(ordinary_token)
-    assert ordinary_access is not None
+
+    contained_token, ordinary_token = await bound(contained_token), await bound(ordinary_token)
+    verifier = DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory)
+    access = await verifier.verify_token(contained_token)
+    ordinary_access = await verifier.verify_token(ordinary_token)
+    assert access is not None and ordinary_access is not None
     for field in (
         "sub",
         "tenant_id",
         "chat_agent_id",
         "chat_session_id",
         "platform_user_id",
-        "routine_id",
-        "execution_id",
         "requester_account_id",
     ):
         assert access.claims.get(field) == ordinary_access.claims.get(field), field
@@ -418,186 +428,26 @@ async def test_live_turn_cut_by_real_grant(
     assert identity.requester_account_id == (requester.id if claim == "shared" else None)
     assert (identity.eval_item_id is not None) is (claim == "eval")
     assert (identity.hold is not None) is (claim == "held")
-    if claim == "shared":
-        assert identity.chat_session_id is not None
-        async with db_session_factory() as session:
-            origin = await get_session_origin(
-                session,
-                tenant_id=tenant.id,
-                account_id=requester.id,
-                platform=tenant.platform,
-                chat_session_id=identity.chat_session_id,
-                now=now,
-            )
-        assert origin is not None and origin.shared_channel is True
-        assert origin.thread_id == "9001"
-    assert record == ("agent_" if agent_id.startswith("agent_") else "local")
-    assert (connection_id is not None) is (connector in {"connection", "both"})
-    assert bool(source.mcp_servers) is (connector in {"declared", "both"})
 
-    if state == "connection_removed":
-        assert connection_id is not None
-        async with db_session_factory.begin() as session:
-            assert await delete_connection(
-                session, tenant_id=tenant.id, connection_id=connection_id
-            )
-        async with db_session_factory() as session:
-            from daimon.core.stores.connections import get_connection
-
-            assert (
-                await get_connection(session, tenant_id=tenant.id, connection_id=connection_id)
-                is None
-            )
-    elif state in {"tool_ask", "tool_disabled"}:
-        if record == "local" and source.mcp_servers:
-            async with db_session_factory.begin() as session:
-                row = await session.get(SelfHostedAgentRecord, agent_id)
-                assert row is not None
-                changed = source.model_copy(
-                    update={
-                        "mcp_servers": (
-                            MCPConnection(
-                                name="records",
-                                url=source_url,
-                                tool_policy={
-                                    "get_summary": "ask" if state == "tool_ask" else "deny"
-                                },
-                            ),
-                        )
-                    }
-                )
-                row.spec = changed.model_dump(mode="json")
-            async with db_session_factory() as session:
-                row = await session.get(SelfHostedAgentRecord, agent_id)
-                assert row is not None and row.spec != source.model_dump(mode="json")
-        else:
-            assert connection_id is not None
-            async with db_session_factory.begin() as session:
-                await connection_store.note_tools(
-                    session,
-                    tenant_id=tenant.id,
-                    connection_id=connection_id,
-                    listed=[connection_store.ToolNote("get_summary", "read", {})],
-                )
-                assert await connection_store.set_level(
-                    session,
-                    tenant_id=tenant.id,
-                    connection_id=connection_id,
-                    name="get_summary",
-                    level="ask" if state == "tool_ask" else "none",
-                )
-            async with db_session_factory() as session:
-                listed = await connection_store.list_tools(
-                    session, tenant_id=tenant.id, connection_id=connection_id
-                )
-                assert len(listed) == 1 and listed[0].level == (
-                    "ask" if state == "tool_ask" else "none"
-                )
-    elif state.startswith("isolated_"):
-        assert (source.metadata or {})[MA_METADATA_KEY_ISOLATED] == "true"
-        value = "on" if state.endswith("_on") else "off"
-        async with db_session_factory.begin() as session:
-            await set_feature_value(
-                session,
-                tenant_id=tenant.id,
-                target=FeatureTarget("workspace"),
-                key="connections",
-                value=value,
-                set_by=None,
-                surface="cli",
-            )
-            await set_feature_value(
-                session,
-                tenant_id=tenant.id,
-                target=FeatureTarget("agent", agent_id=agent_id),
-                key="agent_connections",
-                value=value,
-                set_by=None,
-                surface="cli",
-            )
-        async with db_session_factory() as session:
-            for target, key in (
-                (FeatureTarget("workspace"), "connections"),
-                (FeatureTarget("agent", agent_id=agent_id), "agent_connections"),
-            ):
-                row = await get_feature_value(session, tenant_id=tenant.id, target=target, key=key)
-                assert row is not None and row.value == value
-    elif state == "tool_now_write":
-        settings = settings.model_copy(
-            update={
-                "tool_safety": ToolSafetyPolicy(
-                    enabled=False, effects={"records/get_summary": "write"}
-                )
-            }
-        )
-        assert settings.tool_safety.effects["records/get_summary"] == "write"
-    elif state == "missing_origin":
-        assert origin_id is not None
-        async with db_session_factory.begin() as session:
-            row = await session.get(TurnOrigin, origin_id)
-            assert row is not None
-            row.expires_at = now - timedelta(seconds=1)
-        async with db_session_factory() as session:
-            assert (
-                await get_session_origin(
-                    session,
-                    tenant_id=tenant.id,
-                    account_id=owner.id,
-                    platform=tenant.platform,
-                    chat_session_id=str(origin_id),
-                    now=now,
-                )
-                is None
-            )
-    assert record != "agent_" or verified.prepared_definition == source.model_dump(mode="json")
-
-    client = no_agents()
-    if record == "agent_":
-        from mux.drivers.anthropic import agent_payload
-
-        provider = MARouter()
-        payload = agent_payload(source)
-        saved = ma_agent(id=agent_id, name="bound", tenant_id=tenant.id, metadata=source.metadata)
-        saved = type(saved).model_validate(
-            {
-                **saved.model_dump(),
-                "mcp_servers": payload.get("mcp_servers", []),
-                "tools": [
-                    {
-                        "type": "mcp_toolset",
-                        "mcp_server_name": "records",
-                        "default_config": {
-                            "enabled": True,
-                            "permission_policy": {"type": "always_allow"},
-                        },
-                        "configs": [],
-                    }
-                ]
-                if source.mcp_servers
-                else [],
-            }
-        )
-        provider.add_agent(saved)
-        provider.add_agent_list(saved)
-        client = build_fake_anthropic(provider.dispatch)
-
-    upstream = ConnectionServer(tools=[tool("get_summary", reads=state != "tool_now_write")])
+    live = LiveProvider(provider_agent(agent_id, tenant.id, url=source_url))
+    if record == "local" and state in ("twin_newer", "twin_older"):
+        live.agent = provider_agent("agent_none", uuid.uuid4())
+        client = live.client
+    else:
+        client = live.client if record == "agent_" else no_agents()
+    upstream = ConnectionServer(
+        tools=[tool(name, reads=True) for name in ("get_summary", "get_detail")]
+    )
     requests: list[tuple[str, str]] = []
+    received: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         method = str(json.loads(request.content)["method"]) if request.content else request.method
         requests.append((request.headers["host"], method))
+        received.append(request)
         return upstream(request)
 
     wire = httpx.MockTransport(respond)
-    deps = build_connection_deps(
-        sessions=db_session_factory, client=client, fernet=None, settings=settings
-    )
-    deps = replace(deps, upstream=replace(deps.upstream, resolve=public_address, wire=wire))
-    runtime = McpRuntime(
-        db_session_factory, client, settings, DeploymentDefault(), connections=deps
-    )
-    verifier = DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory, settings=settings)
 
     @asynccontextmanager
     async def open_connector(url: str, bearer: str | None) -> AsyncIterator[McpToolSession]:
@@ -606,83 +456,339 @@ async def test_live_turn_cut_by_real_grant(
         ) as opened:
             yield opened
 
-    relay = build_connector_relay(
-        runtime, verifier, str(settings.mcp.public_url), open_session=open_connector
+    key = generate_signing_key()
+    signer = SignedServers(
+        servers={"records": _SIGNED_SERVER},
+        sessionmaker=db_session_factory,
+        tokens=IdentitySigner(key, door_names=frozenset()),
+        clients={"records": httpx.AsyncClient(transport=wire)},
+        clock=lambda: datetime.now(UTC),
+        public_url=own_url,
     )
-    mcp = ContentFreeFastMCP(name="differential", auth=verifier)
-    middleware = production_identity_middleware(
-        db_session_factory,
-        settings=settings,
-        tool_safety=settings.tool_safety,
-        public_url=str(settings.mcp.public_url),
-    )
-    mcp.add_middleware(middleware)
-    mcp.add_middleware(CapabilityGateMiddleware(runtime))
-    register_connection_use_tools(mcp, runtime)
-    app = mcp.http_app(stateless_http=True, json_response=True)
-    app.add_route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])
 
-    async def called(credential: str) -> tuple[bool, list[tuple[str, str]]]:
-        start = len(requests)
-        reply: object
-        if connector != "connection" and kind == "watch_report":
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="https://x"
-            ) as http:
-                response = await http.post(
-                    "/mcp/connectors/records",
-                    headers={"Authorization": f"Bearer {credential}"},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {"name": "get_summary", "arguments": {}},
-                    },
-                )
-            reply = response.json() if response.status_code == 200 else None
-        else:
-            reply = await mcp_session(
-                app,
-                token=credential,
-                method="tools/call",
-                params={
-                    "name": "use_tool",
-                    "arguments": {"connection": "records", "tool": "get_summary", "arguments": {}},
-                },
+    def told() -> list[tuple[dict[str, str], dict[str, object], JsonValue]]:
+        """All that the signed server was sent: headers, signed claims without their stamps, body."""
+        seen: list[tuple[dict[str, str], dict[str, object], JsonValue]] = []
+        for request in received:
+            headers = dict(request.headers)
+            claims = pyjwt.decode(
+                headers.pop("authorization").removeprefix("Bearer "),
+                key.public_key(),
+                algorithms=["EdDSA"],
+                audience="records",
             )
-        done = "Done get_summary." in str(reply)
-        sent = requests[start:]
-        assert done == ((urlsplit(source_url).netloc, "tools/call") in sent)
-        return done, sent
+            stamps = ("iat", "exp", "jti")
+            seen.append(
+                (
+                    headers,
+                    {name: value for name, value in claims.items() if name not in stamps},
+                    json.loads(request.content) if request.content else None,
+                )
+            )
+        return seen
 
-    try:
-        ordinary, _ = await called(ordinary_token)
-        contained, sent = await called(token)
-        assert all(host == urlsplit(source_url).netloc for host, _ in sent)
-        # A normal relay call does not impersonate a watch's read-only worker. These
-        # turns either have no contained authority or the named read fails that posture.
-        refusal = (
-            claim in {"eval", "shared"}
-            or state in {"missing_origin", "isolated_connections_off", "tool_now_write"}
-            or (kind == "watch_report" and connector == "connection")
-            or (connector == "both" and state in {"tool_ask", "tool_disabled"})
-            or state == "tool_ask"
+    async def answered(credential: str, method: str, params: JsonValue) -> str:
+        """Each request meets a new relay, so neither credential is answered from what another
+        request cached."""
+        relay = build_connector_relay(
+            McpRuntime(db_session_factory, client, settings, DeploymentDefault()),
+            DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory, settings=settings),
+            own_url,
+            open_session=open_connector,
+            signed=signer if daimon_signs else None,
         )
-        if refusal:
-            assert contained is False
-            assert "tools/call" not in {method for _, method in sent}
-        else:
-            assert contained == ordinary
-        if (kind, record, connector, state) == (
-            "watch_report",
-            "local",
-            "declared",
-            "isolated_connections_on",
-        ) and claim in {"plain", "shared"}:
-            assert ordinary is True
-            if claim == "plain":
-                assert contained is True
-        if state == "missing_origin":
-            assert ordinary is False and sent == []
-    finally:
-        await middleware.drain_audit()
+        app = (
+            create_mcp_app(
+                settings=settings,
+                sessionmaker=db_session_factory,
+                anthropic=client,
+                connector_open_session=open_connector,
+            )
+            if whole_app
+            else Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://x"
+        ) as http:
+            response = await http.post(
+                "/mcp/connectors/records",
+                headers={"Authorization": f"Bearer {credential}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+        return response.text
+
+    async def called(credential: str, name: str = "get_summary") -> tuple[bool, int]:
+        """Whether the read came back, and how many tool calls its server got."""
+        start = len(requests)
+        text = await answered(credential, "tools/call", {"name": name, "arguments": {}})
+        sent = requests[start:]
+        assert all(host == "records.example.test" for host, _ in sent)
+        return f"Done {name}." in text, sent.count(("records.example.test", "tools/call"))
+
+    async def offered(credential: str) -> list[str]:
+        listed = json.loads(await answered(credential, "tools/list", {}))
+        return [item["name"] for item in listed["result"]["tools"]]
+
+    # One cell counts its reads through the whole app, whose other checks could read the agent too.
+    whole_app = (record, connector, state, claim) == _WHOLE_APP
+    before_ordinary = await called(ordinary_token)
+    ordinary_reads = list(live.reads)
+    live.reads.clear()
+    ordinary_told = told() if daimon_signs else []
+    received.clear()
+    before = (before_ordinary, await called(contained_token))
+    whole_app = False
+    if (record, claim) == ("agent_", "plain"):
+        by_id = connector == "signed"
+        assert (ordinary_reads, live.reads) == (["retrieve" if by_id else "list"], ["list"])
+    if daimon_signs and claim == "plain" and not in_dm:
+        assert told() == ordinary_told
+        headers, signed_claims, body = ordinary_told[-1]
+        assert set(headers) == {
+            "host",
+            "accept",
+            "accept-encoding",
+            "connection",
+            "content-length",
+            "content-type",
+            "mcp-protocol-version",
+            "user-agent",
+        }
+        # A report in a thread of its own is signed for the agent and the place, for no person.
+        # `room` is what the place's readers are, the same for both.
+        assert signed_claims == {
+            "iss": "example",
+            "aud": "records",
+            "agent": str(derived),
+            "agent_name": "bound",
+            "ws": f"{tenant.platform}:{tenant.external_id}",
+            "channel": "9001",
+            "room": "contained",
+            "wake": "watch_report",
+        }
+        call: JsonValue = {"name": "get_summary", "arguments": {}}
+        assert body == {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}
+        # The decision itself leaves the server out once the deployment stops serving this agent.
+        for agents, kept in (("bound",), ["records"]), (("other",), []):
+            entry = _SIGNED_SERVER.model_copy(update={"agents": agents}).model_dump(mode="json")
+            serving = settings.model_copy(
+                update={"mcp_identity": McpIdentitySettings.model_validate({"servers": [entry]})}
+            )
+            decision = await decision_claims(
+                McpRuntime(db_session_factory, client, serving, DeploymentDefault()), access.claims
+            )
+            assert decision is not None
+            assert [target.connector.key for target in decision.declared] == kept
+        # The server has a second read, which the grant does not hold.
+        assert [
+            (await offered(credential), await called(credential, "get_detail"))
+            for credential in (ordinary_token, contained_token)
+        ] == [(["get_summary", "get_detail"], (True, 1)), (["get_summary"], (False, 0))]
+
+    async with db_session_factory.begin() as session:
+        if state in {"tool_ask", "tool_disabled", "server_removed"} or state.startswith("isolated"):
+            isolated = {MA_METADATA_KEY_ISOLATED: "true"} if state.startswith("isolated") else {}
+            live.agent = provider_agent(
+                agent_id,
+                tenant.id,
+                url=None if state == "server_removed" else source_url,
+                default=_LEVELS.get(state, ALLOWED),
+                metadata=isolated,
+            )
+            if record == "local":
+                row = await session.get(SelfHostedAgentRecord, agent_id)
+                assert row is not None
+                rules: dict[str, JsonValue] = (
+                    {"get_summary": "ask" if state == "tool_ask" else "deny"}
+                    if state in _LEVELS
+                    else {}
+                )
+                row.spec = source.model_copy(
+                    update={
+                        "mcp_servers": ()
+                        if state == "server_removed"
+                        else (MCPConnection(name="records", url=source_url, tool_policy=rules),),
+                        "metadata": isolated,
+                    }
+                ).model_dump(mode="json")
+        if "twin" in state:
+            made = live.agent.created_at if record == "agent_" else now
+            made += timedelta(minutes=1 if state.endswith("newer") else -1)
+            if state.startswith("local"):
+                await save_local_agent(
+                    session,
+                    tenant.id,
+                    "dm_agent_twin",
+                    source.model_copy(
+                        update={"mcp_servers": (MCPConnection(name="records", url=_TWIN_URL),)}
+                    ),
+                )
+                row = await session.get(SelfHostedAgentRecord, "dm_agent_twin")
+                assert row is not None
+                row.created_at = made
+            else:
+                twin = provider_agent("agent_twin", tenant.id, url=_TWIN_URL)
+                live.others.append(twin.model_copy(update={"created_at": made}))
+        if state == "agent_renamed":
+            metadata = {**live.agent.metadata, MA_METADATA_KEY_NAME: "another"}
+            live.agent = live.agent.model_copy(update={"metadata": metadata})
+        if state == "agent_archived":
+            live.agent = provider_agent(agent_id, tenant.id, url=source_url, archived=True)
+            if record == "local":
+                row = await session.get(SelfHostedAgentRecord, agent_id)
+                assert row is not None
+                row.archived_at = now
+        if state.startswith("isolated"):
+            for target, key in (
+                (FeatureTarget("workspace"), "connections"),
+                (FeatureTarget("agent", agent_id=agent_id), "agent_connections"),
+            ):
+                await set_feature_value(
+                    session,
+                    tenant_id=tenant.id,
+                    target=target,
+                    key=key,
+                    value="on" if state.endswith("_on") else "off",
+                    set_by=None,
+                    surface="cli",
+                )
+        elif state in {"connection_tool_ask", "connection_tool_disabled"}:
+            assert connection_id is not None
+            assert await connection_store.set_level(
+                session,
+                tenant_id=tenant.id,
+                connection_id=connection_id,
+                name="get_summary",
+                level="ask" if state == "connection_tool_ask" else "none",
+            )
+        elif state == "connection_paused":
+            assert connection_id is not None
+            assert await connection_store.set_paused(
+                session,
+                tenant_id=tenant.id,
+                connection_id=connection_id,
+                paused=True,
+                by=owner.id,
+            )
+        elif state == "connection_removed":
+            assert connection_id is not None
+            assert await connection_store.delete_connection(
+                session, tenant_id=tenant.id, connection_id=connection_id
+            )
+        elif state == "connection_yes_withdrawn":
+            assert connection_id is not None
+            assert await connection_approvals.stop(
+                session, account_id=requester.id, connection_id=connection_id
+            )
+        elif state == "missing_origin":
+            row = await session.get(TurnOrigin, origin_id)
+            assert row is not None
+            row.expires_at = now - timedelta(seconds=1)
+    if state == "tool_now_write":
+        settings = settings.model_copy(
+            update={
+                "tool_safety": ToolSafetyPolicy(
+                    enabled=False, effects={"records/get_summary": "write"}
+                )
+            }
+        )
+        upstream.tools = [tool("get_summary", reads=False)]
+
+    # `called` also asserts that no server but the turn's own agent's is dialled.
+    after = (await called(ordinary_token), await called(contained_token))
+    if record == "agent_" and "twin" in state:
+        # Not even the definition of another agent is read into the decision.
+        decision = await decision_claims(
+            McpRuntime(db_session_factory, client, settings, DeploymentDefault()), access.claims
+        )
+        assert decision is not None
+        assert (decision.grant is None) is state.endswith("newer")
+    read, refused = (True, 1), (False, 0)
+    # A held turn reaches no server of the agent's own, and nothing is signed on a shared
+    # one's or in a direct message.
+    closed = claim == "held" or (daimon_signs and claim == "shared") or in_dm
+    by_name = {"agent_archived", "local_twin_newer"} | (
+        {"twin_newer"} if record == "agent_" else set()
+    )
+    closes_both = _CLOSES_BOTH | (by_name if connector != "signed" else set())
+    cut = claim == "plain" and not in_dm
+    closes_contained = _CLOSES_CONTAINED.keys() - ({"twin_newer"} if record == "local" else set())
+    assert before == (refused if closed else read, read if cut else refused)
+    assert after == (
+        refused if closed or state in closes_both else read,
+        read if cut and state not in closes_both | closes_contained else refused,
+    )
+    async with db_session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(HostCallCard)) == 0
+
+
+_JOB_STATES = (
+    "connection_tool_ask",
+    "connection_tool_disabled",
+    "connection_paused",
+    "connection_removed",
+    "connection_yes_withdrawn",
+    "isolated_connections_on",
+    "isolated_connections_off",
+    "tool_now_write",
+    "missing_origin",
+    "routine_not_private",
+)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    "record,state",
+    [pytest.param(*case, id="-".join(case)) for case in product(_RECORDS, _JOB_STATES)],
+)
+async def test_live_private_job_cut_by_real_grant(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    record: str,
+    state: str,
+) -> None:
+    """Both credentials of one private job read its signed server until a live change, and
+    neither does after it."""
+    async with private_run(
+        read_setup,
+        signed_call,
+        wire,
+        call_log,
+        record=record,
+        by_yes=state == "connection_yes_withdrawn",
+    ) as run:
+        assert await run.read(run.ordinary) == (True, 1)
+        assert await run.read(run.contained) == (True, 1)
+        await run.change(state)
+        after = (True, 1) if state == "isolated_connections_on" else (False, 0)
+        assert await run.read(run.ordinary) == after
+        assert await run.read(run.contained) == after
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("record", _RECORDS)
+@pytest.mark.parametrize("turn", ["held", "eval", "declared", "both"])
+async def test_a_private_job_that_reads_nothing_reads_nothing_contained(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    record: str,
+    turn: str,
+) -> None:
+    """Why the grid above has no such cells: a held turn, an eval turn, and an agent that has
+    the signed server as its own are refused with an ordinary credential already."""
+    async with private_run(
+        read_setup,
+        signed_call,
+        wire,
+        call_log,
+        record=record,
+        claim=turn if turn in {"held", "eval"} else "plain",
+        connector=turn if turn in {"declared", "both"} else "connection",
+    ) as run:
+        assert [server.name for server in run.target.mcp_servers] == ["daimon-mcp"]
+        assert await run.read(run.ordinary) == (False, 0)
+        assert await run.read(run.contained) == (False, 0)

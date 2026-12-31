@@ -14,21 +14,26 @@ from daimon.core.connector_relay import Connector, connectors_of
 from daimon.core.contained_run import (
     AgentIdentity,
     ContainedGrant,
+    KeptElsewhere,
     admits,
     authority,
+    declares_servers,
     definition_now,
+    dials_server,
     parse_contained_claim,
     verified_grant,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTAINED_CLAIM
+from daimon.core.mux_compat import read_agent_source
 from daimon.core.stores.mcp_tokens import get_mcp_token
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall
 from fastmcp.exceptions import AuthorizationError
 from mux.contracts.resources import AgentSpec
 from sqlalchemy.exc import SQLAlchemyError
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._live_asker import Asking
 
@@ -37,7 +42,6 @@ if TYPE_CHECKING:
 class DeclaredTarget:
     connector: Connector
     tools: frozenset[str]
-    backend: str
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,8 @@ class ContainedDecision:
     grant: ContainedGrant | None = None
     declared: tuple[DeclaredTarget, ...] = ()
     connections: tuple[ConnectionTarget, ...] = ()
+    # The provider's agent this was decided from; None where Daimon keeps the definition.
+    agent: BetaManagedAgentsAgent | None = None
 
     def permits(self, server: str, tool: str) -> bool:
         return self.grant is not None and admits(self.grant, self.own_tools, server, tool)
@@ -95,8 +101,10 @@ async def _live_connections(
         if private
         else {}
     )
-    declared = {} if private else connectors_of(definition)
-    if declared and asking.origin is not None and grant.binding is not None:
+    declared = connectors_of(definition) if declares_servers(grant.kind) else {}
+    public_url = runtime.settings.mcp.public_url
+    if declared and public_url and asking.origin is not None and grant.binding is not None:
+        agent_id = derive_agent_uuid(tenant_id=grant.binding.tenant_id, ma_agent_id=grant.agent_id)
         async with runtime.session_factory() as session:
             served = await still_served(
                 session,
@@ -108,22 +116,26 @@ async def _live_connections(
         declared = {
             key: connector
             for key, connector in declared.items()
-            if key in served and not served[key].moved_to
+            if key in served
+            and not served[key].moved_to
+            and dials_server(
+                runtime.settings,
+                definition,
+                connector.url,
+                agent_id=agent_id,
+                thread_id=grant.binding.channel_id or "",
+                public_url=str(public_url),
+            )
         }
-    original = (
-        connectors_of(AgentSpec.model_validate(grant.prepared_definition))
-        if grant.prepared_definition is not None
-        else {}
-    )
-    for server, connector in declared.items():
-        if server in grant.connection_servers and (
-            server not in original or original[server].url != connector.url
-        ):
-            continue
-        if server in reads and prepared.get(server) == connector.url:
+    else:
+        declared = {}
+    # The declared route is open only where the run was given the server's own relay address.
+    for server, _ in grant.servers:
+        connector = declared.get(server)
+        if connector is not None and connector.url == prepared[server]:
             live = frozenset(tool for tool in reads[server] if connector.permission(tool) == "auto")
             if live:
-                declared_targets.append(DeclaredTarget(connector, live, definition.model.provider))
+                declared_targets.append(DeclaredTarget(connector, live))
     deps = runtime.connections
     if deps is not None:
         use = await agent_use(
@@ -150,21 +162,6 @@ async def _live_connections(
                     if row.signed_server is None or (signed is not None and signed.url == row.url):
                         live = await unattended_read_levels(deps, reach, live)
                         connection_targets.append(ConnectionTarget(reach, live))
-    for index, target in enumerate(declared_targets):
-        if target.connector.key not in grant.connection_servers:
-            continue
-        matching = next(
-            (
-                other
-                for other in connection_targets
-                if (other.reach.connection.signed_server or other.reach.connection.key)
-                == target.connector.key
-                and other.reach.connection.url == target.connector.url
-            ),
-            None,
-        )
-        if matching is not None:
-            declared_targets[index] = replace(target, tools=target.tools & matching.tools)
     return declared_targets, connection_targets
 
 
@@ -188,13 +185,13 @@ async def _live_skills(
         return frozenset()
     async with runtime.session_factory() as session:
         agent_name = definition.name
+        # An unpinned skill was granted at the version it had when the run was prepared.
         agent_pins = {
-            (skill.id, skill.version)
+            pin
+            for pin in grant.skills
             for skill in definition.skills or ()
-            if skill.version is not None
+            if skill.id == pin[0] and skill.version in (pin[1], None, "latest")
         }
-        if grant.agent_id.startswith("agent_"):
-            agent_pins = set(grant.definition_skills)
         channel_pins = {
             (pin.skill_id, pin.version)
             for pin in await list_channel_skills(
@@ -284,6 +281,7 @@ async def _live_own(
         names &= private_names_for(effective_identity) or frozenset()
     if grant.kind == "watch_report":
         names = frozenset[str]()
+    names -= APPROVAL_TOOLS  # Nobody is there to press a card.
     if toolset.hidden_daimon_tools:
         names -= toolset.hidden_daimon_tools
     isolated = (agent.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
@@ -295,14 +293,18 @@ async def _live_own(
 async def decide_contained(
     runtime: McpRuntime, identity: AuthIdentity, *, call: ToolCall | None = None
 ) -> ContainedDecision | None:
-    """The grant intersects with this request's own live turn before discovery."""
+    """The grant intersects with this request's own live turn before discovery. One call is
+    decided once (`admitted_identity`)."""
     if identity.contained_claim is None:
         return None
+    if identity.contained_decision is not None:
+        return identity.contained_decision
     grant = identity.contained_grant
     if grant is None or grant.binding is None:
         return ContainedDecision({}, frozenset())
     from daimon.adapters.mcp.tools._live_asker import live_asker
 
+    agent = None
     try:
         if grant.kind == "private_job" and (
             identity.routine_id is None
@@ -326,12 +328,22 @@ async def decide_contained(
             definition = await definition_now(
                 session, AgentIdentity(grant.binding.tenant_id, grant.agent_id)
             )
+        if isinstance(definition, KeptElsewhere):
+            read = await read_agent_source(
+                runtime.client,
+                grant.agent_id,
+                tenant_id=grant.binding.tenant_id,
+                records=runtime.session_factory,
+                # The relay finds the agent whose own servers a turn may call by its name.
+                named=asking.origin.responder_name
+                if asking.origin is not None and declares_servers(grant.kind)
+                else None,
+            )
+            definition = None
+            if read is not None and read[1].archived_at is None:
+                definition, agent = read[0].spec, read[1]
         if definition is None:
             return ContainedDecision({}, frozenset())
-        if not isinstance(definition, AgentSpec):
-            if grant.prepared_definition is None:
-                return ContainedDecision({}, frozenset())
-            definition = AgentSpec.model_validate(grant.prepared_definition)
         declared, connections = await _live_connections(runtime, asking, grant, definition)
         skills = await _live_skills(runtime, identity, asking, grant, definition)
         own, connections_open = await _live_own(runtime, identity, asking, grant, definition)
@@ -416,6 +428,7 @@ async def decide_contained(
         grant,
         tuple(target for target in declared if target.tools),
         tuple(target for target in connections if target.tools),
+        agent,
     )
 
 
@@ -434,37 +447,35 @@ async def visible_skills_identity(
     return None if decision is None else decision.skills
 
 
-async def admits_identity(
+async def admitted_identity(
     runtime: McpRuntime,
     identity: AuthIdentity,
     *,
-    server: str,
-    tool: str | None,
+    tool: str,
     arguments: Mapping[str, object] | None = None,
-) -> bool:
+) -> AuthIdentity | None:
+    """The caller of one own tool, carrying the call's only decision; None when refused."""
     decision = await decide_contained(
         runtime,
         identity,
         call=ToolCall(
             tool_use_id="contained",
-            server_name=server,
+            server_name=DAIMON_SERVER_NAME,
             tool_name=tool,
             input=dict(arguments or {}),
-        )
-        if tool is not None
-        else None,
+        ),
     )
     if decision is None:
-        return True
-    return (
-        decision.permits(server, tool) if tool is not None else bool(decision.own_tools.get(server))
-    )
+        return identity
+    if not decision.permits(DAIMON_SERVER_NAME, tool):
+        return None
+    return replace(identity, contained_decision=decision)
 
 
 async def decision_claims(
     runtime: McpRuntime | None, claims: Mapping[str, object], *, call: ToolCall | None = None
 ) -> ContainedDecision | None:
-    """Nested relay calls reload and verify the row, then use the same live decision."""
+    """A relayed call reloads and verifies the row, then makes its own live decision."""
     if CONTAINED_CLAIM not in claims:
         return None
     if runtime is None:
@@ -498,7 +509,7 @@ async def decision_claims(
 
 __all__ = [
     "ContainedDecision",
-    "admits_identity",
+    "admitted_identity",
     "decide_contained",
     "decision_claims",
     "visible_identity",

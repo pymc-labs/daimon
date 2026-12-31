@@ -887,6 +887,14 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
     assert not registered_agent_claims_match(
         row, {**claims, HOST_BUILTINS_CLAIM: True}, now=now, chat_execution=True
     )
+    # A person's press never rides on a contained credential.
+    assert not registered_agent_claims_match(
+        row,
+        {**claims, "chat_session_id": "origin", "confirmed_call": str(uuid.uuid4())},
+        now=now,
+        chat_execution=True,
+        allow_session_grant=True,
+    )
     with pytest.raises(ValueError, match="without host built-ins"):
         await mint_agent_mcp_token(db_session, **arguments, host_builtins=True)
     with pytest.raises(ValueError, match="private routine fire"):

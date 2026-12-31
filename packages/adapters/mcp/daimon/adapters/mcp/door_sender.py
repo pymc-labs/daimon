@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import httpx
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.company_data_changes import (
     ChangeDesk,
     ChangeRefused,
@@ -191,6 +192,10 @@ class _Session:
             "params": {"name": name, "arguments": dict(arguments)},
         }
         raw = json.dumps(message).encode()
+        decision = None
+        if CONTAINED_CLAIM in claims:
+            auth = await get_context().get_state("auth")
+            decision = auth.contained_decision if isinstance(auth, AuthIdentity) else None
         response = await routes.relay.answer(
             self.server.name,
             claims,
@@ -200,6 +205,7 @@ class _Session:
             by_rule=self.by_rule,
             connection_id=self.connection.id,
             connection_url=self.connection.url,
+            decision=decision,
         )
         return _result(bytes(response.body))
 

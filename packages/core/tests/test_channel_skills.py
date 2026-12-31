@@ -31,7 +31,6 @@ from daimon.core.channel_skills import (
     ChannelSkillChoice,
     PlatformSkillMemory,
     applicable_skills,
-    channel_pin_applies,
     channel_skill_leaves,
     choose_channel_skill,
     fit_attached,
@@ -269,9 +268,7 @@ def test_live_channel_selection_uses_the_same_owner_filter() -> None:
     rows = [_row("skill_own", "own", owner="shared"), _row("skill_other", "other", owner="other")]
     agent = ma_agent(name="shared", skills=[])
     picked = applicable_skills(rows, agent=agent, agent_names=("shared",), bodies=None)
-    assert [skill.skill_id for skill in picked] == [
-        row.skill_id for row in rows if channel_pin_applies(row, agent_names=("shared",))
-    ]
+    assert [skill.skill_id for skill in picked] == ["skill_own"]
 
 
 def test_skills_left_to_the_loader_take_no_attached_slot() -> None:

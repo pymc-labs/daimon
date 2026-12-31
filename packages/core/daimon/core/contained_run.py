@@ -67,6 +67,52 @@ async def definition_now(
     return await record_definition(session, tenant_id=agent.tenant_id, agent_id=agent.id)
 
 
+def declares_servers(kind: str) -> bool:
+    """Whether a run of this kind may use its agent's own servers. A private job has only
+    workspace connections, contained or not, so a relay address would refuse every call."""
+    return kind != "private_job"
+
+
+def dials_server(
+    settings: Settings,
+    spec: AgentSpec,
+    url: str,
+    *,
+    agent_id: uuid.UUID,
+    thread_id: str,
+    public_url: str,
+) -> bool:
+    """Whether a contained run in `thread_id` may use its agent's own server at `url`.
+
+    At an address where Daimon signs: only a server that this deployment serves to this agent,
+    and not in a direct message, where no provider's turn is signed for a watch
+    (`provider_caller`). The relay then decides and signs as for any other run. Never the
+    App's GitHub router, which calls under a key of its own, whether the agent has its address
+    or GitHub's, which the relay then takes there.
+    """
+    from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
+    from daimon.core.mcp_identity import identity_relay_urls, relay_server_name
+    from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
+    from daimon.core.signed_server_access import names_builtin
+    from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
+
+    if identity_relay_urls((url,), public_url=public_url):
+        if thread_id.startswith(DM_SCOPE_PREFIX):
+            return False
+        named = relay_server_name(url, public_url)
+        name = (spec.metadata or {}).get(MA_METADATA_KEY_NAME) or spec.name
+        return any(
+            server.name == named
+            and (server.lists_agent(name=name, agent_id=agent_id) or names_builtin(name, server))
+            for server in settings.mcp_identity.ordinary_servers
+        )
+    if same_mcp_url(url, github_router_url(public_url)):
+        return False
+    app = settings.github_app
+    routed = app.app_id is not None and app.private_key is not None
+    return not (routed and same_mcp_url(url, GITHUB_COPILOT_MCP_URL))
+
+
 @dataclass(frozen=True)
 class ContainedRun:
     kind: str
@@ -78,30 +124,25 @@ class ContainedRun:
     agent_id: str = ""
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
-    definition_skills: tuple[tuple[str, str], ...] = ()
     connection_servers: tuple[str, ...] = ()
     agent_name: str | None = None
-    prepared_definition: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         names = [name for name, _ in self.servers]
         if (
             not self.kind
-            or DAIMON_SERVER_NAME in names
+            or DAIMON_SERVER_NAME in (*names, *self.connection_servers)
             or len(names) != len(set(names))
             or len(self.connector_reads) != len({name for name, _ in self.connector_reads})
-            or any(name not in names for name, _ in self.connector_reads)
             or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
-            or any(name not in names for name, _ in self.definition_urls)
+            or {name for name, _ in self.definition_urls} != {*names, *self.connection_servers}
             or any(name not in dict(self.definition_urls) for name, _ in self.connector_reads)
-            or any(pin not in self.skills for pin in self.definition_skills)
             or len(self.connection_servers) != len(set(self.connection_servers))
-            or any(name not in names for name in self.connection_servers)
         ):
             raise ValueError("invalid contained run policy")
 
     def granted(self, target: AgentSpec) -> ContainedGrant:
-        """Freeze only tools the prepared target offers with no pending approval."""
+        """Freeze only what the prepared target offers with no pending approval."""
         servers = target.mcp_servers or ()
         by_name = {server.name: server for server in servers}
         if len(by_name) != len(servers):
@@ -121,13 +162,18 @@ class ContainedRun:
             if self.own_url
             else frozenset[str]()
         )
+        # A server of the agent's own is offered at its relay address, a workspace connection
+        # by the own server's `use_tool`.
+        mounted = {
+            name: tools & allowed(name, dict(self.servers).get(name, ""))
+            for name, tools in self.connector_reads
+        }
+        by_use_tool = self.connection_servers if "use_tool" in own else ()
         reads = tuple(
-            (name, declared & allowed(name, url))
-            for name, url in self.servers
-            for listed_name, declared in self.connector_reads
-            if listed_name == name
+            (name, kept)
+            for name, tools in self.connector_reads
+            if (kept := mounted[name] or (tools if name in by_use_tool else frozenset[str]()))
         )
-        reads = tuple((name, tools) for name, tools in reads if tools)
         kept_names = {name for name, _ in reads}
         target_skills = {(skill.id, skill.version) for skill in target.skills or ()}
         granted_skills = tuple(pin for pin in self.skills if pin in target_skills)
@@ -141,17 +187,13 @@ class ContainedRun:
             daimon_tools=own,
             builtins=self.builtins & target_builtins,
             skills=granted_skills,
-            servers=tuple(pair for pair in self.servers if pair[0] in kept_names),
+            servers=tuple(pair for pair in self.servers if mounted.get(pair[0])),
             connector_reads=reads,
             agent_id=self.agent_id,
             own_url=self.own_url,
             definition_urls=tuple(pair for pair in self.definition_urls if pair[0] in kept_names),
-            definition_skills=tuple(pin for pin in self.definition_skills if pin in granted_skills),
-            connection_servers=tuple(
-                name for name in self.connection_servers if name in kept_names
-            ),
+            connection_servers=tuple(name for name in by_use_tool if name in kept_names),
             agent_name=target.name,
-            prepared_definition=self.prepared_definition,
         )
 
 
@@ -166,10 +208,8 @@ class ContainedGrant:
     agent_id: str = ""
     own_url: str | None = None
     definition_urls: tuple[tuple[str, str], ...] = ()
-    definition_skills: tuple[tuple[str, str], ...] = ()
     connection_servers: tuple[str, ...] = ()
     agent_name: str | None = None
-    prepared_definition: Mapping[str, object] | None = None
     binding: RunIdentity | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -177,16 +217,13 @@ class ContainedGrant:
         read_names = [name for name, _ in self.connector_reads]
         if (
             not self.kind
-            or DAIMON_SERVER_NAME in names
+            or DAIMON_SERVER_NAME in (*names, *self.connection_servers)
             or len(names) != len(set(names))
             or len(read_names) != len(set(read_names))
-            or any(name not in names for name in read_names)
+            or set(read_names) != {*names, *self.connection_servers}
             or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
-            or any(name not in names for name, _ in self.definition_urls)
-            or any(name not in dict(self.definition_urls) for name in read_names)
-            or any(pin not in self.skills for pin in self.definition_skills)
+            or {name for name, _ in self.definition_urls} != set(read_names)
             or len(self.connection_servers) != len(set(self.connection_servers))
-            or any(name not in names for name in self.connection_servers)
         ):
             raise ValueError("invalid contained grant")
 
@@ -195,10 +232,8 @@ class ContainedGrant:
             "kind": self.kind,
             "agent_id": self.agent_id,
             "agent_name": self.agent_name,
-            "prepared_definition": self.prepared_definition,
             "own_url": self.own_url,
             "definition_urls": [list(pair) for pair in sorted(self.definition_urls)],
-            "definition_skills": [list(pin) for pin in sorted(self.definition_skills)],
             "connection_servers": sorted(self.connection_servers),
             "daimon_tools": sorted(self.daimon_tools),
             "builtins": sorted(self.builtins),
@@ -243,10 +278,8 @@ class ContainedGrant:
             "kind",
             "agent_id",
             "agent_name",
-            "prepared_definition",
             "own_url",
             "definition_urls",
-            "definition_skills",
             "connection_servers",
             "daimon_tools",
             "builtins",
@@ -280,12 +313,10 @@ class ContainedGrant:
             kind = row["kind"]
             agent_id = row["agent_id"]
             agent_name = row["agent_name"]
-            prepared_definition = row.get("prepared_definition")
             own_url = row["own_url"]
             own, builtins = strings(row["daimon_tools"]), strings(row["builtins"])
             skills, servers = pairs(row["skills"]), pairs(row["servers"])
             definition_urls = pairs(row["definition_urls"])
-            definition_skills = pairs(row["definition_skills"])
             connection_servers = strings(row["connection_servers"])
             raw_reads = row["connector_reads"]
             if (
@@ -293,7 +324,6 @@ class ContainedGrant:
                 or not kind
                 or not isinstance(agent_id, str)
                 or (agent_name is not None and not isinstance(agent_name, str))
-                or (prepared_definition is not None and not isinstance(prepared_definition, dict))
                 or (own_url is not None and not isinstance(own_url, str))
             ):
                 return None
@@ -303,7 +333,6 @@ class ContainedGrant:
                 or skills is None
                 or servers is None
                 or definition_urls is None
-                or definition_skills is None
                 or connection_servers is None
             ):
                 return None
@@ -328,10 +357,8 @@ class ContainedGrant:
                 agent_id,
                 own_url,
                 definition_urls,
-                definition_skills,
                 connection_servers,
                 agent_name,
-                cast(dict[str, object] | None, prepared_definition),
             )
             if grant.to_record() != row:
                 return None
@@ -574,6 +601,7 @@ __all__ = [
     "RunIdentity",
     "authority",
     "admits",
+    "declares_servers",
     "definition_now",
     "contained_tool_policy",
     "parse_contained_claim",

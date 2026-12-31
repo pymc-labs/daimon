@@ -9,20 +9,23 @@ import json
 import ssl
 import traceback
 from collections import deque
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
 from itertools import product
 from threading import Timer
 from time import time
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import asyncpg
 import httpx
 import pytest
 from aiohttp import web
+from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
@@ -48,6 +51,7 @@ from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_execution_origin_id
+from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.hang_limit import hang_limit
 from daimon_door import Door, MemorySpentIds
@@ -64,6 +68,7 @@ from starlette.routing import Route
 from structlog.testing import capture_logs
 
 from packages.core.tests.conftest import origin_clock as origin_clock
+from packages.core.tests.test_contained_entrances import ALLOWED, LiveProvider, save_local_agent
 from packages.core.tests.test_door_decision import (
     ADDRESS,
     AGENT_PATH,
@@ -3082,16 +3087,158 @@ async def test_room_write_from_mention_to_relay(
         assert "Nothing changed." in notice
 
 
-@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
-@pytest.mark.parametrize("state", ["owner", "held_connection", "disabled_tool"])
-async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
-    read_setup: ReadSetup, signed_call, wire, call_log, state: str
+@dataclass
+class PrivateRun:
+    """A private job on the mounted app, with a contained and an ordinary credential of it."""
+
+    setup: ReadSetup
+    settings: Settings
+    app: Any
+    wire: Any
+    live: LiveProvider
+    contained: str
+    ordinary: str
+    access: Any
+    connection_id: Any
+    routine_id: Any
+    agent_id: str
+    skills: tuple[str, str]
+    runtime: Any
+    grant: Any
+    target: Any
+    source: Any
+
+    async def text(self, token: str, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        """Whether the tool answered, and its words."""
+        from daimon.testing.asgi import mcp_session
+
+        answer = await mcp_session(
+            self.app,
+            token=token,
+            method="tools/call",
+            params={"name": name, "arguments": arguments},
+        )
+        result = answer["result"]
+        assert isinstance(result, dict)
+        return result["isError"] is False, "".join(
+            part.get("text", "") for part in result["content"]
+        )
+
+    async def read(self, token: str) -> tuple[bool, int]:
+        """Whether the connection's read came back, and how many calls the receiver got."""
+        start = len(self.wire.calls)
+        done, said = await self.text(
+            token, "use_tool", {"connection": "tools", "tool": "read", "arguments": {}}
+        )
+        sent = [call[0]["method"] for call in self.wire.calls[start:]]
+        assert done is ("28" in said)
+        return done, sent.count("tools/call")
+
+    async def change(self, state: str) -> None:
+        """What an admin, the owner or the clock does to a running job."""
+        from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+        from daimon.core.stores import connection_approvals, connections
+        from daimon.core.stores.domain import FeatureTarget
+        from daimon.core.stores.feature_values import set_feature_value
+        from daimon.testing.builders import set_routine_private
+
+        tenant_id = self.setup.room.tenant_id
+        row = {"tenant_id": tenant_id, "connection_id": self.connection_id}
+        async with self.setup.sessions.begin() as session:
+            if state in {"connection_tool_ask", "connection_tool_disabled"}:
+                level = "ask" if state == "connection_tool_ask" else "none"
+                assert await connections.set_level(session, **row, name="read", level=level)
+            elif state == "connection_paused":
+                assert await connections.set_paused(session, **row, paused=True, by=None)
+            elif state == "connection_removed":
+                assert await connections.delete_connection(session, **row)
+            elif state == "connection_yes_withdrawn":
+                assert await connection_approvals.stop(
+                    session,
+                    account_id=self.setup.room.caller.person,
+                    connection_id=self.connection_id,
+                )
+            elif state.startswith("isolated"):
+                agent = self.live.agent
+                assert agent is not None
+                isolated = {MA_METADATA_KEY_ISOLATED: "true"}
+                self.live.agent = agent.model_copy(
+                    update={"metadata": {**agent.metadata, **isolated}}
+                )
+                if self.agent_id != AGENT:
+                    metadata = {**self.source.metadata, **isolated}
+                    await save_local_agent(
+                        session,
+                        tenant_id,
+                        self.agent_id,
+                        self.source.model_copy(update={"metadata": metadata}),
+                    )
+                for target, key in (
+                    (FeatureTarget("workspace"), "connections"),
+                    (FeatureTarget("agent", agent_id=self.agent_id), "agent_connections"),
+                ):
+                    await set_feature_value(
+                        session, tenant_id=tenant_id, target=target, key=key,
+                        value="on" if state.endswith("_on") else "off", set_by=None, surface="cli",
+                    )  # fmt: skip
+            elif state == "tool_now_write":
+                self.settings.tool_safety.effects["tools/read"] = "write"
+            elif state == "routine_not_private":
+                await set_routine_private(session, self.routine_id, private=False)
+            else:
+                assert state == "missing_origin"
+        if state == "missing_origin":
+            await self.setup.change_origin(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+
+
+def private_agent(
+    setup: ReadSetup,
+    url: str,
+    skills: tuple[str, ...],
+    *,
+    declared: bool = True,
+    default: Mapping[str, object] = ALLOWED,
+    metadata: Mapping[str, str] | None = None,
+) -> BetaManagedAgentsAgent:
+    """The saved agent of `read_setup`, with these skills and, if `declared`, the receiver."""
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "tools",
+        "default_config": default,
+        "configs": [],
+    }
+    return BetaManagedAgentsAgent.model_validate(
+        setup.saved
+        | {
+            "mcp_servers": [{"type": "url", "name": "tools", "url": url}] if declared else [],
+            "tools": [toolset] if declared else [],
+            "skills": [{"type": "custom", "skill_id": skill, "version": "1"} for skill in skills],
+            "metadata": {**setup.saved["metadata"], **(metadata or {})},
+        }
+    )
+
+
+@asynccontextmanager
+async def private_run(
+    setup: ReadSetup,
+    signed_call,
+    wire,
+    call_log,
+    *,
+    kind: str = "private_job",
+    claim: str = "plain",
+    record: str = "agent_",
+    connector: str = "connection",
+    own_tools: tuple[str, ...] = ("use_tool", "load_skill", "list_loadable_skills"),
+    by_yes: bool = False,
 ):
-    """The signed sender reaches the mounted relay with only claims from the tool call."""
+    """A private job's own turn, mounted as production does, that may use one signed server.
+    `by_yes` has somebody else add it, so the owner reaches it through their Space and their yes."""
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
     from daimon.adapters.mcp.door_sender import DoorSender, Routes
     from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
     from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
+    from daimon.adapters.mcp.middleware.isolated_tools import IsolationCheck
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
     from daimon.adapters.mcp.tools.skill_loading import register_skill_loading_tools
@@ -3109,29 +3256,28 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.private_job import attached_reads, tools_digest
     from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import connection_approvals
     from daimon.core.stores.connections import (
         ToolNote,
         create_connection,
         get_connection,
         note_tools,
-        set_level,
     )
     from daimon.core.turn.runtime_manifest import relayed_connectors
     from daimon.core.turn_hold import TurnHold
     from daimon.core.turn_origin import execution_origin
-    from daimon.testing.asgi import mcp_session
     from daimon.testing.sim.anthropic import AnthropicAPI
     from daimon.testing.sim.script import Script
     from mux.contracts.ids import ModelRef, Scope, SkillRef
-    from mux.contracts.resources import AgentSpec, MCPConnection
+    from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
     from mux.profiles.openai import PERSISTENT_WORKSPACE
     from mux.testing.isolated_sdk import build_async_anthropic
 
     from packages.adapters.mcp.tests.harness import production_identity_middleware
     from packages.core.tests.test_door_routine import start_fire
 
-    setup = read_setup
-    held = state == "held_connection"
+    held = claim == "held"
+    agent_id = AGENT if record == "agent_" else "dm_agent_example"
     settings = signed_call.settings
     settings.features["provider_dm_signing"] = "on"
     now = datetime.now(UTC)
@@ -3143,31 +3289,37 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     (declaration,) = settings.mcp_identity.doors
     source = AgentSpec(
         name="reader",
-        model=ModelRef(provider="anthropic", id="example"),
-        mcp_servers=(MCPConnection(name="tools", url=wire.url),),
+        model=ModelRef(
+            provider="anthropic" if record == "agent_" else PERSISTENT_WORKSPACE.provider,
+            id="example",
+        ),
+        tools=(ToolSpec(name="tools", kind="mcp_toolset", permission="auto"),)
+        if connector != "connection"
+        else (),
+        mcp_servers=(MCPConnection(name="tools", url=wire.url),)
+        if connector != "connection"
+        else (),
         skills=(SkillRef(id=skill_id, version="1"),),
         metadata={MA_METADATA_KEY_PRIVATE_DM: setup.origin.thread_id},
     )
     own_url = str(settings.mcp.public_url)
     relayed = str(relay_url(own_url, "tools"))
     ceiling = ContainedRun(
-        "private_job",
-        frozenset({"use_tool", "load_skill", "list_loadable_skills"}),
+        kind,
+        frozenset(own_tools),
         frozenset(),
         ((skill_id, "1"),),
-        (("tools", relayed),),
+        (("tools", relayed),) if connector != "connection" else (),
         tuple(attached_reads(settings, proven_private_run=True).items()),
-        agent_id=AGENT,
+        agent_id=agent_id,
         own_url=own_url,
         definition_urls=(("tools", wire.url),),
-        definition_skills=((skill_id, "1"),),
-        connection_servers=("tools",),
-        prepared_definition=source.model_dump(mode="json"),
+        connection_servers=("tools",) if connector != "declared" else (),
     )
     own = MCPConnection(
         name="daimon-mcp",
         url=own_url,
-        tool_policy={"allowed_tools": ["use_tool", "load_skill", "list_loadable_skills"]},
+        tool_policy={"allowed_tools": [*own_tools]},
     )
     mounted = relayed_connectors(
         source,
@@ -3176,10 +3328,20 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
         relay_on=True,
         public_url=own_url,
         contained=ceiling,
+        settings=settings,
+        agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=agent_id),
     )
-    assert len(mounted) == 1
-    assert mounted[0].tool_policy == {"allowed_tools": ["read", "summary"]}
-    grant = ceiling.granted(source.model_copy(update={"mcp_servers": (own, *mounted)}))
+    # Not even the agent's own server gets a relay address, which would refuse each call.
+    assert mounted == ()
+    target = source.model_copy(update={"mcp_servers": (own, *mounted)})
+    grant = ceiling.granted(target)
+    if record == "local":
+        await setup.change_origin(responder_ma_agent_id=agent_id)
+        setup.origin = setup.origin.model_copy(update={"responder_ma_agent_id": agent_id})
+        await setup.change_mapping(ma_agent_id=agent_id)
+        setup.snapshot = setup.snapshot.model_copy(update={"ma_agent_id": agent_id})
+        async with setup.sessions.begin() as session:
+            await save_local_agent(session, setup.room.tenant_id, agent_id, source)
     routine, fire_credential = await start_fire(setup, digest=tools_digest(settings), now=now)
     assert fire_credential.routine_execution is not None
     _, execution = fire_credential.routine_execution
@@ -3237,9 +3399,16 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             url=wire.url,
             sign_in="signed",
             signed_server="tools",
-            added_by=setup.room.caller.person,
-            preapproved=True,
+            added_by=None if by_yes else setup.room.caller.person,
+            preapproved=not by_yes,
         )
+        if by_yes:
+            await connection_approvals.approve(
+                session,
+                tenant_id=setup.room.tenant_id,
+                account_id=setup.room.caller.person,
+                connection_id=connection.id,
+            )
         await note_tools(
             session,
             tenant_id=setup.room.tenant_id,
@@ -3269,67 +3438,68 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
         fire = current_intake_execution.set((routine.id, execution))
         private = current_routine_start_private.set(True)
         try:
-            token = await mint_agent_mcp_token(
-                session,
-                account_id=setup.room.caller.person,
-                tenant_id=setup.room.tenant_id,
-                agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=AGENT),
-                label=OPENAI_TEMPLATE_MCP_LABEL,
-                secret=SECRET.encode(),
-                now=now,
-                ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
-                chat_execution=True,
-                surface="provider_turn",
-                platform=None if held else "discord",
-                channel_id=None if held else setup.origin.thread_id,
-                contained_grant=grant,
-                contained_id=execution,
-                routine_fire=(routine.id, execution),
-                template_turn=True,
-                settings=settings,
-                dm_routine_relay=DmRoutineRelay(
-                    routine.id,
-                    ASKER,
-                    execution,
-                    routine.updated_at.isoformat(),
-                    setup.origin.parent_channel_id,
-                ),
-                dm_owner=ASKER,
-                private_kind=True,
-                hold=TurnHold("discord", setup.origin.thread_id, False) if held else None,
-            )
+            contained, ordinary = [
+                await mint_agent_mcp_token(
+                    session,
+                    account_id=setup.room.caller.person,
+                    tenant_id=setup.room.tenant_id,
+                    agent_id=derive_agent_uuid(
+                        tenant_id=setup.room.tenant_id, ma_agent_id=agent_id
+                    ),
+                    label=OPENAI_TEMPLATE_MCP_LABEL,
+                    secret=SECRET.encode(),
+                    now=now,
+                    ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+                    chat_execution=True,
+                    surface="provider_turn",
+                    # Only a contained row names its place; a plain turn has its origin for that.
+                    platform=None if held or frozen is None else "discord",
+                    channel_id=None if held or frozen is None else setup.origin.thread_id,
+                    routine_fire=(routine.id, execution),
+                    template_turn=True,
+                    settings=settings,
+                    dm_routine_relay=DmRoutineRelay(
+                        routine.id,
+                        ASKER,
+                        execution,
+                        routine.updated_at.isoformat(),
+                        setup.origin.parent_channel_id,
+                    ),
+                    dm_owner=ASKER,
+                    private_kind=True,
+                    hold=TurnHold("discord", setup.origin.thread_id, False) if held else None,
+                    eval_item_id=uuid4() if claim == "eval" else None,
+                    contained_grant=frozen,
+                    contained_id=None if frozen is None else execution,
+                )
+                for frozen in (grant, None)
+            ]
         finally:
             current_intake_execution.reset(fire)
             current_routine_start_private.reset(private)
     with execution_origin(setup.origin.id):
-        token = await bind_execution_session(
-            setup.sessions,
-            token=token,
-            secret=SECRET.encode(),
-            scope=Scope(
-                tenant_id=str(setup.room.tenant_id),
-                account_id=str(setup.room.caller.person),
-                principal_id="turn",
-                authorization_id="turn",
-            ),
-            agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=AGENT),
-            now=now,
-        )
+        contained, ordinary = [
+            await bind_execution_session(
+                setup.sessions,
+                token=token,
+                secret=SECRET.encode(),
+                scope=Scope(
+                    tenant_id=str(setup.room.tenant_id),
+                    account_id=str(setup.room.caller.person),
+                    principal_id="turn",
+                    authorization_id="turn",
+                ),
+                agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=agent_id),
+                now=now,
+            )
+            for token in (contained, ordinary)
+        ]
     verifier = DaimonJWTVerifier(
         secret=SECRET.encode(), sessionmaker=setup.sessions, settings=settings
     )
-    access = await verifier.verify_token(token)
+    access = await verifier.verify_token(contained)
     assert access is not None
     assert (access.claims.get(HOLD_CLAIM) is not None) is held
-    if state == "disabled_tool":
-        async with setup.sessions.begin() as session:
-            assert await set_level(
-                session,
-                tenant_id=setup.room.tenant_id,
-                connection_id=connection.id,
-                name="read",
-                level="none",
-            )
     from daimon.core.stores.turn_origins import get_session_origin
 
     async with setup.sessions() as session:
@@ -3343,18 +3513,23 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             include_hosted_receivers=True,
         )
     assert present is not None
+    live = LiveProvider(
+        private_agent(setup, wire.url, (skill_id,), declared=connector != "connection")
+    )
     sender = DoorSender(settings, signed_call.signer, call_log)
     runtime = McpRuntime(
         setup.sessions,
-        signed_call.provider,
+        live.client,
         settings,
         DeploymentDefault(),
         connections=build_connection_deps(
             sessions=setup.sessions,
-            client=signed_call.provider,
+            client=live.client,
             fernet=None,
             settings=settings,
             sender=sender,
+            # The stored Discord facts of the room's fixture are fresh at this time alone.
+            clock=lambda: _at(3),
         ),
     )
     relay = build_connector_relay(
@@ -3365,7 +3540,7 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             settings=settings,
             discord=signed_call.discord,
             signer=signed_call.signer,
-            client=signed_call.provider,
+            client=live.client,
             sessions=setup.sessions,
         ),
         calls=call_log,
@@ -3378,12 +3553,21 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
         tool_safety=settings.tool_safety,
         public_url=own_url,
     )
+    identity_middleware.attach_isolation_check(IsolationCheck(runtime))
     mcp.add_middleware(identity_middleware)
     mcp.add_middleware(CapabilityGateMiddleware(runtime))
     register_connection_use_tools(mcp, runtime)
     skill_runtime = McpRuntime(
         setup.sessions,
-        build_async_anthropic(transport=httpx.MockTransport(skills_api.handle)),
+        build_async_anthropic(
+            transport=httpx.MockTransport(
+                lambda request: (
+                    live.router.dispatch(request)
+                    if request.url.path.startswith("/v1/agents")
+                    else skills_api.handle(request)
+                )
+            )
+        ),
         settings,
         DeploymentDefault(),
     )
@@ -3402,45 +3586,222 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             },
         }
     ).encode()
-    result = json.loads(RESULT)
-    result["id"] = 1
-    if state == "owner":
-        wire.replies.extend((_json_reply(catalogue), _json_reply(json.dumps(result).encode())))
-        setup.queue(agent_only=True)
-    answer = await mcp_session(
-        app,
-        token=token,
-        method="tools/call",
-        params={
-            "name": "use_tool",
-            "arguments": {"connection": "tools", "tool": "read", "arguments": {}},
-        },
-    )
-    if state != "owner":
-        assert answer["result"]["isError"] is True, answer
-        assert wire.calls == []
+    result = json.loads(RESULT) | {"id": 1}
+
+    async def answer(request):
+        listed = (await request.json())["method"] == "tools/list"
+        return _json_reply(catalogue if listed else json.dumps(result).encode())
+
+    wire.answers = answer
+    try:
+        yield PrivateRun(
+            setup, settings, app, wire, live, contained, ordinary, access,
+            connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime, grant, target, source,
+        )  # fmt: skip
+    finally:
         await skill_runtime.client.close()
         await call_log.close()
         await identity_middleware.drain_audit()
-        return
-    assert answer["result"]["isError"] is False, answer
-    assert any(call[0]["method"] == "tools/call" for call in wire.calls)
-    loaded = await mcp_session(
-        app,
-        token=token,
-        method="tools/call",
-        params={"name": "load_skill", "arguments": {"name": skill_id}},
-    )
-    assert loaded["result"]["isError"] is False, loaded
-    assert "Read the guide." in str(loaded)
-    excluded = await mcp_session(
-        app,
-        token=token,
-        method="tools/call",
-        params={"name": "load_skill", "arguments": {"name": secret_skill_id}},
-    )
-    assert excluded["result"]["isError"] is True
-    assert "Secret" not in str(excluded) and "Never disclose." not in str(excluded)
-    await skill_runtime.client.close()
-    await call_log.close()
-    await identity_middleware.drain_audit()
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("state", ["owner", "held_connection", "disabled_tool", "future_step"])
+async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
+    read_setup: ReadSetup, signed_call, wire, call_log, state: str
+):
+    """The signed sender reaches the mounted relay with only claims from the tool call."""
+    from daimon.core.mcp_hold import HOLD_CLAIM
+    from daimon.core.stores.connections import set_level
+
+    held = state == "held_connection"
+    async with private_run(
+        read_setup,
+        signed_call,
+        wire,
+        call_log,
+        kind="future_step" if state == "future_step" else "private_job",
+        claim="held" if held else "plain",
+    ) as run:
+        assert (run.access.claims.get(HOLD_CLAIM) is not None) is held
+        if state == "disabled_tool":
+            async with read_setup.sessions.begin() as session:
+                assert await set_level(
+                    session,
+                    tenant_id=read_setup.room.tenant_id,
+                    connection_id=run.connection_id,
+                    name="read",
+                    level="none",
+                )
+        if state != "owner":
+            assert await run.read(run.contained) == (False, 0)
+            assert wire.calls == []
+            return
+        assert await run.read(run.contained) == (True, 1)
+        granted, secret = run.skills
+        done, said = await run.text(run.contained, "load_skill", {"name": granted})
+        assert done and "Read the guide." in said
+        done, said = await run.text(run.contained, "load_skill", {"name": secret})
+        assert not done
+        assert "Secret" not in said and "Never disclose." not in said
+
+
+_ASKS_A_PERSON = {
+    "delete_agent": {"agent_id": AGENT, "origin_context_id": "none"},
+    "add_connection": {"url": "https://other.example/mcp"},
+    "make_change": {"connection": "tools", "tool": "read", "arguments": {}},
+    "artifact_publish": {"slug": "page", "title": "Page", "html": "<p>Page</p>"},
+}
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("granted", [False, True], ids=["not_granted", "granted"])
+@pytest.mark.parametrize("attended", [False, True], ids=["alone", "attended_origin"])
+async def test_a_contained_call_never_reaches_a_person(
+    read_setup: ReadSetup, signed_call, wire, call_log, granted: bool, attended: bool
+):
+    """On the real app with its real gate: refused with no card, and no page is read for it."""
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.host_call_cards import list_cards
+    from daimon.core.stores.turn_origins import create_origin
+
+    async with private_run(
+        read_setup, signed_call, wire, call_log,
+        own_tools=("now", *(_ASKS_A_PERSON if granted else ())),
+    ) as run:  # fmt: skip
+        assert set(_ASKS_A_PERSON) & run.grant.daimon_tools == (
+            set(_ASKS_A_PERSON) if granted else set()
+        )
+        if attended:
+            now = datetime.now(UTC)
+            async with read_setup.sessions.begin() as session:
+                await create_origin(
+                    session,
+                    tenant_id=read_setup.room.tenant_id,
+                    account_id=read_setup.room.caller.person,
+                    platform="discord",
+                    parent_channel_id=GENERAL,
+                    thread_id=GENERAL,
+                    responder_ma_agent_id=AGENT,
+                    responder_name="reader",
+                    configuration_target_ma_agent_id=None,
+                    configuration_target_name=None,
+                    role=Role.USER,
+                    now=now,
+                    expires_at=now + timedelta(minutes=5),
+                    sender_foreign=False,
+                    shared_channel=False,
+                    attended=True,
+                )
+        for name, arguments in _ASKS_A_PERSON.items():
+            run.app = create_mcp_app(
+                settings=run.settings,
+                sessionmaker=read_setup.sessions,
+                anthropic=run.live.client,
+            )
+            with statements(read_setup.engine) as seen:
+                done, said = await run.text(run.contained, name, arguments)
+            assert (done, said) == (
+                False,
+                "This routine run is no longer available. Ask its owner to start it again.",
+            )
+            assert [
+                one for one in seen if "host_call_cards" in one or "FROM artifacts" in one
+            ] == []
+            async with read_setup.sessions() as session:
+                assert await list_cards(session, tenant_id=read_setup.room.tenant_id) == []
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_contained_call_asks_nothing_about_its_channels_host(
+    read_setup: ReadSetup, signed_call, wire, call_log
+):
+    from daimon.adapters.mcp.server import create_mcp_app
+
+    async with private_run(read_setup, signed_call, wire, call_log, own_tools=("now",)) as run:
+        lookups, reads = {}, {}
+        for who, token in (("ordinary", run.ordinary), ("contained", run.contained)):
+            run.app = create_mcp_app(
+                settings=run.settings, sessionmaker=read_setup.sessions, anthropic=run.live.client
+            )
+            run.live.reads.clear()
+            with statements(read_setup.engine) as seen:
+                done, _ = await run.text(token, "now", {})
+            assert done
+            reads[who] = list(run.live.reads)
+            lookups[who] = sum("FROM channel_config_revision" in one for one in seen)
+        assert lookups == {"ordinary": 0, "contained": 0}
+        # The isolation check lists the agents; the containment decision reads this one.
+        assert reads == {"ordinary": ["list"], "contained": ["list", "retrieve"]}
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_what_can_i_use_names_only_what_the_grant_holds(
+    read_setup: ReadSetup, signed_call, wire, call_log
+):
+    """The owner also has a connection that waits for their yes, one kept to another channel and
+    one kept to this channel."""
+    from daimon.core.stores import connections
+
+    async with private_run(
+        read_setup, signed_call, wire, call_log, own_tools=("use_tool", "what_can_i_use")
+    ) as run:
+        tenant = {"tenant_id": read_setup.room.tenant_id}
+        owner = read_setup.room.caller.person
+        async with read_setup.sessions.begin() as session:
+            for key, added_by, channels in (
+                ("waiting", None, None),
+                ("elsewhere", owner, [GENERAL]),
+                ("limited", owner, [read_setup.origin.parent_channel_id]),
+            ):
+                made = await connections.create_connection(
+                    session,
+                    **tenant,
+                    key=key,
+                    name=key.title(),
+                    url=f"https://{key}.example/mcp",
+                    sign_in="none",
+                    signed_server=None,
+                    added_by=added_by,
+                    preapproved=False,
+                )
+                await connections.add_share(
+                    session,
+                    **tenant,
+                    connection_id=made.id,
+                    audience="person",
+                    person_id=owner,
+                    requested_by=None,
+                )
+                await connections.set_only_in(
+                    session, **tenant, connection_id=made.id, channels=channels
+                )
+        assert await run.text(run.contained, "what_can_i_use", {}) == (
+            True,
+            "- Tools (tools)\n"
+            '  read on Tools (tools): reads\n\nTakes: {"type": "object"}\n\n'
+            "Run a listed connection tool with use_tool.",
+        )
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize(
+    "who,first,later",
+    [
+        ("ordinary", ["list", "retrieve", "retrieve"], ["retrieve", "retrieve"]),
+        ("contained", ["list", "retrieve"], ["retrieve"]),
+    ],
+)
+async def test_a_workspace_connection_is_read_without_an_address_of_its_own(
+    read_setup: ReadSetup, signed_call, wire, call_log, who: str, first: list[str], later: list[str]
+):
+    async with private_run(read_setup, signed_call, wire, call_log) as run:
+        assert [server.name for server in run.target.mcp_servers] == ["daimon-mcp"]
+        assert run.grant.servers == ()
+        assert run.grant.connection_servers == ("tools",)
+        # The isolation check reads the agent first, and remembers for a minute one that isn't
+        # isolated. A contained call is then decided from one read, which no later call reuses.
+        for reads in (first, later):
+            run.live.reads.clear()
+            assert await run.read(run.ordinary if who == "ordinary" else run.contained) == (True, 1)
+            assert run.live.reads == reads

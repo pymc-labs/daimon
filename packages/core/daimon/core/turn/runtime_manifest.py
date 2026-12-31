@@ -535,25 +535,29 @@ def relayed_connectors(
     public_url: str,
     on_over_limit: Callable[[Sequence[str]], None] | None = None,
     contained: ContainedRun | None = None,
+    settings: Settings | None = None,
+    agent_id: UUID | None = None,
+    thread_id: str = "",
 ) -> tuple[MCPConnection, ...]:
     """The target's source connectors, in mount order.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
     could not tell apart, or one past OpenAI's metadata room, stays a named loss;
-    `on_over_limit` hears the latter's names.
+    `on_over_limit` hears the latter's names. A `contained` run also needs `settings`,
+    `agent_id` and its `thread_id`: it gets no address where its call would be refused.
     """
     from daimon.core.connector_relay import connectors_of, relay_url
+    from daimon.core.contained_run import declares_servers, dials_server
     from mux.drivers.gemini import native_server_name
     from mux.drivers.openai import fits_shared_credential
 
-    if not relay_on:
+    if not relay_on or (contained is not None and not declares_servers(contained.kind)):
         return ()
     declared = connectors_of(source)
     names = set(declared)
     reads = {} if contained is None else dict(contained.connector_reads)
     if contained is not None:
-        names |= set(contained.connection_servers)
         names &= reads.keys()
     ordered = sorted(n for n in names if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
@@ -567,13 +571,22 @@ def relayed_connectors(
         if contained is not None:
             if dict(contained.servers).get(name) != destination:
                 continue
-            if name in declared:
-                connector = declared[name]
-                if connector.url != dict(contained.definition_urls).get(name):
-                    continue
-                allowed = frozenset(
-                    tool for tool in allowed if connector.permission(tool) == "auto"
+            connector = declared[name]
+            if (
+                connector.url != dict(contained.definition_urls).get(name)
+                or settings is None
+                or agent_id is None
+                or not dials_server(
+                    settings,
+                    source,
+                    connector.url,
+                    agent_id=agent_id,
+                    thread_id=thread_id,
+                    public_url=public_url,
                 )
+            ):
+                continue
+            allowed = frozenset(tool for tool in allowed if connector.permission(tool) == "auto")
             if not allowed:
                 continue
         connection = MCPConnection(
@@ -1266,6 +1279,9 @@ async def _capture_source_capabilities(
                 public_url=str(request.deps.mcp.public_url),
                 on_over_limit=over_limit.extend,
                 contained=request.admission.contained,
+                settings=settings,
+                agent_id=source.agent_id,
+                thread_id=request.thread_id,
             )
             if over_limit and not capability_preview:
                 log.warning(

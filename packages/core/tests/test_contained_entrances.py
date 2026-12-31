@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import ast
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from pathlib import Path
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
@@ -25,6 +28,7 @@ from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.adapters.mcp.tools.connection_use import (
     copy_connection_skill,
+    look,
     use_my_connections_impl,
 )
 from daimon.adapters.mcp.tools.skill_uploads import (
@@ -69,7 +73,13 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.channel_skills import add_channel_skill
-from daimon.core.stores.connections import ToolNote, create_connection, note_tools, set_level
+from daimon.core.stores.connections import (
+    ToolNote,
+    add_share,
+    create_connection,
+    note_tools,
+    set_level,
+)
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
@@ -89,13 +99,95 @@ from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Scope, SkillRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import delete, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.types import ASGIApp
 
 _SECRET = b"c" * 32
+ALLOWED: Mapping[str, object] = {
+    "enabled": True,
+    "permission_policy": {"type": "always_allow"},
+}
 _MCP = Path(__file__).parents[2] / "adapters/mcp/daimon/adapters/mcp"
+
+
+def provider_agent(
+    agent_id: str,
+    tenant_id: uuid.UUID,
+    *,
+    url: str | None = "https://records.example.test/mcp",
+    default: Mapping[str, object] = ALLOWED,
+    skills: tuple[str, ...] = (),
+    metadata: Mapping[str, str] | None = None,
+    archived: bool = False,
+) -> BetaManagedAgentsAgent:
+    """An agent the first provider keeps, with one connector and custom skills pinned at v1."""
+    return ma_agent(
+        id=agent_id,
+        name="bound",
+        tenant_id=tenant_id,
+        metadata=metadata,
+        mcp_servers=[] if url is None else [{"type": "url", "name": "records", "url": url}],
+        tools=[]
+        if url is None
+        else [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "records",
+                "default_config": default,
+                "configs": [],
+            }
+        ],
+        skills=[{"type": "custom", "skill_id": skill, "version": "v1"} for skill in skills],
+        archived_at=datetime.now(UTC) if archived else None,
+    )
+
+
+async def save_local_agent(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: str, spec: AgentSpec
+) -> None:
+    """Keep `spec` as Daimon's own record of the agent, in place of an older one."""
+    now = datetime.now(UTC)
+    await session.merge(
+        SelfHostedAgentRecord(
+            id=agent_id,
+            tenant_id=tenant_id,
+            name=spec.name,
+            spec=spec.model_dump(mode="json"),
+            skill_attachments=[],
+            revision=1,
+            created_at=now,
+            updated_at=now,
+            archived_at=None,
+        )
+    )
+
+
+class LiveProvider:
+    """The first provider: it answers with `agent` as that stands at each read, and counts.
+    With `agent` None it is down. `others` are listed beside it."""
+
+    def __init__(self, agent: BetaManagedAgentsAgent) -> None:
+        self.agent: BetaManagedAgentsAgent | None = agent
+        self.others: list[BetaManagedAgentsAgent] = []
+        self.reads: list[str] = []
+        self.router = router = MARouter()
+        router.add("GET", rf"/v1/agents/{agent.id}", lambda r, _m: self._answer(r, one=True))
+        router.add("GET", r"/v1/agents", lambda r, _m: self._answer(r, one=False))
+        self.client = build_fake_anthropic(router.dispatch)
+
+    def _answer(self, request: httpx.Request, *, one: bool) -> httpx.Response:
+        self.reads.append("retrieve" if one else "list")
+        if self.agent is None:
+            return httpx.Response(400, json={"type": "error", "error": {"type": "api_error"}})
+        if one:
+            return httpx.Response(200, json=self.agent.model_dump(mode="json"))
+        # As the provider lists by default: no archived agent.
+        listed = [each for each in (self.agent, *self.others) if each.archived_at is None]
+        return httpx.Response(200, json={"data": [each.model_dump(mode="json") for each in listed]})
 
 
 def _bearer_routes() -> tuple[str, ...]:
@@ -164,7 +256,10 @@ def _entrance_rows() -> list[object]:
                 route,
                 kind,
                 admin,
-                id=f"{route}-{kind}-{'admin' if admin else 'owner'}",
+                id=f"{route}-{kind}-{'admin' if admin else 'owner'}"
+                # These two answer 503 before they look at a credential. The signed receiver
+                # itself meets every kind in `test_door_relay.py`.
+                + ("-only_route_registration" if route.startswith("RELAY_ROUTE") else ""),
             )
         )
     return rows
@@ -388,7 +483,6 @@ async def test_real_contained_credential_at_each_bearer_route(
                 agent_id=agent_id,
                 own_url=own_url,
                 definition_urls=(("records", source_url),),
-                prepared_definition=source.model_dump(mode="json"),
             ).granted(
                 source.model_copy(
                     update={
@@ -468,7 +562,6 @@ async def test_real_contained_credential_at_each_bearer_route(
                 connection_servers=("records",)
                 if route in {"/billing/checkout", "prefix + CONNECTOR_ROUTE"} and not admin
                 else (),
-                prepared_definition=spec.model_dump(mode="json"),
             ).granted(
                 spec.model_copy(
                     update={
@@ -494,6 +587,11 @@ async def test_real_contained_credential_at_each_bearer_route(
                 )
             )
         derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+        kept = provider_agent(agent_id, tenant.id) if kind == "private_job" else None
+
+        def provider_client() -> AsyncAnthropic:
+            return no_agents() if kept is None else LiveProvider(kept).client
+
         fire_context = current_intake_execution.set(routine_fire)
         private_context = current_routine_start_private.set(True if routine_fire else None)
         try:
@@ -572,27 +670,68 @@ async def test_real_contained_credential_at_each_bearer_route(
     assert nested_identity is not None
     assert nested_identity.contained_grant is verified
     asking = await live_asker(
-        McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault()), nested_identity
+        McpRuntime(db_session_factory, provider_client(), settings, DeploymentDefault()),
+        nested_identity,
     )
     assert asking is not None and asking.turn.agent_id == agent_id
     direct_decision = await decide_contained(
-        McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault()), nested_identity
+        McpRuntime(db_session_factory, provider_client(), settings, DeploymentDefault()),
+        nested_identity,
     )
     assert direct_decision is not None and direct_decision.own_tools.get(
         DAIMON_SERVER_NAME, frozenset()
     ) == (frozenset({"now", "what_can_i_use"}) if kind == "private_job" else frozenset())
     nested_decision = await decision_claims(
-        McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault()), access.claims
+        McpRuntime(db_session_factory, provider_client(), settings, DeploymentDefault()),
+        access.claims,
     )
     assert nested_decision is not None and nested_decision == direct_decision
     if route == "/mcp":
-        runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
+        runtime = McpRuntime(db_session_factory, provider_client(), settings, DeploymentDefault())
         with pytest.raises(ToolError):
             await copy_connection_skill(
                 runtime, nested_identity, agent_id=agent_id, connection="records", skill="guide"
             )
         with pytest.raises(ToolError):
             await use_my_connections_impl(runtime, nested_identity, connection="records")
+        if kind == "watch_report":
+            # A list ends with what else the person has. None of it is the run's.
+            async with db_session_factory.begin() as session:
+                waiting = await create_connection(
+                    session,
+                    tenant_id=tenant.id,
+                    key="waiting",
+                    name="Waiting",
+                    url="https://waiting.example.test/mcp",
+                    sign_in="none",
+                    signed_server=None,
+                    added_by=None,
+                    preapproved=False,
+                )
+                await add_share(
+                    session,
+                    tenant_id=tenant.id,
+                    connection_id=waiting.id,
+                    audience="person",
+                    person_id=account.id,
+                    requested_by=None,
+                )
+            told = McpRuntime(
+                db_session_factory,
+                no_agents(),
+                settings,
+                DeploymentDefault(),
+                connections=build_connection_deps(
+                    sessions=db_session_factory,
+                    client=no_agents(),
+                    fernet=None,
+                    settings=settings,
+                ),
+            )
+            ordinary = replace(nested_identity, contained_claim=None, contained_grant=None)
+            assert "waiting" in " ".join((await look(told, ordinary)).notes)
+            ended = await look(told, nested_identity)
+            assert (ended.sources, ended.notes) == ([], ())
         requested: list[str] = []
 
         async def reject_network(
@@ -613,7 +752,7 @@ async def test_real_contained_credential_at_each_bearer_route(
         )
         skill_runtime = McpRuntime(
             db_session_factory,
-            no_agents(),
+            provider_client(),
             settings,
             DeploymentDefault(),
             identity_signer=identity_signer(settings.mcp_identity),
@@ -646,12 +785,12 @@ async def test_real_contained_credential_at_each_bearer_route(
             connection_only = await decide_contained(
                 McpRuntime(
                     db_session_factory,
-                    no_agents(),
+                    provider_client(),
                     settings,
                     DeploymentDefault(),
                     connections=build_connection_deps(
                         sessions=db_session_factory,
-                        client=no_agents(),
+                        client=provider_client(),
                         fernet=None,
                         settings=settings,
                     ),
@@ -659,9 +798,9 @@ async def test_real_contained_credential_at_each_bearer_route(
                 nested_identity,
             )
             assert connection_only is not None
-            assert tuple(target.tools for target in connection_only.connections) == (
-                frozenset({"get_summary"}),
-            )
+            # A watch is not given `use_tool`, the only way to a workspace connection.
+            assert verified.connection_servers == ()
+            assert connection_only.declared == connection_only.connections == ()
             async with db_session_factory.begin() as session:
                 local = await session.get(SelfHostedAgentRecord, agent_id)
                 assert local is not None
@@ -684,19 +823,22 @@ async def test_real_contained_credential_at_each_bearer_route(
         ) as opened:
             yield opened
 
-    app = create_mcp_app(
-        settings=settings,
-        sessionmaker=db_session_factory,
-        anthropic=no_agents(),
-        connector_open_session=open_connection,
-        billing_config=BillingConfig(
-            secret_key=SecretStr("synthetic"),
-            webhook_secret=SecretStr("synthetic"),
-            prices={10: "synthetic-price"},
-            success_url="https://x/success",
-            cancel_url="https://x/cancel",
-        ),
-    )
+    def mounted_app() -> ASGIApp:
+        return create_mcp_app(
+            settings=settings,
+            sessionmaker=db_session_factory,
+            anthropic=provider_client(),
+            connector_open_session=open_connection,
+            billing_config=BillingConfig(
+                secret_key=SecretStr("synthetic"),
+                webhook_secret=SecretStr("synthetic"),
+                prices={10: "synthetic-price"},
+                success_url="https://x/success",
+                cancel_url="https://x/cancel",
+            ),
+        )
+
+    app = mounted_app()
     listing = await mcp_session(app, token=token, method="tools/list")
     names = {item["name"] for item in listing["result"]["tools"]}
     if admin and kind != "future_step":
@@ -785,7 +927,7 @@ async def test_real_contained_credential_at_each_bearer_route(
     }[route]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://x"
-    ) as client:
+    ) as http:
         if route == "prefix + CONNECTOR_ROUTE" and kind == "watch_report" and admin:
             assert spec is not None
             previous = "https://previous.example.test/mcp"
@@ -795,7 +937,7 @@ async def test_real_contained_credential_at_each_bearer_route(
                 local.spec = spec.model_copy(
                     update={"mcp_servers": (MCPConnection(name="records", url=previous),)}
                 ).model_dump(mode="json")
-            warm = await client.post(
+            warm = await http.post(
                 path,
                 headers={"Authorization": f"Bearer {ordinary_token}"},
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -809,7 +951,20 @@ async def test_real_contained_credential_at_each_bearer_route(
                 assert local is not None
                 local.spec = spec.model_dump(mode="json")
             upstream_requests.clear()
-        response = await client.request(
+            # The relay still holds the previous address for this turn. An ordinary call goes
+            # there; a contained one reaches neither address until both reads agree.
+            stale = await http.post(
+                path,
+                headers={"Authorization": f"Bearer {token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert stale.status_code == 200 and stale.json()["result"]["tools"] == []
+            assert upstream_requests == []
+            app = mounted_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://x"
+    ) as http:
+        response = await http.request(
             method,
             path,
             headers={"Authorization": f"Bearer {token}"},
@@ -892,9 +1047,11 @@ async def test_real_contained_credential_at_each_bearer_route(
                             name="get_summary",
                             level="none",
                         )
+                    # The declared route does not ask the workspace connection.
                     disabled = await call("get_summary")
-                    assert disabled.status_code == 200 and "error" in disabled.json()
-                    assert len(upstream_requests[before:]) == 0
+                    assert disabled.status_code == 200 and not disabled.json()["result"]["isError"]
+                    assert len(upstream_requests) > before
+                    before = len(upstream_requests)
                     async with db_session_factory.begin() as session:
                         assert await set_level(
                             session,
@@ -913,7 +1070,7 @@ async def test_real_contained_credential_at_each_bearer_route(
                 changed_app = create_mcp_app(
                     settings=changed_settings,
                     sessionmaker=db_session_factory,
-                    anthropic=no_agents(),
+                    anthropic=provider_client(),
                     connector_open_session=open_connection,
                 )
                 async with httpx.AsyncClient(
@@ -1106,9 +1263,7 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             agent_id,
             str(settings.mcp.public_url),
             definition_urls=(("records", source_url),),
-            definition_skills=(("guide", "v1"),) if agent_pin else (),
             agent_name="bound",
-            prepared_definition=spec.model_dump(mode="json") if not record else None,
         ).granted(
             spec.model_copy(
                 update={
@@ -1161,15 +1316,36 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
     assert isinstance(verified, ContainedGrant)
     identity = contained_identity_from_claims(access.claims, verified)
     assert identity is not None
-    runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
+    live = LiveProvider(provider_agent(agent_id, tenant.id, skills=("guide",) if agent_pin else ()))
+    runtime = McpRuntime(
+        db_session_factory, no_agents() if record else live.client, settings, DeploymentDefault()
+    )
     before = await decide_contained(runtime, identity)
     assert before is not None and before.skills == frozenset({("guide", "v1")})
     assert tuple(target.tools for target in before.declared) == (frozenset({"get_summary"}),)
-    if record and agent_pin:
+    if not record:
+        # Each decision reads the agent from its provider once, and never from a cache.
+        assert live.reads == ["list"]
+        kept = live.agent
+        for broken in (None, provider_agent(agent_id, tenant.id, archived=True)):
+            live.agent = broken
+            closed = await decide_contained(runtime, identity)
+            assert closed is not None and closed.grant is None
+            assert (closed.declared, closed.skills) == ((), frozenset())
+        live.agent = kept
+    if agent_pin:
         async with db_session_factory.begin() as session:
-            local = await session.get(SelfHostedAgentRecord, agent_id)
-            assert local is not None
-            local.spec = {**local.spec, "metadata": {MA_METADATA_KEY_ISOLATED: "true"}}
+            if record:
+                local = await session.get(SelfHostedAgentRecord, agent_id)
+                assert local is not None
+                local.spec = {**local.spec, "metadata": {MA_METADATA_KEY_ISOLATED: "true"}}
+            else:
+                live.agent = provider_agent(
+                    agent_id,
+                    tenant.id,
+                    skills=("guide",),
+                    metadata={MA_METADATA_KEY_ISOLATED: "true"},
+                )
             await set_feature_value(
                 session,
                 tenant_id=tenant.id,
@@ -1178,11 +1354,6 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
                 value="off",
                 set_by=None,
                 surface="cli",
-            )
-        async with db_session_factory() as session:
-            stored = await session.get(SelfHostedAgentRecord, agent_id)
-            assert (
-                stored is not None and stored.spec["metadata"][MA_METADATA_KEY_ISOLATED] == "true"
             )
         isolated = await decide_contained(runtime, identity)
         assert isolated is not None and isolated.declared == ()
@@ -1209,6 +1380,8 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             local = await session.get(SelfHostedAgentRecord, agent_id)
             assert local is not None
             local.spec = {**local.spec, "skills": []}
+        elif agent_pin:
+            live.agent = provider_agent(agent_id, tenant.id)
         elif not agent_pin:
             await session.execute(
                 delete(ChannelSkill).where(
@@ -1242,9 +1415,7 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             )
     after = await decide_contained(runtime, identity)
     assert after is not None
-    assert after.skills == (
-        frozenset({("guide", "v1")}) if agent_pin and not record else frozenset()
-    )
+    assert after.skills == frozenset()
 
 
 async def test_local_private_isolation_keeps_memory_with_connections_off(

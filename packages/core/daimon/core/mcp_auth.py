@@ -1129,7 +1129,9 @@ def registered_agent_claims_match(
     # A provider turn's Slack DM context, as on MA's chat credential. The hold
     # claim never reaches here: both readers check it against the row first.
     if chat_execution and row.surface == "provider_turn":
-        if CONTAINED_CLAIM in claims and claims.get(HOST_BUILTINS_CLAIM) is True:
+        if CONTAINED_CLAIM in claims and (
+            claims.get(HOST_BUILTINS_CLAIM) is True or "confirmed_call" in claims
+        ):
             return False
         if isinstance(claims.get("slack_turn_context_id"), str):
             expected.add("slack_turn_context_id")

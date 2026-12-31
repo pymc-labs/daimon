@@ -146,10 +146,13 @@ def _sync_deps(runtime: McpRuntime, node: SkillsNode) -> SyncDeps:
     )
 
 
-async def _require_editor(runtime: McpRuntime, auth: AuthIdentity) -> None:
-    """The web app's agent editors: anyone here but a visitor or a suspended person."""
+async def _refuse_contained(runtime: McpRuntime, auth: AuthIdentity) -> None:
     if await decide_contained(runtime, auth) is not None:
         raise ToolError(RUN_UNAVAILABLE)
+
+
+async def _require_editor(runtime: McpRuntime, auth: AuthIdentity) -> None:
+    """The web app's agent editors: anyone here but a visitor or a suspended person."""
     async with runtime.session_factory() as db:
         person = await web_people.get_person_for_account(
             db, tenant_id=auth.tenant_id, account_id=auth.account_id
@@ -219,9 +222,10 @@ async def _add_impl(
     serves: ServesCache,
     origin_context_id: str | None = None,
 ) -> ServerSkills:
+    await _refuse_contained(runtime, auth)
     # First, so a workspace the server doesn't serve is never asked to confirm anything.
-    await _require_editor(runtime, auth)
     node = _node(runtime, auth)
+    await _require_editor(runtime, auth)
     if skill is not None:
         # Adding reaches the whole library, so a person confirms it; listing changes nothing.
         await require_card(
@@ -276,8 +280,9 @@ async def _add_impl(
 
 
 async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) -> ServerSkillCheck:
-    await _require_editor(runtime, auth)
+    await _refuse_contained(runtime, auth)
     node = _node(runtime, auth)
+    await _require_editor(runtime, auth)
     _require_library_admin(auth)
     mirror = await _mirror(runtime, auth, skill_id)
     return await _checked(
@@ -288,8 +293,9 @@ async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) ->
 async def _approve_impl(
     runtime: McpRuntime, auth: AuthIdentity, skill_id: str, digest: str, origin_context_id: str
 ) -> ServerSkillCheck:
-    await _require_editor(runtime, auth)
+    await _refuse_contained(runtime, auth)
     node = _node(runtime, auth)
+    await _require_editor(runtime, auth)
     _require_library_admin(auth)
     # An approved update puts new scripts and allowed tools in front of everyone.
     await require_card(
@@ -323,6 +329,7 @@ async def _checked(
 async def _fork_impl(
     runtime: McpRuntime, auth: AuthIdentity, skill_id: str, name: str
 ) -> LibrarySkill:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     try:
         ref = await fork_library_skill(
@@ -340,6 +347,7 @@ async def _fork_impl(
 async def _follow_impl(
     runtime: McpRuntime, auth: AuthIdentity, agent_id: str, skill_id: str, follow: bool
 ) -> str:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     actor = _edit_actor(auth)
     try:
@@ -367,6 +375,7 @@ async def _follow_impl(
 
 
 async def _apply_impl(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, skill_id: str) -> str:
+    await _refuse_contained(runtime, auth)
     await _require_editor(runtime, auth)
     try:
         await apply_held_update(

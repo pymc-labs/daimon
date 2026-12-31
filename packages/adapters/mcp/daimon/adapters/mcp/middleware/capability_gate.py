@@ -28,7 +28,7 @@ from typing import Any, Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
-from daimon.adapters.mcp.contained_access import admits_identity
+from daimon.adapters.mcp.contained_access import admitted_identity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import ProxiedApprovalRefused
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
@@ -496,14 +496,13 @@ class CapabilityGateMiddleware(Middleware):
             raise ToolError(f"{tool} is now called {renamed}. Call {renamed} instead.")
         ctx = context.fastmcp_context
         auth = await ctx.get_state("auth") if ctx is not None else None
-        if isinstance(auth, AuthIdentity) and not await admits_identity(
-            self._runtime,
-            auth,
-            server=DAIMON_SERVER_NAME,
-            tool=tool,
-            arguments=context.message.arguments,
-        ):
-            raise ToolError(RUN_UNAVAILABLE)
+        if ctx is not None and isinstance(auth, AuthIdentity) and auth.contained_claim is not None:
+            auth = await admitted_identity(
+                self._runtime, auth, tool=tool, arguments=context.message.arguments
+            )
+            if auth is None:
+                raise ToolError(RUN_UNAVAILABLE)
+            await ctx.set_state("auth", auth, serializable=False)
         if isinstance(auth, AuthIdentity) and (
             refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
         ):

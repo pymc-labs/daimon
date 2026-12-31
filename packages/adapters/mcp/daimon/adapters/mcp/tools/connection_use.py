@@ -49,7 +49,7 @@ from daimon.core.private_job_words import (
     PRIVATE_CONNECTION_TOOL_REFUSAL,
 )
 from daimon.core.routine_place import RUN_UNAVAILABLE
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
+from daimon.core.tool_safety import ToolSafetyPolicy
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
@@ -75,16 +75,11 @@ class _Approved(Connection):
     asking: Asking
     policy: ToolSafetyPolicy
     proof_missing: bool = False
-    visible_tools: frozenset[str] | None = None
 
     async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
-        if self.visible_tools is not None and not self.visible_tools:
-            return []
         listed = await Connection._listed(self)
         if not isinstance(listed, list):
             return listed
-        if self.visible_tools is not None:
-            listed = [tool for tool in listed if tool.name in self.visible_tools]
         if not self.proof_missing:
             return listed
         return [
@@ -100,19 +95,7 @@ class _Approved(Connection):
         return replace(tool, level="full") if alone else tool
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
-        resolved = self.reach.connection.signed_server or self.reach.connection.key
-        decision = await decide_contained(
-            self.runtime,
-            self.auth,
-            call=ToolCall(
-                tool_use_id="contained",
-                server_name=resolved,
-                tool_name=tool,
-                input=dict(arguments),
-            ),
-        )
-        target = decision.connection_for(self.reach) if decision is not None else None
-        if decision is not None and (target is None or tool not in target.tools):
+        if self.contained and (self.only is None or tool not in self.only):
             raise ToolError(RUN_UNAVAILABLE)
         # With nobody there to approve, `calls` refuses what asks first itself.
         if self.auth.routine_id is not None:
@@ -133,10 +116,9 @@ class _Approved(Connection):
             await require_card_in(*card, tool_name="make_change")
             made = self.reach.connection.created_at
             await require_older_than_card(*card, tool_name="make_change", made=made)
-        if target is None:
+        if not self.contained:
             return await Connection.call(self, tool, arguments, via)
-        self._require(tool)
-        return await self._call_at(target.reach, tool, arguments, via)
+        return await self._call_at(self.reach, tool, arguments, via)
 
 
 async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Asking]:
@@ -217,7 +199,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return _Approved(
             deps, caller, reach, reach.handle,
             only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
-            proof_missing=private and not proven, visible_tools=visible,
+            proof_missing=private and not proven, contained=decision is not None,
             **({"refusal": PRIVATE_CONNECTION_TOOL_REFUSAL} if private else {}),
         )  # fmt: skip
 
@@ -249,6 +231,8 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         return using(found) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
+    # What ends an ordinary list names connections outside a contained run's grant.
+    closing = use.closing if decision is None else None
     # A team room's list also holds what only the asker has, marked.
     sources = [source for reach in use.usable if (source := using(reach))]
     sources += [
@@ -259,7 +243,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         missing=missing,
         describe_listed=private,
         empty=PRIVATE_CONNECTION_PROOF_REFUSAL if private and not proven else "",
-        notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
+        notes=tuple(filter(None, (closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
     )
 
@@ -327,28 +311,15 @@ async def use_my_connections_impl(
 ) -> str:
     """Keep the person's one yes to a connection, once their press on its card is proven, or
     end it."""
-    decision = await decide_contained(runtime, auth)
-    if decision is not None and not decision.permits(DAIMON_SERVER_NAME, "use_my_connections"):
+    if await decide_contained(runtime, auth) is not None:
         raise ToolError(RUN_UNAVAILABLE)
     deps, asking = await _asks(runtime, auth)
     if stop:
-        if decision is not None:
-            use, person = await _use(deps, asking), asking.turn.person
-            found = named_for_yes(use, connection)
-            target = decision.connection_for(found) if isinstance(found, Reach) else None
-            if person is None or not asking.turn.own or target is None:
-                raise ToolError(RUN_UNAVAILABLE)
-            return await _decided(deps, person, target.reach, approval.stop)
         return await _stop(deps, asking, connection)
     use = await _use(deps, asking)
     reach = await for_yes(deps.upstream.sessions, asking.turn, use, connection)
     if isinstance(reach, Refused):
         raise ToolError(reach.text)
-    if decision is not None:
-        target = decision.connection_for(reach)
-        if target is None:
-            raise ToolError(RUN_UNAVAILABLE)
-        reach = target.reach
     if reach.needs_yes:
         card = (runtime, auth, asking.origin)
         await require_card_in(*card, tool_name="use_my_connections")

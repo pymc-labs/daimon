@@ -39,7 +39,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
 from daimon.core.channel_audience import AudienceMode
@@ -47,6 +48,9 @@ from daimon.core.contained_run import ContainedClaim, ContainedGrant, parse_cont
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.turn_hold import TurnHold
+
+if TYPE_CHECKING:
+    from daimon.adapters.mcp.contained_access import ContainedDecision
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -127,6 +131,8 @@ class AuthIdentity:
     # Verified against the credential's own row by the token verifier.
     contained_claim: ContainedClaim | None = None
     contained_grant: ContainedGrant | None = None
+    # What the gate decided for this one call; everything the call runs reads it here.
+    contained_decision: ContainedDecision | None = field(default=None, compare=False, repr=False)
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (
@@ -247,7 +253,6 @@ def contained_identity_from_claims(
         external_id=external if isinstance(external, str) else None,
         platform_user_id=asker if isinstance(asker, str) else None,
         chat_agent_id=derive_agent_uuid(tenant_id=run.tenant_id, ma_agent_id=grant.agent_id),
-        bound_channel_id=run.channel_id,
         chat_session_id=chat_id if isinstance(chat_id, str) else None,
         routine_id=named_uuid("routine_id"),
         execution_id=named_uuid("execution_id"),

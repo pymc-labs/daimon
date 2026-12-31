@@ -54,6 +54,56 @@ def test_contained_modules_do_not_query_live_policy_tables() -> None:
         assert not imported and not used, (path, sorted(imported | used))
 
 
+# Every production function that reads what an agent may use | the filter it puts on that read
+# for a private job, or why no private job gets there. `_use` is `look`'s own read.
+_FILTERED = "private_use"
+_READERS = {
+    ("mcp/tools/connection_use.py", "look"): _FILTERED,
+    ("mcp/contained_access.py", "_live_connections"): _FILTERED,
+    ("core/connections/calls.py", "_reach"): _FILTERED,
+    ("core/connections/calls.py", "_same_target"): _FILTERED,
+    ("core/connections/turn_line.py", "connections_line"): _FILTERED,
+    ("mcp/tools/connection_use.py", "copy_connection_skill"): "refuses a private job first",
+    ("mcp/tools/connection_use.py", "_stop"): "a person's own turn",
+    ("mcp/tools/connection_use.py", "use_my_connections_impl"): "waits for a press",
+    ("mcp/tools/connection_forms.py", "_in_use"): "a person asks on a card",
+    ("mcp/tools/connections.py", "_theirs"): "a person asks",
+    ("mcp/tools/connections.py", "show_connection_impl"): "a person asks",
+    ("core/connections/agent_safety.py", "connection_card"): "a card for a person",
+    ("core/connections/named_context.py", "__call__"): "`turn.run._connections` skips it",
+    ("core/connections/turn_line.py", "app_reads_company_data"): "a person's coding tool",
+    ("core/workflows/connected.py", "behind"): "a workflow step",
+}
+
+
+def test_every_reader_of_an_agents_connections_is_listed() -> None:
+    """A new one is filtered as `look` is, or says here why no private job gets there. This is
+    also how the owner's withdrawn yes closes both kinds of private read: one filter drops it."""
+    roots = {"core": _CORE, "mcp": _ADAPTER}
+    found: dict[tuple[str, str], bool] = {}
+    made: set[str] = set()
+    for root, base in roots.items():
+        for path in base.rglob("*.py"):
+            name = f"{root}/{path.relative_to(base).as_posix()}"
+            for function in ast.walk(ast.parse(path.read_text())):
+                if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                    continue
+                called = {
+                    ast.unparse(node.func).split(".")[-1]
+                    for node in ast.walk(function)
+                    if isinstance(node, ast.Call)
+                }
+                if "AgentUse" in called:
+                    made.add(name)
+                reads = "agent_use" in called or (
+                    name == "mcp/tools/connection_use.py" and "_use" in called
+                )
+                if reads and function.name not in {"_use", "behind_of"}:
+                    found[name, function.name] = _FILTERED in called
+    assert found == {reader: how == _FILTERED for reader, how in _READERS.items()}
+    assert made == {"core/connections/agent_use.py"}
+
+
 async def test_ordinary_credential_never_builds_a_contained_turn() -> None:
     identity = AuthIdentity(account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER)
     # A runtime without a session or provider is sufficient: the ordinary branch touches neither.
@@ -71,7 +121,7 @@ _ADAPTER = _CONTAINED[-1].parent
 # nested sender and hosted receiver | the workspace target with the same receiver URL
 _DIALS = {
     "tools/connection_use.py": {
-        ("call", "self._call_at", "target.reach"),
+        ("call", "self._call_at", "self.reach"),
         ("copy_connection_skill", "copy_skill", "connection"),
     },
     "tools/skill_uploads.py": {

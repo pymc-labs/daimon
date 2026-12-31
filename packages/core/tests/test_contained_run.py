@@ -12,7 +12,6 @@ from daimon.core._models import (
     WatchFiring,
 )
 from daimon.core.agent_record_ids import is_record
-from daimon.core.connections.definitions import is_record as live_is_record
 from daimon.core.contained_run import (
     KEPT_ELSEWHERE,
     AgentIdentity,
@@ -122,9 +121,8 @@ def test_grant_digest_covers_every_capability() -> None:
     ).digest(binding)
 
 
-def test_agent_record_marker_is_the_live_connection_reader() -> None:
-    assert live_is_record is is_record
-    assert [live_is_record(name) for name in ("agent_one", "sh_agent_one", "dm_agent_one")] == [
+def test_a_record_of_daimons_own_is_known_by_its_id() -> None:
+    assert [is_record(name) for name in ("agent_one", "sh_agent_one", "dm_agent_one")] == [
         False,
         True,
         True,
@@ -423,9 +421,7 @@ def test_granted_only_removes() -> None:
         connector_reads=(("records", frozenset({"read", "write"})),),
         own_url="https://example.test/mcp",
         definition_urls=(("records", "https://records.example.test/mcp"),),
-        definition_skills=(("guide", "v1"),),
         connection_servers=("records",),
-        prepared_definition={"source": "https://records.example.test/mcp"},
     )
     target = AgentSpec(
         name="worker",
@@ -452,9 +448,8 @@ def test_granted_only_removes() -> None:
     assert grant.daimon_tools == frozenset({"now"})
     assert grant.builtins == frozenset({"search"})
     assert grant.skills == (("guide", "v1"),)
-    assert grant.definition_skills == (("guide", "v1"),)
-    assert grant.connection_servers == ("records",)
-    assert grant.prepared_definition == run.prepared_definition
+    # No `use_tool`, so no way to the workspace connection of the same server.
+    assert grant.connection_servers == ()
     assert grant.connector_reads == (("records", frozenset({"read"})),)
     assert contained_tool_policy(grant) == {DAIMON_SERVER_NAME: ["now"], "records": ["read"]}
     assert target.mcp_servers is not None
@@ -472,6 +467,50 @@ def test_granted_only_removes() -> None:
     )
     assert grant.connector_reads == (("records", frozenset({"read"})),)
     assert run.granted(changed).connector_reads == (("records", frozenset({"read", "write"})),)
+
+
+@pytest.mark.parametrize(
+    "held,offered,reads,connections",
+    [
+        (True, True, (("records", frozenset({"read"})),), ("records",)),
+        (True, False, (), ()),
+        (False, True, (), ()),
+    ],
+    ids=["granted_and_offered", "not_offered", "not_granted"],
+)
+def test_a_workspace_connection_is_kept_only_with_use_tool(
+    held: bool,
+    offered: bool,
+    reads: tuple[tuple[str, frozenset[str]], ...],
+    connections: tuple[str, ...],
+) -> None:
+    run = ContainedRun(
+        kind="future_step",
+        daimon_tools=frozenset({"now", "use_tool"}) if held else frozenset({"now"}),
+        builtins=frozenset(),
+        skills=(),
+        servers=(),
+        connector_reads=(("records", frozenset({"read"})),),
+        own_url="https://example.test/mcp",
+        definition_urls=(("records", "https://records.example.test/mcp"),),
+        connection_servers=("records",),
+    )
+    grant = run.granted(
+        AgentSpec(
+            name="worker",
+            model=ModelRef(provider="selfhosted", id="test-model"),
+            mcp_servers=(
+                MCPConnection(
+                    name=DAIMON_SERVER_NAME,
+                    url="https://example.test/mcp",
+                    tool_policy={"allowed_tools": ["now", "use_tool"] if offered else ["now"]},
+                ),
+            ),
+        )
+    )
+    assert grant.servers == ()
+    assert grant.connector_reads == reads
+    assert grant.connection_servers == connections
 
 
 def test_grant_digest_includes_reads_and_oversize_refuses() -> None:

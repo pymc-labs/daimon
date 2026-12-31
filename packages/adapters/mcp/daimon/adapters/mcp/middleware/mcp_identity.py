@@ -523,6 +523,7 @@ class IdentityMiddleware(Middleware):
                 raise AuthorizationError("malformed routine start kind")
             if CONTAINED_CLAIM in _token.claims and (
                 parse_contained_claim(_token.claims[CONTAINED_CLAIM]) is None
+                or "confirmed_call" in _token.claims
                 or not isinstance(
                     verified := _token.claims.get(CONTAINED_GRANT_KEY), ContainedGrant
                 )
@@ -714,7 +715,6 @@ class IdentityMiddleware(Middleware):
                 external_id=identity.external_id,
                 anthropic_disabled=identity.anthropic_disabled,
                 host_builtins=identity.host_builtins,
-                confirmed_call_id=identity.confirmed_call_id,
                 slack_turn_context_id=identity.slack_turn_context_id,
                 seal_ids=identity.seal_ids,
                 daimon_tools=identity.daimon_tools,
@@ -803,6 +803,9 @@ class IdentityMiddleware(Middleware):
     ) -> object:
         if context.method not in {"tools/call", "resources/read", "prompts/get"}:
             return await call_next(context)
+        if identity.contained_claim is not None:
+            # Nobody is asked for a contained run: the capability gate decides from its grant.
+            return await self._run_backend(context, call_next, identity)
         if identity.confirmed_call_id is not None:
             # A one-shot credential runs only its approved call (`host_call_gate`).
             gate = self._require_host_call_gate()

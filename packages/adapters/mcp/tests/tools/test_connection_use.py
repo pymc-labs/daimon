@@ -21,6 +21,7 @@ from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HAVE, HUB_NOT
 from daimon.adapters.mcp.contained_access import (
     ContainedDecision,
     _live_connections,  # pyright: ignore[reportPrivateUsage]
+    _live_own,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.middleware.host_call_gate import APPROVALS_OFF_TEXT, HostCallGate
@@ -28,6 +29,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
+from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
@@ -50,13 +52,14 @@ from daimon.core.connections.model import Deps, Done, Person
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
-from daimon.core.contained_run import ContainedGrant
+from daimon.core.contained_run import ContainedGrant, RunIdentity
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.posted_controls import PostedCard
-from daimon.core.private_job import NEEDS_OWNER_YES, tools_digest
+from daimon.core.private_job import NEEDS_OWNER_YES, private_use, tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import (
     connection_approvals,
@@ -96,7 +99,7 @@ from mux.contracts.actions import UserToolConfirmation
 from mux.contracts.events import Event, NativeProvenance
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, ResourceRef
-from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding
+from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding, ToolSpec
 from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 from mux.drivers.selfhosted import wire
 from mux.testing.drivers.anthropic.ma import list_response
@@ -356,7 +359,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         if state == "thread_parent_consent"
         else scene.identity()
     )
-    asking = await connection_use.live_asker(runtime, identity)
+    asking = await live_asker(runtime, identity)
     assert asking is not None
     connection = await scene.connection()
     async with scene.sessions.begin() as session:
@@ -376,6 +379,9 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         AGENT,
         definition_urls=(("tracker", connection.url),),
         connection_servers=("tracker",),
+        binding=RunIdentity(
+            "watch_report", uuid.uuid4(), connection.tenant_id, scene.turns.ana.id, AGENT
+        ),
     )
     definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
     if state == "share_revoked":
@@ -441,7 +447,6 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
             grant,
             connector_reads=(("tracker", frozenset({"list_issues", "create_issue"})),),
             connection_servers=("tracker",) if state == "extension_overlap_with_override" else (),
-            prepared_definition=definition.model_dump(mode="json"),
         )
     elif state == "change_default_ask":
         async with scene.sessions.begin() as session:
@@ -494,6 +499,111 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         # Stage one admits the connection name. Stage two keeps the live default permission.
         refusal = await _refusal(scene, "use_tool", CHANGE)
         assert refusal == "This asks the person first. Call make_change with the same values."
+
+
+@pytest.mark.parametrize(
+    "url,app,declared",
+    [
+        (GITHUB_COPILOT_MCP_URL, False, ["github"]),
+        (GITHUB_COPILOT_MCP_URL, True, []),
+        (github_router_url("https://mcp.example.com/mcp"), False, []),
+        (github_router_url("https://mcp.example.com/mcp"), True, []),
+    ],
+    ids=["github", "github-app", "router", "router-app"],
+)
+async def test_a_contained_watch_never_reaches_github_through_the_app(
+    scene: Scene, url: str, app: bool, declared: list[str]
+) -> None:
+    await scene.turns.turn()
+    settings = scene.turns.runtime.settings
+    routed = {"app_id": "1", "private_key": SecretStr("key")} if app else {}
+    scene.configure(
+        settings.model_copy(
+            update={
+                "mcp": settings.mcp.model_copy(
+                    update={"public_url": HttpUrl("https://mcp.example.com/mcp")}
+                ),
+                "github_app": settings.github_app.model_copy(update=routed),
+            }
+        )
+    )
+    asking = await live_asker(scene.turns.runtime, scene.identity())
+    assert asking is not None
+    binding = RunIdentity(
+        "watch_report", uuid.uuid4(), scene.turns.tenant.id, scene.turns.ana.id, AGENT
+    )
+    grant = ContainedGrant(
+        "watch_report", frozenset(), frozenset(), (),
+        (("github", "https://mcp.example.com/mcp/connectors/github"),),
+        (("github", frozenset({"list_issues"})),), AGENT,
+        definition_urls=(("github", url),), binding=binding,
+    )  # fmt: skip
+    definition = AgentSpec(
+        name="Analyst",
+        model=ModelRef(provider="selfhosted", id="model"),
+        mcp_servers=(MCPConnection(name="github", url=url),),
+        tools=(ToolSpec(name="github", kind="mcp_toolset", permission="auto"),),
+    )
+    found, _ = await _live_connections(scene.turns.runtime, asking, grant, definition)
+    assert [target.connector.key for target in found] == declared
+
+
+async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene) -> None:
+    """A grant may name one, as its policy accepts any tool name of any kind."""
+    await scene.turns.turn()
+    runtime, identity = scene.turns.runtime, scene.identity()
+    asking = await live_asker(runtime, identity)
+    assert asking is not None
+    tenant, ana = scene.turns.tenant.id, scene.turns.ana.id
+    grant = ContainedGrant(
+        "future_step", frozenset({"make_change", "now"}), frozenset(), (), (), (), AGENT,
+        binding=RunIdentity("future_step", uuid.uuid4(), tenant, ana, AGENT, "discord", DM),
+    )  # fmt: skip
+    definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
+    assert await _live_own(runtime, identity, asking, grant, definition) == (
+        frozenset({"now"}),
+        True,
+    )
+
+
+@pytest.mark.parametrize("said_yes", [False, True])
+@pytest.mark.parametrize("dm", [True, False], ids=["waiting", "by_name"])
+async def test_a_private_job_is_told_of_no_connection_that_waits_for_a_yes(
+    scene: Scene, dm: bool, said_yes: bool
+) -> None:
+    """The one filter of both kinds of private read (`test_every_reader_of_an_agents_connections_is_listed`). Kim's server
+    is shared with Ana alone, and nobody approved it for the workspace. A room keeps one of hers
+    in another list than her own chat does."""
+    await scene.turns.turn(dm=dm)
+    asking = await live_asker(scene.turns.runtime, scene.identity())
+    assert asking is not None
+    tracker = await scene.connection()
+    async with scene.sessions.begin() as session:
+        records = await store.create_connection(
+            session, tenant_id=tracker.tenant_id, key="records", name="Records",
+            url="https://records.example.com/mcp", sign_in="signed", signed_server="records",
+            added_by=tracker.added_by, preapproved=False,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=tracker.tenant_id, connection_id=records.id, audience="person",
+            person_id=scene.turns.ana.id, requested_by=tracker.added_by,
+        )  # fmt: skip
+        if said_yes:
+            await connection_approvals.approve(
+                session, tenant_id=tracker.tenant_id, account_id=scene.turns.ana.id,
+                connection_id=records.id,
+            )  # fmt: skip
+    use = await rule.agent_use(
+        scene.sessions, scene.turns.runtime.settings, asking.turn, now=datetime.now(UTC)
+    )
+    assert isinstance(use, rule.AgentUse)
+    held = use.by_name if not dm else use.usable if said_yes else use.waiting
+    assert [r.needs_yes for r in held if r.handle == "records"] == [not said_yes]
+
+    kept = private_use(use, {"records": frozenset({"read"})})
+
+    assert [r.handle for r in (*kept.usable, *kept.by_name)] == (["records"] if said_yes else [])
+    assert (kept.waiting, kept.elsewhere) == ((), ())
 
 
 # --- A person's press, on every provider ----------------------------------------------
