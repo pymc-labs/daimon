@@ -4333,7 +4333,7 @@ class SelfKnowledgeSettings(BaseModel):
     )
 
 
-_OWNER_NAME: Final = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+_OWNER_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}")
 
 
 class RepoMemorySettings(BaseModel):
@@ -4367,7 +4367,12 @@ class RepoMemorySettings(BaseModel):
     def _reviewed_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
         cleaned = tuple(name.strip() for name in names)
         for name in cleaned:
-            if not _OWNER_NAME.fullmatch(name) or name.casefold().endswith(".git"):
+            repository = name.rpartition("/")[2]
+            if (
+                not _OWNER_NAME.fullmatch(name)
+                or repository in (".", "..")
+                or repository.casefold().endswith(".git")
+            ):
                 raise ValueError(
                     "Each reviewed repository must be written owner/name, "
                     "for example acme/notes: no URL, no .git ending."
