@@ -449,8 +449,40 @@ async def test_person_cannot_clear_found_or_repointed_row(
     rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
     path = tmp_path / "approved.json"
     await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
-    with pytest.raises(PurgeRefused, match="found"):
+    with pytest.raises(PurgeRefused, match="found|listed"):
         await clear_missing(rt, path, store_id, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+
+    def listed_but_missing(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/memory_stores/{store_id}":
+            return httpx.Response(404, json={"type": "error", "error": {"type": "not_found_error"}})
+        return base(request)
+
+    conflicting = _runtime(db_session_factory, state, listed_but_missing)
+    report = await dry_run(conflicting, path, workspace_id=tenant, all_workspaces=False)
+    with pytest.raises(PurgeRefused, match="listed"):
+        await clear_missing(conflicting, path, store_id, workspace_id=tenant, all_workspaces=False)
+    assert report["missing_row_ids"] == []
+    assert report["for_person"][0]["reason"] == "listed store returned not found"
+    assert await _pointer_exists(db_session_factory, store_id)
+    lists = 0
+    fetches = 0
+
+    def appears_in_final_listing(request: httpx.Request) -> httpx.Response:
+        nonlocal lists, fetches
+        if request.method == "GET" and request.url.path == "/v1/memory_stores":
+            lists += 1
+            if lists == 1:
+                return httpx.Response(200, json={"data": [], "next_page": None})
+        if request.method == "GET" and request.url.path == f"/v1/memory_stores/{store_id}":
+            fetches += 1
+        return listed_but_missing(request)
+
+    conflicting = _runtime(db_session_factory, state, appears_in_final_listing)
+    with pytest.raises(PurgeRefused, match="still listed"):
+        await clear_missing(conflicting, path, store_id, workspace_id=tenant, all_workspaces=False)
+    assert (fetches, lists) == (2, 2)
+    assert await _pointer_exists(db_session_factory, store_id)
     state.stores.pop(store_id)
     async with db_session_factory.begin() as session:
         row = await session.scalar(
@@ -1045,8 +1077,12 @@ async def test_mismatched_fetch_after_first_delete_reports_prior_work_and_remain
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovery_fails", [False, True])
 async def test_failed_final_listing_reports_sent_delete(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    recovery_fails: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
 ) -> None:
     rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
     path = tmp_path / "approved.json"
@@ -1058,16 +1094,30 @@ async def test_failed_final_listing_reports_sent_delete(
         nonlocal lists
         if request.method == "GET" and request.url.path == "/v1/memory_stores":
             lists += 1
-            if lists == 2:
+            if lists == 2 or (recovery_fails and lists == 3):
                 return httpx.Response(400, json={"type": "error", "error": {"type": "api_error"}})
         return base(request)
 
     rt = _runtime(db_session_factory, state, fail_late)
+    reports: list[dict[str, Any]] = []
     with pytest.raises(
         PurgeRefused, match="1 provider requests sent, 1 provider deletes confirmed"
     ) as failure:
-        await apply(rt, path, workspace_id=tenant, all_workspaces=False)
-    assert "Remaining: 0 targets, 0 own memory stores, 0 missing rows" in str(failure.value)
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append)
+    assert lists == 3
+    assert reports[0]["run_activity"]["provider_confirmed"] == 1
+    if recovery_fails:
+        assert reports[0]["remaining"] == {
+            "targets": None,
+            "own_memory": None,
+            "missing_rows": None,
+            "review_stores": None,
+        }
+        assert "workspace_id  kind" not in _text(reports[0])
+        assert "Items for a person: 0" not in _text(reports[0])
+        assert "Remaining: targets unknown, own memory unknown" in _text(reports[0])
+    else:
+        assert "Remaining: 0 targets, 0 own memory stores, 0 missing rows" in str(failure.value)
     assert store_id not in state.stores
     assert not await _pointer_exists(db_session_factory, store_id)
 
@@ -1182,3 +1232,182 @@ def test_file_format_has_only_approval_and_notes() -> None:
     ):
         assert removed not in source
     assert "max_retries=0" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "confirmation",
+    [
+        {"id": "memstore_B", "type": "memory_store_deleted"},
+        {"type": "memory_store_deleted"},
+        {"id": "requested", "type": "memory_store"},
+    ],
+)
+async def test_unconfirmed_delete_keeps_live_pointer_for_review(
+    confirmation: dict[str, str],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    requests: list[str] = []
+
+    def unexpected_confirmation(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/memory_stores/{store_id}":
+            if request.method == "DELETE":
+                requests.append(request.method)
+                payload = dict(confirmation)
+                if payload.get("id") == "requested":
+                    payload["id"] = store_id
+                return httpx.Response(200, json=payload)
+            if requests and request.method == "GET":
+                requests.append(request.method)
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, unexpected_confirmation)
+    reports: list[dict[str, Any]] = []
+    with pytest.raises(PurgeRefused, match="unclear outcome"):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append)
+    assert requests == ["DELETE", "GET", "GET"]
+    assert store_id in state.stores
+    assert await _pointer_exists(db_session_factory, store_id)
+    assert reports[0]["run_activity"]["provider_confirmed"] == 0
+    assert reports[0]["for_person"][0]["reason"] == "provider delete outcome unclear"
+    assert (
+        json.loads(path.read_text())["observations"][0]["reason"]
+        == "provider delete outcome unclear"
+    )
+
+
+@pytest.mark.asyncio
+async def test_move_delete_is_sent_before_ownership_session_cleanup(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="purge-close-boundary")
+    state = FakeMemoryStoreState()
+    rt = _runtime(db_session_factory, state)
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="MOVE", metadata={"daimon_tenant": str(tenant.id)}
+    )
+    db_session.add(WorkspaceMoveMap(kind="memory_store", old_id="old-close", new_id=store.id))
+    await db_session.commit()
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    steps: list[str] = []
+    proof_read = False
+    proof_includes_pending = False
+    bind = db_session_factory.kw["bind"]
+    base = make_fake_memory_store_handler(state)
+
+    def proof_finished(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _many: object,
+    ) -> None:
+        nonlocal proof_read, proof_includes_pending
+        if "workspace_move_map" in statement and "count(" in statement:
+            proof_read = True
+            proof_includes_pending = (
+                "erasure_work" in statement and "tenant_retirements" in statement
+            )
+            steps.append("proof")
+
+    class CloseBoundarySession(AsyncSession):
+        async def close(self) -> None:
+            nonlocal proof_read
+            await super().close()
+            if proof_read:
+                proof_read = False
+                async with db_session_factory.begin() as writer:
+                    await writer.execute(
+                        delete(WorkspaceMoveMap).where(WorkspaceMoveMap.new_id == store.id)
+                    )
+                steps.append("move removed at session close")
+
+    def record_send(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            steps.append("delete")
+        return base(request)
+
+    sessions = async_sessionmaker(bind, class_=CloseBoundarySession, expire_on_commit=False)
+    rt = _runtime(cast(async_sessionmaker[AsyncSession], sessions), state, record_send)
+    event.listen(bind.sync_connection, "after_cursor_execute", proof_finished)
+    try:
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    finally:
+        event.remove(bind.sync_connection, "after_cursor_execute", proof_finished)
+    assert steps == ["proof", "delete", "move removed at session close"]
+    assert proof_includes_pending is True
+
+
+@pytest.mark.asyncio
+async def test_foreign_workspace_file_blocks_selfhosted_store_delete(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    workspace = await make_tenant(db_session, workspace_id="purge-own")
+    other = await make_tenant(db_session, workspace_id="purge-foreign")
+    own_id, file_id = uuid.uuid4(), uuid.uuid4()
+    db_session.add(
+        SelfHostedMemoryStore(
+            id=own_id,
+            tenant_id=workspace.id,
+            agent_id=uuid.uuid4(),
+            scope="shared",
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        SelfHostedMemory(
+            id=file_id,
+            tenant_id=other.id,
+            store_id=own_id,
+            path="/PLANTED-PATH",
+            content="PLANTED-CONTENT",
+            content_sha256="0" * 64,
+        )
+    )
+    await db_session.commit()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=workspace.id, all_workspaces=False)
+    reports: list[dict[str, Any]] = []
+    with pytest.raises(PurgeRefused, match="another workspace"):
+        await apply(
+            rt, path, workspace_id=workspace.id, all_workspaces=False, on_summary=reports.append
+        )
+    assert reports[0]["run_activity"]["own_deleted"] == 0
+    assert reports[0]["for_person"][0]["reason"] == "store has files from another workspace"
+    assert reports[0]["for_person"][0]["store_id"] == str(own_id)
+    assert json.loads(path.read_text())["observations"][0]["kind"] == "selfhosted"
+    assert "PLANTED-PATH" not in _text(reports[0])
+    async with db_session_factory() as session:
+        assert await session.get(SelfHostedMemoryStore, own_id) is not None
+        assert await session.get(SelfHostedMemory, file_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_all_workspaces_lists_provider_only_unknown_workspace_for_review(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    workspace = "68749e37-430a-4af6-b211-c3a5cc1919d0"
+    store = await rt.anthropic.beta.memory_stores.create(
+        name="PLANTED-NAME",
+        metadata={"daimon_tenant": workspace},
+    )
+    report = await inventory(rt, tmp_path / "approved.json", workspace_id=None, all_workspaces=True)
+    assert report["review_stores"] == 1
+    assert report["for_person"] == [
+        {
+            "store_id": store.id,
+            "workspace_id": workspace,
+            "kind": "unbound",
+            "reason": "no pointer or move record",
+        }
+    ]

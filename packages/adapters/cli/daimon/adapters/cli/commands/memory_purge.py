@@ -313,13 +313,16 @@ class _Provider:
             )
         return "found", found
 
-    async def delete(self, store_id: str) -> None:
+    async def delete(self, store_id: str) -> bool:
         # The caller has paced, fetched the exact id, and checked preconditions.
         # No controlled wait belongs between that check and this request.
         progress = _PROGRESS.get()
         if progress is not None:
             progress["provider_sent"] += 1
-        await self.delete_workspace.delete_memory_store(store_id)
+        confirmed = await self.delete_workspace.delete_memory_store(store_id)
+        if confirmed and progress is not None:
+            progress["provider_confirmed"] += 1
+        return confirmed
 
 
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
@@ -346,6 +349,15 @@ def _observation(
         "kind": kind,
         "reason": reason,
     }
+
+
+def _foreign_file_review(entry: dict[str, Any]) -> dict[str, str | None]:
+    return _observation(
+        entry["store_id"],
+        entry["tenant_id"],
+        "selfhosted",
+        "store has files from another workspace",
+    )
 
 
 def _unique_listing(
@@ -385,7 +397,13 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
         group["rows"] += 1
         status, found = fetched[row["store_id"]]
         item: dict[str, str | None]
-        if status == "not_found":
+        if status == "not_found" and row["store_id"] in listed:
+            group["for_person"] += 1
+            item = _observation(
+                row["store_id"], row["tenant_id"], row["kind"], "listed store returned not found"
+            )
+            review.append(item)
+        elif status == "not_found":
             group["not_found_rows"] += 1
             missing.append(row["store_id"])
             item = _observation(row["store_id"], row["tenant_id"], row["kind"], "store not found")
@@ -433,8 +451,6 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
             continue
         owner = _metadata_workspace(found)
         is_move = store_id in moved
-        if not is_move and owner is not None and not _within_scope(owner, selected, local):
-            continue
         if selected is not None and owner != selected:
             continue
         workspace = owner if owner in local else None
@@ -456,7 +472,7 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
             item = _observation(store_id, workspace, "unbound", "move record names store")
         else:
             group["for_person"] += 1
-            item = _observation(store_id, workspace, "unbound", "no pointer or move record")
+            item = _observation(store_id, owner, "unbound", "no pointer or move record")
             review.append(item)
         observations.append(item)
     own = [
@@ -469,6 +485,10 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
     for entry in own:
         own_counts[entry["tenant_id"]]["stores"] += 1
         own_counts[entry["tenant_id"]]["files"] += len(entry["file_ids"])
+        if entry["foreign_files"]:
+            item = _foreign_file_review(entry)
+            review.append(item)
+            observations.append(item)
     return {
         "local": local,
         "rows": rows,
@@ -569,6 +589,12 @@ def print_counts(console: Console, report: dict[str, Any], *, as_json: bool) -> 
     if as_json:
         console.print_json(data=report)
         return
+    if "remaining" in report:
+        console.print(_remaining(None), markup=False)
+        console.print("Run activity: " + json.dumps(report["run_activity"], sort_keys=True))
+        if report["for_person"]:
+            _print_review(console, report["for_person"])
+        return
     console.print(
         "workspace_id  kind  rows  deletable_by_row  deletable_by_move  for_person  not_found_rows",
         markup=False,
@@ -594,12 +620,7 @@ def print_counts(console: Console, report: dict[str, Any], *, as_json: bool) -> 
             f"{row['workspace_id']}  selfhosted  {row['stores']} stores  {row['files']} files",
             markup=False,
         )
-    console.print(f"Items for a person: {len(report['for_person'])}", markup=False)
-    for item in report["for_person"]:
-        console.print(
-            "  ".join(str(item[key]) for key in ("store_id", "workspace_id", "kind", "reason")),
-            markup=False,
-        )
+    _print_review(console, report["for_person"])
     console.print(
         "Derived but not approved: " + json.dumps(report["derived_not_approved"], sort_keys=True),
         markup=False,
@@ -610,6 +631,15 @@ def print_counts(console: Console, report: dict[str, Any], *, as_json: bool) -> 
     console.print(
         "In use (known kinds only): " + json.dumps(report["in_use"], sort_keys=True), markup=False
     )
+
+
+def _print_review(console: Console, items: list[dict[str, str | None]]) -> None:
+    console.print(f"Items for a person: {len(items)}", markup=False)
+    for item in items:
+        console.print(
+            "  ".join(str(item[key]) for key in ("store_id", "workspace_id", "kind", "reason")),
+            markup=False,
+        )
 
 
 async def inventory(
@@ -664,52 +694,49 @@ def _local_preconditions(rt: CliRuntime, data: dict[str, Any]) -> None:
         )
 
 
-async def _may_delete_now(
-    rt: CliRuntime, data: dict[str, Any], *, session: AsyncSession | None = None
-) -> None:
-    erasures, retirements = (
-        await pending_work_in_session(session)
-        if session is not None
-        else await pending_work(rt.sessionmaker)
-    )
+async def _may_delete_now(rt: CliRuntime, data: dict[str, Any], session: AsyncSession) -> None:
+    _check_pending_work(*await pending_work_in_session(session))
+    _local_preconditions(rt, data)
+
+
+def _check_pending_work(erasures: int, retirements: int) -> None:
     if erasures or retirements:
         raise PurgeRefused(
             f"Deletion refused: {erasures} erasure jobs and "
             f"{retirements} workspace retirements remain."
         )
-    _local_preconditions(rt, data)
 
 
-async def _live_target(
+async def _delete_live_target(
     rt: CliRuntime,
     provider: _Provider,
     data: dict[str, Any],
     selected: str | None,
     target: dict[str, Any],
 ) -> bool:
-    """Read the provider first, then re-read the database before one request."""
+    """Finish provider reads first and send inside the final ownership session."""
     status, found = await provider.fetch(target["store_id"])
-    if status != "found" or found is None:
-        return False
-    if (found.metadata or {}) != target["metadata"]:
-        return False
-    owner = _metadata_workspace(found)
     workspace = target["workspace_id"]
-    if target["row"] is not None and owner != workspace:
-        return False
-    if target["row"] is None and selected is not None and owner != selected:
-        return False
-    if selected is not None and workspace != selected:
-        return False
-    await _may_delete_now(rt, data)
-    matches = await deletion_source_matches(
-        rt.sessionmaker,
-        store_id=target["store_id"],
-        workspace_id=workspace,
-        row=target["row"],
-    )
-    _local_preconditions(rt, data)
-    return matches
+    if (
+        status != "found"
+        or found is None
+        or (found.metadata or {}) != target["metadata"]
+        or (target["row"] is not None and _metadata_workspace(found) != workspace)
+        or (selected is not None and workspace != selected)
+    ):
+        raise PurgeRefused("Current store ownership changed; take a new inventory.")
+    async with rt.sessionmaker() as session:
+        matches, erasures, retirements = await deletion_source_matches(
+            session,
+            store_id=target["store_id"],
+            workspace_id=workspace,
+            row=target["row"],
+        )
+        _check_pending_work(erasures, retirements)
+        if not matches:
+            raise PurgeRefused("Current store ownership changed; take a new inventory.")
+        _local_preconditions(rt, data)
+        return await provider.delete(target["store_id"])
 
 
 async def _clear_pointer_now(rt: CliRuntime, data: dict[str, Any], row: dict[str, Any]) -> bool:
@@ -734,6 +761,17 @@ async def _clear_pointer_now(rt: CliRuntime, data: dict[str, Any], row: dict[str
 
 def _in_use(error: APIError) -> bool:
     return getattr(error, "status_code", None) in (400, 409) and "in use" in str(error).lower()
+
+
+def _record_review(snapshot: dict[str, Any], item: dict[str, str | None]) -> None:
+    def same_entry(other: dict[str, str | None]) -> bool:
+        return all(item[key] == other[key] for key in ("store_id", "workspace_id", "kind"))
+
+    for field in ("observations", "for_person"):
+        snapshot[field] = [other for other in snapshot[field] if not same_entry(other)] + [item]
+    store_id = item["store_id"]
+    if store_id not in snapshot["review_store_ids"]:
+        snapshot["review_store_ids"].append(store_id)
 
 
 def _remaining(snapshot: dict[str, Any] | None) -> str:
@@ -769,6 +807,7 @@ async def apply(
     }
     token = _PROGRESS.set(progress)
     report: dict[str, Any] | None = None
+    review_item: dict[str, str | None] | None = None
     provider: _Provider | None = None
     try:
         provider = _Provider(rt)
@@ -784,28 +823,32 @@ async def apply(
                 "take a new inventory."
             )
         for target in snapshot["targets"]:
-            await provider.pace()
-            if not await _live_target(rt, provider, data, selected, target):
-                raise PurgeRefused("Current store ownership changed; take a new inventory.")
             try:
-                await provider.delete(target["store_id"])
+                confirmed = await _delete_live_target(rt, provider, data, selected, target)
             except APIError as exc:
                 if _in_use(exc):
                     progress["provider_in_use"] += 1
                     _note(path, data, "in_use", target["store_id"])
                     continue
+                confirmed = False
+            outcome = "provider_deleted"
+            if not confirmed:
+                row = target["row"]
+                review_item = _observation(
+                    target["store_id"],
+                    target["workspace_id"],
+                    row["kind"] if row is not None else "unbound",
+                    "provider delete outcome unclear",
+                )
                 status, _ = await provider.fetch(target["store_id"])
                 if status != "not_found":
+                    _record_review(snapshot, review_item)
+                    data["observations"] = snapshot["observations"]
                     _note(path, data, "delete_outcome_unclear", target["store_id"])
-                    raise PurgeRefused(
-                        "A provider delete has an unclear outcome. "
-                        f"This run has {_deletion_summary()}."
-                    ) from exc
-                progress["provider_confirmed"] += 1
+                    raise PurgeRefused("A provider delete has an unclear outcome.")
+                review_item = None
                 outcome = "sent_then_not_found"
-            else:
                 progress["provider_confirmed"] += 1
-                outcome = "provider_deleted"
             if target["row"] is not None:
                 cleared = await _clear_pointer_now(rt, data, target["row"])
                 _note(path, data, outcome, target["store_id"])
@@ -839,6 +882,15 @@ async def apply(
                 file_ids=entry["file_ids"],
                 before_delete=before_delete,
             )
+            if result == "foreign_files":
+                review_item = _foreign_file_review(entry)
+                _record_review(snapshot, review_item)
+                report["for_person"] = snapshot["for_person"]
+                report["review_stores"] = len(snapshot["review_store_ids"])
+                _save_observations(path, data, snapshot)
+                raise PurgeRefused(
+                    "An own-memory store has files from another workspace. Review it."
+                )
             if result != "done":
                 raise PurgeRefused("Own-memory rows changed; take a new inventory.")
             progress["own_deleted"] += 1
@@ -858,7 +910,9 @@ async def apply(
             or final["targets"]
             or final["own"]
         ):
-            raise PurgeRefused(f"Work remains. {_remaining(final)}")
+            if not (progress["provider_sent"] or progress["own_deleted"]):
+                raise PurgeRefused(f"Work remains. {_remaining(final)}")
+            raise PurgeRefused("Work remains.")
         _note(path, data, "apply_finished")
         return report
     except Exception as exc:
@@ -868,6 +922,8 @@ async def apply(
         if provider is not None:
             try:
                 current = await _derive(rt, provider, selected)
+                if review_item is not None:
+                    _record_review(current, review_item)
                 report = _report(current, await known_in_use_counts(rt.sessionmaker))
                 report["derived_not_approved"] = _drift(data, current)
                 if not isinstance(exc, (_StorageRefused, _DurabilityRefused)):
@@ -876,6 +932,13 @@ async def apply(
                         _save_observations(path, data, current)
             except Exception:
                 current = None
+        if current is None:
+            report = {
+                "remaining": dict.fromkeys(
+                    ("targets", "own_memory", "missing_rows", "review_stores")
+                ),
+                "for_person": [review_item] if review_item is not None else [],
+            }
         message = (
             str(exc) if isinstance(exc, PurgeRefused) else "Apply stopped after a delete request."
         )
@@ -905,11 +968,15 @@ async def clear_missing(
     approved = Counter((row["store_id"], row["workspace_id"]) for row in data["row_ids"])
     if len(matches) != 1 or (store_id, matches[0]["tenant_id"]) not in approved:
         raise PurgeRefused("The named row is absent or changed; no row was cleared.")
+    if store_id in snapshot["listed_ids"]:
+        raise PurgeRefused("The store is still listed. No row was cleared.")
     if store_id not in snapshot["missing_row_ids"]:
         raise PurgeRefused("The named store is found; no row was cleared.")
     status, _ = await provider.fetch(store_id)
     if status != "not_found":
         raise PurgeRefused("The named store is found or could not be checked; no row was cleared.")
+    if store_id in _unique_listing(await provider.list()):
+        raise PurgeRefused("The store is still listed. No row was cleared.")
     if not await _clear_pointer_now(rt, data, matches[0]):
         raise PurgeRefused("The named row changed; no row was cleared.")
     _note(path, data, "person_cleared_missing_row", store_id)

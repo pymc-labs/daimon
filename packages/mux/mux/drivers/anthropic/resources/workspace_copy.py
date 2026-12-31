@@ -61,7 +61,7 @@ class WorkspaceCopy(Protocol):
     async def update_memory_store(
         self, scope: Scope, store_id: str, payload: Mapping[str, JsonValue]
     ) -> Json: ...
-    async def delete_memory_store(self, scope: Scope, store_id: str) -> None: ...
+    async def delete_memory_store(self, scope: Scope, store_id: str) -> bool: ...
     def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
     def memory_digests(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
     async def create_memory(self, scope: Scope, store_id: str, path: str, content: str) -> None: ...
@@ -202,9 +202,13 @@ class AnthropicWorkspaceCopy:
             await provider_call(self._client.beta.memory_stores.update(store_id, **params))
         )
 
-    async def delete_memory_store(self, scope: Scope, store_id: str) -> None:
+    async def delete_memory_store(self, scope: Scope, store_id: str) -> bool:
         self._authorize(scope)
-        await provider_call(self._client.beta.memory_stores.delete(store_id))
+        answer = await provider_call(self._client.beta.memory_stores.delete(store_id))
+        return (
+            getattr(answer, "id", None) == store_id
+            and getattr(answer, "type", None) == "memory_store_deleted"
+        )
 
     async def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]:
         self._authorize(scope)

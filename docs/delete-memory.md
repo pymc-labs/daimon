@@ -41,22 +41,27 @@ database and lists the provider's stores again under the same key. A pointer
 store is deletable only when a fresh fetch returns the requested ID and names
 the pointer row's workspace. An unbound store is deletable only when its ID is
 the new memory-store ID in a move record. Metadata alone does not grant
-ownership. A listed store outside the selection is kept.
+ownership. A listed store outside a single selected workspace is kept. A deployment-wide
+inventory lists unbound stores without ownership proof for review, including
+those tagged with an unknown workspace.
 
 Before each provider or own-memory deletion, apply checks that all three
 switches remain off and locked, no erasure or retirement work is pending, and
-the inventory is at most 24 hours old. These checks follow provider pacing and
-own-memory store locks. Provider deletes use no automatic retries. A request
-already sent cannot be rechecked. Daimon's own memory files are deleted before
-their store rows. Work derived from current records but absent from the file is left
-untouched, counted, and requires a new inventory.
+the inventory is at most 24 hours old. Provider requests follow a fresh fetch
+and a final database check of ownership and pending work. They use no automatic
+retries. A request already sent cannot be rechecked.
 
-After deleting a provider store, apply immediately clears its pointer row if
-the row still names that store. If the delete request was sent and a fresh
-fetch says the store is gone, it can also clear the row. A row whose store is
-missing for any other reason stays on the printed list for a person. An
-interrupted run can leave one such row. The file's note helps the person
-review it; the note does not let the command clear it automatically.
+Daimon's own memory files are deleted before their store rows. Under the store
+lock, a file belonging to another workspace blocks deletion of the entire store.
+The command lists that store for review. Work absent from the approved file
+stays untouched and requires another inventory.
+
+Apply clears the pointer only if it still names the requested store and the
+provider confirms that store's deletion. If the reply is uncertain, apply fetches
+the requested ID again. A not-found result after the request also permits the
+conditional clear. A store that still exists goes on the review list. Other
+missing-store rows stay for a person to review, including any row left by an
+interrupted run.
 
 To clear one reviewed row, type the store ID printed by the dry run:
 
@@ -64,9 +69,12 @@ To clear one reviewed row, type the store ID printed by the dry run:
 uv run daimon memory purge-clear-missing --workspace-id <workspace-uuid> --file memory-inventory.json --store-id <printed-store-id>
 ```
 
-The command fetches it again and clears only a row that still names that ID.
-If the store is found or the row changed, it clears nothing. An in-use provider
-refusal leaves the store and row for a later run. For an interrupted run, fix
+The command requires the store to be absent from an exact fetch and a fresh
+full listing. A listing that includes the store conflicts with a not-found
+fetch, so the pointer stays for review. The row must still name that ID.
+
+An in-use provider refusal leaves the store and row for a later run.
+For an interrupted run, fix
 the cause and rerun apply with the same file. A file write failure before
 replacement leaves the previous file intact. A failure after replacement
 means the new file was saved, but durability was not confirmed. If the file
@@ -76,8 +84,8 @@ Verify reads the database again, fetches approved IDs, and makes a separate
 full provider listing. It fails while selected pointer rows, owned stores or
 Daimon's own memory rows remain. Stores kept outside the selected workspace do
 not fail a one-workspace verify. If the final listing fails after deletions,
-the command reports confirmed deletions and what remains by category. If a
-provider answer prevents a fresh count, the remaining category is unknown.
+apply reports confirmed deletions and what remains by category. If the recovery
+listing also fails, apply reports the remaining counts as unknown.
 
 The run record must give the date and time the switches were locked, confirm
 that no provider workspace move occurred before proof, and give the deletion

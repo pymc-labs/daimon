@@ -308,8 +308,8 @@ class Workspace:
     async def update_memory_store(self, store_id: str, payload: Mapping[str, JsonValue]) -> None:
         await legacy_call(self._port.update_memory_store(self._scope, store_id, payload))
 
-    async def delete_memory_store(self, store_id: str) -> None:
-        await legacy_call(self._port.delete_memory_store(self._scope, store_id))
+    async def delete_memory_store(self, store_id: str) -> bool:
+        return await legacy_call(self._port.delete_memory_store(self._scope, store_id))
 
     async def memories(self, store_id: str) -> list[Memory]:
         """Every memory in a store (directory entries left out)."""
@@ -825,7 +825,10 @@ async def retire_dropped_copies(
             await target.archive_environment(row.new_id)
             retired = "archived"
         else:
-            await target.delete_memory_store(row.new_id)
+            if not await target.delete_memory_store(row.new_id):
+                raise WorkspaceMoveError(
+                    "The provider did not confirm the requested store deletion."
+                )
             retired = "deleted"
         await record(row.model_copy(update={"source_version": retired}))
         report.count(report.retired, row.kind)

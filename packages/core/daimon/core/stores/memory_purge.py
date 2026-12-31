@@ -23,10 +23,11 @@ from daimon.core._models import (
     WorkflowStep,
     WorkspaceMoveMap,
 )
-from daimon.core.stores.erasure_work import pending_ids as pending_erasure_ids
+from daimon.core.stores.erasure_work import pending_ids_query
 from daimon.core.stores.session_settle_state import count_recorded_agent_chats
 from sqlalchemy import delete, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.selectable import ScalarSelect
 
 
 async def pointer_rows(
@@ -99,12 +100,12 @@ async def workspace_ids(sessions: async_sessionmaker[AsyncSession]) -> set[str]:
 
 
 async def deletion_source_matches(
-    sessions: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
     *,
     store_id: str,
     workspace_id: str | None,
     row: dict[str, Any] | None,
-) -> bool:
+) -> tuple[bool, int, int]:
     """Read all ownership facts in one database statement immediately before send.
 
     Archived pointer rows count because their provider stores remain.
@@ -167,20 +168,25 @@ async def deletion_source_matches(
                 .exists()
             )
         else:
-            return False
+            return False, 0, 0
         wanted_count = 1
-    async with sessions() as session:
-        current_count, source_ok, workspace_ok = (
-            await session.execute(
-                select(
-                    named_count,
-                    source_exists,
-                    workspace_exists if workspace_exists is not None else literal(True),
-                )
+    current_count, source_ok, workspace_ok, erasures, retirements = (
+        await session.execute(
+            select(
+                named_count,
+                source_exists,
+                workspace_exists if workspace_exists is not None else literal(True),
+                *_pending_work_counts(),
             )
-        ).one()
-    return bool(
-        current_count == wanted_count and source_ok and (workspace_id is None or workspace_ok)
+        )
+    ).one()
+    return current_count == wanted_count and source_ok and workspace_ok, erasures, retirements
+
+
+def _pending_work_counts() -> tuple[ScalarSelect[int], ScalarSelect[int]]:
+    return (
+        select(func.count()).select_from(pending_ids_query().subquery()).scalar_subquery(),
+        select(func.count()).select_from(TenantRetirement).scalar_subquery(),
     )
 
 
@@ -190,11 +196,7 @@ async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int,
 
 
 async def pending_work_in_session(session: AsyncSession) -> tuple[int, int]:
-    # Acknowledged erasure rows are history. The erasure worker's own pending
-    # query excludes them and work whose account is still live.
-    erasures = len(await pending_erasure_ids(session))
-    retirements = await session.scalar(select(func.count()).select_from(TenantRetirement))
-    return erasures, retirements or 0
+    return (await session.execute(select(*_pending_work_counts()))).tuples().one()
 
 
 async def selfhosted_entries(
@@ -204,22 +206,28 @@ async def selfhosted_entries(
     query = select(SelfHostedMemoryStore.id, SelfHostedMemoryStore.tenant_id).order_by(
         SelfHostedMemoryStore.tenant_id, SelfHostedMemoryStore.id
     )
-    files_query = select(SelfHostedMemory.store_id, SelfHostedMemory.id).join(
-        SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id
-    )
+    files_query = select(
+        SelfHostedMemory.store_id,
+        SelfHostedMemory.id,
+        (SelfHostedMemory.tenant_id != SelfHostedMemoryStore.tenant_id).label("foreign"),
+    ).join(SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id)
     if selected is not None:
         workspace = uuid.UUID(selected)
         query = query.where(SelfHostedMemoryStore.tenant_id == workspace)
         files_query = files_query.where(SelfHostedMemoryStore.tenant_id == workspace)
     async with sessions() as session:
         file_ids: dict[uuid.UUID, list[str]] = defaultdict(list)
-        for store, file_id in (await session.execute(files_query)).tuples():
+        foreign_stores: set[uuid.UUID] = set()
+        for store, file_id, foreign in (await session.execute(files_query)).tuples():
             file_ids[store].append(str(file_id))
+            if foreign:
+                foreign_stores.add(store)
         return [
             {
                 "tenant_id": str(tenant),
                 "store_id": str(store),
                 "file_ids": sorted(file_ids[store]),
+                "foreign_files": store in foreign_stores,
             }
             for store, tenant in (await session.execute(query)).tuples()
         ]
@@ -250,17 +258,25 @@ async def delete_selfhosted_entry(
             return "changed"
         if owner != tenant_uuid:
             return "changed"
-        current_files = set(
+        files = (
             (
-                await session.scalars(
-                    select(SelfHostedMemory.id).where(SelfHostedMemory.store_id == store_uuid)
+                await session.execute(
+                    select(SelfHostedMemory.id, SelfHostedMemory.tenant_id)
+                    .where(SelfHostedMemory.store_id == store_uuid)
+                    .with_for_update()
                 )
-            ).all()
+            )
+            .tuples()
+            .all()
         )
-        if current_files != inventoried_files:
+        if any(tenant != tenant_uuid for _, tenant in files):
+            return "foreign_files"
+        if {file_id for file_id, _ in files} != inventoried_files:
             return "changed"
         if inventoried_files:
-            await _delete_own_files_now(session, store_uuid, inventoried_files, before_delete)
+            await _delete_own_files_now(
+                session, store_uuid, tenant_uuid, inventoried_files, before_delete
+            )
         deleted = await _delete_own_store_now(session, store_uuid, tenant_uuid, before_delete)
         return "done" if deleted is not None else "changed"
 
@@ -268,6 +284,7 @@ async def delete_selfhosted_entry(
 async def _delete_own_files_now(
     session: AsyncSession,
     store_id: uuid.UUID,
+    tenant_id: uuid.UUID,
     file_ids: set[uuid.UUID],
     before_delete: Callable[[AsyncSession], Awaitable[None]],
 ) -> None:
@@ -275,6 +292,7 @@ async def _delete_own_files_now(
     await session.execute(
         delete(SelfHostedMemory).where(
             SelfHostedMemory.store_id == store_id,
+            SelfHostedMemory.tenant_id == tenant_id,
             SelfHostedMemory.id.in_(file_ids),
         )
     )
