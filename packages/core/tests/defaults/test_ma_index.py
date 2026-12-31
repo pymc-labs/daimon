@@ -12,6 +12,7 @@ from daimon.core.defaults.ma_index import (
     agent_id_in_tenant,
     find_agent_by_daimon_tag,
     find_skill_by_display_title,
+    list_agents_by_tenant,
     list_skills_lenient,
     list_skills_strict,
 )
@@ -60,6 +61,22 @@ async def test_find_agent_returns_match() -> None:
     match = await find_agent_by_daimon_tag(client, tenant_id=tenant_id, name="daimon")
     assert match is not None
     assert match.id == "ag_1"
+
+
+async def test_history_can_name_an_archived_agent() -> None:
+    archived = ma_agent(id="ag_old", name="agent-a", tenant_id=_TENANT).model_copy(
+        update={"archived_at": datetime(2026, 12, 1, tzinfo=UTC)}
+    )
+    router = MARouter()
+
+    def listed(request: httpx.Request, _match: object) -> httpx.Response:
+        assert request.url.params["include_archived"] == "true"
+        return list_response([archived.model_dump(mode="json")])
+
+    router.add("GET", r"/v1/agents", listed)
+    client = build_fake_anthropic_http(router.dispatch)
+    found = await list_agents_by_tenant(client, tenant_id=_TENANT, include_archived=True)
+    assert [agent.id for agent in found] == ["ag_old"]
 
 
 async def test_find_agent_returns_none_when_missing() -> None:

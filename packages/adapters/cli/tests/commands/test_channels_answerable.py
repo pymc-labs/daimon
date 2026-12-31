@@ -92,7 +92,7 @@ async def _seed(
                 thread_id=f"90{n}",
                 responder_ma_agent_id=f"agent_{n}",
                 responder_name="helper",
-                kind="handoff",
+                kind="setup",
             )
         for n, parent in enumerate(deleted_parents):
             await create_binding(

@@ -66,12 +66,15 @@ from daimon.core.scope import (
     merge,
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
+from daimon.core.stores.answering import answering, resolve_asking_person
 from daimon.core.stores.channel_changes import write_workspace_default
 from daimon.core.stores.domain import CHAT_PLATFORMS, ThreadAgentBindingRow
 from daimon.core.stores.github_connected_repos import agent_repo_summary
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import get_binding, list_active_bindings
+from daimon.core.who_answers import Answers, describe_no_answer
+from daimon.core.who_answers import Place as AnswerPlace
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -419,6 +422,8 @@ async def _explain_agent_resolution_impl(
                     parent_channel_id=channel_id,
                     thread_id=thread_id,
                 )
+                if binding is not None and binding.kind != "setup":
+                    binding = None
                 if binding is not None and binding.deleted:
                     if caller.restrict_to_location:
                         raise ToolError(
@@ -460,24 +465,56 @@ async def _explain_agent_resolution_impl(
                     parent_channel_id=channel_id,
                     limit=10,
                 )
+                if row.kind == "setup"
                 if caller.sees(row.responder_name)
                 and (
                     not caller.restrict_to_location
                     or (origin is not None and row.thread_id == origin.thread_id)
                 )
             ]
-
-    channel_cfg = channel_row if isinstance(channel_row, ChannelConfigRow) else None
-    tenant_cfg = tenant_row if isinstance(tenant_row, TenantConfigRow) else None
+        channel_cfg = channel_row if isinstance(channel_row, ChannelConfigRow) else None
+        tenant_cfg = tenant_row if isinstance(tenant_row, TenantConfigRow) else None
+        person = (
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=auth.platform,
+                    channel_id=channel_id,
+                    user_id=auth.platform_user_id,
+                    event_role_ids=auth.answer_role_ids,
+                )
+            ).person
+            if auth.platform is not None
+            and auth.platform_user_id is not None
+            and (auth.signed_in_person or auth.is_chat_execution)
+            else None
+        )
+        answer = await answering(
+            session,
+            tenant_id=tenant_id,
+            place=AnswerPlace("room", auth.platform or "discord", channel_id),
+            person=person,
+            channel=channel_cfg,
+            workspace=tenant_cfg,
+            deployment_agent=runtime.deployment_default.agent_name,
+        )
     resolved = merge(channel=channel_cfg, tenant=tenant_cfg, default=runtime.deployment_default)
-    hidden_winner = binding is None and _visible(caller, resolved.agent_name) is None
+    chosen_name = answer.agent_name if isinstance(answer, Answers) else None
+    hidden_winner = (
+        binding is None and chosen_name is not None and _visible(caller, chosen_name) is None
+    )
+    if not isinstance(answer, Answers):
+        winning_tier = None
+    elif answer.row == 1:
+        winning_tier = "space"
+    else:
+        winning_tier = resolved.agent_name_tier
 
     return AgentResolutionExplanation(
         channel_id=channel_id,
-        effective_agent_name=binding.responder_name
-        if binding
-        else _visible(caller, resolved.agent_name),
-        winning_tier="thread" if binding else resolved.agent_name_tier,
+        effective_agent_name=binding.responder_name if binding else _visible(caller, chosen_name),
+        winning_tier="thread" if binding else winning_tier,
         channel_default=_visible(
             caller, channel_cfg.agent_name if channel_cfg is not None else None
         ),
@@ -508,10 +545,14 @@ async def _explain_agent_resolution_impl(
         explanation=_thread_explanation(binding)
         if binding
         else _NO_OWN_AGENT_NOTE
-        if hidden_winner and resolved.agent_name is not None
+        if hidden_winner
+        else f"Row {answer.row}: {chosen_name} answers this person in this channel."
+        if isinstance(answer, Answers) and answer.row == 1
+        else describe_no_answer(answer)
+        if not isinstance(answer, Answers)
         else build_resolution_note(
-            agent_name=resolved.agent_name,
-            tier=resolved.agent_name_tier,
+            agent_name=chosen_name,
+            tier=winning_tier,
             channel_id=channel_id,
             space=space_noun(auth.platform),
         ),
@@ -574,14 +615,12 @@ def register_propagation_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         thread_id: str | None = None,
         origin_context_id: str | None = None,
     ) -> AgentResolutionExplanation:
-        """Who answers in this channel, for example #growth? Report who answers, the
-        environment it runs in, and which routing tier decided each.
+        """Who answers this person in this channel, for example #growth? Report who
+        answers, the rule row, and the environment it runs in.
 
-        Supply thread_id to include its setup binding. Thread responder wins, else
-        the channel's own default, else the workspace default, else the deployment
-        default. This reports the winner
-        AND every tier's setting, so "why that agent" is answerable without
-        starting a turn and reading its footer.
+        Supply thread_id to include a setup conversation. The person's role may
+        choose a Space agent; otherwise the room, workspace or deployment
+        default answers. The result also reports each default for comparison.
 
         Use it when someone asks which agent is configured here, when an agent
         answers that seems wrong for the channel, or before changing a default —

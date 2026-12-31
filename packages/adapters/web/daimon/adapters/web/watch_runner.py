@@ -11,11 +11,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Callable, Coroutine
-from datetime import datetime
 from typing import Any
 
 import structlog
 from daimon.adapters.web.turns import WebTurns
+from daimon.core.continuity.continuation import HumanMessage, RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller
 from daimon.core.continuity.watch_notices import poll_watch_notices
@@ -101,13 +101,19 @@ class WebWatchRunner:
                 dispatch_watch_report(self.sessionmaker, row, run_report=self.run_report)
             )
 
-    async def _latest(self, row: TaskContinuationRow) -> datetime | None:
+    async def _latest(self, row: TaskContinuationRow) -> RecentMessages:
         chat = _chat_id(row.thread_id)
         if chat is None:
-            return None
+            return RecentMessages()
         async with self.sessionmaker() as db:
             messages = await chat_store.list_messages(db, thread_id=chat)
-        return max((m.created_at for m in messages if m.role == "user"), default=None)
+        return RecentMessages(
+            tuple(
+                HumanMessage(row.requester_external_user_id, message.created_at)
+                for message in messages
+                if message.role == "user"
+            )
+        )
 
     async def run(self, row: TaskContinuationRow, seed: str) -> None:
         """One queued turn in the chat `row` names, as its person now stands."""

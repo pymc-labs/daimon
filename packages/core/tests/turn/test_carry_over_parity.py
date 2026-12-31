@@ -18,21 +18,27 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from daimon.core._models import ThreadSession
 from daimon.core.channel_backend import channel_ref
 from daimon.core.media.files import UPLOADS_DIR, workspace_file_blocks
 from daimon.core.turn import carry_over, gemini_prepare
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import CarriedOver, carry_on_adoption
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
-from daimon.core.turn.replace_binding import HeldFiles, OldSession
+from daimon.core.turn.replace_binding import HeldFiles, OldSession, replace_binding
 from daimon.core.turn.runtimes import hosted_backend
+from daimon.core.who_answers import Origin
+from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ResourceRef
 from mux.contracts.resources import ProviderBinding, ResourceBinding
 from mux.profiles import MANAGED_AGENTS, backend_selection, open_models
 from mux.state.memory import MemoryStateStore
 from mux.state.store import RELEASED_REF, released_successor
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.turn.conformance_support import patch_hosted  # pyright: ignore[reportMissingTypeStubs]
 from tests.turn.test_binding_replacement_parity import (  # pyright: ignore[reportMissingTypeStubs]
@@ -91,9 +97,12 @@ async def _request(
     *,
     target: str,
     rows: list[SimpleNamespace],
+    sessions: async_sessionmaker[AsyncSession] | None = None,
     runtimes: dict[str, object] | None = None,
     backend: object | None = None,
     space_binding: str | None = None,
+    answering_agent: str = "agent-a",
+    answer_source: str = "space",
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
     backend = backend if backend is not None else _Backend()
@@ -110,6 +119,32 @@ async def _request(
     async def sessionmaker() -> AsyncIterator[None]:
         yield None
 
+    tenant_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    if sessions is not None:
+        async with sessions.begin() as session:
+            tenant = await make_tenant(session, platform="slack")
+            account = await make_account(session, tenant=tenant)
+            tenant_id, account_id = tenant.id, account.id
+            for source in rows:
+                mapped = await make_thread_session(
+                    session,
+                    tenant=tenant,
+                    account=account,
+                    platform="slack",
+                    thread_id="x",
+                    ma_session_id=source.ma_session_id,
+                    ma_agent_id=source.ma_agent_id,
+                    created_at=source.created_at,
+                )
+                await session.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == mapped.id)
+                    .values(
+                        effective_config={"space_binding": source.effective_config.space_binding}
+                    )
+                )
+
     def ma_backend(*_: object, **__: object) -> _Backend:
         return backend
 
@@ -123,23 +158,25 @@ async def _request(
         patch_hosted(monkeypatch, profile, reader=reader)
     request = SimpleNamespace(
         deps=SimpleNamespace(
-            sessionmaker=sessionmaker,
+            sessionmaker=sessions if sessions is not None else sessionmaker,
             turn_runtimes=runtimes if runtimes is not None else {p: object() for p in HOSTS},
             turn_runtime_factory=None,
             anthropic=None,
         ),
         admission=SimpleNamespace(
+            agent=SimpleNamespace(id=answering_agent),
             backend_revision=None
             if target == MA
-            else await store.put_config_revision(_revision(target, 2))
+            else await store.put_config_revision(_revision(target, 2)),
         ),
         scope=SCOPE,
-        tenant_id=uuid.uuid4(),
+        tenant_id=tenant_id,
         platform="slack",
         thread_id="x",
-        session_account_id=uuid.uuid4(),
+        session_account_id=account_id,
         reuse_existing=True,
         space_binding=space_binding,
+        continuity=ContinuityDecision(answer_source, True),
         now=lambda: RELEASED_AT + timedelta(minutes=1),
     )
     return cast(ProviderPreparationRequest, request)
@@ -150,6 +187,7 @@ def _row(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         ma_session_id=session_id,
+        ma_agent_id="agent-a",
         created_at=at,
         effective_config=SimpleNamespace(space_binding=space_binding),
     )
@@ -162,9 +200,12 @@ async def _move(
     source: str,
     target: str,
     ma_row_at: datetime | None,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
     runtimes: dict[str, object] | None = None,
     space_binding: str | None = None,
     predecessor_space: str | None = None,
+    answering_agent: str = "agent-a",
+    answer_source: str = "space",
 ) -> CarriedOver | None:
     rows = [_row(ma_row_at, space_binding=predecessor_space)] if ma_row_at is not None else []
     request = await _request(
@@ -172,8 +213,11 @@ async def _move(
         store,
         target=target,
         rows=rows,
+        sessions=sessions,
         runtimes=runtimes,
         space_binding=space_binding,
+        answering_agent=answering_agent,
+        answer_source=answer_source,
     )
     return await carry_on_adoption(
         request,
@@ -185,7 +229,12 @@ async def _move(
 
 
 async def _released(
-    store: MemoryStateStore, profile: str, *, space_binding: str | None = None
+    store: MemoryStateStore,
+    profile: str,
+    *,
+    space_binding: str | None = None,
+    legacy_answer: bool = False,
+    answering_agent: str = "agent-a",
 ) -> None:
     revision = await store.put_config_revision(_revision(profile, 1))
     old = _old_binding(
@@ -194,6 +243,7 @@ async def _released(
         {
             "session": "old-session",
             "account_scope": "scope-1",
+            **({} if legacy_answer else {"answers": answering_agent}),
             **({"space_binding": space_binding} if space_binding is not None else {}),
         },
     )
@@ -201,9 +251,117 @@ async def _released(
     await store.put_binding(released_successor(old, released_at=RELEASED_AT), expected_generation=1)
 
 
+@pytest.mark.parametrize("source", sorted(HOSTS))
+async def test_old_provider_binding_without_a_responder_carries_no_work(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    store = MemoryStateStore()
+    await _released(store, source, legacy_answer=True)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target=MA,
+        ma_row_at=None,
+        answering_agent="agent-b",
+    )
+    assert carried is not None
+    assert carried.continuity.clean_start
+    assert not carried.continuity.user_prefix and not carried.mounts
+
+
+@pytest.mark.parametrize("source", ["openai.persistent_workspace", "gemini.inline_reuse"])
+async def test_unstamped_hosted_predecessor_keeps_the_places_adoption(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    store = MemoryStateStore()
+    await _released(store, source, legacy_answer=True)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target=MA,
+        ma_row_at=None,
+        answer_source="place",
+    )
+    assert carried is not None
+    assert not carried.continuity.clean_start
+    assert "What is the answer?" in carried.continuity.user_prefix
+
+
+async def test_released_claude_pointer_uses_the_session_rows_responder(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    store = MemoryStateStore()
+    await _released(store, MA, answering_agent="wrong-binding-answer")
+    request = await _request(
+        monkeypatch,
+        store,
+        target="selfhosted.loop",
+        rows=[_row(RELEASED_AT - timedelta(hours=1), space_binding="north")],
+        sessions=db_session_factory,
+        space_binding="north",
+    )
+    predecessor = await carry_over.thread_predecessor(request, store, SLOT)
+    assert predecessor is not None
+    assert predecessor.native_refs["answers"] == "agent-a"
+    assert predecessor.native_refs["space_binding"] == "north"
+
+
+@pytest.mark.parametrize("target", sorted(HOSTS))
+async def test_live_shared_claude_binding_carries_to_each_host_for_its_recorded_responder(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    target: str,
+) -> None:
+    store = MemoryStateStore()
+    old = _old_binding(MA, 1, {"session": "old-session"})
+    await store.put_binding(old, expected_generation=0)
+    request = await _request(
+        monkeypatch,
+        store,
+        target=target,
+        rows=[_row(RELEASED_AT - timedelta(hours=1))],
+        sessions=db_session_factory,
+    )
+    source = await carry_over.replaced_session(request, store, old, None)
+    assert source.ref is not None, "the live pointer reads its session row"
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return old.model_copy(
+            update={
+                "provider": _provider(target),
+                "profile": target,
+                "native_refs": {"session": f"new{era}", "answers": "agent-a"},
+            }
+        )
+
+    replaced = await replace_binding(
+        store=store,
+        slot=SLOT,
+        scope=SCOPE,
+        old=source,
+        reasons=("provider",),
+        create=create,
+        now=RELEASED_AT,
+        model_id="model-1",
+        agent_name="Daimon",
+        now_origin=Origin(agent="agent-a", space=None),
+        continuity_decision=ContinuityDecision("space", True),
+        sessions=db_session_factory,
+        tenant_id=request.tenant_id,
+    )
+    assert "What is the answer?" in replaced.continuity.user_prefix
+    assert not replaced.continuity.clean_start
+
+
 @pytest.mark.parametrize(("source", "target"), PAIRS)
 async def test_provider_move_when_confirmed_then_carries_the_excerpt(
-    monkeypatch: pytest.MonkeyPatch, source: str, target: str
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    source: str,
+    target: str,
 ) -> None:
     store = MemoryStateStore()
     if source != MA:
@@ -214,11 +372,36 @@ async def test_provider_move_when_confirmed_then_carries_the_excerpt(
         source=source,
         target=target,
         ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
+        sessions=db_session_factory if source == MA else None,
     )
     assert carried is not None, f"{source} -> {target} carried nothing"
     continuity = carried.continuity
     assert continuity.state == "replaced", f"{source} -> {target}: {continuity.state}"
     assert "What is the answer?" in continuity.user_prefix, "excerpt missing"
+
+
+@pytest.mark.parametrize("source", ["openai.persistent_workspace", "gemini.inline_reuse", MA])
+async def test_provider_move_to_another_agent_carries_no_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    source: str,
+) -> None:
+    store = MemoryStateStore()
+    if source != MA:
+        await _released(store, source)
+    carried = await _move(
+        monkeypatch,
+        store,
+        source=source,
+        target="selfhosted.loop",
+        ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
+        sessions=db_session_factory if source == MA else None,
+        answering_agent="agent-b",
+    )
+    assert carried is not None
+    assert carried.continuity.clean_start
+    assert not carried.continuity.user_prefix
+    assert not carried.mounts
 
 
 @pytest.mark.parametrize("source", ["openai.persistent_workspace", MA])
@@ -233,6 +416,7 @@ async def test_provider_move_when_confirmed_then_carries_the_excerpt(
 )
 async def test_provider_move_respects_the_recorded_room_space(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
     source: str,
     predecessor_space: str | None,
     current_space: str | None,
@@ -248,6 +432,7 @@ async def test_provider_move_respects_the_recorded_room_space(
         source=source,
         target=MA if source != MA else "openai.persistent_workspace",
         ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
+        sessions=db_session_factory if source == MA else None,
         space_binding=current_space,
         predecessor_space=predecessor_space,
     )
@@ -258,13 +443,13 @@ async def test_provider_move_respects_the_recorded_room_space(
             predecessor_space if current_space is None else current_space
         )
     else:
-        assert carried.continuity.crossed_space
+        assert carried.continuity.clean_start
         assert carried.continuity.session_state().lost
         assert not carried.continuity.user_prefix and not carried.mounts
 
 
 @pytest.mark.parametrize("target", [p for p in PROFILES if p != "openai.persistent_workspace"])
-async def test_legacy_release_when_carried_then_gets_the_lost_framing(
+async def test_legacy_release_without_a_responder_starts_clean(
     monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     store = MemoryStateStore()
@@ -274,8 +459,9 @@ async def test_legacy_release_when_carried_then_gets_the_lost_framing(
     await store.put_binding(legacy, expected_generation=1)
     carried = await _move(monkeypatch, store, source="", target=target, ma_row_at=None)
     assert carried is not None, f"legacy release into {target} carried nothing"
-    assert carried.continuity.state == "replaced_after_loss", carried.continuity.state
-    assert "was lost" in carried.continuity.user_prefix, "lost framing missing"
+    assert carried.continuity.state == "replaced", carried.continuity.state
+    assert carried.continuity.clean_start
+    assert not carried.continuity.user_prefix and not carried.mounts
 
 
 async def test_missing_runtime_when_carried_then_degrades_to_the_lost_framing(
@@ -300,13 +486,14 @@ async def test_missing_runtime_when_carried_then_degrades_to_the_lost_framing(
 
 async def test_managed_agents_target_when_found_before_the_create_then_carries_once(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """The predecessor is found before the new session's row exists; that row is then
     the newest, so the next new session (a fresh start) carries nothing again."""
     store = MemoryStateStore()
     await _released(store, "openai.persistent_workspace")
     rows: list[SimpleNamespace] = []
-    request = await _request(monkeypatch, store, target=MA, rows=rows)
+    request = await _request(monkeypatch, store, target=MA, rows=rows, sessions=db_session_factory)
     found = await carry_over.thread_predecessor(request, store, SLOT)
     rows.append(_row(RELEASED_AT + timedelta(seconds=1), "new-session"))
     assert found is not None and found.provider == "openai", f"nothing found: {found}"
@@ -401,6 +588,7 @@ class _StreamingFilesBackend(_FilesBackend):
 
 async def test_claude_to_hosted_carries_files_only_within_the_same_space(
     monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     backend = _StreamingFilesBackend()
     store = MemoryStateStore()
@@ -410,6 +598,7 @@ async def test_claude_to_hosted_carries_files_only_within_the_same_space(
         store,
         target="gemini.inline_reuse",
         rows=rows,
+        sessions=db_session_factory,
         backend=backend,
         space_binding="north",
     )
@@ -432,6 +621,7 @@ async def test_claude_to_hosted_carries_files_only_within_the_same_space(
         store,
         target="gemini.inline_reuse",
         rows=rows,
+        sessions=db_session_factory,
         backend=backend,
         space_binding="south",
     )
@@ -581,7 +771,7 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
 ) -> None:
     """An old session of another provider or account is read by its own reader, so its
     conversation carries and it can be archived; a readable one is used as is."""
-    old = _old_binding("gemini.inline_reuse", 1, {"session": "old-session"})
+    old = _old_binding("gemini.inline_reuse", 1, {"session": "old-session", "answers": "agt"})
     read = OldSession(binding=old, ref=_ref(old), backend=_Backend())  # pyright: ignore[reportArgumentType]
     calls: list[str] = []
 
@@ -590,7 +780,16 @@ async def test_replacement_when_host_cannot_read_old_session_then_uses_its_provi
         return read
 
     monkeypatch.setattr(carry_over, "_old_session", reader)
-    request = cast(ProviderPreparationRequest, SimpleNamespace())
+    request = cast(
+        ProviderPreparationRequest,
+        SimpleNamespace(
+            tenant_id=uuid.UUID(int=1),
+            deps=SimpleNamespace(sessionmaker=None),
+            admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+            space_binding=None,
+            continuity=ContinuityDecision("space", True),
+        ),
+    )
     store = MemoryStateStore()
     assert await carry_over.replaced_session(request, store, old, None) is read, "not read"
     own = OldSession(binding=old, ref=None, backend=None)

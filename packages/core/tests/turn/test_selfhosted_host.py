@@ -19,6 +19,7 @@ from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
 from daimon.core.turn import selfhosted_host
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.notices import (
@@ -46,6 +47,7 @@ from mux.state.memory import MemoryStateStore
 from mux.state.store import StateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
+from ._room_grant import with_room_grant
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
 
@@ -490,6 +492,44 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(composed, recorded):
+    request, _, store, _ = composed
+    request = replace(request, continuity_decision=ContinuityDecision("space", True))
+    first = await prepare_selfhosted(request)
+    slot = Slot(
+        thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_selfhosted(request)
+    assert next_turn.session_ref != first.session_ref
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with request.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+            agent_id=request.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
+
+
 AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
 AGENT_SERVER_DOWN = "Daimon's agent server isn't available right now."
 CERTIFICATE_NOTICE = (
@@ -604,8 +644,50 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     assert told == ["notified"], "the agent hears it too"
 
 
-async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
+async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
+    composed, monkeypatch: pytest.MonkeyPatch
+):
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+
+    monkeypatch.setenv("DAIMON_FEATURES__SELFHOSTED_HARNESS", "on")
     request, _, store, _ = composed
+    async with request.deps.sessionmaker.begin() as db:
+        db.add(
+            SelfHostedEnvironmentRecord(
+                id="native-environment",
+                tenant_id=TENANT,
+                name="test",
+                spec={},
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+                archived_at=None,
+            )
+        )
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id="native-environment",
+                agent_id="native-agent",
+                harness_origin="https://harness",
+                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                default_model="gpt-6-luna",
+            ),
+        )
+    request = replace(
+        request,
+        admission=with_room_grant(
+            request.admission,
+            tenant_id=TENANT,
+            channel_id=BASE.channel.channel_id,
+            thread_id="thread",
+        ),
+        continuity_decision=None,
+    )
+    assert request.continuity.room_answer
     north = replace(request, space_binding="north")
     unlabelled = await prepare_selfhosted(request)
     first = await prepare_selfhosted(north)
@@ -622,7 +704,8 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
 
     south = await prepare_selfhosted(replace(request, space_binding="south"))
     assert south.session_ref != first.session_ref
-    assert south.continuity.crossed_space
+    assert south.continuity.clean_start
+    assert south.continuity.applied == ("space_binding",)
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
@@ -1524,6 +1607,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     assert hosted_backend(PROFILE) is not None
     admitted = await admit(
         request.deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=TENANT,
         requester_org=RequesterOrg.HOST,
@@ -3009,6 +3093,7 @@ def agent_chat_request(kind: str):
         thread_id="thread",
         role=None,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         is_dm=False,
         dm_source_channel_id=None,
@@ -3178,6 +3263,7 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
         thread_id="thread",
         role=None,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         is_dm=False,
         dm_source_channel_id=None,

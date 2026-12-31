@@ -48,6 +48,7 @@ from daimon.adapters.cli.commands.tags import tags_app
 from daimon.adapters.cli.commands.tenants import tenants_app
 from daimon.adapters.cli.commands.usage import usage_app
 from daimon.adapters.cli.commands.watches import watches_app
+from daimon.adapters.cli.commands.who_answers import who_answers_command
 from daimon.adapters.cli.commands.workflows import workflows_app
 from daimon.adapters.cli.commands.workflows_ops import ops_app
 from daimon.adapters.cli.logging import configure_bootstrap_logging
@@ -101,6 +102,7 @@ app.add_typer(spaces_app, name="spaces")
 app.add_typer(cutover_app, name="cutover")
 app.command("run")(run_command)
 app.command("smoke")(smoke_command)
+app.command("who-answers")(who_answers_command)
 
 
 @app.callback()

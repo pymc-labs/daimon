@@ -219,6 +219,7 @@ AFTER_MERGE_COLUMNS = {
     ("thread_model_settings", "provider"),
     ("thread_model_settings", "effort"),
     ("thread_model_settings", "model"),
+    ("thread_model_settings", "agent_id"),
     ("usage_observation", "provider"),
     ("usage_observation", "observed_at"),
     ("routines", "delivery_hold"),

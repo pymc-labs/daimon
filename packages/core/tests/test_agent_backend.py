@@ -1116,10 +1116,20 @@ async def test_a_conversation_effort_on_a_selfhosted_agent_follows_its_model(own
     pick = {"tenant_id": agent.tenant_id, "platform": "discord", "thread_id": "T1"}
     with pytest.raises(ThreadModelRefused, match="don't take an effort"):
         await choose_thread_model(
-            sessions, effort="low", agent_provider="selfhosted", agent_model="gateway/a", **pick
+            sessions,
+            effort="low",
+            agent_provider="selfhosted",
+            agent_model="gateway/a",
+            agent_id=agent.agent_id,
+            **pick,
         )
     kept = await choose_thread_model(
-        sessions, effort="low", agent_provider="selfhosted", agent_model="gateway/b", **pick
+        sessions,
+        effort="low",
+        agent_provider="selfhosted",
+        agent_model="gateway/b",
+        agent_id=agent.agent_id,
+        **pick,
     )
     assert kept.effort == "low"
 

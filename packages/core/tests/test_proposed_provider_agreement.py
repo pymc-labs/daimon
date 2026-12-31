@@ -215,7 +215,12 @@ async def test_effort_only_retained_thread_sees_the_proposed_revision_row(
         preview_digest="old",
     )
     await set_thread_model(
-        db_session, tenant_id=tenant.id, platform="discord", thread_id="thread", effort="high"
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread",
+        effort="high",
+        agent_id=tenant.id,
     )
     channel = channel_ref(tenant.id, "discord", "parent")
     picked = await thread_backend(

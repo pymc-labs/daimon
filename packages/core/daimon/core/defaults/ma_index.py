@@ -270,12 +270,13 @@ async def list_agents_by_tenant(
     *,
     tenant_id: uuid.UUID,
     records: async_sessionmaker[AsyncSession] | None = None,
+    include_archived: bool = False,
 ) -> list[BetaManagedAgentsAgent]:
-    """Return all non-archived agents tagged with tenant_id; `records` adds Daimon-owned ones."""
+    """Return tenant agents; include old authors when reading recorded post history."""
     results: list[BetaManagedAgentsAgent] = []
     async for ag in list_agents(
         client,
-        include_archived=False,
+        include_archived=include_archived,
         scope=resource_scope(tenant_id=str(tenant_id)),
         records=records,
     ):

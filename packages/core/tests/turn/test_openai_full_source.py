@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -19,7 +18,6 @@ from uuid import uuid4
 import httpx
 import pytest
 from daimon.core.channel_backend import AgentBackendService
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import mux_state
@@ -889,8 +887,9 @@ async def test_host_web_fetch_when_listed_then_never_a_declared_drop(full_openai
 
 
 @pytest.mark.parametrize("switched_request", [dict(PARAMS, platform="discord")], indirect=True)
-async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_openai):
+async def test_native_creation_grant_human_reuse_and_unattended_fresh_start(full_openai):
     """Capture the real creation bearer, then use it through registered MCP in the driver."""
+    from contextlib import nullcontext
     from typing import cast
 
     import jwt
@@ -901,13 +900,11 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     from daimon.core.features.resolver import ResolvedFeature
     from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import AccountRow, Role, TenantRow
-    from daimon.core.stores.task_continuations import list_pending_continuations
     from daimon.core.stores.turn_origins import get_active_origin
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from daimon.core.turn_origin import execution_origin, turn_origin
     from daimon.testing.asgi import call_mcp_tool
     from daimon.testing.factories import make_platform_principal
-    from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma import list_response
     from pydantic import SecretStr
 
@@ -928,30 +925,10 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             platform=request.platform,
             external_id="caller",
         )
-    target = ma_agent(id="handoff-target", name=BUILTIN_AGENT_NAME, tenant_id=request.tenant_id)
-    # This test exercises signed-origin authorization, so the destination
-    # shares the source provider. Cross-provider handoffs retain their own fence.
-    from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores import agent_backends
-
-    async with sessions.begin() as db:
-        await agent_backends.put_revision(
-            db,
-            tenant_id=request.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=request.tenant_id, ma_agent_id=target.id),
-            local=1,
-            backend="openai",
-            digest="d" * 64,
-            previous_local=None,
-            agent_name=target.name,
-            preview_digest="p" * 64,
-        )
     router.add(
         "GET",
         r"/v1/agents",
-        lambda *_: list_response(
-            [request.admission.agent.model_dump(mode="json"), target.model_dump(mode="json")]
-        ),
+        lambda *_: list_response([request.admission.agent.model_dump(mode="json")]),
     )
     router.routes.insert(0, router.routes.pop())
     secret = request.deps.mcp.jwt_secret
@@ -1041,47 +1018,31 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
                 "preparation alone grants no origin authority"
             )
 
-            async def handoff(installed=installed, index=index):
+            async def fresh_start(installed=installed):
                 return await call_mcp_tool(
                     app,
                     token=installed,
-                    name="call_tool",
-                    arguments={
-                        "name": "hand_off_task",
-                        "arguments": {
-                            "origin_context_id": str(origin.id),
-                            "agent_id": target.id,
-                            "continuation": f"finish requested chart {index}",
-                        },
-                    },
+                    name="start_fresh_task",
+                    arguments={"origin_context_id": str(origin.id)},
                 )
 
             async def before_send(grant=grant, thread_id=thread_id, index=index, kind=kind):
                 bound = await live_origin()
                 assert bound.chat_session_id == grant
                 assert bound.lease_holder is None and bound.lease_fence is None
-                result = await handoff()
-                assert not result.get("result", result).get("isError", False), result
-                async with sessions() as db:
-                    rows = await list_pending_continuations(
-                        db,
-                        tenant_id=request.tenant_id,
-                        platform=request.platform,
-                        thread_id=thread_id,
-                    )
-                # Only a person's own message starts the destination's turn.
-                assert len(rows) == (index + 1 if kind == "human" else index), result
-                assert all(row.attended for row in rows)
+                if index > 0:
+                    result = await fresh_start()
+                    assert result.get("result", result).get("isError", False) is (
+                        kind != "human"
+                    ), result
 
             async def no_recovery():
                 pytest.fail("native session must not recover into another backend")
 
-            # Main's signed-grant assertions above still run at before_send.
-            # Preview's default refuses this source's automatic sandbox tools
-            # before a provider message, including timer and child execution.
+            # The signed grant is bound only while a provider reply is running.
             refused = kind != "human"
             if refused:
-                # Exercise the same signed-grant/handoff assertions independently:
+                # Exercise the same signed-grant assertions independently:
                 # a denied profile never opens its stream or reaches before_send.
                 from daimon.core.stores.turn_origins import bind_origin_session
 
@@ -1133,7 +1094,7 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
                     if call.method == "POST" and call.url.path.endswith("/events")
                 ] == sent_before
             assert (await live_origin()).chat_session_id is None
-            assert "isError" in str(await handoff()), (
+            assert "isError" in str(await fresh_start()), (
                 "an ended execution cannot reuse its installed bearer"
             )
 

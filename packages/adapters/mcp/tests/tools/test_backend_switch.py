@@ -1131,10 +1131,8 @@ async def test_switching_a_copy_leaves_this_conversation_and_says_so(active_chat
 
 
 @pytest.mark.parametrize("kind", ["handoff", "setup"])
-async def test_a_switch_of_the_copy_this_thread_was_handed_to_moves_it(active_chat, kind):
-    """J2: hand this conversation to the copy (same provider), then switch the copy
-    and the switch moves the conversation. A setup
-    conversation, whose agent is only its configuration target, never moves."""
+async def test_a_historical_room_record_does_not_move_a_copys_provider_switch(active_chat, kind):
+    """A historical room record cannot make the copy this conversation's answer."""
     import httpx
     from daimon.core.stores.thread_agent_bindings import create_binding
     from mux.testing.drivers.anthropic.ma import list_response
@@ -1169,13 +1167,9 @@ async def test_a_switch_of_the_copy_this_thread_was_handed_to_moves_it(active_ch
         origin_context_id=str(origin.id),
         expected_revision=0,
     )
-    rows = await _release_rows(runtime, auth)
-    if kind == "handoff":
-        assert "This conversation moves to Gemini from the next message" in changed.summary
-        assert len(rows) == 1
-    else:
-        assert "isn't the one answering here" in changed.summary
-        assert rows == []
+    assert changed.status == "changed"
+    assert "isn't the one answering here" in changed.summary
+    assert await _release_rows(runtime, auth) == []
 
 
 async def test_a_switch_to_gpt_never_creates_the_tenants_environment(active_chat, monkeypatch):

@@ -10,11 +10,13 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
+from daimon.core.agent_names import same_configured_agent
 from pydantic import BaseModel, ConfigDict
 
 ConfigField = Literal["agent_name", "environment_name"]
 
-ConfigTier = Literal["thread", "channel", "tenant", "deployment"]
+ConfigTier = Literal["thread", "channel", "tenant", "deployment", "space"]
+AnswerSource = Literal["space", "place", "thread", "helper", "explicit"]
 
 
 class DeploymentDefault(BaseModel):
@@ -76,6 +78,11 @@ class ScopeContext(BaseModel):
     thread_id: str | None = None
     # A helper's turn: this agent answers in place of whoever answers the thread.
     helper: HelperTarget | None = None
+    # Set for a request after its standing and roles have been verified.
+    # None means a place-level lookup (for a display or setup operation).
+    requester_internal: bool | None = None
+    requester_role_ids: tuple[str, ...] | None = None
+    requester_present: bool = False
 
 
 class UserConfigRow(BaseModel):
@@ -115,6 +122,10 @@ class ResolvedConfig(BaseModel):
 
     agent_name: str | None = None
     agent_name_tier: ConfigTier | None = None
+    answer_reason: str | None = None
+    # The final selection's source, after a thread or explicit override. A
+    # provider must not infer this from the selected agent's name or tier.
+    answer_source: AnswerSource = "place"
     environment_name: str | None = None
     environment_name_tier: ConfigTier | None = None
     responder_ma_agent_id: str | None = None
@@ -218,14 +229,21 @@ def is_agent_reachable(
     through the channel/tenant/deployment cascade, nothing about what the
     agent is or who created it.
     """
-    if any(row.mode == "agent" and row.agent_name == agent_name for row in channels):
+    if any(
+        row.mode == "agent" and same_configured_agent(row.agent_name, agent_name)
+        for row in channels
+    ):
         return True
-    if tenant is not None and tenant.mode == "agent" and tenant.agent_name == agent_name:
+    if (
+        tenant is not None
+        and tenant.mode == "agent"
+        and same_configured_agent(tenant.agent_name, agent_name)
+    ):
         return True
     tenant_consumes_fallthrough = (
         tenant is not None and tenant.mode == "agent" and bool(tenant.agent_name)
     )
-    return default.agent_name == agent_name and not tenant_consumes_fallthrough
+    return same_configured_agent(default.agent_name, agent_name) and not tenant_consumes_fallthrough
 
 
 class AnsweringPlace(BaseModel):
@@ -264,17 +282,21 @@ def answering_places(
     places = [
         AnsweringPlace(tier="channel", channel_id=row.channel_id)
         for row in sorted(channels, key=lambda row: row.channel_id)
-        if row.mode == "agent" and row.agent_name and row.agent_name == agent_name
+        if row.mode == "agent"
+        and row.agent_name
+        and same_configured_agent(row.agent_name, agent_name)
     ]
     tenant_names_target = (
-        tenant is not None and tenant.mode == "agent" and tenant.agent_name == agent_name
+        tenant is not None
+        and tenant.mode == "agent"
+        and same_configured_agent(tenant.agent_name, agent_name)
     )
     tenant_consumes_fallthrough = (
         tenant is not None and tenant.mode == "agent" and bool(tenant.agent_name)
     )
     if tenant_names_target:
         places.append(AnsweringPlace(tier="tenant"))
-    if default.agent_name == agent_name and not tenant_consumes_fallthrough:
+    if same_configured_agent(default.agent_name, agent_name) and not tenant_consumes_fallthrough:
         places.append(AnsweringPlace(tier="deployment"))
     return tuple(places)
 

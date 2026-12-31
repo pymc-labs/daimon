@@ -446,6 +446,7 @@ class WebTurns:
         try:
             admission = await admit(
                 deps,
+                event_role_ids=None,
                 tenant_id=tenant_id,
                 platform="web",
                 external_user_id=principal.external_id,

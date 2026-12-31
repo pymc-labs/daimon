@@ -1,0 +1,7 @@
+{
+  "first page succeeded": true,
+  "first page has a next cursor": true,
+  "second page succeeded": true,
+  "second page contains messages": true,
+  "cursor advances the page": true
+}

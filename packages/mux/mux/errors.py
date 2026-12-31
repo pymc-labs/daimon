@@ -24,10 +24,16 @@ from mux.contracts.errors import (
     certificate_unverified,
 )
 
+
+class ContainmentRefused(ScopeViolation):
+    """A dispatch check refused an outbound operation before it was sent."""
+
+
 __all__ = [
     "CERTIFICATE_UNVERIFIED",
     "PROVIDER_ERROR_CATEGORIES",
     "BindingConflict",
+    "ContainmentRefused",
     "ContinuityLost",
     "ExtensionVersionError",
     "HistoryNotFound",

@@ -48,7 +48,7 @@ from daimon.core.rule_views import RuleViewer, load_rule_viewer
 from daimon.core.scope import ChannelConfigRow
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import get_or_create_platform_principal
-from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.core.stores.thread_agent_bindings import answers_here, get_binding
 from daimon.core.web_links import links_at, panel_links
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -370,7 +370,12 @@ async def load_roster_state(
 
     thread_context: ThreadContext | None = None
     selected = roster.answering
-    if binding is not None and binding.kind != "web":  # a web chat is never a Discord thread
+    if (
+        thread_id is not None
+        and answers_here(binding, thread_id)
+        and binding is not None
+        and binding.kind != "web"
+    ):
         thread_context = ThreadContext(
             kind=binding.kind,
             responder_name=binding.responder_name,

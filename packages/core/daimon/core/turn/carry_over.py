@@ -27,9 +27,9 @@ from daimon.core.channel_backend import backend_refusal_causes, channel_ref
 from daimon.core.errors import DaimonError
 from daimon.core.media.files import MAX_FILES
 from daimon.core.mux_backend import TurnRuntime, managed_agents, resource_ref
-from daimon.core.session_compat import space_binding_changed
-from daimon.core.stores.thread_sessions import get_thread_session_at
+from daimon.core.stores.thread_sessions import claude_session_origin, get_thread_session_at
 from daimon.core.turn.admission import Admission
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import (
@@ -43,6 +43,7 @@ from daimon.core.turn.replace_binding import (
     read_turns,
 )
 from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -76,6 +77,7 @@ class CarriedOver:
     continuity: ContinuityOutcome
     mounts: tuple[ResourceBinding, ...] = ()
     space_binding: str | None = None
+    answer_changed: bool = False
 
 
 async def thread_predecessor(
@@ -103,6 +105,20 @@ async def thread_predecessor(
             account_id=request.session_account_id,
             at=request.now(),
         )
+        released_origin = (
+            await claude_session_origin(
+                session, tenant_id=request.tenant_id, ma_session_id=refs[SESSION_REF]
+            )
+            if refs.get("profile") == MANAGED_AGENTS.profile_id and SESSION_REF in refs
+            else None
+        )
+        row_origin = (
+            await claude_session_origin(
+                session, tenant_id=request.tenant_id, ma_session_id=row.ma_session_id
+            )
+            if row is not None
+            else None
+        )
     if (
         released is not None
         and SESSION_REF in refs
@@ -114,9 +130,19 @@ async def thread_predecessor(
                 "provider": refs["provider"],
                 "profile": refs["profile"],
                 "config_revision": int(refs["config_revision"]),
-                "native_refs": {
-                    k: refs[k] for k in (SESSION_REF, "account_scope", "space_binding") if k in refs
-                },
+                "native_refs": {k: refs[k] for k in (SESSION_REF, "account_scope") if k in refs}
+                | (
+                    {
+                        **({"answers": released_origin.agent} if released_origin else {}),
+                        **(
+                            {"space_binding": released_origin.space}
+                            if released_origin and released_origin.space is not None
+                            else {}
+                        ),
+                    }
+                    if refs.get("profile") == MANAGED_AGENTS.profile_id
+                    else {k: refs[k] for k in ("space_binding", "answers") if k in refs}
+                ),
             }
         )
     legacy = released is not None and released_at is None
@@ -133,9 +159,13 @@ async def thread_predecessor(
             native_refs={
                 SESSION_REF: row.ma_session_id,
                 **(
-                    {"space_binding": row.effective_config.space_binding}
-                    if row.effective_config is not None
-                    and row.effective_config.space_binding is not None
+                    {"answers": row_origin.agent}
+                    if row_origin is not None and row_origin.agent is not None
+                    else {}
+                ),
+                **(
+                    {"space_binding": row_origin.space}
+                    if row_origin is not None and row_origin.space is not None
                     else {}
                 ),
             },
@@ -228,6 +258,13 @@ async def replaced_session(
     """The session a host replacement ends: `own` when the host's driver reads it, else
     read through its provider's reader, so its conversation carries and it is archived.
     Unread, the successor starts with the lost framing and the person is told."""
+    source = await binding_origin(
+        binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
+    if not request.continuity.permits(
+        binding, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+    ):
+        return OldSession(binding=binding, ref=None, backend=None)
     return own if own is not None else await _old_session(request, store, binding)
 
 
@@ -303,6 +340,23 @@ async def carry_over(
 ) -> CarriedOver:
     """Read `predecessor`'s conversation (and files, given `target_artifacts`) for the
     slot's first session on its new provider, framed as a replacement's handoff."""
+    source = await binding_origin(
+        predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
+    if not request.continuity.permits(
+        predecessor, source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+    ):
+        return CarriedOver(
+            continuity=ContinuityOutcome(
+                state="replaced",
+                predecessor_session_id=predecessor.native_refs.get(SESSION_REF),
+                clean_start=True,
+            ),
+            space_binding=request.space_binding,
+            answer_changed=request.continuity.changed_agent(
+                source, Origin(agent=request.admission.agent.id, space=request.space_binding)
+            ),
+        )
     old = await _old_session(request, store, predecessor)
     key = f"carry-over:{predecessor.id}:g{predecessor.generation}"
     async with hold_slot(store, slot, request.now()) as lease:
@@ -346,7 +400,9 @@ async def carry_over(
         space_binding=(
             request.space_binding
             if request.space_binding is not None
-            else predecessor.native_refs.get("space_binding")
+            else source.space
+            if source is not None
+            else None
         ),
     )
 
@@ -365,14 +421,20 @@ async def carry_on_adoption(
     predecessor = await thread_predecessor(request, store, slot) if request.reuse_existing else None
     if predecessor is None:
         return None
-    if space_binding_changed(predecessor.native_refs.get("space_binding"), request.space_binding):
+    source = await binding_origin(
+        predecessor, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+    )
+    now = Origin(agent=request.admission.agent.id, space=request.space_binding)
+    answer_changed = request.continuity.changed_agent(source, now)
+    if not request.continuity.permits(predecessor, source, now):
         return CarriedOver(
             continuity=ContinuityOutcome(
                 state="replaced",
                 predecessor_session_id=predecessor.native_refs.get(SESSION_REF),
-                crossed_space=True,
+                clean_start=True,
             ),
             space_binding=request.space_binding,
+            answer_changed=answer_changed,
         )
     return await carry_over(
         request,

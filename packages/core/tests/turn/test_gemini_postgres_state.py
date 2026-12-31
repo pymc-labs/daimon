@@ -1,23 +1,36 @@
 """Real state-DB transactions behind the existing Gemini record/hold owners."""
 
 import asyncio
+import hashlib
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
-from daimon.core._models import GeminiRuntimeState
-from daimon.core.stores import gemini_runtime_state
+from daimon.core._models import GeminiRuntimeState, UsageObservation
+from daimon.core.stores import gemini_pending_deletes, gemini_runtime_state
 from daimon.core.stores.gemini_runtime_state import PostgresRecordsDatabase
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini_state import PostgresFlashAccounting, PostgresGeminiStorage
 from daimon.testing.factories import make_account, make_tenant
-from mux.contracts.ids import ModelRef, ResourceRef, Scope
-from mux.contracts.resources import Artifact
+from mux.contracts.actions import UserMessage
+from mux.contracts.events import TextPart
+from mux.contracts.extensions import ExtensionConfig
+from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, Scope, ThreadRef
+from mux.contracts.resources import AgentSpec, Artifact, SessionSpec
+from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt
-from mux.drivers.gemini.storage import ArtifactRecord, Keys
+from mux.drivers.gemini.storage import ArtifactRecord, Keys, session_keys
+from mux.drivers.gemini.transport import SDKTransport
+from mux.testing.drivers.gemini.edge import Edge
+from mux.testing.isolated_sdk import build_gemini_client
+from pydantic import JsonValue
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 type PostgresState = tuple[async_sessionmaker[AsyncSession], Scope, Scope, Scope]
@@ -1069,3 +1082,141 @@ async def test_first_touch_drains_the_legacy_blob_and_old_code_refuses_it(postgr
     assert body == TOMBSTONE, "the blob is replaced by the tombstone"
     with pytest.raises(ValueError, match="invalid durable Gemini tag"):
         _load(body)
+
+
+def unlike(length: int, name: str = "") -> str:
+    """An id no compression makes much shorter, as a real one is; another for each name."""
+    parts = (hashlib.sha256(f"{name}{n}".encode()).hexdigest() for n in range(length // 64 + 1))
+    return "".join(parts)[:length]
+
+
+class Reported:
+    """A dispatch check that allows everything and keeps what it was told was made."""
+
+    def __init__(self) -> None:
+        self.made_ids: list[str] = []
+
+    async def session(self, session_id: str) -> None: ...
+    async def request(self, final: Mapping[str, JsonValue]) -> None: ...
+    async def environment(self, config: Mapping[str, JsonValue]) -> None: ...
+    async def upload(self, environment_id: str, path: str, archive: bytes) -> None: ...
+
+    async def made(self, kind: str, provider_id: str, key_digest: str) -> None:
+        self.made_ids.append(provider_id)
+
+
+@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize("id_", [unlike(512), "i\x001"], ids=["longest", "nul"])
+async def test_the_id_rule_and_postgres_agree(postgres_state, id_, checked):
+    sessions, scope, _, _ = postgres_state
+    storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
+    state = PostgresStateStore(sessions, trust_caller_clock=True)
+    edge, check = Edge(), Reported()
+    thread = ThreadRef(
+        channel=ChannelRef(tenant_id=scope.tenant_id, platform="discord", channel_id="c"),
+        thread_id="t",
+    )
+    message = (UserMessage(content=(TextPart(text="hi"),)),)
+    with build_gemini_client(transport=httpx.MockTransport(edge.handle)) as client:
+        async with client.aio:
+            ma = GeminiManagedAgents(
+                SDKTransport(client, dispatch_check=check if checked else None),
+                storage=storage,
+                state_store=state,
+                account_scope_id="project",
+            )
+            agent = await ma.agents.create(
+                scope,
+                AgentSpec(name="a", model=ModelRef(provider="gemini", id=FLASH_PRIMARY)),
+                key="agent",
+            )
+            spec = SessionSpec(
+                agent=agent.ref,
+                agent_revision=agent.revision,
+                config_revision=1,
+                extensions={
+                    "gemini.session": ExtensionConfig(
+                        namespace="gemini.session",
+                        version=1,
+                        value={"thread": thread.model_dump(mode="json"), "binding_id": "b"},
+                    )
+                },
+            )
+            session = (await ma.sessions.create(scope, spec, key="session")).ref
+            stamp = datetime.now(UTC).isoformat()
+            edge.responses.append(
+                {
+                    "id": id_,
+                    "status": "in_progress",
+                    "environment_id": id_,
+                    "steps": [],
+                    "created": stamp,
+                    "updated": stamp,
+                }
+            )
+            held = None if "\x00" in id_ else id_
+            if held is None and not checked:
+                # Why the rule refuses it: the receipt can't be written.
+                with pytest.raises(DBAPIError, match="unsupported Unicode escape sequence"):
+                    await ma.events.send(scope, session, message, key="send")
+                status = "sent"
+            else:
+                sent = await ma.events.send(scope, session, message, key="send")
+                status = "accepted" if held else "outcome_unknown"
+                assert (sent.status, sent.turn_id) == ("queued" if held else status, held)
+    operation = await state.get_operation(scope, "send")
+    assert operation is not None and operation.operation.status == status
+    assert operation.result.get("turn_id") == held
+    async with storage.read() as records:
+        record = records.sessions[session.id]
+    assert (record.current, record.environment_id) == (held, held)
+    assert check.made_ids == ([id_, id_] if checked and held else [])
+    # The session record alone would keep it: its body is JSON in a text column.
+    async with storage.transaction(session_keys(session.id, lock=True)) as records:
+        records.sessions[session.id].current = id_
+    async with storage.read() as records:
+        assert records.sessions[session.id].current == id_
+
+
+@pytest.mark.parametrize(
+    ("id_", "refusal"),
+    [
+        (unlike(512), None),
+        (unlike(4_000), "exceeds btree version 4 maximum 2704"),
+        ("i\x001", "invalid byte sequence for encoding"),
+    ],
+    ids=["512", "4000", "nul"],
+)
+async def test_a_run_id_must_fit_in_an_index_row(postgres_state, id_, refusal):
+    """Why a new id has a length limit: it is part of keys PostgreSQL indexes."""
+    sessions, scope, _, _ = postgres_state
+    tenant = UUID(scope.tenant_id)
+
+    async def record_usage() -> None:
+        async with sessions.begin() as db:
+            db.add(
+                UsageObservation(
+                    binding_id=str(uuid4()),
+                    observation_id=f"gemini:{id_}:usage",
+                    revision=1,
+                    tenant_id=tenant,
+                    applied={},
+                )
+            )
+
+    async def owe_a_delete() -> None:
+        async with sessions.begin() as db:
+            await gemini_pending_deletes.enqueue(
+                db,
+                owner=(tenant, UUID(scope.account_id), "project"),
+                kind="interaction",
+                provider_id=id_,
+                key_digest="digest",
+            )
+
+    for write in (record_usage, owe_a_delete):
+        if refusal is None:
+            await write()
+        else:
+            with pytest.raises(DBAPIError, match=refusal):
+                await write()

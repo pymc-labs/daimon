@@ -955,6 +955,7 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     """Another of the team's own agents answering a pinned channel runs its own instructions,
     skills, memory and tools on the pinned model, on the setup's harness; approvals and watches
     find its conversation."""
+    await hosting_many_sessions(e2e, monkeypatch)
     scribe = await _pin_scribe(e2e, monkeypatch, model)
     assert scribe.ref.id.startswith(kind)
     e2e.pi.script(replying("Hi"))

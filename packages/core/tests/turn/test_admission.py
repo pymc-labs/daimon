@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,7 +23,6 @@ from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.channel_budget_notice import BudgetNotice, drain_budget_notices
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.direct_messages import start_dm
-from daimon.core.errors import DaimonError
 from daimon.core.features.registry import DEFAULT
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import CACHE
@@ -169,6 +168,7 @@ async def test_admission_names_a_pinned_channels_backend_before_it_refuses(
         with pytest.raises(AdmissionDenied) as refused:
             await admit(
                 deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=tenant.id,
                 requester_org=RequesterOrg.HOST,
@@ -201,6 +201,7 @@ async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -242,6 +243,7 @@ async def test_a_claude_turn_keeps_its_anthropic_environment_after_selfhosted_in
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -269,6 +271,7 @@ async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_no
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -310,6 +313,7 @@ async def test_an_agent_chat_outside_a_channel_counts_toward_no_channel_budget(
     deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="agent_chat",
         attended=False,
         tenant_id=tenant.id,
@@ -489,6 +493,7 @@ async def test_a_budget_refusal_sends_the_notice_unless_the_tenant_opted_out(
         "tenant_id": tenant.id,
         "platform": "discord",
         "external_user_id": "user-1",
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
     await set_workspace_feature(
@@ -553,6 +558,7 @@ async def test_admit_attributes_the_channel_and_a_dm_to_its_source(
         "tenant_id": tenant.id,
         "platform": "discord",
         "external_user_id": "user-1",
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
 
@@ -842,6 +848,7 @@ async def test_admission_limits_follow_their_settings(
     async def admitted() -> Admission:
         admission = await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -909,6 +916,7 @@ async def test_unattended_turns_read_their_own_time_limit(
     async def ceiling(origin: str, attended: bool | None = None) -> float:
         admission = await admit(
             deps,
+            event_role_ids=None,
             origin=origin,
             attended=attended,
             tenant_id=tenant.id,
@@ -1397,21 +1405,21 @@ async def test_setup_admission_uses_bound_identity_and_leaves_missing_target_unc
         now=_NOW,
     )
     assert admission.agent.id == "ag_exact", "setup never resolves the parent specialist"
+    assert admission.config.answer_source == "thread"
     assert admission.config.configuration_target_ma_agent_id == "ag_deleted", (
         "missing target remains identifiable"
     )
     assert admission.environment.id == "env_science", "environment retains its existing resolution"
 
 
-async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
+@pytest.mark.parametrize("kind", ["handoff", "owner"])
+async def test_old_handoff_binding_uses_the_room_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    kind: Literal["handoff", "owner"],
 ) -> None:
-    """A handed-over task answers as its new agent, not as Daimon and not as the
-    channel default. The responder is resolved by concrete id, with no
-    built-in-Daimon assertion — that assertion belongs to setup conversations,
-    and applying it here would refuse every handoff."""
+    """An old room handoff binding cannot override the current answer rule."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -1424,7 +1432,7 @@ async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
         thread_id="HANDED_OVER",
         responder_ma_agent_id="ag_stats",
         responder_name="stats-bot",
-        kind="handoff",
+        kind=kind,
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     await db_session.commit()
@@ -1432,6 +1440,9 @@ async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
     env = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
     router = MARouter()
     router.add_agent(stats)
+    daimon = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
+    router.add_agent(daimon)
+    router.add_agent_list(stats, daimon)
     router.add_environment_list(env)
     router.add_environment(env)
 
@@ -1444,20 +1455,17 @@ async def test_handoff_thread_admits_the_agent_the_task_was_handed_to(
         now=_NOW,
     )
 
-    assert admission.agent.id == "ag_stats", "the agent the task was handed to answers here"
-    assert admission.config.thread_binding_kind == "handoff", (
-        "adapters need the kind to tell a handoff thread from a setup conversation"
-    )
-    assert admission.config.agent_name == "stats-bot", "the thread tier wins over the workspace"
+    assert admission.agent.id == "ag_1"
+    assert admission.config.thread_binding_kind is None
+    assert admission.config.agent_name == "daimon"
 
 
-async def test_handoff_thread_refuses_an_agent_from_another_workspace(
+async def test_old_foreign_handoff_binding_cannot_change_the_room_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    """The concrete lookup is still tenant-checked: a handoff cannot reach across
-    workspaces just because a thread row names an id."""
+    """A foreign agent named by an old handoff binding is never selected."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -1478,18 +1486,22 @@ async def test_handoff_thread_refuses_an_agent_from_another_workspace(
     env = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
     router = MARouter()
     router.add_agent(foreign)
+    daimon = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
+    router.add_agent(daimon)
+    router.add_agent_list(foreign, daimon)
     router.add_environment_list(env)
     router.add_environment(env)
 
-    with pytest.raises(DaimonError, match="no longer available here"):
-        await admit_chat(
-            _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
-            tenant,
-            external_user_id="MEMBER",
-            channel_id="C_PARENT",
-            thread_id="HANDED_OVER",
-            now=_NOW,
-        )
+    admission = await admit_chat(
+        _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
+        tenant,
+        external_user_id="MEMBER",
+        channel_id="C_PARENT",
+        thread_id="HANDED_OVER",
+        now=_NOW,
+    )
+    assert admission.agent.id == "ag_1"
+    assert admission.config.thread_binding_kind is None
 
 
 async def _seed_admittable_tenant(
@@ -1565,6 +1577,7 @@ async def test_a_channel_deployment_is_refused_where_a_channel_switched_a_tool_o
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -2164,6 +2177,7 @@ async def test_admit_holds_an_isolated_teams_channel_to_its_own_agent(
         "tenant_id": tenant.id,
         "platform": "teams",
         "external_user_id": "anyone",
+        "event_role_ids": None,
         "requester_org": RequesterOrg.HOST,
     }
 
@@ -2217,7 +2231,7 @@ async def test_admit_refuses_an_outside_agent_in_an_isolated_teams_thread(
     assert exc_info.value.reason == "own_agents_only", "the workspace default stays outside"
 
 
-async def test_admit_refuses_a_handoff_under_an_isolated_channel_to_an_outside_agent(
+async def test_old_handoff_cannot_override_an_isolated_rooms_answer(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
@@ -2239,20 +2253,20 @@ async def test_admit_refuses_a_handoff_under_an_isolated_channel_to_an_outside_a
     )
     await db_session.commit()
     router = resolved_agent_env_router(
-        ma_agent(id="ag_stats", name="stats-bot", tenant_id=tenant.id),
+        ma_agent(id="ag_own", name="own", tenant_id=tenant.id),
         ma_environment(id="env_1", name="default", tenant_id=tenant.id),
     )
 
-    with pytest.raises(AdmissionDenied) as exc_info:
-        await admit_chat(
-            _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
-            tenant,
-            external_user_id="MEMBER",
-            thread_id="HANDED_OVER",
-            now=_NOW,
-        )
-
-    assert exc_info.value.reason == "own_agents_only"
+    admission = await admit_chat(
+        _deps(sessionmaker=db_session_factory, router=router, defaults_root=tmp_path),
+        tenant,
+        external_user_id="MEMBER",
+        channel_id="chan-1",
+        thread_id="HANDED_OVER",
+        now=_NOW,
+    )
+    assert admission.agent.id == "ag_own"
+    assert admission.config.thread_binding_kind is None
 
 
 async def test_admit_answers_a_setup_thread_under_an_isolated_channel_read_only(
@@ -2294,6 +2308,7 @@ async def test_admit_answers_a_setup_thread_under_an_isolated_channel_read_only(
     )
 
     assert admission.agent.id == "ag_1", "the setup conversation keeps its responder"
+    assert admission.person is None, "no stored role record cannot invent a requester"
     assert admission.memory_read_only, "setup inside an isolated channel writes no memory"
 
 
@@ -2515,6 +2530,9 @@ async def test_admin_in_an_agent_chat_can_ask_a_helper(
     )
     helper = await admit_helper(deps, request, call, now=_NOW)
     assert helper.agent.id == "ag_2"
+    assert parent.person is None and helper.person is None, (
+        "a helper keeps its bound answer without inventing role evidence"
+    )
     assert helper.grant is not None
     assert helper.grant.subject.is_admin and not helper.grant.helper_here
 
@@ -2771,6 +2789,7 @@ async def test_admit_exempts_an_admin_from_a_pin_in_a_dm_only(
 
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -2809,6 +2828,7 @@ async def test_an_admins_dm_never_runs_an_isolated_channels_own_agent(
     with pytest.raises(AdmissionDenied):
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             platform="discord",
@@ -3202,6 +3222,114 @@ async def test_delegated_admission_never_caches_admin_authority(
     assert account is not None and account.role is Role.USER
 
 
+async def test_stale_answer_roles_cannot_pass_an_agent_invoker_gate(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from daimon.core.stores.workspace_members import upsert_member
+
+    tenant = await _seed_admittable_tenant(
+        db_session,
+        policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("123",))}),
+    )
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id="user-1",
+        is_admin=False,
+        role_ids=("123",),
+        now=_NOW,
+    )
+    await db_session.commit()
+    with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        await admit_chat(
+            _deps(
+                sessionmaker=db_session_factory,
+                defaults_root=tmp_path,
+                router=_admittable_router(tenant),
+            ),
+            tenant,
+            role_ids=(),
+            verified_membership=None,
+            event_role_ids=None,
+            now=_NOW,
+        )
+
+
+@pytest.mark.parametrize("native_admin", [False, True])
+async def test_live_discord_authority_is_independent_of_answer_roles(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    native_admin: bool,
+) -> None:
+    from daimon.core.stores.accounts import get_account
+    from daimon.core.stores.daimon_admins import change_grant
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    if not native_admin:
+        await change_grant(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            subject_kind="role",
+            subject_id="delegated",
+            actor_user_id="owner",
+            is_platform_admin=True,
+        )
+    await db_session.commit()
+
+    async def lookup(*_args, **_kwargs) -> Membership:
+        return Membership(is_member=True, is_admin=native_admin, role_ids=("delegated",))
+
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        membership_resolver=CachedMembershipResolver(lookup),
+    )
+    admission = await admit_chat(
+        deps,
+        tenant,
+        role=Role.USER,
+        role_ids=(),
+        verified_membership=None,
+        event_role_ids=("delegated",) if not native_admin else None,
+        now=_NOW,
+    )
+    assert admission.is_admin
+    account = await get_account(db_session, admission.account_id)
+    assert account is not None and account.role is (Role.ADMIN if native_admin else Role.USER)
+
+
+async def test_raising_membership_resolver_keeps_mains_admission_failure(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+
+    class RaisingResolver:
+        async def resolve(
+            self, tenant_id: uuid.UUID, guild_id: str, user_id: str, *, require_fresh: bool = False
+        ) -> Membership:
+            raise RuntimeError("membership service unavailable")
+
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        membership_resolver=RaisingResolver(),
+    )
+    with pytest.raises(RuntimeError, match="membership service unavailable"):
+        await admit_chat(deps, tenant, event_role_ids=None, now=_NOW)
+
+
 _RELAY_APP = "https://daimon.example.com"
 
 
@@ -3234,6 +3362,7 @@ async def _admit_with_servers(
     CACHE.clear()
     return await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -3350,6 +3479,7 @@ async def test_a_relay_agents_helper_inherits_its_hold_seal_and_no_memory(
     CACHE.clear()
     parent = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,

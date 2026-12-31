@@ -170,12 +170,15 @@ async def pick_thread_model(
     """Keep a pick at once; the note to show, or why it was refused."""
     word = choice.strip().lower()
     if word == "default" or not channel_backend.backend_selection_enabled(settings.turn):
+        if pick is None and word != "default":
+            return NO_AGENT
         change = await choose_thread_model(
             sessionmaker,
             tenant_id=tenant_id,
             platform=platform,
             thread_id=conversation_id,
             choice=choice,
+            agent_id=pick.agent.agent_id if pick is not None else None,
         )
         return change.note
     if pick is None:

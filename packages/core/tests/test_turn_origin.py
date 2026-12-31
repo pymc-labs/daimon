@@ -430,7 +430,7 @@ def test_session_state_reports_what_was_applied_and_what_was_lost() -> None:
 def test_space_change_controls_distinguish_visible_room_history_from_old_session_context() -> None:
     from daimon.core.turn.prepare import ContinuityOutcome
 
-    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    state = ContinuityOutcome(state="replaced", clean_start=True).session_state()
     rendered = render_turn_origin(_origin(), effective_is_admin=False, session_state=state)
     assert "Earlier messages posted in this room that its readers can open now" in rendered
     assert (
@@ -612,8 +612,8 @@ def test_responder_account_ties_the_native_mention_to_a_custom_agent() -> None:
         "the controls must say a native mention of the account addresses this responder"
     )
     assert "&lt;" in rendered, "the model must be told how the mention appears once XML-escaped"
-    assert "may have come from a different agent" in rendered, (
-        "the account is shared across agents, so its earlier posts must not be claimed"
+    assert "A bot message with another agent's name was written by that agent" in rendered, (
+        "the account is shared across agents, so its recorded posts keep their author"
     )
 
 

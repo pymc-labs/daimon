@@ -36,6 +36,16 @@ ARRIVALS = {
     "../core/daimon/core/agent_chat_turns.py": "_send",
 }
 
+# These arrivals await an answer lookup before offering the message. Their
+# shared offer_for_answer call fences the running reply across that await.
+FENCED = {
+    "discord/daimon/adapters/discord/bot.py",
+    "discord/daimon/adapters/discord/commands/direct_messages.py",
+    "slack/daimon/adapters/slack/app.py",
+    "slack/daimon/adapters/slack/direct_messages.py",
+    "teams/daimon/adapters/teams/app.py",
+}
+
 # The loader each chat arrival offers with a message's files.
 LOADERS = {
     "discord/daimon/adapters/discord/bot.py": "attached",
@@ -67,6 +77,13 @@ def _calls(node: ast.AST, name: str) -> list[ast.Call]:
     return found
 
 
+def _offers(node: ast.AST, source: str) -> list[ast.Call]:
+    if source in FENCED:
+        assert not _calls(node, "offer"), f"{source}: answer lookup must use the shared fence"
+        return _calls(node, "offer_for_answer")
+    return _calls(node, "offer")
+
+
 @pytest.mark.parametrize(("source", "function"), ARRIVALS.items())
 def test_each_arrival_offers_the_message_to_the_running_reply(source: str, function: str) -> None:
     (found,) = [
@@ -74,7 +91,7 @@ def test_each_arrival_offers_the_message_to_the_running_reply(source: str, funct
         for node in ast.walk(_tree(ADAPTERS / source))
         if isinstance(node, ast.AsyncFunctionDef) and node.name == function
     ]
-    assert _calls(found, "offer"), f"{source}:{function} never offers a held message"
+    assert _offers(found, source), f"{source}:{function} never offers a held message"
 
 
 @pytest.mark.parametrize(("source", "loader"), LOADERS.items())
@@ -84,8 +101,8 @@ def test_each_chat_arrival_offers_a_messages_files_with_it(source: str, loader: 
         for node in ast.walk(_tree(ADAPTERS / source))
         if isinstance(node, ast.AsyncFunctionDef) and node.name == ARRIVALS[source]
     ]
-    for call in _calls(found, "offer"):
-        names = {getattr(n, "attr", getattr(n, "id", None)) for n in ast.walk(call.args[-1])}
+    for call in _offers(found, source):
+        names = {getattr(n, "attr", getattr(n, "id", None)) for n in ast.walk(call)}
         assert loader in names, f"{source}: an offer leaves the message's files behind"
 
 
@@ -191,6 +208,7 @@ def test_the_paths_that_never_steer_still_hold_their_reason() -> None:
     for platform in ("cli", "scheduler"):
         for path in (ADAPTERS / platform).glob("daimon/**/*.py"):
             assert not _calls(_tree(path), "offer"), NOT_STEERED["cli and scheduler"]
+            assert not _calls(_tree(path), "offer_for_answer"), NOT_STEERED["cli and scheduler"]
     bursts: DmBursts[str, str] = DmBursts(str, str)
     bursts.open("chat", "first").seconds = 0
     assert bursts.join("chat", "second") is None, NOT_STEERED["dm wait off"]

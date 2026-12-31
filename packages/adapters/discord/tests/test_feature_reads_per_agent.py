@@ -32,9 +32,8 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> list[FeaturePlace]:
         places.append(place)
         return SimpleNamespace(on=True)
 
-    binding = SimpleNamespace(responder_ma_agent_id="ag_1")
     monkeypatch.setattr(bot_module, "place_feature", place_feature)
-    monkeypatch.setattr(bot_module, "get_binding", AsyncMock(return_value=binding))
+    monkeypatch.setattr(bot_module, "channel_agent_id", AsyncMock(return_value="ag_1"))
     return places
 
 

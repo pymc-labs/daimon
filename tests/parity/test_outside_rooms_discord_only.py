@@ -32,7 +32,7 @@ def test_rooms_with_outside_people_is_a_discord_setting() -> None:
 @pytest.mark.parametrize("platform", ["slack", "teams"])
 async def test_slack_and_teams_turns_read_no_room_rule(platform: str) -> None:
     """No mode, no person: the rule's answer is "keep", and no cue is rendered."""
-    mode, person = await _turn_person(
+    mode, person, roles = await _turn_person(
         None,  # type: ignore[arg-type]  # read nothing
         None,  # type: ignore[arg-type]
         tenant_id=uuid.uuid4(),
@@ -44,7 +44,7 @@ async def test_slack_and_teams_turns_read_no_room_rule(platform: str) -> None:
         mode="on",
         event_role_ids=None,
     )
-    assert (mode, person) == ("off", None)
+    assert (mode, person, roles) == ("off", None, None)
     assert KEEP_GITHUB.mode == "off"
 
 

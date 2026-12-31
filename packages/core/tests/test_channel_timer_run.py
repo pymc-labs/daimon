@@ -176,6 +176,7 @@ async def test_a_channel_timer_runs_unattended_in_a_fresh_scope_of_its_channel(
     assert asked["channel_id"] == CHANNEL and asked["external_user_id"] == OWNER
     assert asked["attended"] is False and asked["origin"] == "routine"
     assert asked["role_ids"] == ("7",) and asked["category_id"] == "12"
+    assert asked["event_role_ids"] == ("7",), "the fetched roles select the timer's answer"
     assert "thread_id" not in asked and not asked.get("is_dm")
     scope = bind.await_args.kwargs["thread_id"]
     assert scope.startswith(CHANNEL_SCOPE_PREFIX) and scope != row.thread_id

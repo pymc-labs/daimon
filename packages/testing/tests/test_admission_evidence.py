@@ -407,6 +407,7 @@ async def test_observer_preserves_real_acceptance_denial_and_warm_dispatch(
         platform="discord",
         external_user_id="103",
         channel_id="101",
+        event_role_ids=None,
         now=datetime.now(UTC),
     )
     if gate == "allowed":
@@ -451,6 +452,7 @@ async def test_non_decision_errors_do_not_create_an_admission_receipt(
     with pytest.raises(type(error)) as raised:
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=uuid.UUID(scope.tenant_id),
             requester_org=RequesterOrg.HOST,

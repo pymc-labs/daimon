@@ -463,10 +463,10 @@ async def test_tool_confirmation_only_requester_can_answer(
 
 
 @pytest.mark.parametrize("persona", PERSONAS, ids=lambda persona: persona.name)
-async def test_thread_handoff_persona_matrix(
+async def test_thread_switch_button_keeps_the_room_answer_for_each_persona(
     db_session_factory: async_sessionmaker[AsyncSession], persona: Persona
 ) -> None:
-    """Mocked permission tests check the stored handoff after a Teams click."""
+    """A retired switch button explains the rule without changing the room answer."""
     await provision_tenant(db_session_factory, platform="teams", workspace_id=ENTRA_TENANT_ID)
     tenant = derive_tenant_uuid(platform="teams", workspace_id=ENTRA_TENANT_ID)
     async with db_session_factory.begin() as session:
@@ -516,7 +516,9 @@ async def test_thread_handoff_persona_matrix(
             ),
             default=runtime.deployment_default,
         )
-    assert route.responder_ma_agent_id == "ag_research", answer
+    assert "Daimon picks the agent now." in json.dumps(answer)
+    assert route.agent_name == "research-bot"
+    assert route.responder_ma_agent_id is None
 
 
 @pytest.mark.parametrize("persona", PERSONAS, ids=lambda persona: persona.name)

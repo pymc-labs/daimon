@@ -768,6 +768,16 @@ _ADDED_RULES = {
         "unrelated", "neither", "harness response classification, not a stored agent"
     ),
     (
+        "packages/adapters/cli/daimon/adapters/cli/commands/who_answers.py",
+        "inspect_answer",
+    ): ProviderRule(
+        "unrelated",
+        "raises",
+        "operator preview's membership refusal uses the person and place, not the turn backend",
+        dynamic_reasons="membership_unavailable or invoker_not_allowed",
+        site_groups=(SiteGroup("preview membership", "unrelated", 1, 1),),
+    ),
+    (
         "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
         "DirectMessageCog._turn",
     ): ProviderRule(
@@ -855,6 +865,19 @@ _ADDED_RULES = {
         "raises",
         "current agent action authorization",
         dynamic_reasons="own_agents_only, invoker_not_allowed, or runs_elsewhere",
+    ),
+    (CORE + "turn/admission.py", "require_known_answer"): ProviderRule(
+        "unrelated",
+        "raises",
+        "person and place answer refusal, the same on every turn backend",
+        dynamic_reasons="membership_unavailable, several_agents, not_their_space, no_private_agent, or outside_private_place",
+        site_groups=(SiteGroup("answer-rule refusal", "unrelated", 1, 1),),
+    ),
+    (CORE + "turn/admission.py", "turn_start_hold"): ProviderRule(
+        "unrelated",
+        "raises",
+        "private-chat client hold before a turn backend is selected",
+        site_groups=(SiteGroup("private client hold", "unrelated", 1),),
     ),
     (CORE + "turn/admission.py", "_tightened_hold"): ProviderRule(
         "unrelated", "raises", "current DM source hold", dynamic_reasons="client_requester"
@@ -1044,7 +1067,7 @@ _SPECIAL_RULES = {
             SiteGroup(
                 "retained host rule also refused by keeping_hosts and _check_hosts", "writer", 1
             ),
-            SiteGroup("current admission and spend", "runtime", 9, 2),
+            SiteGroup("current admission and spend", "runtime", 8, 2),
         ),
         writer_refusal=(CORE + "channel_backend.py", "_check_hosts"),
     ),
@@ -1270,6 +1293,10 @@ _UNCOUNTED_RULES: dict[tuple[str, str], ProviderRule] = {
 
 _SITE_COUNTS = {
     (
+        "packages/adapters/cli/daimon/adapters/cli/commands/who_answers.py",
+        "inspect_answer",
+    ): (1, 1),
+    (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
         "DaimonBot._run_channel_timer.run_turn",
     ): (1, 0),
@@ -1409,7 +1436,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/thread_models.py", "step_revision"): (1, 0),
     ("packages/core/daimon/core/thread_models.py", "step_selection"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "Admission.__post_init__"): (1, 0),
-    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (12, 2),
+    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (11, 2),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.read_retained"): (3, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.resolve_preference"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.take_step_model"): (1, 0),
@@ -1417,6 +1444,8 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/admission.py", "_backend_refusal"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_refuse_managed_fallback"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_agent_action"): (2, 2),
+    ("packages/core/daimon/core/turn/admission.py", "require_known_answer"): (1, 1),
+    ("packages/core/daimon/core/turn/admission.py", "turn_start_hold"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_tightened_hold"): (1, 1),
     ("packages/core/daimon/core/turn/admission.py", "reauthorize"): (4, 1),

@@ -96,6 +96,7 @@ async def test_admits_without_anthropic_key_or_calls(
     )
     result = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -127,6 +128,7 @@ async def test_admits_without_anthropic_key_or_calls(
     with pytest.raises(AdmissionDenied, match="runs_elsewhere"):
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -139,6 +141,7 @@ async def test_admits_without_anthropic_key_or_calls(
     with pytest.raises(MAResolverMissError):
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -170,6 +173,7 @@ async def test_admits_without_anthropic_key_or_calls(
     with pytest.raises(MAResolverMissError):
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -252,6 +256,7 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
     with pytest.raises(AdmissionDenied, match="backend_unsupported") as refused:
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -319,6 +324,7 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
     with pytest.raises(AdmissionDenied) as denied:
         await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,
@@ -370,6 +376,7 @@ async def test_a_step_runs_its_own_model_on_a_selfhosted_channel_pin(
     )
     result = await admit(
         deps,
+        event_role_ids=None,
         origin="routine",
         tenant_id=setup.tenant_id,
         requester_org=RequesterOrg.HOST,
@@ -410,7 +417,10 @@ async def test_a_converted_agents_first_turn_makes_its_environment_record(
     await db_session.commit()
     authorized = scope(str(tenant.id), str(account.id))
     await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
-    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id)
+    # ma_environment shares its default cloud config; this test changes its network.
+    at_anthropic = ma_environment(id="env_ws", name="default", tenant_id=tenant.id).model_copy(
+        deep=True
+    )
     assert at_anthropic.config.type == "cloud"
     if network == "limited":
         at_anthropic.config.networking = BetaLimitedNetwork(
@@ -431,6 +441,7 @@ async def test_a_converted_agents_first_turn_makes_its_environment_record(
     async def ask():
         return await admit(
             deps,
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant.id,
             requester_org=RequesterOrg.HOST,

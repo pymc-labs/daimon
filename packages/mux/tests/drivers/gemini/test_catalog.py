@@ -9,6 +9,8 @@ from typing import NoReturn, cast
 
 import httpx
 import pytest
+from mux.contracts.actions import UserMessage
+from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, ThreadRef
 from mux.contracts.resources import (
@@ -24,7 +26,7 @@ from mux.drivers.gemini.core import GeminiAgents, compile_agent
 from mux.drivers.gemini.mcp_auth import validate_intent
 from mux.drivers.gemini.transport import Object
 from mux.errors import OperationConflict, ProviderError, ScopeViolation, UnsupportedCapability
-from mux.profiles.gemini import OPT_IN_MODELS
+from mux.profiles.gemini import CONTAINED_TOOLS, OPT_IN_MODELS, SESSION_NAMESPACE
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.gemini.catalog_wire import (
     SCOPE,
@@ -489,6 +491,64 @@ async def test_named_agent_cannot_silently_enter_inline_session_plan(case: Case)
             key="session",
         )
     assert not case.interactions.requests
+
+
+async def test_named_session_creates_and_reuses_an_environment_without_uploads(case: Case) -> None:
+    agent_spec = spec().model_copy(
+        update={"mcp_servers": (MCPConnection(name="own", url="https://tools.invalid/mcp"),)}
+    )
+    agent = await case.driver.agents.create(SCOPE, agent_spec, key="named")
+    driver = GeminiManagedAgents(
+        case.interactions,
+        storage=case.storage,
+        state_store=MemoryStateStore(),
+        account_scope_id=WORKSPACE,
+        native_agent=agent,
+    )
+    thread = ThreadRef(
+        channel=ChannelRef(tenant_id=SCOPE.tenant_id, platform="discord", channel_id="channel"),
+        thread_id="thread",
+    )
+    session_spec = SessionSpec(
+        agent=agent.ref,
+        agent_revision=agent.revision,
+        config_revision=1,
+        extensions={
+            SESSION_NAMESPACE: ExtensionConfig(
+                namespace=SESSION_NAMESPACE,
+                version=1,
+                value={
+                    "thread": thread.model_dump(mode="json"),
+                    "binding_id": "binding",
+                    CONTAINED_TOOLS: {"own": ["a"]},
+                },
+            )
+        },
+    )
+    session = await driver.sessions.create(SCOPE, session_spec, key="session")
+    replay = await driver.sessions.create(SCOPE, session_spec, key="session")
+    assert replay.ref == session.ref
+    assert list(case.interactions.environments) == ["environment-1"]
+    assert case.interactions.uploads == []
+    async with case.storage.read() as records:
+        assert records.sessions[session.ref.id].environment_id == "environment-1"
+    case.interactions.responses.append(
+        {"id": "interaction", "status": "completed", "environment_id": "environment-1", "steps": []}
+    )
+    await driver.events.send(
+        SCOPE, session.ref, (UserMessage(content=(TextPart(text="hello"),)),), key="send"
+    )
+    (posted,) = case.interactions.requests
+    assert posted["agent"] == agent.ref.id
+    assert posted["environment"] == "environment-1"
+    assert posted["tools"] == [
+        {
+            "type": "mcp_server",
+            "name": "own",
+            "url": "https://tools.invalid/mcp",
+            "allowed_tools": [{"mode": "auto", "tools": ["a"]}],
+        }
+    ]
 
 
 async def test_adapter_lists_only_owned_native_definitions_and_verifies_each(case: Case) -> None:

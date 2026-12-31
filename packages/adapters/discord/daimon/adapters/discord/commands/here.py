@@ -8,6 +8,7 @@ from typing import Any, cast
 
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import (
+    event_roles,
     is_guild_admin,
     is_platform_admin,
     require_registered_guild,
@@ -120,6 +121,7 @@ class HereCog(commands.Cog):
                         (str(sibling.id), f"#{sibling.name}: {'yes' if bot_can_view else 'no'}")
                     )
             caller_perms = channel.permissions_for(member) if member is not None else None
+            role_ids_from_event = event_roles(interaction.user)
             async with (
                 guard_selfhosted_channel(
                     runtime.sessionmaker,
@@ -128,6 +130,7 @@ class HereCog(commands.Cog):
                     channel_id=str(channel.id),
                     thread_id=thread_id,
                     caller_id=str(interaction.user.id),
+                    event_role_ids=role_ids_from_event,
                     default=runtime.deployment_default,
                 ),
                 runtime.sessionmaker() as session,
@@ -166,6 +169,8 @@ class HereCog(commands.Cog):
                     web=panel_links(runtime.settings.web, tenant_id, admin=routing_admin),
                     settings=runtime.settings,
                     caller_account_id=principal.account_id if principal else None,
+                    requester_id=str(interaction.user.id),
+                    event_role_ids=role_ids_from_event,
                     visible_channel_ids=visible_ids,
                     bot_can_view=bot_view,
                     caller_can_view=caller_perms.view_channel if caller_perms else None,

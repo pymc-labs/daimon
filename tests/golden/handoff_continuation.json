@@ -858,6 +858,69 @@
       "payload": {
         "body": null,
         "method": "GET",
+        "path": "/v1/agents",
+        "protocol_headers": [
+          [
+            "anthropic-beta",
+            "managed-agents-2026-04-01"
+          ],
+          [
+            "anthropic-version",
+            "2023-06-01"
+          ]
+        ],
+        "query": [
+          [
+            "beta",
+            "true"
+          ],
+          [
+            "include_archived",
+            "false"
+          ],
+          [
+            "limit",
+            "100"
+          ]
+        ]
+      },
+      "platform": "ma_http",
+      "result": {
+        "body": {
+          "data": [
+            {
+              "archived_at": null,
+              "created_at": "<time:epoch-24278400s>",
+              "description": null,
+              "id": "<id:1>",
+              "mcp_servers": [],
+              "metadata": {
+                "daimon_name": "test-agent",
+                "daimon_tenant": "c79ee749-2199-5db9-854a-2971a0d1b7f7"
+              },
+              "model": {
+                "id": "claude-sonnet-4-6",
+                "speed": null
+              },
+              "multiagent": null,
+              "name": "test-agent",
+              "skills": [],
+              "system": null,
+              "tools": [],
+              "type": "agent",
+              "updated_at": "<time:epoch-24278400s>",
+              "version": 1
+            }
+          ]
+        },
+        "status": 200
+      }
+    },
+    {
+      "operation": "request",
+      "payload": {
+        "body": null,
+        "method": "GET",
         "path": "/v1/environments",
         "protocol_headers": [
           [
@@ -1328,57 +1391,6 @@
       },
       "platform": "platform_client",
       "result": null
-    },
-    {
-      "operation": "request",
-      "payload": {
-        "body": null,
-        "method": "GET",
-        "path": "/v1/agents/<id:1>",
-        "protocol_headers": [
-          [
-            "anthropic-beta",
-            "managed-agents-2026-04-01"
-          ],
-          [
-            "anthropic-version",
-            "2023-06-01"
-          ]
-        ],
-        "query": [
-          [
-            "beta",
-            "true"
-          ]
-        ]
-      },
-      "platform": "ma_http",
-      "result": {
-        "body": {
-          "archived_at": null,
-          "created_at": "<time:epoch-24278400s>",
-          "description": null,
-          "id": "<id:1>",
-          "mcp_servers": [],
-          "metadata": {
-            "daimon_name": "test-agent",
-            "daimon_tenant": "c79ee749-2199-5db9-854a-2971a0d1b7f7"
-          },
-          "model": {
-            "id": "claude-sonnet-4-6",
-            "speed": null
-          },
-          "multiagent": null,
-          "name": "test-agent",
-          "skills": [],
-          "system": null,
-          "tools": [],
-          "type": "agent",
-          "updated_at": "<time:epoch-24278400s>",
-          "version": 1
-        },
-        "status": 200
-      }
     },
     {
       "operation": "request",

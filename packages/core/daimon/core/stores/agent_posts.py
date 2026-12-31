@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, cast
 
@@ -53,6 +54,49 @@ class AgentPostRow(BaseModel):
     delivery_id: uuid.UUID | None = None
     posted_at: datetime
     deleted_at: datetime | None
+
+
+@dataclass(frozen=True)
+class PostOwner:
+    agent_id: uuid.UUID | None
+    session_id: str | None
+
+
+async def post_owner(
+    session: AsyncSession, *, post: AgentPostRow | None, thread_id: str
+) -> PostOwner:
+    """Attribute feedback to its recorded post, never the latest thread writer."""
+    if post is None:
+        return PostOwner(None, None)
+    if post.requester_platform_user_id is None:
+        return PostOwner(post.agent_id, None)
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.identity import find_platform_principal
+    from daimon.core.stores.thread_sessions import get_live_thread_session
+
+    principal = await find_platform_principal(
+        session,
+        tenant_id=post.tenant_id,
+        platform=post.platform,
+        external_id=post.requester_platform_user_id,
+    )
+    if principal is None:
+        return PostOwner(post.agent_id, None)
+    live = await get_live_thread_session(
+        session,
+        tenant_id=post.tenant_id,
+        platform=post.platform,
+        thread_id=thread_id,
+        account_id=principal.account_id,
+    )
+    if (
+        live is None
+        or live.ma_agent_id is None
+        or derive_agent_uuid(tenant_id=post.tenant_id, ma_agent_id=live.ma_agent_id)
+        != post.agent_id
+    ):
+        return PostOwner(post.agent_id, None)
+    return PostOwner(post.agent_id, live.ma_session_id)
 
 
 async def record_post(

@@ -193,8 +193,8 @@ channel. Pick another one in the channel first.
 
 Agents are tenant objects, and one tenant's agent cannot be resolved by
 another. Inside a tenant an agent is shared by every channel that routes to it,
-unless an agent rule keeps it in one channel. A thread handed to another agent
-changes the agent for everyone in that thread.
+unless an agent rule keeps it in one channel. People in one thread may be answered
+by different agents when their roles choose different agents.
 
 A fork copies the prompt, model, tools and MCP definitions, but no credentials.
 Skills split three ways:
@@ -276,7 +276,7 @@ paths still carry something from one person to the other.
 4. **Keys, token connectors and the repo.** Both sessions mount the same `.env`
    and token credentials and clone the same repo. A branch one session pushes is
    visible to the other.
-5. **The thread's agent.** A handoff or a switch rebinds the thread for both.
+5. **The answering agent.** Roles can choose different agents in one thread.
 6. **Feedback and support.** A down-vote or support request attaches the newest
    live session in the thread, whoever owns it, so the operator reading the
    report may be pointed at the other person's session.

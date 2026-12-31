@@ -178,6 +178,7 @@ class ProductContext:
         try:
             admission = await admit(
                 deps,
+                event_role_ids=None,
                 origin="chat",
                 requester_org=RequesterOrg.HOST,
                 tenant_id=tenant,
