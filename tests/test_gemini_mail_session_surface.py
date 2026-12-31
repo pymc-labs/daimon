@@ -213,6 +213,14 @@ def test_the_callers_own_input_is_a_known_step() -> None:
     assert outside([{"type": "user_input"}], frozenset()) == Outside((), ())
 
 
+@pytest.mark.parametrize("kind", ["function_call", "mcp_server_tool_call"])
+@pytest.mark.parametrize(
+    "step", [{}, {"name": None}, {"name": ""}], ids=["missing", "null", "empty"]
+)
+def test_a_call_step_without_a_name_is_reported(kind: str, step: dict[str, JsonValue]) -> None:
+    assert outside([{"type": kind, **step}], frozenset({"granted_tool"})) == Outside((), ("other",))
+
+
 def test_outside_ignores_missing_and_empty_results() -> None:
     steps: list[dict[str, JsonValue]] = [
         {"type": "function_call", "name": "list_dir", "id": "call-without-result"},

@@ -32,6 +32,8 @@ PROVIDER_STEP_SURFACE = ProviderStepSurface(
 )
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_./-]{1,128}")
+# A call step names the tool it runs; one without a usable name is reported, not passed.
+_CALL_STEP_TYPES = frozenset({"function_call", "mcp_server_tool_call"})
 
 
 class Outside(NamedTuple):
@@ -55,6 +57,8 @@ def outside(steps: Sequence[Mapping[str, JsonValue]], tools: frozenset[str]) -> 
         if not isinstance(kind, str) or kind not in PROVIDER_STEP_SURFACE.step_types:
             step_types.add(_identifier(kind))
         name = step.get("name")
-        if name is not None and (not isinstance(name, str) or name not in allowed_tools):
+        if (name is not None or kind in _CALL_STEP_TYPES) and (
+            not isinstance(name, str) or name not in allowed_tools
+        ):
             tool_names.add(_identifier(name))
     return Outside(tuple(sorted(step_types)), tuple(sorted(tool_names)))
