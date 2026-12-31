@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Subject, Surface
+from daimon.core.fire.decision import JobRefused, ProviderProfile, Sandbox, decide_job
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.routine_provider import routine_thread_id
 from daimon.core.routine_sandbox import (
@@ -40,7 +41,6 @@ from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from mux.contracts.config import DEFAULT_BACKEND, ResolvedBackend
 from mux.profiles import backend_profile
@@ -198,7 +198,9 @@ async def admit_provider_routine(
         routine_thread_id=routine_thread_id(row, platform=platform),
         step_model=model,
     )
-    if not is_provider_turn(admission):
+    revision = admission.backend_revision
+    decision = decide_job(ProviderProfile(revision.profile if revision is not None else None))
+    if isinstance(decision, JobRefused):
         raise AdmissionDenied(reason="backend_unsupported")
     admission = at_fire_place(admission, hold=hold, origin_place=origin_place)
     admission = await with_routine_sandbox(
@@ -283,8 +285,9 @@ def require_routine_sandbox(
     profile_id: str, *, opted_in: bool, refusal: str = SHELL_NEEDS_SANDBOX
 ) -> None:
     """The provider routine's built-in tool admission, shared with switch preflight."""
-    if not opted_in and shell_always_on(profile_id):
-        raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
+    decision = decide_job(Sandbox(profile_id, opted_in, refusal))
+    if isinstance(decision, JobRefused):
+        raise AdmissionDenied(reason="backend_unsupported", detail=decision.detail)
 
 
 def routine_sandbox_profile(revision: ResolvedBackend | AgentBackendRevision) -> str:

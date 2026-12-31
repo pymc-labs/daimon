@@ -458,10 +458,10 @@ def _decision(
     return next((value for value in own if value.tier == found.tier), None)
 
 
-async def _deciding(
+async def read_routine_sandbox_choice(
     session: AsyncSession, settings: Settings | None, row: RoutineFacts, platform: str
 ) -> FeatureValueRow | None:
-    """`_decision` for one routine, from one read of its place."""
+    """Read the effective sandbox choice for one routine and its place."""
     stored = await place_values(
         session,
         tenant_id=row.tenant_id,
@@ -478,7 +478,7 @@ async def pinned_opt_in(
     session: AsyncSession, row: RoutineFacts, platform: str
 ) -> FeatureValueRow | None:
     """The pinned On a routine runs under, its own or its agent's; None when off."""
-    decided = await _deciding(session, None, row, platform)
+    decided = await read_routine_sandbox_choice(session, None, row, platform)
     return None if decided is None or decided.pin is None else decided
 
 
@@ -596,7 +596,7 @@ async def routine_sandbox(
     """
     try:
         async with sessions() as session:
-            found = await _deciding(session, settings, row, platform)
+            found = await read_routine_sandbox_choice(session, settings, row, platform)
         pin = None if found is None else stored_pin(found)
     except Exception:  # unreadable: no opt-in
         log.exception("routine.sandbox_pin_unreadable", routine_id=str(row.id))

@@ -1568,6 +1568,11 @@ async def run_channel_timer(
     )
 
 
+def fresh_dm_fire_scope() -> str:
+    """An unattended private conversation that cannot inherit an old scope."""
+    return f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+
+
 async def _run_dm_fire(
     deps: TurnDeps,
     *,
@@ -1597,7 +1602,9 @@ async def _run_dm_fire(
             )
         # A wake that is offered again finds the session its last try made and never used.
         wake = watch_row or timer_row
-        scope_id = f"{DM_SCOPE_PREFIX}{uuid.uuid4() if wake is None else wake.idempotency_key}"
+        scope_id = (
+            fresh_dm_fire_scope() if wake is None else f"{DM_SCOPE_PREFIX}{wake.idempotency_key}"
+        )
         try:
             admission = await admit(
                 deps,
