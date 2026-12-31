@@ -664,6 +664,48 @@ async def test_a_deciding_step_never_continues_a_saved_session(
     assert requests == []
 
 
+async def test_the_stand_in_refuses_a_file_on_a_session_without_the_read_tool() -> None:
+    """Observed 2026-12-31: the provider refuses a file resource without the read tool."""
+    agent = _skilled_mail_agent()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    mounted: Any = {"type": "file", "file_id": "file_x", "mount_path": "/mnt/session/uploads/x"}
+    closed: Any = {
+        "type": "agent_with_overrides",
+        "id": agent.id,
+        "skills": [],
+        "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"}],
+        "tools": [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {
+                    "enabled": False,
+                    "permission_policy": {"type": "always_allow"},
+                },
+                "configs": [
+                    {
+                        "name": name,
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                    for name in ("lead_intake_decide", "lead_intake_read_source")
+                ],
+            }
+        ],
+    }
+
+    with pytest.raises(anthropic.BadRequestError, match="file resources require the `read` tool"):
+        await client.beta.sessions.create(agent=closed, environment_id="env_x", resources=[mounted])
+    assert not state.sessions
+
+    await client.beta.sessions.create(agent=closed, environment_id="env_x")
+    assert len(state.sessions) == 1
+
+
 @pytest.mark.parametrize("origin", ["chat", "routine", "relay", "handoff"])
 async def test_run_turn_returns_last_message_text(
     origin, db_session, db_session_factory, run_turn: RunTurn, headless_identity: HeadlessIdentity
