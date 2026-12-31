@@ -120,7 +120,11 @@ class _Editor:
     platform: Literal["discord", "slack"]
 
     async def page(
-        self, *, requester_platform_user_id: str = "editor", status: int = 200
+        self,
+        *,
+        requester_platform_user_id: str = "editor",
+        status: int = 200,
+        operator_issued: bool = False,
     ) -> tuple[dict[str, str], str]:
         async with self.sessionmaker.begin() as session:
             invitation = await github_connect.mint_invitation(
@@ -133,7 +137,7 @@ class _Editor:
                 agent_name="Editor",
                 agent_ma_id="ag_editor",
                 agent_manager_verified=True,
-                operator_issued=False,
+                operator_issued=operator_issued,
                 origin_platform=self.platform,
             )
         start = await self.browser.get(f"/oauth/github/connect/{invitation}")
@@ -297,11 +301,9 @@ async def test_agent_save_requires_live_admin(
     platform: Literal["discord", "slack"],
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(
-        committing_sessionmaker, monkeypatch, [org], platform=platform, requester="member"
-    ) as editor:
+    async with _editor(committing_sessionmaker, monkeypatch, [org], platform=platform) as editor:
         hidden, _ = await editor.page()
-        live = AsyncMock(return_value=False)
+        live = AsyncMock(side_effect=[False, AdminAttestationUnavailable("lookup failed"), True])
         monkeypatch.setattr(github_connect_flow, "attest_native_admin", live)
         denied = await editor.save(hidden, repo="101")
         assert denied.status_code == 403
@@ -311,36 +313,6 @@ async def test_agent_save_requires_live_admin(
             assert (await github_connect.invitation_status(session, hidden["invitation"]))[
                 0
             ] == "active"
-        unavailable = AsyncMock(side_effect=AdminAttestationUnavailable("lookup failed"))
-        monkeypatch.setattr(github_connect_flow, "attest_native_admin", unavailable)
-        retry = await editor.save(hidden, repo="101")
-        assert retry.status_code == 403
-        assert await editor.grants() == {}
-        async with editor.sessionmaker() as session:
-            assert (await github_connect.invitation_status(session, hidden["invitation"]))[
-                0
-            ] == "active"
-        attested = AsyncMock(return_value=True)
-        monkeypatch.setattr(github_connect_flow, "attest_native_admin", attested)
-        saved = await editor.save(hidden, repo="101")
-        assert saved.status_code == 200
-        assert await editor.grants() == {101: "write"}
-        assert live.await_count == unavailable.await_count == 1
-        assert attested.await_count == 3
-
-
-@pytest.mark.asyncio
-async def test_stored_admin_gets_retry_when_live_attestation_is_unavailable(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
-        hidden, _ = await editor.page()
-        monkeypatch.setattr(
-            github_connect_flow,
-            "attest_native_admin",
-            AsyncMock(side_effect=AdminAttestationUnavailable("lookup failed")),
-        )
         retry = await editor.save(hidden, repo="101")
         assert retry.status_code == 503
         assert "Try again in a minute." in retry.text
@@ -349,6 +321,10 @@ async def test_stored_admin_gets_retry_when_live_attestation_is_unavailable(
             assert (await github_connect.invitation_status(session, hidden["invitation"]))[
                 0
             ] == "active"
+        saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200
+        assert await editor.grants() == {101: "write"}
+        assert live.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -869,6 +845,77 @@ async def _editor_waits_for_grants(
         await watcher.close()
 
 
+async def _editor_waits_for_row(
+    editor: _Editor, holder_pid: int, save: asyncio.Task[httpx.Response], table: str
+) -> None:
+    engine = editor.sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    watcher = await asyncpg.connect(
+        dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    )
+    try:
+        async with hang_limit(f"editor to wait on the {table} row"):
+            while not await watcher.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                "$1::integer = ANY(pg_blocking_pids(pid)))",
+                holder_pid,
+            ):
+                assert not save.done(), f"editor finished before the {table} lock"
+    finally:
+        await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_removed_during_confirmation_invitation_wait_is_refused(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org], requester="owner") as editor:
+        async with editor.sessionmaker.begin() as session:
+            await set_role(session, editor.account_id, Role.ADMIN)
+        hidden, _ = await editor.page()
+        monkeypatch.setattr(
+            github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
+        )
+        async with editor.sessionmaker.begin() as writer:
+            locked_invitation = await writer.scalar(
+                text(
+                    "SELECT token_hash FROM github_connect_invitations "
+                    "WHERE token_hash = :hash FOR UPDATE"
+                ),
+                {"hash": hidden["invitation"]},
+            )
+            assert locked_invitation == hidden["invitation"]
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, repo="101"))
+            try:
+                await _editor_waits_for_row(
+                    editor, writer_pid, saving, "github_connect_invitations"
+                )
+                await agent_owners.clear_owner(
+                    writer, tenant_id=editor.tenant_id, agent_id=editor.agent_id
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to refuse after confirmation's invitation lock"):
+            denied = await saving
+        assert denied.status_code == 403
+        assert await editor.grants() == {}
+        async with editor.sessionmaker() as session:
+            assert (
+                await session.scalar(
+                    text("SELECT count(*) FROM tenant_github_repos WHERE tenant_id = :tenant"),
+                    {"tenant": editor.tenant_id},
+                )
+                == 0
+            )
+            assert (await github_connect.invitation_status(session, hidden["invitation"]))[
+                0
+            ] == "active"
+
+
 @pytest.mark.asyncio
 async def test_editor_save_with_a_new_lower_repo_answers_changed(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -930,13 +977,13 @@ async def test_editor_save_with_a_new_lower_repo_answers_changed(
 
 
 @pytest.mark.asyncio
-async def test_editor_save_refuses_a_demoted_admin_after_the_grants_wait(
+async def test_operator_issued_save_refuses_a_demoted_admin_after_the_grants_wait(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
     async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
-        hidden, _ = await editor.page()
+        hidden, _ = await editor.page(operator_issued=True)
         monkeypatch.setattr(
             github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
         )
@@ -1151,32 +1198,20 @@ async def test_an_owner_removed_between_mint_and_save_is_refused(
 async def test_an_owner_removed_during_the_save_is_refused_inside_the_transaction(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A save waiting for grants uses ownership after that wait."""
+    """The owner is read again in the write transaction, never a stale stored admin role."""
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
     async with _editor(committing_sessionmaker, monkeypatch, [org], requester="owner") as editor:
+        async with editor.sessionmaker.begin() as session:
+            await set_role(session, editor.account_id, Role.ADMIN)  # stale stored role
         hidden, _ = await editor.page()
         monkeypatch.setattr(
             github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
         )
-        async with editor.sessionmaker.begin() as writer:
-            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
-            await acquire_github_locks(
-                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
-            )
-            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
-            saving = asyncio.create_task(editor.save(hidden, repo="101"))
-            try:
-                await _editor_waits_for_grants(editor, writer_pid, saving)
-                await agent_owners.clear_owner(
-                    writer, tenant_id=editor.tenant_id, agent_id=editor.agent_id
-                )
-            except BaseException:
-                saving.cancel()
-                await asyncio.gather(saving, return_exceptions=True)
-                raise
-        async with hang_limit("editor to answer after owner removal"):
-            denied = await saving
+        reads = AsyncMock(side_effect=[True, False])  # owner at the first check, gone by the save
+        monkeypatch.setattr(github_connect_flow, "owns_agent", reads)
+        denied = await editor.save(hidden, repo="101")
         assert denied.status_code == 403
+        assert reads.await_count == 2
         assert await editor.grants() == {}
 
 

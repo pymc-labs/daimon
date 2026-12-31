@@ -34,6 +34,7 @@ from daimon.core.github_connect_views import (
 )
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.github_requester_access import PermissionCache
+from daimon.core.stores import github_connect
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import get_feature_value
@@ -58,6 +59,7 @@ from .test_oauth_github_permissions import (
     _Editor,
     _editor,
     _editor_waits_for_grants,
+    _editor_waits_for_row,
     _Org,
     _settings,
 )
@@ -280,6 +282,45 @@ async def test_follow_org_save_refuses_stored_admin_demoted_during_grants_wait(
         assert response.status_code == 403
         assert await editor.grants() == {}
         assert not await _follows(editor)
+
+
+@pytest.mark.asyncio
+async def test_follow_org_demotion_during_confirmation_account_wait_is_refused(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
+    async with _editor(committing_sessionmaker, monkeypatch, [_ORG]) as editor:
+        hidden, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(
+                text("SELECT id FROM accounts WHERE id = :id FOR UPDATE"),
+                {"id": editor.account_id},
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, **_FOLLOW))
+            try:
+                await _editor_waits_for_row(editor, writer_pid, saving, "accounts")
+                await set_role(writer, editor.account_id, Role.USER)
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("follow-org save after confirmation's account lock"):
+            denied = await saving
+        assert denied.status_code == 403
+        assert await editor.grants() == {}
+        assert not await _follows(editor)
+        async with editor.sessionmaker() as session:
+            assert (
+                await session.scalar(
+                    text("SELECT count(*) FROM tenant_github_repos WHERE tenant_id = :tenant"),
+                    {"tenant": editor.tenant_id},
+                )
+                == 0
+            )
+            assert (await github_connect.invitation_status(session, hidden["invitation"]))[
+                0
+            ] == "active"
 
 
 @dataclass

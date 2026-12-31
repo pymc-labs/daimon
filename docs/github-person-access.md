@@ -26,10 +26,13 @@ conversations keep work they already read.
 When Daimon cannot identify a person's GitHub account, it asks them to link it.
 If the access check is still running, the request waits and
 continues after the check finishes. A person whose account lacks the access can
-link another account. If the agent needs a repository added, Daimon asks an
-admin. A workspace read limit is shown to the person with a direction to ask
-an admin to change the limit. The request continues after an admin adds a
-repository, then Daimon checks the person's access again.
+link another account. In a room, Daimon asks an admin to add a repository the
+agent needs. In a direct message, the card tells the requester what to ask an
+admin for; Daimon contacts nobody. A workspace read limit tells the person to
+ask an admin to change the limit.
+
+The request continues after an admin adds a repository. Daimon then checks the
+person's access again.
 
 ## For operators
 

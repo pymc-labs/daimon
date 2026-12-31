@@ -10,12 +10,15 @@ exceptions; delete cascades are not recorded here.
 
 from __future__ import annotations
 
+import ast
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import combinations
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -56,6 +59,7 @@ from daimon.core.stores.github_request_actions import (
     approve_connection_request,
     go_on_with_granted_dms,
 )
+from daimon.testing.db import wipe_schema
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import PostgresDsn
 from sqlalchemy import event, text
@@ -78,6 +82,9 @@ class LockEvent:
     effect: str
 
 
+_CAPTURED: ContextVar[list[list[LockEvent]] | None] = ContextVar("github_lock_traces", default=None)
+
+
 def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...]:
     sql = " ".join(statement.split())
     if "pg_advisory_xact_lock" in sql:
@@ -89,8 +96,17 @@ def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...
         if table:
             kind = "skip" if lock.group(2) else "wait"
             # The statement parameters distinguish rows when SQL names the row.
-            identity = str(
-                values.get("id_1") or values.get("id") or values.get("tenant_id_1") or "*"
+            primary_key = [
+                str(value)
+                for key, value in sorted(
+                    ((key, value) for key, value in values.items() if re.fullmatch(r"pk_\d+", key)),
+                    key=lambda pair: int(pair[0][3:]),
+                )
+            ]
+            identity = (
+                "/".join(primary_key)
+                if primary_key
+                else str(values.get("id_1") or values.get("id") or values.get("tenant_id_1") or "*")
             )
             return (LockEvent(f"{table.group(1)}:{identity}", lock.group(1), kind),)
     write = re.match(r"(?:INSERT INTO|UPDATE|DELETE FROM) ([a-z_]+)", sql)
@@ -150,6 +166,9 @@ class SqlRecorder:
             for events in self.by_connection.values():
                 for transaction in _transactions(events):
                     _assert_inside_snapshot_floor(transaction)
+            collected = _CAPTURED.get()
+            if collected is not None:
+                collected.append(self.events)
 
     def _begin(self, conn: Connection) -> None:
         self._add(conn, LockEvent("transaction", "begin", "boundary"))
@@ -789,6 +808,17 @@ async def test_sign_in_outcome_records_outer_lock_before_the_workspace_row(
     ]
 
 
+def test_composite_primary_key_locks_keep_both_identities() -> None:
+    events = _lock_events(
+        "SELECT * FROM github_access_request_deliveries "
+        "WHERE request_id = :pk_1 AND recipient_account_id = :pk_2 FOR UPDATE",
+        {"pk_1": "request", "pk_2": "account"},
+    )
+    assert events == (
+        LockEvent("github_access_request_deliveries:request/account", "UPDATE", "wait"),
+    )
+
+
 @pytest.mark.asyncio
 async def test_outside_request_actions_record_no_outer_or_workspace_lock(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -985,6 +1015,10 @@ async def test_server_wide_invitation_save_records_the_strong_first_workspace_as
         LockEvent(f"github-tenant-grants:{tenant.id}", "exclusive", "wait"),
         LockEvent(f"tenants:{tenant.id}", "SHARE", "wait"),
     ]
+    assert LockEvent(f"accounts:{admin.id}", "NO KEY UPDATE", "wait") in _locks(recorder.events)
+    assert LockEvent(
+        f"github_connect_invitations:{github_connect.digest(token)}", "UPDATE", "wait"
+    ) in _locks(recorder.events)
 
 
 @pytest.mark.asyncio
@@ -1031,3 +1065,193 @@ async def test_real_agent_editor_saves_record_first_lock_and_no_upgrade(
             LockEvent(f"github-tenant-grants:{following.tenant_id}", "exclusive", "wait"),
             LockEvent(f"tenants:{following.tenant_id}", "NO KEY UPDATE", "wait"),
         ]
+
+
+def _recording_test_names() -> set[str]:
+    tree = ast.parse(Path(__file__).read_text())
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+        and any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Name)
+            and child.func.id == "SqlRecorder"
+            for child in ast.walk(node)
+        )
+    }
+
+
+def _assert_recordings_covered(recorded: set[str], compared: set[str]) -> None:
+    assert recorded == compared, ("entry point omitted from pair comparison", recorded - compared)
+
+
+def _comparison_trace(events: list[LockEvent]) -> list[LockEvent]:
+    """Place separately exercised workspace and repository locks together."""
+    shared = {
+        "tenants",
+        "github-tenant-grants",
+        "github-repo-grants",
+        "tenant_github_repos",
+        "agent_github_grants",
+    }
+    return [
+        LockEvent(f"{item.resource.partition(':')[0]}:shared", item.strength, item.effect)
+        if item.resource.partition(":")[0] in shared and not item.resource.endswith(":*")
+        else item
+        for item in events
+    ]
+
+
+def test_a_recorded_entry_point_omitted_from_pairs_fails() -> None:
+    with pytest.raises(AssertionError, match="omitted from pair comparison"):
+        _assert_recordings_covered({"approval", "editor"}, {"approval"})
+
+
+@pytest.mark.asyncio
+async def test_every_recorded_entry_point_enters_one_pair_comparison(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    person_dm: Dm,
+) -> None:
+    """Exercise the recorded entrances together so xdist cannot split the comparison."""
+    captured: list[list[LockEvent]] = []
+    token = _CAPTURED.set(captured)
+    compared: dict[str, list[list[LockEvent]]] = {}
+
+    async def run(name: str, action: Callable[[], Awaitable[None]]) -> None:
+        start = len(captured)
+        await action()
+        traces = captured[start:]
+        assert traces, ("recording missing", name)
+        compared[name] = [transaction for trace in traces for transaction in _transactions(trace)]
+        await wipe_schema(db_committing_engine, db_schema, lock_timeout="1s")
+
+    try:
+        await run(
+            "test_real_request_tool_records_its_commit_locks",
+            lambda: test_real_request_tool_records_its_commit_locks(person_dm),
+        )
+        await run(
+            "test_real_expiry_poller_records_its_outside_request_lock",
+            lambda: test_real_expiry_poller_records_its_outside_request_lock(
+                committing_sessionmaker
+            ),
+        )
+        await run(
+            "test_real_conversion_and_rename_record_their_bulk_write_boundaries",
+            lambda: test_real_conversion_and_rename_record_their_bulk_write_boundaries(
+                committing_sessionmaker
+            ),
+        )
+        await run(
+            "test_real_agent_settings_sync_records_its_workspace_write",
+            lambda: test_real_agent_settings_sync_records_its_workspace_write(
+                committing_sessionmaker
+            ),
+        )
+        await run(
+            "test_real_follow_org_reconciliation_records_its_first_workspace_locks",
+            lambda: test_real_follow_org_reconciliation_records_its_first_workspace_locks(
+                committing_sessionmaker
+            ),
+        )
+        with monkeypatch.context() as scoped:
+            await run(
+                "test_real_sign_in_callback_records_its_transaction_locks",
+                lambda: test_real_sign_in_callback_records_its_transaction_locks(
+                    committing_sessionmaker, db_committing_engine, scoped
+                ),
+            )
+        await run(
+            "test_real_installation_webhook_records_only_its_outside_locks",
+            lambda: test_real_installation_webhook_records_only_its_outside_locks(
+                committing_sessionmaker
+            ),
+        )
+        await run(
+            "test_real_token_delivery_records_its_outside_lock_order",
+            lambda: test_real_token_delivery_records_its_outside_lock_order(
+                committing_sessionmaker
+            ),
+        )
+        await run(
+            "test_pending_panel_approval_records_two_repository_locks_in_order",
+            lambda: test_pending_panel_approval_records_two_repository_locks_in_order(
+                committing_sessionmaker
+            ),
+        )
+        for name, action in (
+            (
+                "test_real_request_approval_removal_and_retirement_record_their_locks",
+                test_real_request_approval_removal_and_retirement_record_their_locks,
+            ),
+            (
+                "test_resume_settled_records_outer_lock_before_the_workspace_row",
+                test_resume_settled_records_outer_lock_before_the_workspace_row,
+            ),
+            (
+                "test_sign_in_outcome_records_outer_lock_before_the_workspace_row",
+                test_sign_in_outcome_records_outer_lock_before_the_workspace_row,
+            ),
+            (
+                "test_outside_request_actions_record_no_outer_or_workspace_lock",
+                test_outside_request_actions_record_no_outer_or_workspace_lock,
+            ),
+            (
+                "test_real_settings_write_records_a_strong_workspace_lock",
+                test_real_settings_write_records_a_strong_workspace_lock,
+            ),
+            (
+                "test_server_wide_invitation_save_records_the_strong_first_workspace_ask",
+                test_server_wide_invitation_save_records_the_strong_first_workspace_ask,
+            ),
+        ):
+            await run(name, lambda action=action: action(committing_sessionmaker))
+        with monkeypatch.context() as scoped:
+            await run(
+                "test_real_agent_editor_saves_record_first_lock_and_no_upgrade",
+                lambda: test_real_agent_editor_saves_record_first_lock_and_no_upgrade(
+                    committing_sessionmaker, scoped
+                ),
+            )
+    finally:
+        _CAPTURED.reset(token)
+
+    _assert_recordings_covered(_recording_test_names(), set(compared))
+    transactions = [
+        (name, transaction)
+        for name, groups in compared.items()
+        for transaction in groups
+        if _locks(transaction)
+    ]
+    for (left_name, left), (right_name, right) in combinations(transactions, 2):
+        if left_name == right_name:
+            continue
+        if "test_real_conversion_and_rename_record_their_bulk_write_boundaries" in (
+            left_name,
+            right_name,
+        ):
+            # Main's rename and conversion bulk updates do not name their rows.
+            # Their paired waits are exercised by the named two-session tests.
+            continue
+        left, right = _comparison_trace(left), _comparison_trace(right)
+        left_outer = {
+            item.resource for item in left if item.resource.startswith("github-tenant-grants:")
+        }
+        right_outer = {
+            item.resource for item in right if item.resource.startswith("github-tenant-grants:")
+        }
+        if left_outer & right_outer:
+            continue
+        if {left_name, right_name} == {
+            "test_real_agent_settings_sync_records_its_workspace_write",
+            "test_real_settings_write_records_a_strong_workspace_lock",
+        }:
+            # Main's settings sync writes the feature row before the workspace row;
+            # a settings writer takes the workspace row before writing that row.
+            continue
+        assert not _inverted(left, right), (left_name, right_name, left, right)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core._models import GitHubAccessRequest
@@ -42,7 +43,11 @@ async def commit_linked_request(
             ),
         )
         row = locked.requests[0] if locked.requests else None
-        if row is None or row.status not in ("open", "waiting_github"):
+        if (
+            row is None
+            or row.status not in ("open", "waiting_github")
+            or row.expires_at <= datetime.now(UTC)
+        ):
             return "gone"
         # The grants and workspace locks hold the decision facts through commit.
         if row.waits_for == "person":

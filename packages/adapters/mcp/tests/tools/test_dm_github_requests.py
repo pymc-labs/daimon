@@ -45,6 +45,7 @@ from daimon.core.stores.github_access_requests import (
     lookup_request,
     request_access,
 )
+from daimon.core.stores.github_linked_request_outcomes import commit_linked_request
 from daimon.core.stores.github_links import save_verified_link
 from daimon.core.stores.github_person_identity import pair, unpair_person
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
@@ -553,7 +554,54 @@ async def test_settled_row_replaces_the_requesters_existing_dm_card(
     assert result.status == expected_status and result.request_id is None
     assert list(dm.cards) == ["9101"], "the one card is changed in place"
     assert expected_words in dm.words()
+    if own_level == "write":
+        assert "Researcher is continuing" in dm.words()
+        assert "Continue the request" not in dm.words()
     assert "Cancel request" not in json.dumps(dm.cards["9101"])
+
+
+@pytest.mark.parametrize("outcome", ["ready", "limit", "refused"])
+async def test_another_repo_retires_the_old_card_without_stamping_its_outcome(
+    person_dm: Dm, outcome: str
+) -> None:
+    dm = person_dm
+    await person_mode(dm)
+    old = await dm.ask("acme/other")
+    assert old.request_id is not None and "Repo: acme/other" in dm.words()
+    await connect(dm, granted=True)
+    now = datetime.now(UTC)
+    async with dm.runtime.session_factory.begin() as session:
+        await pair(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            platform=None, platform_user_id=None, github_user_id=42, login="maya",
+            made_by=dm.auth.account_id,
+        )  # fmt: skip
+        await make_github_repo_facts(
+            session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+        )
+        await make_github_account_access(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            repo_id=701, level="read" if outcome == "refused" else "write",
+            checked_at=now, fresh_until=now + timedelta(hours=1),
+        )  # fmt: skip
+        if outcome == "limit":
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = 'read' WHERE tenant_id = :tenant"
+                ),
+                {"tenant": dm.auth.tenant_id},
+            )
+    result = await dm.ask()
+    assert result.status == ("ready" if outcome == "ready" else "unavailable")
+    assert "Repo: acme/other" in dm.words()
+    assert "You asked for another repo instead." in dm.words()
+    assert "GitHub access is ready" not in dm.words()
+    assert "This team allows you to read" not in dm.words()
+    assert dm.buttons() == {}
+    if outcome == "refused":
+        assert "This GitHub account doesn't have access" in dm.words("9102")
+        assert "Use another GitHub account" in json.dumps(dm.cards["9102"])
+        assert "github_person_link:" in json.dumps(dm.cards["9102"])
 
 
 async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any) -> None:
@@ -689,6 +737,43 @@ async def test_asking_for_another_repo_ends_the_first_card(dm: Dm) -> None:
     assert "You asked for another repo instead." in dm.words()
     assert dm.buttons() == {}, "nothing is left to press on it"
     assert "acme/docs" in dm.words("9102")
+
+
+async def test_person_wait_replacement_never_points_to_a_card_below(person_dm: Dm) -> None:
+    await person_mode(person_dm)
+    await person_dm.ask()
+    await person_dm.ask("acme/docs")
+    assert "This request was replaced." in person_dm.words()
+    assert "below" not in person_dm.words()
+    assert person_dm.buttons() == {}
+    assert "acme/docs" in person_dm.words("9102")
+
+
+async def test_request_expired_after_listing_is_gone_and_keeps_its_card(person_dm: Dm) -> None:
+    await person_mode(person_dm)
+    first = await person_dm.ask()
+    assert first.request_id is not None
+    async with person_dm.runtime.session_factory() as session:
+        [listed] = await list_asker_requests(
+            session, tenant_id=person_dm.auth.tenant_id, account_id=person_dm.auth.account_id
+        )
+    card = dict(person_dm.cards)
+    async with person_dm.runtime.session_factory.begin() as session:
+        await session.execute(
+            text("UPDATE github_access_requests SET expires_at = :expired WHERE id = :id"),
+            {"expired": datetime.now(UTC) - timedelta(seconds=1), "id": listed.id},
+        )
+    result = await commit_linked_request(
+        person_dm.runtime.session_factory,
+        tenant_id=person_dm.auth.tenant_id,
+        account_id=person_dm.auth.account_id,
+        request=listed,
+        linked_identity=None,
+    )
+    assert result == "gone"
+    assert person_dm.cards == card
+    async with person_dm.runtime.session_factory() as session:
+        assert await get_continuation(session, idempotency_key=listed.id) is None
 
 
 async def test_the_daily_limit_does_not_say_an_admin_was_asked(dm: Dm) -> None:

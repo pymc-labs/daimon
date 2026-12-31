@@ -115,7 +115,7 @@ def _may_manage_agent_now(
     owns_the_agent: bool,
     attested: bool,
 ) -> bool:
-    """Main's editor authority rule, using rows from one point in the save."""
+    """Main's link-view rule; a save has a separate, stricter rule."""
     if (
         invitation is None
         or requester is None
@@ -128,6 +128,35 @@ def _may_manage_agent_now(
     if invitation.operator_issued:
         return requester.role is Role.ADMIN
     return owns_the_agent or requester.role is Role.ADMIN or attested
+
+
+def _may_save_agent_now(
+    invitation: github_connect.Invitation | None,
+    requester: AccountIdentityRow | None,
+    *,
+    entered_as_owner: bool,
+    owns_now: bool,
+    attested: bool,
+    follow_save: bool,
+    live_agent_read: bool,
+    deployment_default_set: bool,
+) -> bool:
+    """Main's save rule applied to the account and invitation locked by confirmation."""
+    if (
+        invitation is None
+        or requester is None
+        or requester.account_id != invitation.requester_account_id
+        or requester.tenant_id != invitation.tenant_id
+    ):
+        return False
+    if invitation.operator_issued:
+        return requester.role is Role.ADMIN
+    if invitation.agent_id is not None and (not live_agent_read or not deployment_default_set):
+        return False
+    manages = owns_now if entered_as_owner else attested
+    if invitation.agent_id is None:
+        manages = True
+    return manages and (not follow_save or (attested and requester.role is Role.ADMIN))
 
 
 ADMIN_RETRY = "Couldn't confirm you're still an admin. Try again in a minute."
@@ -1407,7 +1436,7 @@ class GitHubConnectFlow:
                     still_admin = await self._attest(requester)
                 except AdminAttestationUnavailable:
                     return transient_error(ADMIN_RETRY, 503)
-                if not still_admin and (follow_id is not None or requester.role is not Role.ADMIN):
+                if not still_admin:
                     return _error(
                         "Only an admin can turn this on." if acts_as_owner else _NO_LONGER_MANAGES,
                         403,
@@ -1443,8 +1472,15 @@ class GitHubConnectFlow:
                     session, account_id=invitation.requester_account_id
                 )
                 owns_before_confirm = await self._requester_owns_agent(session, invitation, live)
-                manages = _may_manage_agent_now(
-                    invitation, transaction_requester, owns_before_confirm, still_admin
+                manages = _may_save_agent_now(
+                    invitation,
+                    transaction_requester,
+                    entered_as_owner=acts_as_owner,
+                    owns_now=owns_before_confirm,
+                    attested=still_admin,
+                    follow_save=follow_id is not None,
+                    live_agent_read=live is not None,
+                    deployment_default_set=self._deployment_default is not None,
                 )
                 if not manages:
                     return _error(_NO_LONGER_MANAGES, 403)
@@ -1485,10 +1521,16 @@ class GitHubConnectFlow:
                     owns_now = await self._requester_owns_agent(session, current_invitation, live)
                     if (
                         current_invitation.requester_account_id != invitation.requester_account_id
-                        or not _may_manage_agent_now(
-                            current_invitation, locked_requester, owns_now, still_admin
+                        or not _may_save_agent_now(
+                            current_invitation,
+                            locked_requester,
+                            entered_as_owner=acts_as_owner,
+                            owns_now=owns_now,
+                            attested=still_admin,
+                            follow_save=follow_id is not None,
+                            live_agent_read=live is not None,
+                            deployment_default_set=self._deployment_default is not None,
                         )
-                        or (follow_id is not None and locked_requester.role is not Role.ADMIN)
                     ):
                         raise _SaveAuthorityChanged
                     save_stage = "record_installations"

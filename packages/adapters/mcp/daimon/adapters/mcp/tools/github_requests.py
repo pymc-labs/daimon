@@ -706,30 +706,35 @@ async def _request_as_person(
             )
         raise ToolError(str(error)) from error
     if outcome in ("ready", "limit", "refused"):
-        retired_id = next(
+        retired = next(
             (
-                old.id
+                old
                 for old in earlier
                 if (old.thread_id, old.agent_id) == (origin.thread_id, agent_id)
             ),
             None,
         )
+        same_repo = retired is not None and repo_name.casefold() in {
+            name.casefold() for name in retired.repo_names
+        }
         if (
-            retired_id is not None
+            retired is not None
             and origin.platform == "discord"
             and origin.thread_id.startswith(DM_SCOPE_PREFIX)
-            and outcome != "refused"
+            and (outcome != "refused" or not same_repo)
         ):
             await deliver_private_request_card(
                 runtime,
                 tenant_id=origin.tenant_id,
                 platform=origin.platform,
                 workspace_id=auth.external_id or "",
-                request_id=retired_id,
+                request_id=retired.id,
                 recipient_account_id=origin.account_id,
                 platform_user_id=auth.platform_user_id,
                 card=RequestCard(
-                    "GitHub access is ready. Continue the request."
+                    "You asked for another repo instead."
+                    if not same_repo
+                    else f"✓ GitHub access is ready. {origin.responder_name} is continuing."
                     if outcome == "ready"
                     else settled_card_text("limit"),
                     None,
@@ -766,7 +771,7 @@ async def _request_as_person(
             link_url=link_url,
             repo_name=repo_name,
             poster=(auth, turn_origin_place(origin)),
-            replace_request_id=retired_id,
+            replace_request_id=retired.id if retired is not None and same_repo else None,
         )
         return GitHubRequestResult(
             status="unavailable",
@@ -787,7 +792,7 @@ async def _request_as_person(
                     request_id=old.id,
                     recipient_account_id=origin.account_id,
                     platform_user_id=auth.platform_user_id,
-                    card=RequestCard("This request was replaced by the one below.", None),
+                    card=RequestCard("This request was replaced.", None),
                 )
     if outcome == "person_wait":
         url: str | None = None
