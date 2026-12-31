@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -335,15 +336,73 @@ async def test_selfhosted_store_retired_between_lookup_and_creation(
         assert result.id != original.id, "the unlocked path creates a replacement"
 
 
+def _selfhosted_store_creators(source: str) -> list[str]:
+    tree = ast.parse(source)
+    aliases = {"selfhosted_store"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            aliases.update(
+                item.asname or item.name for item in node.names if item.name == "selfhosted_store"
+            )
+    calls: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not any(
+            keyword.arg is None
+            or (keyword.arg == "create" and ast.unparse(keyword.value) != "False")
+            for keyword in node.keywords
+        ):
+            continue
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id in aliases
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "selfhosted_store"
+        ):
+            calls.append(ast.unparse(node.func))
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "from daimon.core.memory_store import selfhosted_store as open_store\n"
+            "open_store(db, create=True)",
+            ["open_store"],
+        ),
+        (
+            "def helper(db, **options):\n"
+            "    return memory_store.selfhosted_store(db, **options)\n"
+            "helper(db, create=True)",
+            ["memory_store.selfhosted_store"],
+        ),
+        (
+            "async def another_caller():\n    await selfhosted_store(db, create=enabled)",
+            ["selfhosted_store"],
+        ),
+        ("selfhosted_store(db, create=False)\nselfhosted_store(db)", []),
+    ],
+)
+def test_selfhosted_creation_scan_detects_other_callers(source: str, expected: list[str]) -> None:
+    assert _selfhosted_store_creators(source) == expected
+
+
 def test_store_layer_creator_has_one_caller() -> None:
     root = Path(__file__).resolve().parents[3]
     mentions: list[tuple[str, str]] = []
+    creators: list[tuple[str, str]] = []
     for tree in (root / "packages", root / "apps"):
         for path in tree.rglob("*.py"):
             parts = path.relative_to(root).parts
             if "tests" in parts or "testing" in parts:
                 continue
-            for line in path.read_text().splitlines():
+            source = path.read_text()
+            if "selfhosted_store" in source:
+                creators.extend(
+                    (str(path.relative_to(root)), name)
+                    for name in _selfhosted_store_creators(source)
+                )
+            for line in source.splitlines():
                 if re.search(r"\bensure_store\b", line):
                     mentions.append((str(path.relative_to(root)), line.strip()))
     assert sorted(mentions) == sorted(
@@ -355,6 +414,7 @@ def test_store_layer_creator_has_one_caller() -> None:
             ),
         ]
     ), mentions
+    assert creators == [("packages/core/daimon/core/host_memory.py", "selfhosted_store")]
 
 
 async def test_lost_race_deletes_orphan_store(
