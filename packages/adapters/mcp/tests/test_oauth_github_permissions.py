@@ -812,6 +812,31 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
         assert [repo.scope for repo in repos] == ["agent"], "an owner's repos are agent-scoped"
 
 
+def test_server_wide_save_authority_requires_the_live_attestation() -> None:
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    invitation = github_connect.Invitation.model_construct(
+        tenant_id=tenant_id,
+        requester_account_id=account_id,
+        agent_id=None,
+        operator_issued=False,
+    )
+    requester = AccountIdentityRow.model_construct(
+        tenant_id=tenant_id, account_id=account_id, role=Role.USER
+    )
+    decide = github_connect_flow._may_save_agent_now
+    facts = dict(
+        entered_as_owner=False,
+        owns_now=False,
+        follow_save=False,
+        live_agent_read=False,
+        deployment_default_set=False,
+    )
+    assert decide(invitation, requester, attested=False, **facts) == (
+        "You can no longer manage this agent."
+    )
+    assert decide(invitation, requester, attested=True, **facts) is None
+
+
 @pytest.mark.asyncio
 async def test_attested_platform_admin_with_stored_user_role_saves_agent_editor(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch

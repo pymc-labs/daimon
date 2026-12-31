@@ -69,7 +69,6 @@ from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounc
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
-from daimon.core.features.staged import github_person_mode
 from daimon.core.github_request_cards import continuation_card_text, dm_card_parts
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
@@ -710,16 +709,11 @@ async def go_on_in_private(
     """Run the queued work of the private chat `scope_id` that is its next turn."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
-        if row.reason == "github_access_ready":
+        if row.reason in ("github_access_ready", "github_person_continuing"):
             async with runtime.sessionmaker() as session:
                 request = await lookup_request(session, request_id=row.idempotency_key)
-                mode = (
-                    await github_person_mode(session, tenant_id, request.agent_id)
-                    if request is not None
-                    else "off"
-                )
             if request is not None and request.status == "ready":
-                sentence = continuation_card_text(request, mode=mode)
+                sentence = continuation_card_text(request, reason=row.reason)
                 title, body = dm_card_parts(
                     sentence,
                     server=workspace_name or team_id,

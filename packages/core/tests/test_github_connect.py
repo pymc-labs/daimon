@@ -129,6 +129,47 @@ async def test_confirm_account_lock_allows_token_audit(
             )
 
 
+@pytest.mark.asyncio
+async def test_confirm_reloads_an_account_cached_before_its_lock(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    tenant_id, admin_id = uuid.uuid4(), uuid.uuid4()
+    db_session.add(Tenant(id=tenant_id, platform="discord", external_id="cached-account"))
+    await db_session.flush()
+    db_session.add(Account(id=admin_id, tenant_id=tenant_id, role="admin"))
+    await db_session.flush()
+    token = await github_connect.mint_invitation(
+        db_session, tenant_id=tenant_id, requester_account_id=admin_id
+    )
+    await github_connect.create_flow(
+        db_session,
+        invitation_hash=github_connect.digest(token),
+        state="cached-state",
+        cookie="cached-cookie",
+        encrypted_verifier=b"encrypted",
+    )
+    await db_session.commit()
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as confirmer:
+        cached = await confirmer.get(Account, admin_id)
+        assert cached is not None and cached.role == "admin"
+        async with sessions.begin() as writer:
+            await writer.execute(
+                text("UPDATE accounts SET role = 'user' WHERE id = :id"), {"id": admin_id}
+            )
+        assert not await github_connect.confirm(
+            confirmer,
+            state="cached-state",
+            cookie="cached-cookie",
+            github_user_id=17,
+            repos=[],
+        )
+        assert cached.role == "user", "the lock must refresh a cached ORM row"
+    async with sessions() as session:
+        invitation = await session.get(GitHubConnectInvitation, github_connect.digest(token))
+        assert invitation is not None and invitation.used_at is None
+
+
 @pytest.mark.parametrize("first", ["confirmation", "delivery"])
 async def test_confirmation_and_token_delivery_finish_in_both_lock_orders(
     db_session: AsyncSession, db_committing_engine: AsyncEngine, first: str

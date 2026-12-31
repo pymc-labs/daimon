@@ -1193,7 +1193,10 @@ async def confirm(
     ):
         return False
     account = await session.get(
-        Account, invitation.requester_account_id, with_for_update={"key_share": True}
+        Account,
+        invitation.requester_account_id,
+        with_for_update={"key_share": True},
+        populate_existing=True,
     )
     if not await _may_hold_link(
         session,

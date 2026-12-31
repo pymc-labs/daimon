@@ -604,6 +604,62 @@ async def test_another_repo_retires_the_old_card_without_stamping_its_outcome(
         assert "github_person_link:" in json.dumps(dm.cards["9102"])
 
 
+@pytest.mark.parametrize("outcome", ["ready", "limit", "refused"])
+async def test_a_thread_card_is_retired_when_a_person_wait_ends(
+    person_dm: Dm, chat: Any, outcome: str
+) -> None:
+    dm = person_dm
+    await _on_admin_wait(dm, room=True)
+    chat.type = 11
+    await connect(dm, granted=True)
+    now = datetime.now(UTC)
+    async with dm.runtime.session_factory.begin() as session:
+        await make_github_repo_facts(
+            session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=now
+        )
+    original_runtime = dm.runtime
+    dm.runtime = replace(dm.runtime, fernet=None)
+    first = await dm.ask()
+    assert first.request_id is not None
+    assert "checking your GitHub access" in dm.words()
+    assert "Cancel request" in json.dumps(dm.cards["9101"])
+    dm.runtime = original_runtime
+    async with dm.runtime.session_factory.begin() as session:
+        await make_github_account_access(
+            session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+            repo_id=701, level="read" if outcome == "refused" else "write",
+            checked_at=now, fresh_until=now + timedelta(hours=1),
+        )  # fmt: skip
+        if outcome == "limit":
+            await session.execute(
+                text(
+                    "UPDATE tenant_github_repos SET max_access = 'read' WHERE tenant_id = :tenant"
+                ),
+                {"tenant": dm.auth.tenant_id},
+            )
+    second = await dm.ask()
+    assert second.status == ("ready" if outcome == "ready" else "unavailable")
+    assert dm.words().endswith("This request is finished.")
+    assert dm.buttons() == {}
+    assert SITE not in dm.words()
+    if outcome == "refused":
+        assert "Use another GitHub account" in json.dumps(dm.cards["9102"])
+
+
+async def test_a_newer_thread_request_retires_the_previous_card(person_dm: Dm, chat: Any) -> None:
+    dm = person_dm
+    await _on_admin_wait(dm, room=True)
+    chat.type = 11
+    await connect(dm, granted=True)
+    first = await dm.ask()
+    assert first.request_id is not None and "Cancel request" in json.dumps(dm.cards["9101"])
+    second = await dm.ask("acme/other")
+    assert second.request_id is not None and second.request_id != first.request_id
+    assert dm.words().endswith("This request was replaced.")
+    assert dm.buttons() == {}
+    assert SITE not in dm.words()
+
+
 async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any) -> None:
     chat.member = 10007  # Maya left the server
     result = await dm.ask()
@@ -859,6 +915,9 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
         ("no_tie", "Link GitHub so Daimon can check", {"Link GitHub", "Cancel request"}),
         ("broken", "Your GitHub link stopped working", {"Link GitHub", "Cancel request"}),
         ("checking", "Daimon is checking your GitHub access", {"Cancel request"}),
+        ("checking_then_ready", "Daimon is checking your GitHub access", {"Cancel request"}),
+        ("checking_then_limit", "Daimon is checking your GitHub access", {"Cancel request"}),
+        ("checking_then_refused", "Daimon is checking your GitHub access", {"Cancel request"}),
         ("refused", "This GitHub account doesn't have access", {"Use another GitHub account"}),
     ],
 )
@@ -870,6 +929,7 @@ async def test_slack_person_rows_reach_a_direct_message(
     expected_buttons: set[str],
     can_post: bool,
 ) -> None:
+    initial_case, _, settled_outcome = case.partition("_then_")
     async with committing_sessionmaker() as session:
         _auth, origin = await _turn(session)
     async with committing_sessionmaker.begin() as session:
@@ -893,11 +953,11 @@ async def test_slack_person_rows_reach_a_direct_message(
             session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
             key="github_user_access", value="on", set_by=None, surface="cli",
         )  # fmt: skip
-        if case == "broken":
+        if initial_case == "broken":
             await make_broken_github_sign_in(
                 session, account_id=maya.account_id, platform="slack", platform_user_id="U1"
             )
-        elif case in ("checking", "refused"):
+        elif initial_case in ("checking", "refused"):
             await pair(
                 session, tenant_id=tenant.id, account_id=maya.account_id,
                 platform=None, platform_user_id=None, github_user_id=42, login="maya",
@@ -919,7 +979,7 @@ async def test_slack_person_rows_reach_a_direct_message(
             )  # fmt: skip
             now = datetime.now(UTC)
             await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=701, checked_at=now)
-            if case == "refused":
+            if initial_case == "refused":
                 await make_github_account_access(
                     session, tenant_id=tenant.id, account_id=maya.account_id,
                     repo_id=701, level="read", checked_at=now,
@@ -957,14 +1017,14 @@ async def test_slack_person_rows_reach_a_direct_message(
     assert labels == expected_buttons
     assert result.message == (
         "Their GitHub account doesn't have the access this request needs."
-        if case == "refused"
+        if initial_case == "refused"
         else "Still checking their GitHub access. The request continues when the check is done."
-        if case == "checking"
+        if initial_case == "checking"
         else "I couldn't show you the card to link GitHub. Run /github to link your account. I'll go on after that."
         if not can_post
         else "I've asked them to link GitHub. The request continues when they have."
     )
-    if case == "refused":
+    if initial_case == "refused":
         assert result.status == "unavailable" and result.request_id is None
         async with committing_sessionmaker() as session:
             assert (
@@ -973,3 +1033,37 @@ async def test_slack_person_rows_reach_a_direct_message(
             )
     else:
         assert result.status == "waiting" and result.request_id is not None
+    if settled_outcome and can_post:
+        async with committing_sessionmaker.begin() as session:
+            await make_github_account_access(
+                session, tenant_id=tenant.id, account_id=maya.account_id,
+                repo_id=701, level="read" if settled_outcome == "refused" else "write",
+                checked_at=now, fresh_until=now + timedelta(hours=1),
+            )  # fmt: skip
+            if settled_outcome == "limit":
+                await session.execute(
+                    text(
+                        "UPDATE tenant_github_repos SET max_access = 'read' WHERE tenant_id = :tenant"
+                    ),
+                    {"tenant": tenant.id},
+                )
+        with aioresponses() as slack:
+            mock: Any = slack
+            mock.post("https://slack.com/api/chat.postEphemeral", callback=posted, repeat=True)
+            second = await Dm(runtime, auth, origin).ask()
+        assert second.status == ("ready" if settled_outcome == "ready" else "unavailable")
+        expected = (
+            "GitHub access is ready"
+            if settled_outcome == "ready"
+            else "This team allows you to read"
+            if settled_outcome == "limit"
+            else "This GitHub account doesn't have access"
+        )
+        retired_cards = [post for post in posts[1:] if expected in str(post)]
+        assert retired_cards, "the prior request needs a terminal card"
+        retired_card = retired_cards[0]
+        assert not any(
+            action.get("type") == "button"
+            for block in retired_card["blocks"]
+            for action in block.get("elements", ())
+        )

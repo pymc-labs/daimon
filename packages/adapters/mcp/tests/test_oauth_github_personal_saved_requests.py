@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -169,6 +169,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     stored_access: bool,
     pause_at: str,
     wait_kind: str | None,
+    record_callback: Callable[[], AbstractContextManager[object]] | None = None,
 ) -> None:
     flip_requested = mode_change != "none"
     decision_is_on = (
@@ -455,9 +456,10 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             if pause_at not in _EARLY_PAUSES:
                 await flip_task
         else:
-            linked = await browser.get(
-                "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
-            )
+            with record_callback() if record_callback is not None else nullcontext():
+                linked = await browser.get(
+                    "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
+                )
         assert linked.status_code == 200
         if flip_requested and wait_kind == "person":
             page = (

@@ -365,20 +365,20 @@ async def _request_as_main(
             poster=(auth, turn_origin_place(origin)),
         )
 
-    if in_dm and origin.platform == "discord":
+    if origin.platform in ("discord", "slack"):
         for old in earlier:
             if old.id != request.id and (old.thread_id, old.agent_id) == (
                 request.thread_id,
                 agent_id,
             ):
                 await show(RequestCard("You asked for another repo instead.", None), on=old.id)
-        if request.status == "waiting_github":
-            # The card already holds the link to GitHub, which can't be shown again.
-            return GitHubRequestResult(
-                status="waiting",
-                message="The card here still waits for you to confirm on GitHub.",
-                request_id=request.id,
-            )
+    if in_dm and origin.platform == "discord" and request.status == "waiting_github":
+        # The card already holds the link to GitHub, which can't be shown again.
+        return GitHubRequestResult(
+            status="waiting",
+            message="The card here still waits for you to confirm on GitHub.",
+            request_id=request.id,
+        )
     if personal_case:
         root = runtime.settings.mcp.app_root_url
         if root is None:
@@ -719,10 +719,15 @@ async def _request_as_person(
         }
         if (
             retired is not None
-            and origin.platform == "discord"
-            and origin.thread_id.startswith(DM_SCOPE_PREFIX)
-            and (outcome != "refused" or not same_repo)
+            and origin.platform in ("discord", "slack")
+            and (
+                origin.platform == "slack"
+                or not origin.thread_id.startswith(DM_SCOPE_PREFIX)
+                or outcome != "refused"
+                or not same_repo
+            )
         ):
+            in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
             await deliver_private_request_card(
                 runtime,
                 tenant_id=origin.tenant_id,
@@ -732,11 +737,15 @@ async def _request_as_person(
                 recipient_account_id=origin.account_id,
                 platform_user_id=auth.platform_user_id,
                 card=RequestCard(
-                    "You asked for another repo instead."
-                    if not same_repo
-                    else f"✓ GitHub access is ready. {origin.responder_name} is continuing."
-                    if outcome == "ready"
-                    else settled_card_text("limit"),
+                    (
+                        "You asked for another repo instead."
+                        if not same_repo
+                        else f"✓ GitHub access is ready. {origin.responder_name} is continuing."
+                        if outcome == "ready"
+                        else settled_card_text(outcome)
+                    )
+                    if in_dm
+                    else "This request is finished.",
                     None,
                 ),
             )
@@ -778,7 +787,7 @@ async def _request_as_person(
             message="Their GitHub account doesn't have the access this request needs.",
         )
     assert request is not None
-    if origin.platform == "discord" and origin.thread_id.startswith(DM_SCOPE_PREFIX):
+    if origin.platform in ("discord", "slack"):
         for old in earlier:
             if old.id != request.id and (old.thread_id, old.agent_id) == (
                 request.thread_id,

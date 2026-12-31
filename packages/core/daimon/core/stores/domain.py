@@ -68,6 +68,7 @@ ContinuationReason = Literal[
     "private_input_applied",
     "timer",
     "github_access_ready",
+    "github_person_continuing",
     "watch_fired",
     "job_finished",
     "watch_report",

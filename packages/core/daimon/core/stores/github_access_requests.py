@@ -584,6 +584,15 @@ async def ready_and_continue(
     row.status = "ready"
     row.updated_at = current
     if row.requested_work:
+        # Record the mode of this wake at commit. A later switch change must not
+        # turn a sign-in continuation into a story about an admin approval.
+        from daimon.core.features.staged import github_person_mode
+
+        reason = (
+            "github_person_continuing"
+            if await github_person_mode(session, row.tenant_id, row.agent_id) == "on"
+            else "github_access_ready"
+        )
         await record_continuation(
             session,
             tenant_id=row.tenant_id,
@@ -594,7 +603,7 @@ async def ready_and_continue(
             requester_external_user_id=row.requester_platform_user_id,
             target_ma_agent_id=row.ma_agent_id,
             target_name=row.agent_name,
-            reason="github_access_ready",
+            reason=reason,
             attended=True,
             idempotency_key=row.id,
             requested_work=row.requested_work,

@@ -24,6 +24,7 @@ from daimon.core.stores.github_access_requests import (
     lock_shared_card_slot,
     lookup_request,
     record_delivery,
+    record_reposted_requester_card,
     record_shared_card,
     shared_card_mention_allowed,
 )
@@ -503,7 +504,7 @@ async def deliver_private_request_card(
             return False
         if not message_id:
             return False
-        return await record_delivery(
+        recorded = await record_delivery(
             session,
             tenant_id=tenant_id,
             request_id=request_id,
@@ -511,3 +512,12 @@ async def deliver_private_request_card(
             platform_user_id=platform_user_id,
             message_id=message_id,
         )
+        if not recorded and platform == "slack":
+            return await record_reposted_requester_card(
+                session,
+                tenant_id=tenant_id,
+                request_id=request_id,
+                recipient_account_id=recipient_account_id,
+                message_id=message_id,
+            )
+        return recorded

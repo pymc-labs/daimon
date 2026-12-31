@@ -32,6 +32,7 @@ WAKES: dict[ContinuationReason, tuple[Outcome, Outcome, Outcome]] = {
     "private_input_applied": ("runs", "runs", "runs"),
     "timer": ("own path", "runs", "runs"),
     "github_access_ready": ("runs", "runs", "runs"),
+    "github_person_continuing": ("runs", "runs", "runs"),
     # A watch made in a Discord DM is stored as a `watch_report`; Slack refuses one in a DM.
     "watch_fired": ("told", "runs", "runs"),
     "job_finished": ("runs", "refused", "refused"),

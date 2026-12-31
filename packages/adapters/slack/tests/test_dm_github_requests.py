@@ -255,6 +255,24 @@ async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(
     assert "An admin added" not in card and "access is ready" not in card
 
 
+async def test_sign_in_wake_does_not_become_an_admin_action_after_mode_changes(
+    scene: Scene,
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member")
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await ready_and_continue(session, tenant_id=scene.tenant_id, request_id=request.id)
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+    assert ANSWER in "\n".join(await chat.poll())
+    card = "\n".join(reached(scene, "D_MEMBER"))
+    assert "✓ helper is continuing." in card
+    assert "An admin added" not in card and "access is ready" not in card
+
+
 @pytest.mark.parametrize(
     ("own_level", "expected"),
     [("write", "ready"), ("read", "unavailable"), (None, "waiting"), ("unsettled", "waiting")],

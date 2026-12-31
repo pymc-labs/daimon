@@ -20,11 +20,13 @@ from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.webhooks import _handle_installation
+from daimon.core import github_connect_flow
 from daimon.core._models import Account, AgentGitHubGrant, AgentGitHubGrantDraft, Base
 from daimon.core.agent_convert import _move_rows
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
@@ -36,7 +38,6 @@ from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.stores import (
     github_access,
     github_app_installations,
-    github_connect,
     github_issued_tokens,
 )
 from daimon.core.stores.agent_rename import rename_agent_references
@@ -85,6 +86,27 @@ class LockEvent:
 _CAPTURED: ContextVar[list[list[LockEvent]] | None] = ContextVar("github_lock_traces", default=None)
 
 
+def _row_identity(table_name: str, values: dict[str, Any]) -> str:
+    table = Base.metadata.tables.get(table_name)
+    if table is None:
+        return "*"
+    keys: list[str] = []
+    for index, column in enumerate(table.primary_key.columns, 1):
+        name = column.name
+        candidates = (
+            f"pk_{index}",
+            f"{name}_1",
+            name,
+            f"{table_name}_{name}",
+            f"{table_name}_{name}_1",
+        )
+        value = next((values[key] for key in candidates if key in values), None)
+        if value is None:
+            return "*"
+        keys.append(str(value))
+    return "/".join(keys) if keys else "*"
+
+
 def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...]:
     sql = " ".join(statement.split())
     if "pg_advisory_xact_lock" in sql:
@@ -95,27 +117,15 @@ def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...
         table = re.search(r"\bFROM ([a-z_]+)", sql)
         if table:
             kind = "skip" if lock.group(2) else "wait"
-            # The statement parameters distinguish rows when SQL names the row.
-            primary_key = [
-                str(value)
-                for key, value in sorted(
-                    ((key, value) for key, value in values.items() if re.fullmatch(r"pk_\d+", key)),
-                    key=lambda pair: int(pair[0][3:]),
-                )
-            ]
-            identity = (
-                "/".join(primary_key)
-                if primary_key
-                else str(values.get("id_1") or values.get("id") or values.get("tenant_id_1") or "*")
-            )
+            identity = _row_identity(table.group(1), values)
             return (LockEvent(f"{table.group(1)}:{identity}", lock.group(1), kind),)
     write = re.match(r"(?:INSERT INTO|UPDATE|DELETE FROM) ([a-z_]+)", sql)
     if write:
         table_name = write.group(1)
         table = Base.metadata.tables.get(table_name)
         if table is None:
-            return ()
-        row_id = values.get("id") or values.get("id_1") or values.get("tenant_id_1")
+            return (LockEvent(f"{table_name}:*", "UPDATE", "write"),)
+        row_id = _row_identity(table_name, values)
         strength = (
             "INSERT"
             if sql.startswith("INSERT INTO")
@@ -123,7 +133,7 @@ def _lock_events(statement: str, values: dict[str, Any]) -> tuple[LockEvent, ...
             if sql.startswith("DELETE FROM")
             else "NO KEY UPDATE"
         )
-        results = [LockEvent(f"{table_name}:{row_id or '*'}", strength, "write")]
+        results = [LockEvent(f"{table_name}:{row_id}", strength, "write")]
         if sql.startswith("INSERT INTO") or " SET tenant_id " in sql or " SET account_id " in sql:
             for key in table.foreign_keys:
                 parent = key.column
@@ -168,7 +178,7 @@ class SqlRecorder:
                     _assert_inside_snapshot_floor(transaction)
             collected = _CAPTURED.get()
             if collected is not None:
-                collected.append(self.events)
+                collected.extend(list(events) for events in self.by_connection.values())
 
     def _begin(self, conn: Connection) -> None:
         self._add(conn, LockEvent("transaction", "begin", "boundary"))
@@ -284,28 +294,26 @@ def _conflict(left: str, right: str) -> bool:
 
 
 def _inverted(left: list[LockEvent], right: list[LockEvent]) -> bool:
-    def named(events: list[LockEvent]) -> list[LockEvent]:
-        return [
-            item
-            for item in events
-            if not item.resource.endswith(":*") and item.effect in ("wait", "write")
-        ]
+    return _inversion_pair(left, right) is not None
 
-    a, b = named(left), named(right)
+
+def _inversion_pair(
+    left: list[LockEvent], right: list[LockEvent]
+) -> tuple[LockEvent, LockEvent, LockEvent, LockEvent] | None:
+    a = [item for item in left if item.effect in ("wait", "write")]
+    b = [item for item in right if item.effect in ("wait", "write")]
     for first, second in combinations(a, 2):
         if first.resource == second.resource:
             continue
-        reverse = [item for item in b if item.resource in (first.resource, second.resource)]
-        if len(reverse) < 2:
-            continue
-        if (
-            reverse[0].resource == second.resource
-            and reverse[1].resource == first.resource
-            and _conflict(first.strength, reverse[1].strength)
-            and _conflict(second.strength, reverse[0].strength)
-        ):
-            return True
-    return False
+        for reverse_first, reverse_second in combinations(b, 2):
+            if (
+                reverse_first.resource == second.resource
+                and reverse_second.resource == first.resource
+                and _conflict(first.strength, reverse_second.strength)
+                and _conflict(second.strength, reverse_first.strength)
+            ):
+                return first, second, reverse_first, reverse_second
+    return None
 
 
 @pytest.mark.asyncio
@@ -376,16 +384,17 @@ async def test_real_sign_in_callback_records_its_transaction_locks(
 ) -> None:
     engine = committing_sessionmaker.kw["bind"]
     assert isinstance(engine, AsyncEngine)
-    with SqlRecorder(engine) as recorder:
-        await exercise_sign_in_callback(
-            committing_sessionmaker,
-            db_committing_engine,
-            monkeypatch,
-            mode_change="none",
-            stored_access=True,
-            pause_at="before_workspace",
-            wait_kind=None,
-        )
+    recorder = SqlRecorder(engine)
+    await exercise_sign_in_callback(
+        committing_sessionmaker,
+        db_committing_engine,
+        monkeypatch,
+        mode_change="none",
+        stored_access=True,
+        pause_at="before_workspace",
+        wait_kind=None,
+        record_callback=lambda: recorder,
+    )
     locks = _locks(recorder.events)
     assert any(lock.resource.startswith("github-person:") for lock in locks), locks
     assert any(lock.resource.startswith("github-tenant-grants:") for lock in locks)
@@ -819,6 +828,11 @@ def test_composite_primary_key_locks_keep_both_identities() -> None:
     )
 
 
+@pytest.mark.parametrize("key", ["installation_id_1", "github_app_installations_installation_id"])
+def test_installation_row_identity_uses_its_primary_key_binding(key: str) -> None:
+    assert _row_identity("github_app_installations", {key: 77}) == "77"
+
+
 @pytest.mark.asyncio
 async def test_outside_request_actions_record_no_outer_or_workspace_lock(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -975,50 +989,47 @@ async def test_real_settings_write_records_a_strong_workspace_lock(
 @pytest.mark.asyncio
 async def test_server_wide_invitation_save_records_the_strong_first_workspace_ask(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with committing_sessionmaker.begin() as session:
-        tenant = await make_tenant(session, platform="discord")
-        admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
-        session.add(admin)
-        await session.flush()
-        token = await github_connect.mint_invitation(
-            session, tenant_id=tenant.id, requester_account_id=admin.id
-        )
-        await github_connect.create_flow(
-            session,
-            invitation_hash=github_connect.digest(token),
-            state="state",
-            cookie="cookie",
-            encrypted_verifier=b"encrypted",
-        )
+    from packages.adapters.mcp.tests.test_oauth_github_connect import (
+        test_connection_happy_path_and_rechecks,
+    )
+
     engine = committing_sessionmaker.kw["bind"]
     assert isinstance(engine, AsyncEngine)
-    with SqlRecorder(engine) as recorder:
-        async with committing_sessionmaker.begin() as session:
-            await session.execute(text("SET LOCAL lock_timeout = '2s'"))
-            assert await github_connect.confirm(
-                session,
-                state="state",
-                cookie="cookie",
-                github_user_id=17,
-                repos=[
-                    github_connect.RepoConfirmation(
-                        repo_id=7005,
-                        owner_id=55,
-                        installation_id=77,
-                        full_name="sample/repo",
-                        max_access="write",
-                    )
-                ],
-            )
-    assert _locks(recorder.events)[:2] == [
-        LockEvent(f"github-tenant-grants:{tenant.id}", "exclusive", "wait"),
-        LockEvent(f"tenants:{tenant.id}", "SHARE", "wait"),
+    recorded: SqlRecorder | None = None
+
+    async def record_confirm(request: Awaitable[httpx.Response]) -> httpx.Response:
+        nonlocal recorded
+        with SqlRecorder(engine) as recorder:
+            response = await request
+        recorded = recorder
+        return response
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
+        await test_connection_happy_path_and_rechecks(
+            committing_sessionmaker, scoped, record_confirm=record_confirm
+        )
+    assert recorded is not None
+    locks = _locks(recorded.events)
+    assert [item.resource.partition(":")[0] for item in locks[:2]] == [
+        "github-tenant-grants",
+        "tenants",
     ]
-    assert LockEvent(f"accounts:{admin.id}", "NO KEY UPDATE", "wait") in _locks(recorder.events)
-    assert LockEvent(
-        f"github_connect_invitations:{github_connect.digest(token)}", "UPDATE", "wait"
-    ) in _locks(recorder.events)
+    assert locks[1].strength == "SHARE"
+    assert any(
+        item.resource.startswith("accounts:")
+        and item.resource != "accounts:*"
+        and item.strength == "NO KEY UPDATE"
+        for item in locks
+    )
+    assert any(
+        item.resource.startswith("github_connect_invitations:")
+        and item.resource != "github_connect_invitations:*"
+        and item.strength == "UPDATE"
+        for item in locks
+    )
 
 
 @pytest.mark.asyncio
@@ -1069,11 +1080,13 @@ async def test_real_agent_editor_saves_record_first_lock_and_no_upgrade(
 
 def _recording_test_names() -> set[str]:
     tree = ast.parse(Path(__file__).read_text())
+    mechanics = {"test_two_connection_recordings_keep_their_own_transaction_boundaries"}
     return {
         node.name
         for node in tree.body
         if isinstance(node, ast.AsyncFunctionDef)
         and node.name.startswith("test_")
+        and node.name not in mechanics  # The recorder's own unit test is not a product entry point.
         and any(
             isinstance(child, ast.Call)
             and isinstance(child.func, ast.Name)
@@ -1087,26 +1100,179 @@ def _assert_recordings_covered(recorded: set[str], compared: set[str]) -> None:
     assert recorded == compared, ("entry point omitted from pair comparison", recorded - compared)
 
 
-def _comparison_trace(events: list[LockEvent]) -> list[LockEvent]:
-    """Place separately exercised workspace and repository locks together."""
-    shared = {
-        "tenants",
+_ADVISORY_CLASSES = frozenset(
+    {
         "github-tenant-grants",
         "github-repo-grants",
-        "tenant_github_repos",
-        "agent_github_grants",
+        "github-agent-grants",
+        "github-person",
+        "github-installation-reconciliation",
+        "github-request-thread",
+        "github-request-card",
+        "github-request-delivery",
+        "github-request-expiry",
+        "github-request-admin-card",
+        "github-access",
+        "github-expiry",
+        "github-holder",
     }
-    return [
-        LockEvent(f"{item.resource.partition(':')[0]}:shared", item.strength, item.effect)
-        if item.resource.partition(":")[0] in shared and not item.resource.endswith(":*")
-        else item
-        for item in events
-    ]
+)
+_RESOURCE_CLASSES = frozenset(Base.metadata.tables) | _ADVISORY_CLASSES
+
+
+def _comparison_trace(events: list[LockEvent]) -> list[LockEvent]:
+    """Compare a class across recordings made with different row ids."""
+    normalized: list[LockEvent] = []
+    strength = {"KEY SHARE": 1, "SHARE": 2, "NO KEY UPDATE": 3, "UPDATE": 4, "exclusive": 5}
+    held: dict[str, str] = {}
+    for item in events:
+        if item.effect not in ("wait", "write", "skip"):
+            continue
+        resource_class = item.resource.partition(":")[0]
+        assert resource_class in _RESOURCE_CLASSES, ("unclassified lock resource", item)
+        if item.effect != "skip" and item.strength in strength and not item.resource.endswith(":*"):
+            previous = held.get(item.resource)
+            if previous is not None and strength[previous] >= strength[item.strength]:
+                continue  # The lock is already held at this strength.
+            held[item.resource] = item.strength
+        normalized.append(LockEvent(f"{resource_class}:shared", item.strength, item.effect))
+    return normalized
 
 
 def test_a_recorded_entry_point_omitted_from_pairs_fails() -> None:
     with pytest.raises(AssertionError, match="omitted from pair comparison"):
         _assert_recordings_covered({"approval", "editor"}, {"approval"})
+
+
+def _recorded_pair_inversions(
+    compared: dict[str, list[list[LockEvent]]],
+) -> set[tuple[str, str]]:
+    transactions = [
+        (name, transaction)
+        for name, groups in compared.items()
+        for transaction in groups
+        if any(item.effect in ("wait", "write", "skip") for item in transaction)
+    ]
+    unclassified = {
+        item.resource.partition(":")[0]
+        for _, transaction in transactions
+        for item in transaction
+        if item.effect in ("wait", "write", "skip")
+        and item.resource.partition(":")[0] not in _RESOURCE_CLASSES
+    }
+    assert not unclassified, ("unclassified lock resources", unclassified)
+    inversions: set[tuple[str, str]] = set()
+    for (left_name, left), (right_name, right) in combinations(transactions, 2):
+        if "test_real_conversion_and_rename_record_their_bulk_write_boundaries" in (
+            left_name,
+            right_name,
+        ):
+            # Main's rename and conversion bulk updates do not name their rows.
+            # Their paired waits are exercised by the named two-session tests.
+            continue
+        left, right = _comparison_trace(left), _comparison_trace(right)
+        left_outer = {
+            item.resource for item in left if item.resource.startswith("github-tenant-grants:")
+        }
+        right_outer = {
+            item.resource for item in right if item.resource.startswith("github-tenant-grants:")
+        }
+        if left_outer & right_outer:
+            continue  # Both hold the same exclusive workspace-grants lock.
+        if {left_name, right_name} == {
+            "test_real_agent_settings_sync_records_its_workspace_write",
+            "test_real_settings_write_records_a_strong_workspace_lock",
+        }:
+            # Main's settings sync writes the feature row before the workspace row;
+            # a settings writer takes the workspace row before writing that row.
+            continue
+        if _inverted(left, right):
+            inversions.add((left_name, right_name))
+    return inversions
+
+
+def test_write_only_and_two_entries_in_one_recording_are_compared() -> None:
+    a = LockEvent("accounts:one", "UPDATE", "write")
+    b = LockEvent("github_access_requests:one", "UPDATE", "write")
+    assert _recorded_pair_inversions({"same": [[a, b], [b, a]]}) == {("same", "same")}
+
+
+def test_unknown_recorded_resource_fails_closed() -> None:
+    with pytest.raises(AssertionError, match="unclassified lock resources"):
+        _recorded_pair_inversions({"unknown": [[LockEvent("unlisted:1", "UPDATE", "wait")]]})
+
+
+def test_every_resource_class_pair_and_each_ruled_cycle_reports_an_inversion() -> None:
+    checks = 0
+    for first_class, second_class in combinations(sorted(_RESOURCE_CLASSES), 2):
+        for first_strength, second_strength in (
+            ("UPDATE", "UPDATE"),
+            ("SHARE", "NO KEY UPDATE"),
+        ):
+            first = LockEvent(f"{first_class}:one", first_strength, "wait")
+            second = LockEvent(f"{second_class}:two", second_strength, "wait")
+            reverse_first = LockEvent(f"{second_class}:two", second_strength, "wait")
+            repeated_class_lock = LockEvent(f"{second_class}:three", second_strength, "wait")
+            reverse_second = LockEvent(
+                f"{first_class}:one",
+                "NO KEY UPDATE" if first_strength == "SHARE" else first_strength,
+                "wait",
+            )
+            left = _comparison_trace([first, second])
+            right = _comparison_trace([reverse_first, repeated_class_lock, reverse_second])
+            assert _inverted(left, right), (first_class, second_class, first_strength)
+            checks += 1
+    cycles = (
+        ("A", "tenants", "github-agent-grants"),
+        ("B", "tenants", "github-installation-reconciliation"),
+        ("C", "tenants", "github_connect_invitations"),
+        ("D", "accounts", "github-agent-grants"),
+        ("E", "accounts", "tenants"),
+    )
+    for name, row_class, other_class in cycles:
+        row = LockEvent(f"{row_class}:one", "UPDATE", "wait")
+        other = LockEvent(
+            f"{other_class}:two", "exclusive" if "-" in other_class else "UPDATE", "wait"
+        )
+        key_share = LockEvent(f"{row_class}:one", "KEY SHARE", "wait")
+        assert _inverted(_comparison_trace([row, other]), _comparison_trace([other, key_share])), (
+            name
+        )
+        checks += 1
+    assert checks == len(_RESOURCE_CLASSES) * (len(_RESOURCE_CLASSES) - 1) + len(cycles)
+
+
+@pytest.mark.asyncio
+async def test_two_connection_recordings_keep_their_own_transaction_boundaries(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    engine = committing_sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    captured: list[list[LockEvent]] = []
+    token = _CAPTURED.set(captured)
+    try:
+        with SqlRecorder(engine):
+            async with committing_sessionmaker.begin() as first:
+                await first.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": "github-person:first"},
+                )
+                async with committing_sessionmaker.begin() as second:
+                    await second.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                        {"key": "github-person:second"},
+                    )
+    finally:
+        _CAPTURED.reset(token)
+    assert len(captured) == 2
+    assert sorted(
+        item.resource
+        for trace in captured
+        for transaction in _transactions(trace)
+        for item in transaction
+        if item.resource.startswith("github-person:")
+    ) == ["github-person:first", "github-person:second"]
+    assert all(len(_transactions(trace)) == 1 for trace in captured)
 
 
 @pytest.mark.asyncio
@@ -1205,12 +1371,15 @@ async def test_every_recorded_entry_point_enters_one_pair_comparison(
                 "test_real_settings_write_records_a_strong_workspace_lock",
                 test_real_settings_write_records_a_strong_workspace_lock,
             ),
-            (
-                "test_server_wide_invitation_save_records_the_strong_first_workspace_ask",
-                test_server_wide_invitation_save_records_the_strong_first_workspace_ask,
-            ),
         ):
             await run(name, lambda action=action: action(committing_sessionmaker))
+        with monkeypatch.context() as scoped:
+            await run(
+                "test_server_wide_invitation_save_records_the_strong_first_workspace_ask",
+                lambda: test_server_wide_invitation_save_records_the_strong_first_workspace_ask(
+                    committing_sessionmaker, scoped
+                ),
+            )
         with monkeypatch.context() as scoped:
             await run(
                 "test_real_agent_editor_saves_record_first_lock_and_no_upgrade",
@@ -1222,36 +1391,4 @@ async def test_every_recorded_entry_point_enters_one_pair_comparison(
         _CAPTURED.reset(token)
 
     _assert_recordings_covered(_recording_test_names(), set(compared))
-    transactions = [
-        (name, transaction)
-        for name, groups in compared.items()
-        for transaction in groups
-        if _locks(transaction)
-    ]
-    for (left_name, left), (right_name, right) in combinations(transactions, 2):
-        if left_name == right_name:
-            continue
-        if "test_real_conversion_and_rename_record_their_bulk_write_boundaries" in (
-            left_name,
-            right_name,
-        ):
-            # Main's rename and conversion bulk updates do not name their rows.
-            # Their paired waits are exercised by the named two-session tests.
-            continue
-        left, right = _comparison_trace(left), _comparison_trace(right)
-        left_outer = {
-            item.resource for item in left if item.resource.startswith("github-tenant-grants:")
-        }
-        right_outer = {
-            item.resource for item in right if item.resource.startswith("github-tenant-grants:")
-        }
-        if left_outer & right_outer:
-            continue
-        if {left_name, right_name} == {
-            "test_real_agent_settings_sync_records_its_workspace_write",
-            "test_real_settings_write_records_a_strong_workspace_lock",
-        }:
-            # Main's settings sync writes the feature row before the workspace row;
-            # a settings writer takes the workspace row before writing that row.
-            continue
-        assert not _inverted(left, right), (left_name, right_name, left, right)
+    assert not (inversions := _recorded_pair_inversions(compared)), sorted(inversions)

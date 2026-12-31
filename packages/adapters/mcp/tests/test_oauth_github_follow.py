@@ -280,6 +280,7 @@ async def test_follow_org_save_refuses_stored_admin_demoted_during_grants_wait(
         async with hang_limit("follow-org save after admin demotion"):
             response = await saving
         assert response.status_code == 403
+        assert "Ask an admin to turn this on." in response.text
         assert await editor.grants() == {}
         assert not await _follows(editor)
 
@@ -308,6 +309,7 @@ async def test_follow_org_demotion_during_confirmation_account_wait_is_refused(
         async with hang_limit("follow-org save after confirmation's account lock"):
             denied = await saving
         assert denied.status_code == 403
+        assert "Ask an admin to turn this on." in denied.text
         assert await editor.grants() == {}
         assert not await _follows(editor)
         async with editor.sessionmaker() as session:

@@ -3666,7 +3666,8 @@ class TaskContinuation(Base):
         ),
         CheckConstraint(
             "reason IN ('task_handoff', 'private_input_applied', 'timer', "
-            "'github_access_ready', 'watch_fired', 'job_finished', 'watch_report', "
+            "'github_access_ready', 'github_person_continuing', 'watch_fired', "
+            "'job_finished', 'watch_report', "
             "'confirmed_call')",
             name="ck_task_continuations_reason",
         ),

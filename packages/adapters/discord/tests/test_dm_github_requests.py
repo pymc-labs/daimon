@@ -504,6 +504,20 @@ async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(dm: Dm, 
     assert "An admin added" not in chat.text and "access is ready" not in chat.text
 
 
+async def test_sign_in_wake_does_not_become_an_admin_action_after_mode_changes(dm: Dm) -> None:
+    chat = await ask(dm, admin=False)
+    async with dm.sessions.begin() as session:
+        assert await ready_and_continue(session, tenant_id=dm.tenant_id, request_id=chat.request.id)
+    async with dm.sessions.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+    assert await chat.goes_on() == [ANSWER]
+    assert "✓ helper is continuing." in chat.text
+    assert "An admin added" not in chat.text and "access is ready" not in chat.text
+
+
 @pytest.mark.parametrize(
     ("own_level", "expected"),
     [("write", "ready"), ("read", "unavailable"), (None, "waiting"), ("unsettled", "waiting")],

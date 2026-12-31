@@ -140,23 +140,25 @@ def _may_save_agent_now(
     follow_save: bool,
     live_agent_read: bool,
     deployment_default_set: bool,
-) -> bool:
-    """Main's save rule applied to the account and invitation locked by confirmation."""
+) -> str | None:
+    """Main's save refusal, or None, from rows locked by confirmation."""
     if (
         invitation is None
         or requester is None
         or requester.account_id != invitation.requester_account_id
         or requester.tenant_id != invitation.tenant_id
     ):
-        return False
+        return _NO_LONGER_MANAGES
     if invitation.operator_issued:
-        return requester.role is Role.ADMIN
+        return None if requester.role is Role.ADMIN else _NO_LONGER_MANAGES
     if invitation.agent_id is not None and (not live_agent_read or not deployment_default_set):
-        return False
+        return _NO_LONGER_MANAGES
     manages = owns_now if entered_as_owner else attested
-    if invitation.agent_id is None:
-        manages = True
-    return manages and (not follow_save or (attested and requester.role is Role.ADMIN))
+    if not manages:
+        return _NO_LONGER_MANAGES
+    if follow_save and (not attested or requester.role is not Role.ADMIN):
+        return "Ask an admin to turn this on."
+    return None
 
 
 ADMIN_RETRY = "Couldn't confirm you're still an admin. Try again in a minute."
@@ -1472,7 +1474,7 @@ class GitHubConnectFlow:
                     session, account_id=invitation.requester_account_id
                 )
                 owns_before_confirm = await self._requester_owns_agent(session, invitation, live)
-                manages = _may_save_agent_now(
+                refusal = _may_save_agent_now(
                     invitation,
                     transaction_requester,
                     entered_as_owner=acts_as_owner,
@@ -1482,12 +1484,8 @@ class GitHubConnectFlow:
                     live_agent_read=live is not None,
                     deployment_default_set=self._deployment_default is not None,
                 )
-                if not manages:
-                    return _error(_NO_LONGER_MANAGES, 403)
-                if follow_id is not None and (
-                    transaction_requester is None or transaction_requester.role is not Role.ADMIN
-                ):
-                    return _error("Ask an admin to turn this on.", 403)
+                if refusal is not None:
+                    return _error(refusal, 403)
                 save_stage = "lock_requests"
                 prelocked_request_ids = await lock_confirmed_request_repos(
                     session,
@@ -1504,7 +1502,7 @@ class GitHubConnectFlow:
                     github_user_id=github_user_id,
                     repos=repos,
                     verified_platform_admin=still_admin,
-                    requester_manages_agent=manages,
+                    requester_manages_agent=True,
                     expected_agent_snapshot=snapshot,
                 )
                 if saved:
@@ -1517,22 +1515,22 @@ class GitHubConnectFlow:
                         session, account_id=invitation.requester_account_id
                     )
                     if current_invitation is None or locked_requester is None:
-                        raise _SaveAuthorityChanged
+                        raise _SaveAuthorityChanged(_NO_LONGER_MANAGES)
                     owns_now = await self._requester_owns_agent(session, current_invitation, live)
-                    if (
-                        current_invitation.requester_account_id != invitation.requester_account_id
-                        or not _may_save_agent_now(
-                            current_invitation,
-                            locked_requester,
-                            entered_as_owner=acts_as_owner,
-                            owns_now=owns_now,
-                            attested=still_admin,
-                            follow_save=follow_id is not None,
-                            live_agent_read=live is not None,
-                            deployment_default_set=self._deployment_default is not None,
-                        )
-                    ):
-                        raise _SaveAuthorityChanged
+                    refusal = _may_save_agent_now(
+                        current_invitation,
+                        locked_requester,
+                        entered_as_owner=acts_as_owner,
+                        owns_now=owns_now,
+                        attested=still_admin,
+                        follow_save=follow_id is not None,
+                        live_agent_read=live is not None,
+                        deployment_default_set=self._deployment_default is not None,
+                    )
+                    if current_invitation.requester_account_id != invitation.requester_account_id:
+                        refusal = _NO_LONGER_MANAGES
+                    if refusal is not None:
+                        raise _SaveAuthorityChanged(refusal)
                     save_stage = "record_installations"
                     await _record_installations(session, details, repos, observed_refreshes)
                     save_stage = "remove_grants"
@@ -1659,8 +1657,8 @@ class GitHubConnectFlow:
             github_app_installations.StaleInstallationSnapshotError,
         ):
             return _error(_CHANGED, 409, retry_confirm_url)
-        except _SaveAuthorityChanged:
-            return _error(_NO_LONGER_MANAGES, 403, retry_confirm_url)
+        except _SaveAuthorityChanged as exc:
+            return _error(str(exc), 403, retry_confirm_url)
         except github_access.InstallationLimitError as exc:
             return _error(
                 str(exc),
