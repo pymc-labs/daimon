@@ -43,6 +43,7 @@ CALLS = {
     "transport.py SDKTransport.delete_interaction self._raw.delete": (1, "reply not read"),
     "transport.py SDKTransport.get self._interactions.with_raw_response.get": (1, "reader"),
     "transport.py SDKTransport.open_stream self._interactions.get": (1, "events: only a wake-up"),
+    "transport.py SDKTransport.see_environment self._raw.get": (1, "status only, body not read"),
     "transport.py SDKTransport.upload_archive self._raw.put": (1, "reply not read"),
 }
 
