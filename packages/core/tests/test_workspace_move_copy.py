@@ -478,6 +478,18 @@ async def test_retire_dropped_copy_uses_one_request_and_reconciles_the_missing_c
     [
         ("live", 0, [], None),
         ("archived", 1, ["deleted"], None),
+        (
+            "archived_listing_live",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
+        (
+            "archived_unlisted",
+            0,
+            [],
+            "The source memory store's state could not be proven. This copy was not deleted.",
+        ),
         ("absent", 1, ["deleted"], None),
         (
             "malformed_page_two",
@@ -515,6 +527,20 @@ async def test_retirement_requires_proof_the_source_is_archived_or_gone(
                 return httpx.Response(
                     200, json={"data": [], "next_page": "bad"} if cursor is None else {"error": "x"}
                 )
+            if evidence in {"archived", "archived_listing_live"}:
+                listed_at = "2026-01-01T00:00:00Z" if evidence == "archived" else None
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "memstore_source",
+                                "type": "memory_store",
+                                "archived_at": listed_at,
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(200, json={"data": []})
         assert request.url.path == "/v1/memory_stores/memstore_source"
         source_gets.append("fetch")
@@ -527,7 +553,7 @@ async def test_retirement_requires_proof_the_source_is_archived_or_gone(
             json={
                 "id": "memstore_source",
                 "type": "memory_store",
-                "archived_at": "2026-01-01T00:00:00Z" if evidence == "archived" else None,
+                "archived_at": None if evidence == "live" else "2026-01-01T00:00:00Z",
             },
         )
 

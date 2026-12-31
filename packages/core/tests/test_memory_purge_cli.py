@@ -53,6 +53,7 @@ def _no_pacing(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) 
     name = cast(str, request.node.name)  # pyright: ignore[reportUnknownMemberType]
     if name.split("[")[0] not in {
         "test_memory_evidence_paces_each_http_attempt",
+        "test_purge_pacing_obeys_only_bounded_retry_hints",
         "test_mutation_wait_finishes_before_opening_ownership_session",
     }:
         monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL", 0)
@@ -2443,3 +2444,88 @@ async def test_apply_counts_missing_pointer_rows_separately_from_store_ids(
     assert report["missing_row_ids"] == ["memstore_absent"]
     with pytest.raises(PurgeRefused, match=r"\b2 missing rows\b"):
         await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("2", [0.2, 2.0]),
+        ("60", [0.2, 60.0]),
+        ("61", [0.2, 0.2]),
+        ("1e100", [0.2, 0.2]),
+    ],
+)
+async def test_purge_pacing_obeys_only_bounded_retry_hints(
+    header: str, expected: list[float]
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import (  # pyright: ignore[reportPrivateUsage]
+        _Paced,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    now = 0.0
+    sleeps: list[float] = []
+    requests: list[str] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
+        return httpx.Response(
+            200,
+            json={"id": "memstore_1", "type": "memory_store"},
+            headers={"Retry-After": header},
+        )
+
+    paced = _Paced(clock=clock, sleep=sleep)
+    paced.next_at = 0.2
+    async with build_fake_anthropic(reply) as client:
+        stores = client.with_middleware(paced).beta.memory_stores.with_raw_response
+        await stores.retrieve("memstore_1")
+        await stores.retrieve("memstore_1")
+
+    assert requests == ["GET", "GET"]
+    assert sleeps == expected
+
+
+def test_purge_review_preserves_last_proof_that_a_store_is_absent() -> None:
+    from collections import Counter
+
+    from daimon.adapters.cli.commands.memory_purge import (  # pyright: ignore[reportPrivateUsage]
+        _record_review,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    workspace = "00000000-0000-0000-0000-000000000001"
+    group: Counter[str] = Counter({"not_found_rows": 1})
+    absent = {
+        "store_id": "memstore_s",
+        "workspace_id": workspace,
+        "kind": "agent",
+        "reason": "store not found",
+    }
+    snapshot: dict[str, Any] = {
+        "local": {workspace},
+        "counts": {(workspace, "agent"): group},
+        "missing_row_ids": ["memstore_s"],
+        "review_store_ids": [],
+        "for_person": [absent],
+        "observations": [absent],
+    }
+
+    _record_review(snapshot, {**absent, "reason": "provider fetch failed"})
+    assert snapshot["review_store_ids"] == []
+    assert snapshot["for_person"] == [absent]
+    assert snapshot["observations"] == [absent]
+    assert group == {"not_found_rows": 1}
+
+    _record_review(
+        snapshot, {**absent, "store_id": "memstore_t", "reason": "provider fetch failed"}
+    )
+    assert snapshot["review_store_ids"] == ["memstore_t"]
+    assert group["for_person"] == 1

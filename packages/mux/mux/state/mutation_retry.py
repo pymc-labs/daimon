@@ -24,10 +24,11 @@ from __future__ import annotations
 import email.utils
 import math
 import random as _random
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from pydantic import JsonValue
 
@@ -41,6 +42,10 @@ RetryStop = Literal[
     "budget_exhausted",
     "cancelled",
 ]
+
+
+#: The longest provider wait anything here obeys. A longer hint is not slept on.
+MAX_RETRY_AFTER_S: Final = 60.0
 
 
 @dataclass(frozen=True)
@@ -126,7 +131,7 @@ class MutationRetryPolicy:
     max_elapsed_s: float = 90.0
     base_delay_s: float = 0.5
     max_delay_s: float = 8.0
-    max_retry_after_s: float = 60.0
+    max_retry_after_s: float = MAX_RETRY_AFTER_S
 
     def __post_init__(self) -> None:
         if self.max_attempts < 1:
@@ -204,13 +209,17 @@ def parse_retry_after(headers: Mapping[str, str], *, now: datetime) -> float | N
     return max((when - now).total_seconds(), 0.0)
 
 
+_DECIMAL = re.compile(r"-?\d+(\.\d+)?", re.ASCII)
+
+
 def _finite(value: str | None) -> float | None:
     if value is None:
         return None
-    try:
-        number = float(value.strip())
-    except ValueError:
+    text = value.strip()
+    # Plain decimal seconds only: `float` also reads "1e100", "1_000_000" and "inf".
+    if _DECIMAL.fullmatch(text) is None:
         return None
+    number = float(text)
     return number if math.isfinite(number) else None
 
 

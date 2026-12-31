@@ -57,6 +57,7 @@ from daimon.core.workspace_move_copy import (
     resolve_memory_store_deletion,
 )
 from mux.drivers.anthropic import MemoryStoreDeleteAttempt, retry_after_from_headers
+from mux.state.mutation_retry import MAX_RETRY_AFTER_S
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -333,7 +334,7 @@ class _Paced(Middleware):
         self.next_at = self._clock() + _MIN_REQUEST_INTERVAL
         response = await call_next(request)
         after = retry_after_from_headers(response.headers)
-        if after is not None:
+        if after is not None and after <= MAX_RETRY_AFTER_S:
             self.next_at = max(self.next_at, self._clock() + after)
         return response
 
@@ -854,6 +855,9 @@ def _record_review(snapshot: dict[str, Any], item: dict[str, str | None]) -> Non
     def same_entry(other: dict[str, str | None]) -> bool:
         return all(item[key] == other[key] for key in ("store_id", "workspace_id", "kind"))
 
+    if item["store_id"] in snapshot["missing_row_ids"]:
+        # The last look proved this store absent: an earlier failed read is not a review.
+        return
     known = any(same_entry(other) for other in snapshot["for_person"])
     for field in ("observations", "for_person"):
         snapshot[field] = [other for other in snapshot[field] if not same_entry(other)] + [item]

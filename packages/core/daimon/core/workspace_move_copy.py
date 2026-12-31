@@ -70,6 +70,7 @@ from mux.drivers.anthropic import (
     MemoryStoreRead,
     WorkspaceCopy,
 )
+from mux.state.mutation_retry import MAX_RETRY_AFTER_S
 from pydantic import BaseModel, JsonValue
 
 #: Agent fields a copy carries. Everything else is set by the API.
@@ -866,7 +867,7 @@ async def _dropped_store_outcome(target: Workspace, store_id: str) -> MemoryStor
     attempt = await target.delete_memory_store(store_id)
 
     async def fetch() -> bool | None:
-        if attempt.retry_after_s:
+        if attempt.retry_after_s and attempt.retry_after_s <= MAX_RETRY_AFTER_S:
             await asyncio.sleep(attempt.retry_after_s)
         return {"found": True, "absent": False, "unknown": None}[
             (await target.read_memory_store(store_id)).state
@@ -887,7 +888,11 @@ async def _source_store_gone(
     """True for archived or absent by both reads. False for live. None for unknown."""
     read = await source.read_memory_store(store_id)
     if read.state == "found":
-        return (read.store or {}).get("archived_at") is not None
+        if (read.store or {}).get("archived_at") is None:
+            return False
+        # Archived by the fetch counts only when the listing read the same store archived.
+        twin = next((store for store in listed or () if store.id == store_id), None)
+        return True if twin is not None and twin.archived_at is not None else None
     if (
         read.state == "absent"
         and listed is not None
