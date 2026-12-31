@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import hmac
@@ -9,12 +10,13 @@ import json
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, NoReturn, Protocol, cast, runtime_checkable
+from typing import Any, Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -25,6 +27,7 @@ from pydantic import JsonValue
 
 from mux.contracts.errors import ProviderErrorCategory, bounded_retry_after, redact_native_text
 from mux.contracts.ids import SkillRef
+from mux.drivers.clients import key_digest
 from mux.drivers.gemini.mcp_auth import (
     RedactedCredential,
     contains_secret,
@@ -58,11 +61,15 @@ type Object = dict[str, JsonValue]
 
 
 class DispatchCheck(Protocol):
-    """Raise ContainmentRefused to stop the dispatch. Report only ids, kinds, counts or digests."""
+    """Raise ContainmentRefused to stop the run. Report only ids, kinds, counts or digests."""
 
+    async def session(self, session_id: str) -> None: ...
     async def request(self, final: Mapping[str, JsonValue]) -> None: ...
     async def environment(self, config: Mapping[str, JsonValue]) -> None: ...
     async def upload(self, environment_id: str, path: str, archive: bytes) -> None: ...
+    async def made(
+        self, kind: Literal["interaction", "environment"], provider_id: str, key_digest: str
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,34 @@ class DispatchFacts:
 
 
 dispatch_facts: ContextVar[DispatchFacts | None] = ContextVar("dispatch_facts", default=None)
+
+
+@dataclass
+class DispatchCompletion:
+    """Keep a post-acceptance failure until the driver records the provider id."""
+
+    error: Exception | asyncio.CancelledError | None = None
+
+    def finish(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+
+_dispatch_completion: ContextVar[DispatchCompletion | None] = ContextVar(
+    "dispatch_completion", default=None
+)
+
+
+@contextmanager
+def dispatching(facts: DispatchFacts) -> Iterator[DispatchCompletion]:
+    completion = DispatchCompletion()
+    facts_token = dispatch_facts.set(facts)
+    completion_token = _dispatch_completion.set(completion)
+    try:
+        yield completion
+    finally:
+        _dispatch_completion.reset(completion_token)
+        dispatch_facts.reset(facts_token)
 
 
 @dataclass(frozen=True)
@@ -807,7 +842,7 @@ class SDKTransport:
         mcp_tokens: set[RedactedCredential] | None = None,
         dispatch_check: DispatchCheck | None = None,
     ) -> None:
-        self._dispatch_check = dispatch_check
+        self.dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = (
             storage_tokens if storage_tokens is not None else set()
@@ -823,6 +858,55 @@ class SDKTransport:
         self._interactions = nextgen.with_options(max_retries=0).interactions
         self._raw = nextgen.with_options(max_retries=0)
         self._models = client.aio.models
+
+    async def _finish_create[T](self, call: Coroutine[Any, Any, T]) -> T:
+        """Keep a checked POST alive until its reply and notification settle."""
+        if self.dispatch_check is None:
+            return await call
+        driver_completion = _dispatch_completion.get()
+        completion = driver_completion or DispatchCompletion()
+        # The child shares the completion slot. The caller still owns accounting
+        # and recording the acceptance, including when it was cancelled.
+        token = _dispatch_completion.set(completion)
+        try:
+            create = asyncio.create_task(call)
+        finally:
+            _dispatch_completion.reset(token)
+        while not create.done():
+            try:
+                await asyncio.shield(create)
+            except asyncio.CancelledError as error:
+                completion.error = error
+            except Exception:
+                break  # Read the provider failure from the task below.
+        try:
+            result = create.result()
+        except Exception:
+            completion.finish()  # A cancelled caller must not attempt a fallback.
+            raise
+        if driver_completion is None:
+            completion.finish()
+        return result
+
+    async def _made(
+        self,
+        kind: Literal["interaction", "environment"],
+        identity: str,
+        response: httpx.Response,
+    ) -> None:
+        check = self.dispatch_check
+        if check is None:
+            return
+        completion = _dispatch_completion.get()
+        assert completion is not None, "checked creates own an acceptance completion"
+        try:
+            key = response.request.headers.get("x-goog-api-key")
+            if not key:
+                raise ValueError("checked dispatch requires an API key")
+            await check.made(kind, identity, key_digest(key))
+        except (Exception, asyncio.CancelledError) as error:
+            if completion.error is None:
+                completion.error = error
 
     def mount_echo_digests(self, interaction_id: str) -> frozenset[str]:
         """Digests of the mount headers this transport sent for `interaction_id`."""
@@ -880,22 +964,28 @@ class SDKTransport:
 
     async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
         body = dict(config)
-        if self._dispatch_check is not None:
-            await self._dispatch_check.environment(body)
-        response = await provider_call(
-            self._raw.post(
-                f"/{self._raw.api_version}/environments",
-                cast_to=httpx.Response,
-                body=body,
-                options={"headers": {"Api-Revision": API_REVISION}},
+        if self.dispatch_check is not None:
+            await self.dispatch_check.environment(body)
+
+        async def create() -> str:
+            response = await provider_call(
+                self._raw.post(
+                    f"/{self._raw.api_version}/environments",
+                    cast_to=httpx.Response,
+                    body=body,
+                    options={"headers": {"Api-Revision": API_REVISION}},
+                )
             )
-        )
-        try:
-            return string(object_value(cast(JsonValue, response.json()))["id"])
-        except (KeyError, ValueError, TypeError):
-            raise ProviderError(
-                "upstream", retryable=False, native_code="malformed_environment"
-            ) from None
+            try:
+                identity = string(object_value(cast(JsonValue, response.json()))["id"])
+            except (KeyError, ValueError, TypeError):
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="malformed_environment"
+                ) from None
+            await self._made("environment", identity, response)
+            return identity
+
+        return await self._finish_create(create())
 
     async def create_self_hosted_environment(self) -> tuple[str, str]:
         response = await provider_call(
@@ -918,8 +1008,8 @@ class SDKTransport:
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
     ) -> None:
         params = {"extract": "true", **({"overwrite": "true"} if overwrite else {})}
-        if self._dispatch_check is not None:
-            await self._dispatch_check.upload(environment_id, path, archive)
+        if self.dispatch_check is not None:
+            await self.dispatch_check.upload(environment_id, path, archive)
         await provider_call(
             self._raw.put(
                 # A trailing slash names the directory the archive unpacks into.
@@ -1091,7 +1181,7 @@ class SDKTransport:
         )
         capped = model_request(bounded)
         selector = string(bounded["model" if capped else "agent"])
-        if self._dispatch_check is not None:
+        if self.dispatch_check is not None:
             # Include the SDK's default fields in its merge order, so the check
             # sees the full body even when a caller omitted one of them.
             if capped:
@@ -1099,44 +1189,51 @@ class SDKTransport:
             else:
                 body = {"input": [], "background": True, "store": True, "agent": selector}
             bounded = {**body, **bounded}
-            await self._dispatch_check.request(bounded)
-        if capped:
-            response = await provider_call(
-                self._interactions.with_raw_response.create(
-                    model=selector,
-                    input=[],
-                    background=True,
-                    store=True,
-                    extra_body=bounded,
-                    extra_headers={"Api-Revision": API_REVISION},
+            await self.dispatch_check.request(bounded)
+
+        async def create() -> Object:
+            if capped:
+                response = await provider_call(
+                    self._interactions.with_raw_response.create(
+                        model=selector,
+                        input=[],
+                        background=True,
+                        store=True,
+                        extra_body=bounded,
+                        extra_headers={"Api-Revision": API_REVISION},
+                    )
                 )
-            )
-        else:
-            response = await provider_call(
-                self._interactions.with_raw_response.create(
-                    agent=selector,
-                    input=[],
-                    background=True,
-                    store=True,
-                    extra_body=bounded,
-                    extra_headers={"Api-Revision": API_REVISION},
+            else:
+                response = await provider_call(
+                    self._interactions.with_raw_response.create(
+                        agent=selector,
+                        input=[],
+                        background=True,
+                        store=True,
+                        extra_body=bounded,
+                        extra_headers={"Api-Revision": API_REVISION},
+                    )
                 )
-            )
-        if protected:
-            created = self._protected_interaction(response.http_response)
-        else:
-            parsed = await response.parse()
-            created = object_value(
-                cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
-            )
-        identity = created.get("id")
-        if token is not None and isinstance(identity, str) and identity:
-            # Keyed to the accepted interaction, so it can clear only that echo later.
-            self._mount_echoes.add(identity, {mount_header_digest("Bearer " + token)})
-        if isinstance(identity, str) and identity:
-            # Persisted with the acceptance, so a restarted worker can clear this echo.
-            self._mount_echoes.add(identity, {mcp_header_digest("Bearer " + t) for t in mcp_sent})
-        return created
+            if protected:
+                created = self._protected_interaction(response.http_response)
+            else:
+                parsed = await response.parse()
+                created = object_value(
+                    cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
+                )
+            identity = created.get("id")
+            if token is not None and isinstance(identity, str) and identity:
+                # Keyed to the accepted interaction, so it can clear only that echo later.
+                self._mount_echoes.add(identity, {mount_header_digest("Bearer " + token)})
+            if isinstance(identity, str) and identity:
+                # Persisted with the acceptance, so a restarted worker can clear this echo.
+                self._mount_echoes.add(
+                    identity, {mcp_header_digest("Bearer " + t) for t in mcp_sent}
+                )
+                await self._made("interaction", identity, response.http_response)
+            return created
+
+        return await self._finish_create(create())
 
     async def get(self, interaction_id: str) -> Object:
         response = await provider_call(

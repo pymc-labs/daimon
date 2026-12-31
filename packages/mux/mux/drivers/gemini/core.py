@@ -6,8 +6,7 @@ import hashlib
 import logging
 import posixpath
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Final, NoReturn, Protocol
 from uuid import uuid4
@@ -101,6 +100,7 @@ from mux.drivers.gemini.storage import (
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
     NO_TOOLS_TOOL,
+    DispatchCheck,
     DispatchFacts,
     EnvironmentTransport,
     Object,
@@ -108,7 +108,7 @@ from mux.drivers.gemini.transport import (
     SelfHostedTransport,
     Transport,
     close_iterator,
-    dispatch_facts,
+    dispatching,
     object_value,
     relative_path,
     string,
@@ -168,15 +168,6 @@ def contained_tools(spec: SessionSpec) -> Object | None:
 
 def _dispatch_facts(record: SessionRecord, pin: SkillRef | None = None) -> DispatchFacts:
     return DispatchFacts(record.session.ref.id, record.environment_id, record.current, pin)
-
-
-@contextmanager
-def _dispatching(facts: DispatchFacts) -> Iterator[None]:
-    token = dispatch_facts.set(facts)
-    try:
-        yield
-    finally:
-        dispatch_facts.reset(token)
 
 
 def transient_read_failure(error: ProviderError) -> bool:
@@ -249,11 +240,7 @@ class Base:
         self._gcs_secrets = gcs_secrets
 
     def _needs_environment(self, record: SessionRecord) -> bool:
-        return (
-            self._native_agent is not None
-            and record.environment_id is None
-            and contained_tools(record.spec) is not None
-        )
+        return record.environment_id is None and contained_tools(record.spec) is not None
 
     def _mcp_request(
         self, records: Records, scope: Scope, spec: SessionSpec, *, omit: Sequence[str] = ()
@@ -299,6 +286,7 @@ class Base:
         if self._max_output_tokens is not None:
             if (
                 self._native_agent is not None
+                or contained is not None
                 or spec.environment is not None
                 or spec.resources
                 or spec.skills
@@ -322,6 +310,8 @@ class Base:
                     env.spec, files=inline_files(records, scope, self._account, env.spec.sources)
                 )
             )
+        if contained is not None and isinstance(environment, str):
+            refuse("session_resources")
         # A session's own skills (a template's copies) mount beside the agent's.
         pins = tuple(p for p in (*(agent.spec.skills or ()), *spec.skills) if p.id not in omit)
         mounted = skill_sources(records, scope, self._account, pins)
@@ -992,6 +982,9 @@ class GeminiSessions(Base):
                 id_ = self._new_session(
                     records, scope, spec, key, digest, thread, string(ext.value["binding_id"]), refs
                 )
+                check: DispatchCheck | None = getattr(self._transport, "dispatch_check", None)
+                if check is not None:
+                    await check.session(id_)
         if replay:
             async with self._storage.read(session_keys(id_)) as records:
                 prior = self._record(records, scope, self._ref(scope, id_, "session"))
@@ -1098,6 +1091,7 @@ class GeminiSessions(Base):
                 if not record.uploading and not needs_environment:
                     return record.session
                 config = self._environment_config(record)
+                facts = _dispatch_facts(record)
                 if environments is None or (
                     record.uploading and (self._skill_files is None or replaced > 2)
                 ):
@@ -1121,6 +1115,7 @@ class GeminiSessions(Base):
                         for p in pending
                     }
                     environment_id = record.environment_id
+                upload_facts = {p.id: _dispatch_facts(record, p) for p in pending}
             if not plain:
                 await self._discard(environments, stale)
                 continue
@@ -1139,16 +1134,8 @@ class GeminiSessions(Base):
                 await self._discard(environments, stale)
                 continue
             if environment_id is None:
-                async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
-                    record = self._record(records, scope, ref)
-                    if (
-                        record.environment_id is not None
-                        or self._environment_config(record) != config
-                    ):
-                        continue
-                    facts = _dispatch_facts(record)
                 try:
-                    with _dispatching(facts):
+                    with dispatching(facts) as completion:
                         made = await environments.create_environment(config)
                 except ProviderError as error:
                     if error.retryable or (needs_environment and not pending):
@@ -1175,9 +1162,12 @@ class GeminiSessions(Base):
                     if saved:
                         record.environment_id = made
                         record.workspace_expires_at = now() + timedelta(days=7)
+                        upload_facts = {p.id: _dispatch_facts(record, p) for p in pending}
                 if not saved:
                     await self._discard(environments, made)
+                    completion.finish()
                     continue
+                completion.finish()
                 environment_id = made
             if not pending:
                 continue  # The environment id has been saved. There is no upload to settle.
@@ -1185,9 +1175,7 @@ class GeminiSessions(Base):
                 failed: list[str] | None = [
                     p.id
                     for p in pending
-                    if not await self._upload(
-                        scope, ref, environment_id, p, archives[p.id], manifests[p.id]
-                    )
+                    if not await self._upload(upload_facts[p.id], archives[p.id], manifests[p.id])
                 ]
             except ProviderError as error:
                 if error.category != "not_found":
@@ -1285,25 +1273,22 @@ class GeminiSessions(Base):
 
     async def _upload(
         self,
-        scope: Scope,
-        ref: ResourceRef,
-        environment_id: str,
-        pin: SkillRef,
+        facts: DispatchFacts,
         archive: bytes | None,
         uploaded: UploadedBundle,
     ) -> bool:
         """Place one skill's files in its own environment, then check their sizes."""
         assert isinstance(self._transport, EnvironmentTransport), "checked by _prepare"
         assert archive is not None, "checked by _prepare"
+        environment_id, pin = facts.environment_id, facts.pin
+        assert environment_id is not None and pin is not None, "captured for the skill upload"
         path = f"{UPLOAD_ROOT}/{pin.id}"
         expected = {file: size for file, size, _ in uploaded.files}
         for delay in (*UPLOAD_RETRY_DELAYS_S, None):
             try:
                 # The environment was made for this session, so a conflict is only ever
                 # an earlier try of ours: replace it.
-                async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
-                    facts = _dispatch_facts(self._record(records, scope, ref), pin)
-                with _dispatching(facts):
+                with dispatching(facts):
                     await self._transport.upload_archive(
                         environment_id, path, archive, overwrite=True
                     )
@@ -1353,7 +1338,7 @@ class GeminiSessions(Base):
             if not fresh or not (self._plain_sources(config) and self._valid_network(config)):
                 return False
             try:
-                with _dispatching(facts):
+                with dispatching(facts) as completion:
                     made = await environments.create_environment(config)
             except ProviderError as error:
                 if error.retryable:
@@ -1373,19 +1358,19 @@ class GeminiSessions(Base):
                 environment_id = record.environment_id
             if not saved:
                 await self._discard(environments, made)
+            completion.finish()
             if environment_id is None:
                 return False
             return await self.place_file(scope, ref, path, content)
         archive = file_archive({name: content or b""}, mode=0o600)
-        async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
-            record = self._record(records, scope, ref)
-            if record.environment_id != environment_id:
-                return False
-            facts = _dispatch_facts(record)
+        if placed is None:
             # Before the upload: a listing that ends meanwhile may already see the file.
-            if placed is None:
+            async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
+                record = self._record(records, scope, ref)
+                if record.environment_id != environment_id:
+                    return False
                 record.placed.setdefault(path, "")
-        with _dispatching(facts):
+        with dispatching(facts):
             await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
             record = self._record(records, scope, ref)
@@ -1759,7 +1744,7 @@ class GeminiEvents(Base):
             record.sends[key] = scope.principal_id, digest, unknown
             facts = _dispatch_facts(record)
         try:
-            with _dispatching(facts):
+            with dispatching(facts) as completion:
                 raw = await self._transport.create(request)
         except (ContainmentRefused, ProviderError) as exc:
             if isinstance(exc, ProviderError) and exc.category in (
@@ -1831,7 +1816,8 @@ class GeminiEvents(Base):
             self._accept(record, raw, root, events)
             record.unknown_delivery = False
             record.sends[key] = scope.principal_id, digest, receipt
-            return receipt
+        completion.finish()
+        return receipt
 
     async def open_stream(
         self,

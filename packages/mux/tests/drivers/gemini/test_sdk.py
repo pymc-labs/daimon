@@ -1033,6 +1033,9 @@ async def test_dispatch_check_precedes_environment_post() -> None:
         return httpx.Response(200, json={"id": "workspace"})
 
     class Check:
+        async def session(self, session_id: str) -> None:
+            pytest.fail("unexpected session")
+
         async def request(self, final: Mapping[str, JsonValue]) -> None:
             pytest.fail("unexpected interaction")
 
@@ -1042,6 +1045,9 @@ async def test_dispatch_check_precedes_environment_post() -> None:
 
         async def upload(self, environment_id: str, path: str, archive: bytes) -> None:
             pytest.fail("unexpected upload")
+
+        async def made(self, kind: str, provider_id: str, key_digest: str) -> None:
+            pytest.fail("unexpected accepted object")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = genai.Client(

@@ -14,6 +14,7 @@ from mux.contracts.ids import ModelRef
 from mux.contracts.resources import Agent
 from mux.drivers.gemini.mcp_auth import model_request
 from mux.drivers.gemini.transport import (
+    DispatchCheck,
     EnvironmentListing,
     EnvironmentTransport,
     Object,
@@ -112,6 +113,10 @@ class FlashTransport:
 
     def model_for_interaction(self, interaction: str) -> ModelRef | None:
         return self._models.get(interaction)
+
+    @property
+    def dispatch_check(self) -> DispatchCheck | None:
+        return getattr(self.source, "dispatch_check", None)
 
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
         request = deepcopy(dict(request))
