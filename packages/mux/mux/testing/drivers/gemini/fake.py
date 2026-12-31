@@ -31,6 +31,7 @@ from mux.drivers.gemini.transport import (
     EnvironmentListing,
     Object,
     OwnedStream,
+    path_segment,
 )
 from mux.errors import ProviderError
 
@@ -152,6 +153,7 @@ class FakeTransport:
     async def upload_archive(
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
     ) -> None:
+        path_segment(environment_id, "an environment")
         self.uploads.append((environment_id, path, overwrite))
         if self.upload_errors:
             raise self.upload_errors.pop(0)
@@ -186,6 +188,7 @@ class FakeTransport:
         self.workspaces[environment_id] = left
 
     async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        path_segment(environment_id, "an environment")
         if path.split("/")[0] != "workspace":  # what `upload_archive` placed
             uploaded = self.environment_files.get(environment_id)
             if uploaded is None:
@@ -221,6 +224,7 @@ class FakeTransport:
         )
 
     async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        path_segment(environment_id, "an environment")
         self.opened.append(path)
         file = self._workspace(environment_id).get(path.removeprefix("workspace/"))
         if file is None or file.size is None:
@@ -245,7 +249,13 @@ class FakeTransport:
             raise found
         return found
 
+    async def see_environment(self, environment_id: str) -> None:
+        path_segment(environment_id, "an environment")
+        if environment_id not in self.environment_files:
+            raise ProviderError("not_found", retryable=False)
+
     async def delete_environment(self, environment_id: str) -> None:
+        path_segment(environment_id, "an environment")
         self.deleted_environments.append(environment_id)
         if errors := self.delete_errors.get(("environment", environment_id)):
             raise errors.pop(0)
@@ -263,6 +273,7 @@ class FakeTransport:
         return deepcopy(response)
 
     async def get(self, interaction_id: str) -> Object:
+        path_segment(interaction_id, "a stored run")
         self.read_requests.append(interaction_id)
         queued = self.reads.get(interaction_id)
         if queued:
@@ -275,8 +286,7 @@ class FakeTransport:
         return deepcopy(self.saved[interaction_id])
 
     async def delete_interaction(self, interaction_id: str) -> None:
-        if not interaction_id or interaction_id in (".", ".."):
-            raise ValueError("a stored run id is required")
+        path_segment(interaction_id, "a stored run")
         self.deleted_interactions.append(interaction_id)
         if errors := self.delete_errors.get(("interaction", interaction_id)):
             raise errors.pop(0)
@@ -284,6 +294,7 @@ class FakeTransport:
             raise ProviderError("not_found", retryable=False)
 
     async def cancel(self, interaction_id: str) -> Object:
+        path_segment(interaction_id, "a stored run")
         if interaction_id in self.attached:  # observed 2026-12-25
             raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
         self.cancelled.append(interaction_id)
@@ -292,6 +303,8 @@ class FakeTransport:
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None
     ) -> AsyncIterator[Object]:
+        path_segment(interaction_id, "a stored run")
+
         async def events() -> AsyncIterator[Object]:
             try:
                 skipping = after is not None

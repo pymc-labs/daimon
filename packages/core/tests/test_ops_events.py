@@ -15,9 +15,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import ops_events
+from daimon.core._models import ErasedAccount, Tenant
+from daimon.core._models import OpsEvent as OpsEventModel
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.ops_catalog import clean_note, clean_reason, fingerprint_of
-from daimon.core.ops_events import OpsEvent, drain_ops_events, record_of, report_ops_event
+from daimon.core.ops_events import (
+    OpsEvent,
+    drain_ops_events,
+    record_of,
+    record_ops_counts,
+    report_ops_event,
+)
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.ops_overview import (
     attention_of,
@@ -33,7 +41,9 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.outcomes import TurnObservation, drain_outcomes
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -386,6 +396,265 @@ async def test_commit_interruption_is_logged_once(
         for entry in logs
         if entry["event"].startswith("ops.")
     ] == [("ops.event_commit_uncertain", error_class)]
+
+
+async def test_counted_events_never_raise_and_name_what_was_lost() -> None:
+    tenant_id = uuid.uuid4()
+    unknown = OpsEvent("no.such.code", tenant_id)  # pyright: ignore[reportArgumentType]
+    with capture_logs() as logs:
+        await record_ops_counts(async_sessionmaker(), [(unknown, 2)])
+        await record_ops_counts(async_sessionmaker(), [(_event(tenant_id), 2)])
+    assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
+        ("ops.event_unrecorded", "no.such.code", "KeyError"),
+        ("ops.event_unrecorded", "turn.failed", "UnboundExecutionError"),
+    ]
+
+
+async def test_a_removed_workspace_loses_only_its_own_counted_event(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    removed = await make_tenant(db_session)
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    erased = uuid.uuid4()
+    async with sm() as session, session.begin():
+        await session.execute(delete(Tenant).where(Tenant.id == removed.id))
+        session.add(ErasedAccount(account_id=erased))
+
+    # A caller mid-transaction on its own checked-out connection, as product callers are.
+    held = await db_session.connection()
+    with capture_logs() as bound_logs:
+        await record_ops_counts(
+            async_sessionmaker(bind=held, expire_on_commit=False),
+            [(_event(kept.id, reason="ceiling"), 7)],
+        )
+    await db_session.rollback()
+    assert bound_logs == []
+
+    with capture_logs() as logs:
+        await record_ops_counts(
+            sm,
+            [
+                (_event(kept.id), 3),
+                (OpsEvent("no.such.code", kept.id), 5),  # pyright: ignore[reportArgumentType]
+                (_event(removed.id), 2),
+                (_event(kept.id, reason="upstream"), 2147483648),
+                # PostgreSQL refuses this text (SQLSTATE 22021): the row's own data.
+                (_event(kept.id, reason="upstream", session_id="a\x00b"), 6),
+                (_event(kept.id, reason="auth"), 4),
+                # The erased-account guard refuses this one (a trigger's P0001).
+                (_event(kept.id, reason="upstream", account_id=erased), 8),
+                (_event(kept.id, reason="rate_limit"), 9),
+            ],
+        )
+
+    async with sm() as session:
+        written = (
+            await session.execute(
+                select(OpsEventModel.tenant_id, OpsEventModel.reason, OpsEventModel.count)
+                .where(OpsEventModel.tenant_id.in_([removed.id, kept.id]))
+                .order_by(OpsEventModel.count)
+            )
+        ).all()
+    assert [tuple(row) for row in written] == [
+        (kept.id, "timeout", 3),
+        (kept.id, "auth", 4),
+        (kept.id, "ceiling", 7),
+        (kept.id, "rate_limit", 9),
+    ]
+    assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
+        ("ops.event_unrecorded", "no.such.code", "KeyError"),
+        ("ops.event_unrecorded", "turn.failed", "IntegrityError"),
+        ("ops.event_unrecorded", "turn.failed", "DBAPIError"),
+        ("ops.event_unrecorded", "turn.failed", "DBAPIError"),
+        ("ops.event_unrecorded", "turn.failed", "DBAPIError"),
+    ]
+
+
+async def test_counted_writes_only_start_inside_their_window(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    # The window opens at 0.0 and is 10.0 long: in time for the first, late for the second.
+    readings = iter((0.0, 0.0, 10.0))
+
+    with capture_logs() as logs:
+        await record_ops_counts(
+            sm,
+            [
+                # Neither has a row to write, so neither is tried nor counted as left.
+                (_event(None, reason="config"), 6),
+                (_event(kept.id, reason="conflict"), 0),
+                (_event(kept.id), 3),
+                (_event(kept.id, reason="auth"), 4),
+                (_event(None, reason="config"), 7),
+                (_event(kept.id, reason="upstream"), 5),
+            ],
+            start_within_s=10.0,
+            now=lambda: next(readings),
+        )
+
+    async with sm() as session:
+        written = (
+            await session.execute(
+                select(OpsEventModel.reason, OpsEventModel.count).where(
+                    OpsEventModel.tenant_id == kept.id
+                )
+            )
+        ).all()
+    assert [tuple(row) for row in written] == [("timeout", 3)]
+    assert [
+        (entry["event"], entry["code"], entry["error_class"], entry["events"]) for entry in logs
+    ] == [("ops.event_unrecorded", "turn.failed", "TimeoutError", 2)]
+    assert list(readings) == []
+
+
+async def test_a_cancelled_caller_starts_no_more_counted_writes(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    # The first write waits for this lock, so the caller is cancelled mid-write.
+    await db_session.execute(text("LOCK TABLE ops_events IN ACCESS EXCLUSIVE MODE"))
+
+    async def waiting() -> bool:
+        return bool(
+            await db_session.scalar(
+                text(
+                    "SELECT count(*) FROM pg_locks "
+                    "WHERE NOT granted AND relation = 'ops_events'::regclass "
+                    "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                )
+            )
+        )
+
+    with capture_logs() as logs:
+        caller = asyncio.create_task(
+            record_ops_counts(
+                sm,
+                [
+                    (_event(kept.id), 3),
+                    (_event(kept.id, reason="auth"), 4),
+                    (_event(kept.id, reason="upstream"), 5),
+                ],
+            )
+        )
+        assert await eventually(waiting)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    await db_session.rollback()
+
+    # The write that was under way is not called unrecorded: nobody knows. Two never started.
+    assert [
+        (entry["event"], entry["code"], entry["error_class"], entry.get("events")) for entry in logs
+    ] == [
+        ("ops.event_write_interrupted", "turn.failed", "CancelledError", None),
+        ("ops.event_unrecorded", "turn.failed", "CancelledError", 2),
+    ]
+    async with sm() as session:
+        assert (
+            await session.execute(
+                select(OpsEventModel.count).where(OpsEventModel.tenant_id == kept.id)
+            )
+        ).all() == []
+
+
+async def test_a_write_cancelled_at_its_commit_is_uncertain_and_the_rest_are_not_started(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    key = uuid.uuid4().int % 2**62
+    # A check that runs at COMMIT and waits for a lock this test holds: the insert succeeds
+    # and the commit is the statement that is under way when the caller is cancelled.
+    await db_session.execute(
+        text(
+            f"CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS "
+            f"$$ BEGIN PERFORM pg_advisory_xact_lock({key}); RETURN NULL; END $$"
+        )
+    )
+    await db_session.execute(
+        text(
+            "CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON ops_events "
+            "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()"
+        )
+    )
+    await db_session.commit()
+    try:
+        await db_session.execute(text(f"SELECT pg_advisory_xact_lock({key})"))
+
+        async def waiting() -> bool:
+            return bool(
+                await db_session.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_locks WHERE NOT granted "
+                        "AND locktype = 'advisory' "
+                        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                    )
+                )
+            )
+
+        with capture_logs() as logs:
+            caller = asyncio.create_task(
+                record_ops_counts(
+                    sm,
+                    [
+                        (_event(kept.id), 3),
+                        (_event(kept.id, reason="auth"), 4),
+                        (_event(kept.id, reason="upstream"), 5),
+                    ],
+                )
+            )
+            assert await eventually(waiting)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        await db_session.rollback()
+    finally:
+        await db_session.rollback()
+        await db_session.execute(text("DROP TRIGGER hold_commit ON ops_events"))
+        await db_session.execute(text("DROP FUNCTION hold_commit()"))
+        await db_session.commit()
+
+    assert [
+        (entry["event"], entry["code"], entry["error_class"], entry.get("events")) for entry in logs
+    ] == [
+        ("ops.event_commit_uncertain", "turn.failed", "CancelledError", None),
+        ("ops.event_write_interrupted", "turn.failed", "CancelledError", None),
+        ("ops.event_unrecorded", "turn.failed", "CancelledError", 2),
+    ]
+
+
+async def test_a_database_that_refuses_everything_loses_each_event_and_says_so(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    elsewhere = db_engine.execution_options(schema_translate_map={None: "no_such_schema"})
+
+    with capture_logs() as logs:
+        await record_ops_counts(
+            async_sessionmaker(elsewhere, expire_on_commit=False),
+            [(_event(kept.id), 3), (_event(kept.id, reason="auth"), 4)],
+        )
+
+    assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
+        ("ops.event_unrecorded", "turn.failed", "ProgrammingError"),
+        ("ops.event_unrecorded", "turn.failed", "ProgrammingError"),
+    ]
+    async with async_sessionmaker(db_engine)() as session:
+        assert (
+            await session.execute(
+                select(OpsEventModel.count).where(OpsEventModel.tenant_id == kept.id)
+            )
+        ).all() == []
 
 
 async def test_full_queue_coalesces_repeats_and_shutdown_drains(
