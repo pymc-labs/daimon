@@ -166,8 +166,8 @@ FACTS = (
 EXPECTED = Path(__file__).with_suffix(".json")
 CREATE_ATTEMPTS = 3
 POLL_BOUND_SECONDS = 180
-AGENT_TOKEN_CAP = 20000
-FILE_LOOKUP_TOKEN_CAP = 30000
+# Set where the agent is created: an interaction may override only the model.
+AGENT_TOKEN_CAP = 30000
 SAMPLER_RECHECK_DELAYS = (10, 60)
 
 
@@ -477,7 +477,7 @@ def _run(
     print(f"progress: {phase}: creating at 0.0s", file=sys.stderr, flush=True)
     request: dict[str, object] = {
         "agent": agent,
-        "agent_config": {"type": "antigravity", "model": MODEL, "max_total_tokens": token_cap},
+        "agent_config": {"type": "antigravity", "model": MODEL},
         "environment": environment,
         "background": True,
         "store": True,
@@ -762,7 +762,6 @@ def _sample(
         created=interactions,
         phase=f"{phase}: fresh lookup",
         interaction_evidence=records,
-        token_cap=FILE_LOOKUP_TOKEN_CAP,
     )
     all_steps = (
         guard_steps + mail_steps + saved_steps + inventory_steps + write_steps + second_steps
@@ -1457,7 +1456,7 @@ def look(
                     "agent_config": {
                         "type": "antigravity",
                         "model": MODEL,
-                        "max_total_tokens": FILE_LOOKUP_TOKEN_CAP,
+                        "max_total_tokens": AGENT_TOKEN_CAP,
                     },
                     "tools": saved_tools,
                     "base_environment": {

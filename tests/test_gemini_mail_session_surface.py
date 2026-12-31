@@ -1052,8 +1052,11 @@ def test_failed_cancel_keeps_structured_timeout(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_incomplete_interaction_keeps_status_and_usage() -> None:
+    sent: list[dict[str, object]] = []
+
     def handle(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
+            sent.append(json.loads(request.content))
             return httpx.Response(200, json={"id": "run-one"})
         return httpx.Response(
             200,
@@ -1084,6 +1087,10 @@ def test_incomplete_interaction_keeps_status_and_usage() -> None:
             "usage": {"total_tokens": 19999},
             "token_cap": probe.AGENT_TOKEN_CAP,
         }
+    ]
+    # The provider refuses a token cap on an interaction for a named agent.
+    assert [request["agent_config"] for request in sent] == [
+        {"type": "antigravity", "model": "gemini-4-neon"}
     ]
 
 
