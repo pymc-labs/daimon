@@ -1,6 +1,7 @@
 """Origin refusals, deterministic names and hard prompt budgets."""
 
 import uuid
+from typing import TypedDict
 
 import pytest
 from daimon.core.repo_memory import (
@@ -13,6 +14,13 @@ from daimon.core.repo_memory import (
 )
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+class EntryDefaults(TypedDict):
+    tenant_id: uuid.UUID
+    repo_id: int
+    account_id: uuid.UUID
+    body: str
 
 
 @pytest.mark.parametrize(
@@ -44,27 +52,56 @@ def test_private_origin_can_read_but_never_mutate(origin: MemoryOrigin) -> None:
 
 
 def test_names_kinds_and_reviewed_repository() -> None:
-    key = dict(tenant_id=uuid.uuid4(), repo_id=12, account_id=uuid.uuid4(), body="Remember")
+    key = EntryDefaults(
+        tenant_id=uuid.uuid4(), repo_id=12, account_id=uuid.uuid4(), body="Remember"
+    )
     assert slugify("A... B!") == "a-b"
     assert len(slugify("x" * 100)) == 64
     with pytest.raises(ValueError, match="empty"):
-        new_entry(**key, repo_name="a/b", title="?!", kind="reference", scope="repo")
-    with pytest.raises(ValueError, match="directives only"):
-        new_entry(**key, repo_name="a/b", title="Fact", kind="reference", scope="user")
-    with pytest.raises(ValueError, match="reviewed"):
-        new_entry(
-            **key, repo_name="PyMC-Labs/Daimon-Memory", title="Fact", kind="reference", scope="repo"
-        )
-    assert (
         new_entry(
             **key,
-            repo_name="pymc-labs/daimon-memory",
-            title="My style",
-            kind="directive",
+            repo_name="a/b",
+            title="?!",
+            kind="reference",
+            scope="repo",
+            reviewed_repositories=(),
+        )
+    with pytest.raises(ValueError, match="directives only"):
+        new_entry(
+            **key,
+            repo_name="a/b",
+            title="Fact",
+            kind="reference",
             scope="user",
-        ).scope
-        == "user"
+            reviewed_repositories=(),
+        )
+    with pytest.raises(ValueError, match="reviewed"):
+        new_entry(
+            **key,
+            repo_name="Acme/Notes",
+            title="Fact",
+            kind="reference",
+            scope="repo",
+            reviewed_repositories=("acme/notes",),
+        )
+    directive = new_entry(
+        **key,
+        repo_name="Acme/Notes",
+        title="My style",
+        kind="directive",
+        scope="user",
+        reviewed_repositories=("acme/notes",),
     )
+    assert directive.scope == "user", "directives are saved as usual"
+    unlisted = new_entry(
+        **key,
+        repo_name="Acme/Notes",
+        title="Fact",
+        kind="reference",
+        scope="repo",
+        reviewed_repositories=(),
+    )
+    assert unlisted.kind == "reference", "no repository is listed by default"
 
 
 def test_render_escapes_and_never_injects_reference_bodies() -> None:
