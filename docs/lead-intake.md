@@ -1,10 +1,10 @@
 # Lead intake
 
-Lead intake optionally records project enquiries from Gmail or an explicit Discord request. The `lead-intake` skill helps classify messages and prepare a dossier. Daimon keeps reply text as a labelled draft in the lead's private Discord thread. It does not provide a public form or send email.
+Lead intake records project enquiries from Gmail or explicit Discord requests. The `lead-intake` skill helps classify them and prepare dossiers. Drafts stay in private lead threads.
 
 ## Operator setup
 
-Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials use the deployment's MultiFernet key ring. Keep retired keys until data expires or is rotated.
+Apply migrations and set `DAIMON_CRYPTO__KEYS` to encrypt lead evidence and credentials. Keep retired keys until data expires or is rotated.
 
 Create two operator-owned JSON files (mode 0600), then configure the tenant:
 
@@ -12,15 +12,15 @@ Create two operator-owned JSON files (mode 0600), then configure the tenant:
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-Configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and CRM pipeline and stage. It can name a routine, notice owners, resolver users, field mappings and an attribution property. Values must match configured accounts. `gmail_mailbox` is required to track discoveries and scan coverage per mailbox.
+Match the intake agent, Discord server and channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, pipeline and stage to configured accounts. Optional settings cover the routine, notice owners, resolvers, field mappings and attribution. Set `gmail_mailbox` to track discoveries and scan coverage.
 
-For attribution, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim source quote. Daimon checks visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without the property, supplied attribution is ignored.
+Configure the CRM attribution property and accepted values first. Give a value and verbatim source quote. Before creating a deal, Daimon checks options and holds missing properties, hidden options or invalid values for review. With no property configured, it ignores attribution.
 
 Set `reconciliation_start` to a timestamp with timezone; use the current time to skip historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-Keep Gmail and CRM credentials out of chat and the agent's vault. `daimon leads configure` stores them locally without contacting providers; portal and CRM property checks precede processing.
+Keep credentials out of chat and the agent vault. The command stores them locally. Portal and CRM property checks precede processing.
 
-Gmail needs profiles, messages, lists and modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create unique identity properties before processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+Gmail needs profile, message, list and modify access. Intake never sends mail. Give the CRM company, contact and deal access. Create unique identity properties. Writes require verified uniqueness and portal.
 
 Policy can keep sender mail unread, mark deals from posts, or route enquiries to another private channel:
 
@@ -31,13 +31,13 @@ daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 
 A routed enquiry is recorded with its route name and posted in that channel. Its email is archived; no CRM record is created. The owner and destination must access the private thread.
 
-For repeated held notices, add `--inbox-sender`; the sender's mail stays unread without a notice.
+Use `--inbox-sender` to keep that sender's mail unread without notices.
 
 ## Modes and cutover
 
-Intake starts in `capture`: it stores verified submissions without Discord posts, CRM changes, archiving or unread-part holds. Review configuration and ensure no other intake system processes the mailbox before setting `active`.
+Use `capture` to review the setup before setting `active`. Capture stores decisions and skips posts, CRM writes, archiving and unread-part holds. Use one intake system per mailbox.
 
-`crm_paused` posts dossiers and archives email but stops CRM actions. Use `capture` to stop external effects. A mode change retains accepted work. Never run two intake systems against the same mailbox and CRM.
+`crm_paused` posts dossiers and archives email while pausing CRM actions. All modes allow private hold notices. A mode change retains accepted work.
 
 If connections or destinations change while a record has no effects in progress, an operator can explicitly rebind unfinished work:
 
@@ -49,7 +49,7 @@ Adoption records the old and new configuration in encrypted audit, makes no prov
 
 ## Run intake as a workflow
 
-A routine can be converted to a workflow so each message is decided in its own step. The source routine must be paused and its last run complete.
+Pause the routine and let its last run finish. The workflow decides each message in its own step.
 
 1. Convert the routine:
 
@@ -64,7 +64,7 @@ A routine can be converted to a workflow so each message is decided in its own s
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
    ```
 
-3. Have the workflow owner publish it. Publishing approves the three Daimon actions and the two waivers the message-read and web-research steps need. Every run then acts as the owner.
+3. The owner publishes and approves three actions and two waivers for mail reading and web research. Every run acts as the owner.
 
    ```bash
    daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
@@ -97,15 +97,15 @@ A routine can be restored only from its own published workflow shape. Resume del
 
 ## Review and delivery
 
-The workflow reads new messages with `lead_intake_resume`, then obtains original text and attachment names and kinds with `lead_intake_read_source`. It never reads attachment contents. It classifies that text and submits the same immutable source ID with literal evidence through `lead_intake_submit`.
+The routine reads discovered mail with `lead_intake_read_source` and submits its decision with `lead_intake_submit` using the immutable message ID. The workflow decides each mail in its own step. Both paths see mail text and attachment names and kinds. Attachment contents remain unread.
 
-The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies source identity, mailbox and cited enquirer and company evidence before recording. Ambiguous identities wait for review. If sender or company is unclear, the record waits for a person without posting or archiving.
+The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Daimon verifies the source, mailbox and quoted evidence. If the sender or company is unclear, the mail waits for a person without posting or archiving.
 
 Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted.
 
 Mail classified as `other` is held unread when it contains a part the deciding step could not read. Images, calendar invites, signatures, keys and contact cards do not trigger this hold when their type and names use plain mail headers and agree. Unread parts with unusual or damaged headers, including encoded names, are held. An octet-stream part is ignored only if named, with picture, calendar, contact-card or `.p7s` suffixes on all names. Delivery reports and read receipts do not count when walked, even with returned mail inside. Unnamed text alternatives do not count when the step read another form.
 
-A contract sent as a photo with plain mail headers is judged from the mail's text alone. The hold protects ordinary mail from being archived unread; it is not a defence against mail crafted to avoid it. A part without a declared type counts if the deciding text omitted it. Other non-lead mail is marked read and archived when recorded, unless the policy keeps its sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
+A contract sent as a photo with plain mail headers is judged from the text alone. The hold protects ordinary mail from unread archiving. Crafted mail can bypass it. A part without a declared type counts if the deciding text omitted it. Intake marks other non-lead mail read and archives it unless policy keeps the sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
 A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a human selection.
 
@@ -113,13 +113,13 @@ When `--deals-from-posts` is on, intake waits for the deal associated with the D
 
 `lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit unreadable records; health reports aggregate counts. Every submission that stores nothing receives a reason code.
 
-`lead_intake_decide` ends mail steps on Managed Agents. The run view omits plan prose, arguments, output and summary; its reason stays in the intake record. The model reads mail; provider logs and later error reports are outside this limit. Other providers and self-hosted harnesses stop the step before reading mail. Both `lead_intake_read_source` and `lead_intake_decide` return the same fixed sentence for malformed arguments to every caller, preventing quoted mail content.
+`lead_intake_decide` ends mail steps on Managed Agents. The run view omits plan prose, arguments, output and summary; an ordinary mail’s reason stays in its intake record. The model reads mail; provider logs and later error reports are outside this limit. Other providers and self-hosted harnesses stop the step before reading mail. Both `lead_intake_read_source` and `lead_intake_decide` return the same fixed sentence for malformed arguments to every caller, preventing quoted mail content.
 
 Research stores up to five dossier lines.
 
 ## When intake needs a person
 
-Intake sends notices by DM to configured owners. A notice contains no email text. Add or clear owners with the `daimon leads policy` command. Without an owner, notices go to the routine or workflow owner.
+`daimon leads policy` sets notice owners. The routine or workflow owner is the default. DMs omit mail text.
 
 | Notice | Action |
 | --- | --- |
@@ -128,20 +128,36 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-Named held-mail delivery spends one of five attempts at claim; the count never falls. Stopping or dying before send still spends one; a stop releases the claim immediately, while stale recovery handles a lost release. The first claim makes an identifier kept through retries. Five unconfirmed claims end refused and listed, and a final refusal is listed at once; mail stays unread and the person sees notice or failure. Ordinary intake notices use a separate queue; list named-delivery failures:
+A workflow can send named recipients a private mailbox link. Check their mailbox access. Mail stays unread. Daimon keeps no intake record, text or reason.
+
+```bash
+daimon leads policy TENANT_UUID --held-owner legal=USER_ID[,USER_ID]
+```
+
+Naming a kind replaces that kind's whole list. Clear with `--held-owner legal=`. An empty list uses the usual owners.
+
+Switch this on in order. 1. Every worker and server runs a release with this option that also signs the deciding step's credential as content-free: an older one ignores the list. 2. Name the recipients. 3. Republish the lead intake workflow when convenient.
+
+Until step 1 holds, leave the recipients empty: the kind is stored as an ordinary held record and no private link is sent.
+
+The decide tool tells each deciding step when a hold is legal, so every run, redriven ones included, reads that rule from the server. The deciding agent chooses the kind: a legal review recorded without it is an ordinary hold visible to the configured channel's readers.
+
+Before you return to an older release, pause the workflow and cancel any active run. Resume it only when every worker and server again runs a release with this option that also signs the deciding step's credential as content-free, or after you have emptied the recipient list. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+
+A claim spends an attempt even if sending stops. Retries reuse the delivery identifier. List final refusals and deliveries unconfirmed after five attempts.
 
 ```bash
 daimon leads held-issues TENANT_UUID
 ```
 
-Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
+Ordinary owners need channel access; all notices need [Direct messages](direct-messages.md). Workflows send one card per failing streak. Check the run and intake health before retrying.
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
 daimon workflows redrive RUN_UUID --tenant TENANT_UUID
 ```
 
-Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Undecided mail can be picked up by a later run until its record expires.
+Pausing stops future runs. Active routines finish. Cancel active workflow runs separately. Undecided mail waits until its discovery expires.
 
 ## Who can read a lead
 

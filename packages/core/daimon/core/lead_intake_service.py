@@ -30,8 +30,10 @@ from daimon.core.lead_intake import (
     UNREAD_MAIL_PART,
     CapturedRoute,
     DraftClassification,
+    HeldKind,
     IntakeBusy,
     IntakeConfig,
+    IntakePolicy,
     IntakeRecord,
     IntakeResolution,
     IntakeRoute,
@@ -41,6 +43,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    NamedHoldReceipt,
     captured_here,
     delivered_here,
     dossier_content,
@@ -67,7 +70,12 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
-from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_intake import (
+    DecidedElsewhere,
+    IntakeStore,
+    PolicyChanged,
+    SettledElsewhere,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 log = structlog.get_logger()
@@ -123,6 +131,9 @@ _REFUSALS: dict[str, str] = {
     ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
+    "mail_already_settled": (
+        "This mail has already been handled or has expired. Do not submit it again."
+    ),
     # One sentence whatever check refused, so a step learns nothing about why.
     "workflow_not_authorized": (
         "Lead intake refused this call. A workflow's step only reads and decides the mail"
@@ -211,6 +222,10 @@ _REFUSALS: dict[str, str] = {
     "dossier_thread_membership_required": (
         "You may not read this lead's thread. Ask someone in that thread, or an admin."
     ),
+    "held_kind_invalid": (
+        "Use `held_kind` exactly as the tool lists it and only with classification needs_person,"
+        " or leave it out, then decide again."
+    ),
     "intake_not_found": "That lead does not exist, or it was deleted.",
     "intake_erased_or_expired": "That lead does not exist, or it was deleted.",
     # Resolving a lead (`lead_intake_resolve`): what to change in the resolution.
@@ -273,6 +288,7 @@ _KNOWN_CODES: frozenset[str] = frozenset(
         "mailbox_mismatch",
         "manual_source_channel_required",
         "membership_unavailable",
+        "policy_changed",
         "message_mismatch",
         "restricted_sales_channel_required",
         "sales_channel_required",
@@ -281,14 +297,21 @@ _KNOWN_CODES: frozenset[str] = frozenset(
         "source_export_denied",
         "source_guild_mismatch",
         "tenant_mismatch",
+        "unexpired_discovery_required",
         "write_facts_unknown",
     }
+)
+
+
+_HELD_ONLY_CODES: Final = frozenset(
+    {"mail_hold_undeliverable", "policy_changed", "held_kind_invalid"}
 )
 
 
 declare_safe(
     frozenset(_REFUSALS)
     | _KNOWN_CODES
+    | _HELD_ONLY_CODES
     | {
         "lead_intake.submit_refused",
         "lead_intake.refused",
@@ -616,6 +639,8 @@ class IntakeService:
         verified = await self.ports.source(config, source, None)
         if verified.source != source:
             raise ValueError("source_identity_mismatch")
+        if not await self.store.is_discovered(config, message_id):
+            raise ValueError("unexpired_discovery_required")
         return verified.model_copy(update={"raw": None})
 
     async def submit(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
@@ -627,12 +652,51 @@ class IntakeService:
         return await self.resume(record.id)
 
     async def decide(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
-        """Store the decision on one mail, with no effect yet: `resume` delivers it.
+        result = await self._decide_mail(draft, actor_id, step=False, held_kind=None)
+        if not isinstance(result, IntakeRecord):
+            raise RuntimeError("named_hold_outside_step")
+        return result
 
-        A decision that stores nothing is recorded with its reason and raises `SubmitRefused`.
-        Deciding the same mail again returns its first record.
-        """
-        config, _ = await self.store.configuration()
+    async def decide_in_step(
+        self,
+        draft: LeadDraft,
+        actor_id: str | None,
+        held_kind: object | None,
+        config: IntakeConfig,
+    ) -> IntakeRecord | NamedHoldReceipt:
+        """Decide a workflow step's mail under `config`, the configuration that admitted it."""
+        return await self._decide_mail(
+            draft, actor_id, step=True, held_kind=held_kind, config=config
+        )
+
+    async def _standing(self, record: IntakeRecord) -> IntakeRecord:
+        """A stored decision this call did not make reaches only a caller who may read it, as
+        it is stored now: its thread's readers are known only from its effects."""
+        try:
+            full = await self.store.get(record.id)
+        except ValueError as exc:
+            if str(exc) != "intake_not_found":
+                raise
+            raise SubmitRefused("mail_already_settled", recorded=False) from None
+        try:
+            await self.authorize_read(read_target(full))
+        except Exception as exc:
+            if passing_failure(exc):
+                raise
+            raise SubmitRefused("mail_already_settled", recorded=False) from None
+        return full
+
+    async def _decide_mail(
+        self,
+        draft: LeadDraft,
+        actor_id: str | None,
+        *,
+        step: bool,
+        held_kind: object | None,
+        config: IntakeConfig | None = None,
+    ) -> IntakeRecord | NamedHoldReceipt:
+        if config is None:
+            config, _ = await self.store.configuration()
         source: LeadSource | None = None
         try:
             try:
@@ -642,20 +706,81 @@ class IntakeService:
             if source is None:
                 raise SubmitRefused("message_id_required")
             await self.reauthorize(IntakeAccess(source=source))
-            # A replay returns the first record, whatever this draft says or the mail now is.
-            record = await self.store.existing(source) or await self._accept(
-                config, source, draft, actor_id
+            if step:
+                try:
+                    await self.authorize_read(discovery_target(config, self.store.tenant_id))
+                except Exception as exc:
+                    if passing_failure(exc):
+                        raise
+                    raise SubmitRefused(failure_code(exc), access=True) from None
+            existing = await self.store.existing(source)
+            if existing is not None:
+                return await self._standing(existing) if step else existing
+            digest = self.store.digest_of(source)
+            settled = await self.store.settled_without_record(digest)
+            if settled == "named" and step:
+                return NamedHoldReceipt()
+            if settled is not None:
+                raise SubmitRefused("mail_already_settled", recorded=False)
+            if draft.outcome is None:
+                raise SubmitRefused("classification_unknown")
+            kind: HeldKind | None = None
+            if step and held_kind is not None:
+                if (
+                    not isinstance(held_kind, str)
+                    or held_kind not in HeldKind
+                    or draft.outcome != DraftClassification.NEEDS_PERSON
+                ):
+                    raise SubmitRefused("held_kind_invalid")
+                kind = HeldKind(held_kind)
+            verified = await self.ports.source(config, source, actor_id)
+            if verified.source != source:
+                raise ValueError("source_identity_mismatch")
+            provider_notice = source.kind == LeadSourceKind.GMAIL and is_provider_account_notice(
+                verified.sender_address
             )
+            policy = await self.store.policy()
+            unnamed_kind = None
+            if kind is not None and not provider_notice:
+                if policy.held_user_ids.get(kind.value, ()):
+                    try:
+                        captured = await self.store.capture_named_hold(config, source, kind)
+                    except ValueError as exc:
+                        if str(exc) in {"mail_hold_undeliverable", "mail_already_settled"}:
+                            raise SubmitRefused(str(exc)) from None
+                        raise
+                    if captured is None:
+                        return NamedHoldReceipt()
+                    return await self._standing(captured) if step else captured
+                unnamed_kind = kind.value
+            try:
+                return await self._accept(
+                    config,
+                    verified,
+                    draft,
+                    actor_id,
+                    policy,
+                    provider_notice,
+                    unnamed_kind=unnamed_kind,
+                    replay=not step,
+                )
+            except DecidedElsewhere as other:
+                return await self._standing(other.record)
+            except SettledElsewhere as settled:
+                if settled.how == "named" and step:
+                    return NamedHoldReceipt()
+                raise SubmitRefused("mail_already_settled", recorded=False) from None
         except Exception as exc:
-            refused = (
-                exc
-                if isinstance(exc, SubmitRefused)
-                else SubmitRefused(
+            if isinstance(exc, PolicyChanged):
+                refused = SubmitRefused("policy_changed", passing=True)
+            elif isinstance(exc, SubmitRefused):
+                refused = exc
+            else:
+                refused = SubmitRefused(
                     failure_code(exc),
                     passing=passing_failure(exc),
                     access=access_refusal(exc),
                 )
-            )
             log.warning(
                 "lead_intake.submit_refused",
                 code=refused.code,
@@ -666,16 +791,16 @@ class IntakeService:
                 else None,
                 frames=failure_frames(exc),
             )
-            try:
-                await self.store.record_failure(source, refused.code, self.provenance)
-            except Exception as kept:
-                # A database still out fails this record too: the caller must still hear
-                # that it may try again, so the record waits for a try that lands.
-                if not (refused.passing and passing_failure(kept)):
-                    raise
-                log.warning("lead_intake.failure_not_recorded", code=refused.code)
+            if refused.code not in _HELD_ONLY_CODES:
+                try:
+                    await self.store.record_failure(source, refused.code, self.provenance)
+                except Exception as kept:
+                    # A database still out fails this record too: the caller must still hear
+                    # that it may try again, so the record waits for a try that lands.
+                    if not (refused.passing and passing_failure(kept)):
+                        raise
+                    log.warning("lead_intake.failure_not_recorded", code=refused.code)
             raise refused from None
-        return record
 
     async def resume_batch(
         self,
@@ -768,17 +893,22 @@ class IntakeService:
         )
 
     async def _accept(
-        self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
+        self,
+        config: IntakeConfig,
+        verified: VerifiedSource,
+        draft: LeadDraft,
+        actor_id: str | None,
+        policy: IntakePolicy,
+        provider_notice: bool,
+        *,
+        unnamed_kind: str | None = None,
+        replay: bool = True,
     ) -> IntakeRecord:
-        if draft.outcome is None:
-            raise SubmitRefused("classification_unknown")
-        verified = await self.ports.source(config, source, actor_id)
-        if verified.source != source:
-            raise ValueError("source_identity_mismatch")
+        source = verified.source
         gmail = source.kind == LeadSourceKind.GMAIL
         # Why a person must see this mail rather than the model's lead or non-lead.
         held: str | None = None
-        if gmail and is_provider_account_notice(verified.sender_address):
+        if provider_notice:
             held = PROVIDER_NOTICE
         elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
@@ -796,7 +926,6 @@ class IntakeService:
             # Its sender and quotes are never checked on part of it.
             held = TOO_LONG
         lead = draft.is_lead and held is None
-        policy = await self.store.policy()
         if (
             config.mode != "capture"
             and gmail
@@ -940,6 +1069,8 @@ class IntakeService:
                     submission,
                     actor_id,
                     self.provenance,
+                    unnamed_kind=unnamed_kind,
+                    replay=replay,
                     thread_id=actual_thread_id(earlier) if earlier is not None else None,
                 )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
@@ -948,6 +1079,8 @@ class IntakeService:
             submission,
             actor_id,
             self.provenance,
+            unnamed_kind=unnamed_kind,
+            replay=replay,
             archive_due=settled and not keep and config.mode != "capture",
             route=(
                 CapturedRoute(name=route.name, notifier_user_ids=route.notifier_user_ids)
