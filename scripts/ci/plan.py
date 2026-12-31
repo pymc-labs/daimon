@@ -37,7 +37,8 @@ FILES: dict[str, str] = {
     "LICENSE": "prose",
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
-    ".pre-commit-config.yaml": "tooling",
+    # The core repo test checks the hook that runs the deadline ratchet.
+    ".pre-commit-config.yaml": "repo",
     "azure.yaml": "repo",
     "Makefile": "repo",
     # The conventions tests check that each message names a section of these.
@@ -47,6 +48,9 @@ FILES: dict[str, str] = {
     "scripts/lint_anti_patterns.sh": "repo",
     "scripts/check_test_patches.py": "repo",
     "scripts/check_new_sleeps.py": "repo",
+    "scripts/check_short_deadlines.py": "repo",
+    "scripts/short_deadlines.jsonl": "repo",
+    "scripts/timing_constants.json": "repo",
     "scripts/never_patch.txt": "repo",
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tested_tree.py": "repo",
