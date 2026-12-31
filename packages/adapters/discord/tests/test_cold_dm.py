@@ -11,6 +11,7 @@ import pytest
 from daimon.adapters.discord.commands import direct_messages
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.core.discord_card import component_text
+from daimon.core.dm_debounce import DmBurst
 from daimon.testing.shared_helpers import Session as _Session
 
 _OFF = (
@@ -66,7 +67,7 @@ async def test_a_cold_dm_names_no_server(monkeypatch: pytest.MonkeyPatch) -> Non
     _no_conversation(monkeypatch)
     message = _dm(1)
 
-    await _cog()._open(message)  # pyright: ignore[reportPrivateUsage]
+    await _cog()._open(message, DmBurst(message, lambda _: ""))  # pyright: ignore[reportPrivateUsage]
 
     text = "\n".join(component_text(message.channel.send.await_args.kwargs["view"].to_components()))
     assert text.startswith("I can't start a private chat from here.")

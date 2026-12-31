@@ -77,7 +77,7 @@ def _runtime(db_session_factory: async_sessionmaker[AsyncSession]) -> MagicMock:
 
 def _client(monkeypatch: pytest.MonkeyPatch, team: str = "T_ROUTE") -> MagicMock:
     client = MagicMock()
-    client.chat_postMessage = AsyncMock()
+    client.chat_postMessage = AsyncMock(return_value={"ts": "9.9"})
     client.chat_update = AsyncMock()
     client.reactions_add = client.reactions_remove = AsyncMock()
     client.users_info = AsyncMock(return_value={"user": {"team_id": team}})
@@ -143,7 +143,7 @@ async def test_dms_off_after_a_conversation_exists_gets_the_off_answer(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id="T_COLD_CONV")
         account = await make_account(session, tenant=tenant)
         await make_dm_conversation(
             session,
@@ -459,7 +459,9 @@ async def test_agent_pick_when_access_changed_meanwhile_then_refused_and_the_hol
     block = await _offered(client)
     _decided(monkeypatch, DmStart("ada", "locked"))
 
-    await dm_module.handle_dm_agent_pick(runtime, _pick("bob", block["block_id"]))
+    pick = _pick("bob", block["block_id"])
+    pick["container"]["message_ts"] = "5.5"
+    await dm_module.handle_dm_agent_pick(runtime, pick)
     await asyncio.wait_for(held, 2)
 
     assert start.await_count == 0 and reply.await_count == 0, "a lock set meanwhile wins"
@@ -468,7 +470,7 @@ async def test_agent_pick_when_access_changed_meanwhile_then_refused_and_the_hol
         **notice_fields(DM_AGENT_REFUSED),
     }, "the person is told to ask an admin"
     updated = [c.kwargs["ts"] for c in client.chat_update.await_args_list]
-    assert updated == ["9.9"], "the refusal speaks for the burst: the choice never expires"
+    assert updated == ["5.5"], "the refusal speaks for the burst: the choice never expires"
 
 
 def _pick(agent: str, until: str = "9999999999") -> dict[str, Any]:
