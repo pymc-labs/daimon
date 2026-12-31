@@ -46,12 +46,14 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake import (
+    HeldKind,
     IntakeBusy,
     IntakeConfig,
     IntakeRecord,
     IntakeResolution,
     LeadDraft,
     LeadSource,
+    NamedHoldReceipt,
     SubmitResult,
     authorize_intake_actor,
     decision_words,
@@ -333,6 +335,7 @@ _MAIL_GONE: Final = frozenset(
         "provider_http_404",
         "provider_http_410",
         "message_mismatch",
+        "mail_already_settled",
         "source_identity_mismatch",
         "unexpired_discovery_required",
     }
@@ -401,6 +404,7 @@ async def _end_step(
     *,
     decided: str | None = None,
     failed: str | None = None,
+    named_hold: bool = False,
 ) -> None:
     """End a decide step in fixed words: complete with the decision, or fail."""
     try:
@@ -413,6 +417,12 @@ async def _end_step(
                 s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id,
                 lock=True,
             )  # fmt: skip
+            if named_hold:
+                prior = await step_tools.recorded(
+                    s, run_id=g.run.id, key=g.key, attempt_id=g.attempt.id
+                )
+                if prior is not None and prior.result == "complete":
+                    return
             now = datetime.now(UTC)
             said = (
                 await step_tools.fail(s, g, reason=failed, kind="missing_data", now=now)
@@ -913,7 +923,14 @@ def _step_draft_schema() -> dict[str, object]:
             " from the mail. The step names the mail, so a `source` or `message_id` is dropped."
             " Any other unknown field is ignored and reported in the result."
         ),
-        "properties": {k: v for k, v in properties.items() if k not in _MAIL_FIELDS},
+        "properties": {
+            **{k: v for k, v in properties.items() if k not in _MAIL_FIELDS},
+            "held_kind": {
+                "type": "string",
+                "enum": [kind.value for kind in HeldKind],
+                "description": "Use legal with needs_person for a legal document sent for review.",
+            },
+        },
     }
 
 
@@ -1106,7 +1123,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     async def lead_intake_decide(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, step: StepKey, mail: MailKey, draft: StepDraft, read: MailKey = ""
-    ) -> SubmitResult:
+    ) -> SubmitResult | NamedHoldReceipt:
         """Decide the one mail a lead intake workflow's step is for, and finish the step.
 
         Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
@@ -1114,8 +1131,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         draft. The lead-intake skill, written out in the step's brief, says what counts as
         a lead and what a lead's draft holds; any other mail needs only its classification
         and a short reason. The decision is stored with no effect yet, and the workflow
-        delivers it. This ends the step, even when the mail was decided already or can no
-        longer be decided.
+        delivers it. A legal hold with named recipients gives them a private mailbox link.
+        Daimon keeps no intake record or mail text for that hold. This ends the step, even
+        when the mail was decided already or can no longer be decided.
         """
         checked = _mail_args(
             _DecideArgs, {"step": step, "mail": mail, "draft": draft, "read": read}
@@ -1141,7 +1159,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 # checked as any record's; a mail gone, or one this caller may not read,
                 # ends the step as failed, in fixed words.
                 record = await intake.service.store.decided(mail)
-                if record is None or not await intake.visible([record]):
+                if record is None or (
+                    isinstance(record, IntakeRecord) and not await intake.visible([record])
+                ):
                     await _end_step(runtime, auth, intake.step, failed=CANNOT_DECIDE)
                     raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
             else:
@@ -1151,7 +1171,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                         " `read` value it returns."
                     )
                 try:
-                    record = await intake.service.decide(decided, auth.platform_user_id)
+                    record = await intake.service.decide(
+                        decided, auth.platform_user_id, workflow=True
+                    )
                 except SubmitRefused as exc:
                     if exc.code in _DRAFT_REFUSALS:
                         raise ToolError(exc.sentence) from None
@@ -1170,10 +1192,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     )
                     await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
-            result = submit_result(record, decided, capture=config.mode == "capture")
-            # The step's end is the decision, in fixed words: never the agent's own text.
-            await _end_step(runtime, auth, intake.step, decided=decision_words(record))
-            return result
+            # An admitted attempt can replay its successful named decision without another event.
+            named_hold = isinstance(record, NamedHoldReceipt)
+            await _end_step(
+                runtime, auth, intake.step, decided=decision_words(record), named_hold=named_hold
+            )
+            if isinstance(record, NamedHoldReceipt):
+                return record
+            return submit_result(record, decided, capture=config.mode == "capture")
 
     mcp.add_tool(_GuardedMailTool.from_function(lead_intake_decide, tags={"discord"}))
 

@@ -1905,7 +1905,7 @@ class _InProcess:
         return await self.handlers[tool](work)
 
 
-@pytest.mark.parametrize("lost", [None, "cancelled", "reclaimed"])
+@pytest.mark.parametrize("lost", [None, "cancelled", "reclaimed", "held"])
 async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_holds(
     sessions: async_sessionmaker[AsyncSession], edge: Edge, lost: str | None
 ) -> None:
@@ -1918,6 +1918,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
 
     import yaml
     from daimon.core.authz import AgentRef
+    from daimon.core.lead_intake import IntakePolicy
     from daimon.core.lead_intake_workflow import lead_intake_handlers
     from daimon.core.stores import workflow_publish_requests as publish_requests
     from daimon.core.stores import workflow_runs
@@ -1964,6 +1965,10 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         ),
         {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"},
     )
+    if lost == "held":
+        await world.store.set_policy(
+            IntakePolicy.model_validate({"held_user_ids": {"legal": ["43"]}})
+        )
     mail = "18c2f0a1b2c3d4e5"
     edge.messages[mail] = NEWSLETTER
     edge.listed.append(mail)
@@ -1988,9 +1993,12 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
             refused, said = await world.mcp("decide", "lead_intake_read_source", **call)
             assert not refused, said
             call["read"] = json.loads(said)["read"]
-            refused, said = await world.mcp(
-                "decide", "lead_intake_decide", **call, draft=NOT_A_LEAD
+            decision = (
+                {"classification": "needs_person", "held_kind": "legal"}
+                if lost == "held"
+                else NOT_A_LEAD
             )
+            refused, said = await world.mcp("decide", "lead_intake_decide", **call, draft=decision)
             assert not refused, said
         return engine.Succeeded(summary="Decided.")
 
@@ -2005,7 +2013,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
 
     async def lose(path: str) -> None:
         """The delivery's attempt loses its run, or its step, once Gmail answered."""
-        if not delivering or path != "profile" or lost is None:
+        if not delivering or path != "profile" or lost in (None, "held"):
             return
         step = delivering.pop()
         if lost == "cancelled":
@@ -2040,12 +2048,12 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         assert claimed is not None
         if claimed.step.node_id == "apply":
             delivering.append(claimed.step)
-            if lost is not None:
+            if lost in ("cancelled", "reclaimed"):
                 edge.sent.clear()
         await runs.execute(sessions, settings, {"action": action, "agent": agent}, claimed)
-        if claimed.step.node_id == "apply" and lost is not None:
+        if claimed.step.node_id == "apply" and lost in ("cancelled", "reclaimed"):
             break
-    if lost is not None:
+    if lost in ("cancelled", "reclaimed"):
         assert edge.sent == [("GET", "profile", {}, None)], "nothing after the attempt lost"
         if lost == "reclaimed":
             assert len(replacements) == 1
@@ -2054,7 +2062,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
             assert replacement.step.lease_owner == "w2"
         config, _ = await world.store.configuration()
         record = await world.store.decided(world.store.source_digest(config, mail))
-        assert record is not None and record.archive_due
+        assert isinstance(record, IntakeRecord) and record.archive_due
         return
     async with sessions() as session:
         ended = await workflow_runs.get_run(session, run.id, tenant_id=world.tenant_id)
@@ -2063,10 +2071,20 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         ).all()
     assert ended is not None and ended.status == "succeeded", ended
     window = f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}"
-    read = [("GET", "profile", {}, None), ("GET", f"messages/{mail}", {"format": "raw"}, None)]
-    assert edge.sent == [
+    read: list[tuple[str, str, dict[str, str], object]] = [
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{mail}", {"format": "raw"}, None),
+    ]
+    scan: list[tuple[str, str, dict[str, str], object]] = [
         ("GET", "profile", {}, None),
         ("GET", "messages", {"q": window, "includeSpamTrash": "true", "maxResults": "100"}, None),
+    ]
+    if lost == "held":
+        assert await world.store.seen_source(config, mail)
+        assert edge.sent == [*scan, *read, *read]
+        return
+    assert edge.sent == [
+        *scan,
         *read,
         *read,
         ("GET", "profile", {}, None),
@@ -2074,3 +2092,310 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         ("GET", "profile", {}, None),
         ("POST", f"messages/{mail}/modify", {}, {"removeLabelIds": ["INBOX", "UNREAD"]}),
     ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "case"),
+    [
+        ("capture", "named"),
+        ("active", "named"),
+        ("crm_paused", "named"),
+        ("active", "no-owner"),
+        ("active", "unknown"),
+        ("active", "other"),
+        ("active", "routine"),
+        ("active", "undeliverable"),
+        ("active", "interrupted"),
+    ],
+)
+async def test_named_mail_decision_paths(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    case: str,
+) -> None:
+    from daimon.core.lead_intake import IntakePolicy, NamedHoldReceipt, decision_words
+    from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
+    from daimon.core.lead_intake_notices import due_lead_notices
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+    from daimon.core.workflows import run_views, runs, step_tools
+    from daimon.testing.sentry_capture import capture_sentry
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(
+        world,
+        owner,
+        {
+            "kind": "agent",
+            "instructions": "Decide this mail.",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+            "skills": ["lead-intake"],
+            "untrusted_waiver": "Each mail is decided alone.",
+        },
+        A,
+        "mails",
+        "mail",
+    )
+    config, _ = await world.store.configuration()
+    config = config.model_copy(update={"mode": mode, "revision": config.revision + 1})
+    await world.store.configure(
+        config, {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"}
+    )
+    policy = {
+        "owner_user_ids": ["46"],
+        "held_user_ids": {}
+        if case == "no-owner"
+        else {
+            "legal": ["042" if case == "undeliverable" else "43"],
+        },
+    }
+    await world.store.set_policy(IntakePolicy.model_validate(policy))
+    message = "18c2f0a1b2c3d4e5"
+    marker = "PRIVATE_MAIL_MARKER_264be"
+    mail = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
+    digest = world.store.source_digest(config, message)
+    edge.messages[message] = (
+        f"From: {marker} <private-sender@example.test>\nTo: intake@example.test\n"
+        f"Subject: {marker}\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=mail\n\n"
+        f"--mail\nContent-Type: text/plain\n\n{marker}\n"
+        f'--mail\nContent-Type: application/pdf; name="{marker}.pdf"\n'
+        f'Content-Disposition: attachment; filename="{marker}.pdf"\n\n'
+        "Synthetic attachment\n--mail--\n"
+    )
+    if case == "other":
+        edge.messages[message] = NEWSLETTER
+    inputs = {"mails": [{"mail": digest}]}
+    draft = {
+        "classification": "other" if case == "other" else "needs_person",
+        "reason": marker,
+        "held_kind": "tax" if case == "unknown" else "legal",
+    }
+    receipt: dict[str, object] = {
+        "intake_id": None,
+        "status": "held",
+        "outcome": (
+            "Recorded: a person must see this mail. Leave it unread in the inbox"
+            " and do not archive it."
+        ),
+        "review_reason": None,
+        "notes": [],
+    }
+
+    async def channel_view() -> dict[str, object]:
+        visible: dict[str, object] = {}
+        for tool in ("lead_intake_list", "lead_intake_health"):
+            refused, words = await world.mcp(A_ONLY, tool)
+            assert not refused, words
+            visible[tool] = json.loads(words)
+        return visible
+
+    named_page: run_views.StepDetail | None = None
+    before = await channel_view()
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    if case == "routine":
+        refused, text = await world.mcp(
+            BOTH,
+            "lead_intake_submit",
+            draft=draft
+            | {
+                "message_id": message,
+            },
+        )
+        assert not refused, text
+        assert json.loads(text)["status"] == "held"
+    else:
+        configure_logging("INFO", process="test")
+        try:
+            with capture_sentry() as reports:
+                async with _running_step(world, flow_id, owner, "decision", inputs) as (
+                    run,
+                    item,
+                    attempt,
+                ):
+                    call: dict[str, object] = {
+                        "mail": digest,
+                        "step": str(attempt.id),
+                        "draft": draft,
+                    }
+                    if case == "interrupted":
+                        # Durable capture committed before the attempt could record its result.
+                        assert (
+                            await world.store.capture_named_hold(config, mail, "legal", ("43",))
+                            is None
+                        )
+                    else:
+                        refused, text = await world.mcp(
+                            "decision", "lead_intake_read_source", mail=digest, step=str(attempt.id)
+                        )
+                        assert not refused, text
+                        if case != "other":
+                            assert json.loads(text)["attachments"] == [
+                                {"name": f"{marker}.pdf", "kind": "application/pdf"}
+                            ]
+                        call["read"] = json.loads(text)["read"]
+                    refused, text = await world.mcp("decision", "lead_intake_decide", **call)
+                    if case == "undeliverable":
+                        assert refused and text.endswith(
+                            "This mail could not be decided. The next run tries it again; "
+                            "if this keeps happening, ask an admin. The step has ended."
+                        ), text
+                    else:
+                        assert not refused, text
+                        if case in {"named", "interrupted"}:
+                            assert json.loads(text) == receipt
+                            replay_refused, replay = await world.mcp(
+                                "decision", "lead_intake_decide", **call
+                            )
+                            assert not replay_refused and json.loads(replay) == receipt
+                    async with sessions() as session:
+                        ended = await step_tools.recorded(
+                            session,
+                            run_id=run.id,
+                            key=runs.key_of(item.step),
+                            attempt_id=attempt.id,
+                        )
+                    assert ended is not None
+                    if case == "undeliverable":
+                        assert (ended.result, ended.kind, ended.reason) == (
+                            "fail",
+                            "missing_data",
+                            "Mail decision failed.",
+                        )
+                    else:
+                        assert (ended.result, ended.output, ended.summary, ended.reason) == (
+                            "complete",
+                            None,
+                            None,
+                            None,
+                        )
+                if case in {"named", "interrupted"}:
+                    async with _running_step(world, flow_id, owner, "later", inputs) as (
+                        run,
+                        item,
+                        attempt,
+                    ):
+                        refused, text = await world.mcp(
+                            "later",
+                            "lead_intake_decide",
+                            mail=digest,
+                            step=str(attempt.id),
+                            draft={"classification": "other"},
+                        )
+                        assert not refused and json.loads(text) == receipt
+                        async with sessions() as session:
+                            later = await step_tools.recorded(
+                                session,
+                                run_id=run.id,
+                                key=runs.key_of(item.step),
+                                attempt_id=attempt.id,
+                            )
+                            named_page = await run_views.step_detail(
+                                session,
+                                run,
+                                runs.key_of(item.step),
+                                None,
+                                now=dt.datetime.now(dt.UTC),
+                            )
+                        assert later == ended
+                    assert marker not in reports.rendered()
+        finally:
+            clear_process_state()
+
+    record = await world.store.existing(mail)
+    async with sessions() as session:
+        holds = (
+            await session.execute(sql_text("SELECT kind, recipient_ids FROM lead_named_holds"))
+        ).all()
+        if case in {"named", "interrupted"}:
+            assert holds == [("legal", ["43"])]
+            assert record is None
+            ledger = (
+                await session.execute(
+                    sql_text(
+                        "SELECT disposition, intake_id, encrypted_message_id, mailbox_key "
+                        "FROM lead_mailbox_messages WHERE source_digest = :digest"
+                    ),
+                    {"digest": digest},
+                )
+            ).one()
+            assert ledger == ("expired", None, None, "")
+            tables = list(
+                await session.scalars(
+                    sql_text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'"
+                    )
+                )
+            )
+            for table in tables:
+                assert isinstance(table, str) and table.isidentifier()
+                assert not await session.scalar(
+                    sql_text(
+                        f'SELECT EXISTS (SELECT 1 FROM "{table}" t '
+                        "WHERE position(:marker in row_to_json(t)::text) > 0)"
+                    ),
+                    {"marker": marker},
+                ), table
+        else:
+            assert holds == []
+    if case in {"named", "interrupted", "undeliverable"}:
+        assert record is None
+        captured = capsys.readouterr()
+        assert marker not in captured.out + captured.err
+    else:
+        assert record is not None and record.submission is not None
+        assert record.status == "rejected"
+        assert record.submission.reason is not None and record.submission.reason.endswith(marker)
+        assert record.submission.needs_person is (case != "other")
+        if case != "other":
+            notices = await due_lead_notices(
+                sessions, world.store.fernet, now=dt.datetime.now(dt.UTC)
+            )
+            assert [(notice.recipient_ids, notice.facts) for notice in notices] == [
+                (("46",), ("Lead intake's agent marked it for a person.",)),
+            ]
+    assert [request for request in edge.sent if request[0] == "POST"] == []
+    if case in {"named", "interrupted"}:
+        assert await world.store.seen_source(config, message)
+        assert await channel_view() == before
+        stored_decision = await world.store.decided(digest)
+        assert isinstance(stored_decision, NamedHoldReceipt)
+        assert decision_words(stored_decision) == "A person must see this mail."
+        if mode == "active" and case == "named":
+            assert named_page is not None
+            ordinary = "18c2f0a1b2c3d4e6"
+            edge.messages[ordinary] = edge.messages[message]
+            await world.store.record_discovered(config, [ordinary], uuid.uuid4())
+            ordinary_digest = world.store.source_digest(config, ordinary)
+            async with _running_step(
+                world, flow_id, owner, "ordinary", {"mails": [{"mail": ordinary_digest}]}
+            ) as (plain_run, plain_item, plain_attempt):
+                call = {"mail": ordinary_digest, "step": str(plain_attempt.id)}
+                refused, text = await world.mcp("ordinary", "lead_intake_read_source", **call)
+                assert not refused, text
+                refused, text = await world.mcp(
+                    "ordinary",
+                    "lead_intake_decide",
+                    **call,
+                    read=json.loads(text)["read"],
+                    draft={"classification": "needs_person"},
+                )
+                assert not refused and json.loads(text)["status"] == "held"
+                async with sessions() as session:
+                    ordinary_page = await run_views.step_detail(
+                        session,
+                        plain_run,
+                        runs.key_of(plain_item.step),
+                        None,
+                        now=dt.datetime.now(dt.UTC),
+                    )
+            assert ordinary_page is not None
+            exclude_times = {"activity": {"__all__": {"at"}}}
+            assert named_page.model_dump(exclude=exclude_times) == (
+                ordinary_page.model_dump(exclude=exclude_times)
+            )
+            assert named_page.input == {}
+            assert named_page.summary is None

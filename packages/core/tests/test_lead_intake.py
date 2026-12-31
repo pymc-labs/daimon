@@ -260,6 +260,23 @@ LEAD_WORKFLOW_CLAIMS: dict[str, tuple[str, ...]] = {
     ),
     "Then call lead_intake_decide once with the draft a submit takes, without `message_id` or "
     "`source`, and the `read` value the read returned: that ends the step.": (_PARITY, _ENDS),
+    "For a contract or legal document sent for review, choose `needs_person` with "
+    '`held_kind: "legal"`.': (
+        "tests/parity/test_lead_read_parity.py::test_named_mail_decision_paths",
+    ),
+    "If the mail says little and carries a document but its purpose is unclear, choose "
+    "`needs_person` without a kind.": (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive_was_due",
+    ),
+    "A genuine enquiry remains a lead when it carries an NDA or other document.": (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_only_the_steps_own_hold_classification_can_use_a_kind",
+    ),
+    'Say "A document is attached and was not read." in its dossier.': (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_only_the_steps_own_hold_classification_can_use_a_kind",
+    ),
     "The workflow delivers what you decide, so never resume, post or archive in that step.": (
         _PARITY,
         _DELIVERS,

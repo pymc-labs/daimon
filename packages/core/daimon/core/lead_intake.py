@@ -55,6 +55,12 @@ class LeadClassification(StrEnum):
     OTHER = "other"
 
 
+class HeldKind(StrEnum):
+    """The kinds of held mail that can have private recipients."""
+
+    LEGAL = "legal"
+
+
 # A mail a person must see is stored as `other`, status `rejected`, with
 # `LeadSubmission.needs_person`: the release before this one treats it as final.
 class DraftClassification(StrEnum):
@@ -397,6 +403,8 @@ class IntakePolicy(BaseModel):
     #: Discord user ids lead intake tells about mail a person must see, leads waiting for
     #: review, mail undecided for hours and failing runs. Empty: the bound routine's owner.
     owner_user_ids: tuple[str, ...] = ()
+    #: Private recipients for each held kind.
+    held_user_ids: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     #: Enquiries posted to another private channel instead of the sales channel.
     routes: tuple[IntakeRoute, ...] = ()
 
@@ -408,6 +416,15 @@ class IntakePolicy(BaseModel):
         object.__setattr__(self, "inbox_senders", rules)
         if any(not owner.isdigit() for owner in self.owner_user_ids):
             raise ValueError("An owner is a user id, a number")
+        object.__setattr__(
+            self,
+            "held_user_ids",
+            {
+                kind: tuple(dict.fromkeys(users))
+                for kind, users in self.held_user_ids.items()
+                if users
+            },
+        )
         if len({r.name for r in self.routes}) != len(self.routes):
             raise ValueError("Each route has its own name")
         if len({r.channel_id for r in self.routes}) != len(self.routes):
@@ -727,6 +744,22 @@ def is_held(record: IntakeRecord) -> bool:
     )
 
 
+_HELD_MAIL_OUTCOME: Final = (
+    "Recorded: a person must see this mail. Leave it unread in the inbox and do not archive it."
+)
+
+
+class NamedHoldReceipt(BaseModel):
+    """The workflow's content-free receipt for a hold with no intake record."""
+
+    model_config = ConfigDict(frozen=True)
+    intake_id: None = None
+    status: Literal["held"] = "held"
+    outcome: str = _HELD_MAIL_OUTCOME
+    review_reason: None = None
+    notes: tuple[()] = ()
+
+
 def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
     """The sentence the agent gets for a stored record, by what will become of it."""
     gmail = record.submission is not None and record.submission.source.kind == "gmail"
@@ -734,8 +767,7 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
         return "This was handled before and its record has expired; nothing more happens."
     if is_held(record):
         return (
-            "Recorded: a person must see this mail. Leave it unread in the inbox and do not "
-            "archive it."
+            _HELD_MAIL_OUTCOME
             if gmail
             else "Recorded: a person must see this message. Nothing is posted."
         )
@@ -785,12 +817,12 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
     return f"Recorded as {kind}; the service delivers it. Do not post or archive it yourself."
 
 
-def decision_words(record: IntakeRecord) -> str:
+def decision_words(record: IntakeRecord | NamedHoldReceipt) -> str:
     """A decision as a person reads it on a workflow run's page."""
+    if isinstance(record, NamedHoldReceipt) or is_held(record):
+        return "A person must see this mail."
     if record.status == "expired":
         return "Decided before; its record has expired."
-    if is_held(record):
-        return "A person must see this mail."
     if record.status == "rejected":
         return "Not a lead."
     if record.route:

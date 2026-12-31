@@ -138,24 +138,100 @@ async def shared_schema_unchanged(db_engine: AsyncEngine, db_schema: str) -> Asy
     assert (await _catalog(db_engine, db_schema), await _catalog(db_engine, "public")) == before
 
 
-def test_capture_has_no_product_callers() -> None:
+def _decision_entrances(tree: ast.AST, path: str) -> list[tuple[str, str, str]]:
+    """Count member references as well as calls, so getting an alias cannot evade the table."""
+    entries: list[tuple[str, str, str]] = []
+    members = {"capture_named_hold", "named_receipt", "resume_batch", "seen_source"}
+    service_calls = {"decide", "submit", "resume", "decided"}
+    scope = ["<module>"]
+
+    class Entrances(ast.NodeVisitor):
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            scope.append(node.name)
+            self.generic_visit(node)
+            scope.pop()
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            receiver = ast.unparse(node.value)
+            if node.attr in members or (
+                node.attr in service_calls
+                and (
+                    "lead_intake" in path
+                    or receiver.endswith((".service", ".store"))
+                    and "intake" in receiver
+                )
+            ):
+                entries.append((path, scope[-1], node.attr))
+            self.generic_visit(node)
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if node.id == "purge_auxiliary":
+                entries.append((path, scope[-1], node.id))
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            for imported in node.names:
+                if imported.name in members | {"purge_auxiliary"}:
+                    entries.append((path, scope[-1], imported.name))
+
+    Entrances().visit(tree)
+    return entries
+
+
+def test_only_the_deciding_step_can_capture_a_named_hold() -> None:
     root = Path(__file__).parents[3] / "packages"
-    callers = []
+    service = "core/daimon/core/lead_intake_service.py"
+    store = "core/daimon/core/stores/lead_intake.py"
+    workflow = "core/daimon/core/lead_intake_workflow.py"
+    mcp = "adapters/mcp/daimon/adapters/mcp/tools/lead_intake.py"
+    expected = {
+        (mcp, "lead_intake_decide", "decide"): "the step can request a named hold",
+        (mcp, "lead_intake_decide", "decided"): "the step can finish from a receipt",
+        (mcp, "_submit", "submit"): "a routine submits ordinary records",
+        (mcp, "lead_intake_resume", "resume"): "deliver an existing record",
+        (mcp, "lead_intake_resume", "resume_batch"): "deliver existing records",
+        (workflow, "deliver", "resume_batch"): "deliver existing records",
+        (service, "submit", "decide"): "a routine uses ordinary decisions",
+        (service, "submit", "resume"): "deliver an existing record",
+        (service, "resolve", "resume"): "deliver the record a person reviewed",
+        (service, "decide", "capture_named_hold"): "the only capture path",
+        (service, "decide", "named_receipt"): "find the first hold before accepting a draft",
+        (service, "scan", "seen_source"): "skip the hold's settled mail",
+        (store, "_purge", "purge_auxiliary"): "expire holds with the mailbox ledger",
+        (store, "decided", "named_receipt"): "find the receipt when the intake record is absent",
+    }
+    relevant = (
+        "capture_named_hold",
+        "named_receipt",
+        "resume_batch",
+        "seen_source",
+        "purge_auxiliary",
+        ".decide",
+        ".submit",
+        ".resume",
+    )
+    actual: list[tuple[str, str, str]] = []
     for path in root.rglob("*.py"):
         if "tests" in path.parts:
             continue
         source = path.read_text()
-        if "capture_named_hold" not in source:
-            continue
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "capture_named_hold"
-            ):
-                callers.append(str(path.relative_to(root)))
-    assert callers == []
+        if any(name in source for name in relevant):
+            actual.extend(_decision_entrances(ast.parse(source), path.relative_to(root).as_posix()))
+    assert set(actual) == expected.keys()
+    assert actual.count((service, "decide", "capture_named_hold")) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "async def other():\n    await store.capture_named_hold(config, source, kind, people)",
+        "async def other():\n    capture = store.capture_named_hold\n    await capture()",
+        "async def helper():\n    return store.capture_named_hold",
+    ],
+)
+def test_the_entrance_table_detects_new_capture_references(source: str) -> None:
+    assert {entry[2] for entry in _decision_entrances(ast.parse(source), "new.py")} == {
+        "capture_named_hold",
+    }
 
 
 def _config() -> IntakeConfig:
@@ -1083,7 +1159,7 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     await _main_record_discovered(store, config, source.message_id)
     assert await store.waiting(config, [digest]) == set(), "main's next selection cannot decide it"
     assert await store.discovered_message(config, digest) is None
-    assert await store.decided(digest) is None, "main's decision retry has no ordinary record"
+    assert await store.existing(source) is None, "main's decision retry has no ordinary record"
     assert not await store.list(archive_due_only=True), "main's archiver has no record"
     assert not await due_lead_notices(sessions, store.fernet, now=datetime.now(UTC))
     assert await _main_public_selection(store) == ({}, 0, 0, 0, 0, 0)

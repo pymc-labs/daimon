@@ -2092,6 +2092,84 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
         await store.adopt(routed.id, config.revision)
 
 
+@pytest.mark.parametrize(
+    ("case", "classification", "reason"),
+    [
+        ("provider", "needs_person", "A notice from the mail provider about this account"),
+        ("elsewhere", "project", "A lead not sent to the intake addresses"),
+        ("long", "project", "A lead too long to record whole"),
+        ("unread", "other", "A mail part could not be read by lead intake"),
+        ("closed", "routed", "Daimon may not post in its team's channel"),
+        ("unverified", "project", "The lead's sender or company is not in the mail"),
+        ("enquiry", "project", None),
+    ],
+)
+async def test_only_the_steps_own_hold_classification_can_use_a_kind(
+    lead_sessions: async_sessionmaker[AsyncSession],
+    case: str,
+    classification: str,
+    reason: str | None,
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    await store.set_policy(
+        IntakePolicy.model_validate(
+            {
+                "held_user_ids": {"legal": ["42"]},
+                "routes": [{"name": "course", "channel_id": "77"}],
+            }
+        )
+    )
+
+    class MailPorts(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            verified = await super().source(config, source, actor_id)
+            return verified.model_copy(
+                update={
+                    "attachments": (EmailAttachment(name="terms.pdf", kind="application/pdf"),),
+                    "has_unread_part_to_hold": True,
+                }
+            )
+
+    mail = MailPorts(ports.source_text)
+    if case == "provider":
+        mail.sender = ("Provider", "no-reply@accounts.google.com")
+    elif case == "elsewhere":
+        mail.recipients = ("elsewhere@example.test",)
+    elif case == "long":
+        mail.source_text = "Text " * 25_000
+    elif case == "unverified":
+        mail.source_text = "Please commission a forecasting project."
+
+    async def guard(access: IntakeAccess) -> None:
+        if access.channel_id == "77":
+            raise PermissionError("restricted_sales_channel_required")
+
+    service = IntakeService(store, mail, guard, authorize_read=readable)
+    classified = draft(classification).model_copy(
+        update={
+            "held_kind": "legal",
+            "route": "course",
+            "thread_content": "A document is attached and was not read.\nDRAFT reply: Thank you.",
+        }
+    )
+    result = await service.decide(classified, "7", workflow=True)
+    assert isinstance(result, IntakeRecord)
+    assert result.submission is not None
+    assert (result.status, result.submission.reason, result.submission.needs_person) == (
+        ("rejected", reason, True) if reason else ("pending", None, False)
+    )
+    if case == "enquiry":
+        assert "A document is attached and was not read." in (
+            result.submission.thread_content or ""
+        )
+    else:
+        assert not result.archive_due
+    assert await store.named_receipt(store.digest_of(result.submission.source)) is None
+    assert mail.writes == []
+
+
 async def test_decide_stores_a_decision_and_resume_delivers_it(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from time import monotonic
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol, overload
 from uuid import UUID
 
 import httpx
@@ -29,8 +29,10 @@ from daimon.core.lead_intake import (
     UNREAD_MAIL_PART,
     CapturedRoute,
     DraftClassification,
+    HeldKind,
     IntakeBusy,
     IntakeConfig,
+    IntakePolicy,
     IntakeRecord,
     IntakeResolution,
     IntakeRoute,
@@ -40,6 +42,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    NamedHoldReceipt,
     captured_here,
     delivered_here,
     dossier_content,
@@ -604,12 +607,20 @@ class IntakeService:
         record = await self.decide(draft, actor_id)
         return await self.resume(record.id)
 
-    async def decide(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
-        """Store the decision on one mail, with no effect yet: `resume` delivers it.
+    @overload
+    async def decide(
+        self, draft: LeadDraft, actor_id: str | None, *, workflow: Literal[False] = False
+    ) -> IntakeRecord: ...
 
-        A decision that stores nothing is recorded with its reason and raises `SubmitRefused`.
-        Deciding the same mail again returns its first record.
-        """
+    @overload
+    async def decide(
+        self, draft: LeadDraft, actor_id: str | None, *, workflow: Literal[True]
+    ) -> IntakeRecord | NamedHoldReceipt: ...
+
+    async def decide(
+        self, draft: LeadDraft, actor_id: str | None, *, workflow: bool = False
+    ) -> IntakeRecord | NamedHoldReceipt:
+        """Store the first decision on one mail. A workflow step can request a named hold."""
         config, _ = await self.store.configuration()
         source: LeadSource | None = None
         try:
@@ -620,10 +631,46 @@ class IntakeService:
             if source is None:
                 raise SubmitRefused("message_id_required")
             await self.reauthorize(IntakeAccess(source=source))
-            # A replay returns the first record, whatever this draft says or the mail now is.
-            record = await self.store.existing(source) or await self._accept(
-                config, source, draft, actor_id
+            existing = await self.store.existing(source)
+            if existing is not None:
+                return existing
+            digest = self.store.digest_of(source)
+            receipt = await self.store.named_receipt(digest)
+            if receipt is not None:
+                if workflow:
+                    return receipt
+                raise SubmitRefused("mail_already_settled", recorded=False)
+            if draft.outcome is None:
+                raise SubmitRefused("classification_unknown")
+            verified = await self.ports.source(config, source, actor_id)
+            if verified.source != source:
+                raise ValueError("source_identity_mismatch")
+            provider_notice = source.kind == LeadSourceKind.GMAIL and is_provider_account_notice(
+                verified.sender_address
             )
+            policy = await self.store.policy()
+            if (
+                workflow
+                and draft.outcome == DraftClassification.NEEDS_PERSON
+                and not provider_notice
+            ):
+                value = (draft.model_extra or {}).get("held_kind")
+                if isinstance(value, str) and value in HeldKind:
+                    kind = HeldKind(value)
+                    people = policy.held_user_ids.get(kind.value, ())
+                    if people:
+                        try:
+                            captured = await self.store.capture_named_hold(
+                                config, source, kind, people
+                            )
+                        except ValueError as exc:
+                            if str(exc) in {"mail_hold_undeliverable", "mail_already_settled"}:
+                                raise SubmitRefused(str(exc)) from None
+                            raise
+                        if captured is not None:
+                            return captured
+                        return NamedHoldReceipt()
+            return await self._accept(config, verified, draft, actor_id, policy, provider_notice)
         except Exception as exc:
             refused = (
                 exc
@@ -653,7 +700,6 @@ class IntakeService:
                     raise
                 log.warning("lead_intake.failure_not_recorded", code=refused.code)
             raise refused from None
-        return record
 
     async def resume_batch(
         self,
@@ -746,17 +792,19 @@ class IntakeService:
         )
 
     async def _accept(
-        self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
+        self,
+        config: IntakeConfig,
+        verified: VerifiedSource,
+        draft: LeadDraft,
+        actor_id: str | None,
+        policy: IntakePolicy,
+        provider_notice: bool,
     ) -> IntakeRecord:
-        if draft.outcome is None:
-            raise SubmitRefused("classification_unknown")
-        verified = await self.ports.source(config, source, actor_id)
-        if verified.source != source:
-            raise ValueError("source_identity_mismatch")
+        source = verified.source
         gmail = source.kind == LeadSourceKind.GMAIL
         # Why a person must see this mail rather than the model's lead or non-lead.
         held: str | None = None
-        if gmail and is_provider_account_notice(verified.sender_address):
+        if provider_notice:
             held = PROVIDER_NOTICE
         elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
@@ -774,7 +822,6 @@ class IntakeService:
             # Its sender and quotes are never checked on part of it.
             held = TOO_LONG
         lead = draft.is_lead and held is None
-        policy = await self.store.policy()
         if (
             config.mode != "capture"
             and gmail

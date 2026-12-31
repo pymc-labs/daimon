@@ -39,6 +39,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    NamedHoldReceipt,
     captured_here,
     is_gmail_message_id,
     normalize_project,
@@ -595,9 +596,19 @@ class IntakeStore:
             )
             return accepted is not None or expired_discovery is not None
 
-    async def decided(self, digest: str) -> IntakeRecord | None:
-        """The record a decision on the mail with this ledger digest stored, if any: how a
-        workflow step's retry finds what an earlier attempt of it decided."""
+    async def named_receipt(self, digest: str) -> NamedHoldReceipt | None:
+        """Find the content-free receipt by the mail's ledger digest."""
+        async with self.sessions() as session:
+            found = await session.scalar(
+                select(LeadNamedHold.source_digest).where(
+                    LeadNamedHold.tenant_id == self.tenant_id,
+                    LeadNamedHold.source_digest == digest,
+                )
+            )
+        return NamedHoldReceipt() if found is not None else None
+
+    async def decided(self, digest: str) -> IntakeRecord | NamedHoldReceipt | None:
+        """Find the decision on this mail, so another step can finish from it."""
         async with self.sessions() as session:
             intake_id = await session.scalar(
                 select(LeadIntakeRecord.id).where(
@@ -605,7 +616,9 @@ class IntakeStore:
                     LeadIntakeRecord.source_digest == digest,
                 )
             )
-        return await self.get(intake_id) if intake_id is not None else None
+        return (
+            await self.get(intake_id) if intake_id is not None else await self.named_receipt(digest)
+        )
 
     def _waits(self, config: IntakeConfig) -> tuple[ColumnElement[bool], ...]:
         """A ledger row of this mailbox whose mail still waits for a decision: discovered,
