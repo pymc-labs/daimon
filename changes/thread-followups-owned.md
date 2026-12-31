@@ -1,1 +1,1 @@
-- **Thread follow-ups stay in line.** A follow-up sent during a reply is answered, held for restart where appropriate, or given a failure notice if its turn cannot start.
+- **Thread follow-ups keep their place.** If a reply stops before a waiting follow-up starts, the next reply can take that follow-up without asking the person to send it again.

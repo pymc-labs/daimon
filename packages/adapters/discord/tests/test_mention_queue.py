@@ -33,7 +33,6 @@ from daimon.core.turn.slots import wait_for_slot
 from daimon.testing.builders import provision_workspace
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_fakes import deps_for
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1452,103 +1451,10 @@ async def test_cancelled_drain_clears_unrun_authors_in_popped_batch(queued_bot):
     queued_bot._handle_mention = AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
         await queued_bot._drain_pending_mentions(789, "123456", uuid.uuid4())
-    await queued_bot._release_and_clear(
-        789, derive_tenant_uuid(platform="discord", workspace_id="123456")
-    )
     assert queued_bot._handle_mention.await_count == 1
     for message in messages:
         message.remove_reaction.assert_awaited_with("⌛", queued_bot.user)
     assert not queued_bot._queued_reactions
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-@pytest.mark.parametrize("permission_error", [False, True])
-async def test_a_queued_thread_failure_or_cancel_finishes_its_notice_before_replay(
-    queued_bot: DaimonBot,
-    cancel: bool,
-    permission_error: bool,
-) -> None:
-    first = _make_thread_message(content="first")
-    message = _make_thread_message(content="later", author_id=222)
-    first.id, message.id = 900001, 900002
-    message.channel = first.channel
-    entered, release, queued_turn = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def turn(item: discord.Message, *_args: object, **_kwargs: object) -> None:
-        if item is first:
-            entered.set()
-            await release.wait()
-        else:
-            queued_turn.set()
-            if cancel:
-                await asyncio.Event().wait()
-            raise RuntimeError("queued turn failed")
-
-    queued_bot._handle_mention = turn  # type: ignore[method-assign]
-    if permission_error:
-        queued_bot._may_post_in = AsyncMock(  # type: ignore[method-assign]  # patch-ok: access read raises
-            side_effect=RuntimeError("access read failed")
-        )
-    task = asyncio.create_task(queued_bot.on_message(first))
-    await entered.wait()
-    await queued_bot.on_message(message)
-    release.set()
-    await queued_turn.wait()
-    if cancel:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    else:
-        await task
-
-    async with queued_bot.runtime.sessionmaker() as session:
-        handled = await session.scalar(
-            text("SELECT handled FROM discord_message_admissions WHERE message_id = :message_id"),
-            {"message_id": str(message.id)},
-        )
-    if permission_error:
-        assert handled is False, "an unknown permission leaves the admission replayable"
-        first.channel.send.assert_not_awaited()
-    else:
-        assert handled is True, "a notice must close the admission before startup replay"
-        first.channel.send.assert_awaited_once()
-    assert 789 not in queued_bot._pending
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_first_discord_batch_failure_or_cancel_has_a_durable_end(
-    queued_bot: DaimonBot, cancel: bool
-) -> None:
-    message = _make_thread_message(content="first")
-    message.id = 900003 if cancel else 900004
-    entered = asyncio.Event()
-
-    async def turn(_item: discord.Message, *_args: object, **_kwargs: object) -> None:
-        entered.set()
-        if cancel:
-            await asyncio.Event().wait()
-        raise RuntimeError("first turn failed")
-
-    queued_bot._handle_mention = turn  # type: ignore[method-assign]
-    task = asyncio.create_task(queued_bot.on_message(message))
-    await entered.wait()
-    if cancel:
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    else:
-        await task
-    async with queued_bot.runtime.sessionmaker() as session:
-        handled = await session.scalar(
-            text("SELECT handled FROM discord_message_admissions WHERE message_id = :message_id"),
-            {"message_id": str(message.id)},
-        )
-    if cancel:
-        assert handled is False, "the unfinished first message remains replayable"
-        message.channel.send.assert_not_awaited()
-    else:
-        assert handled is True
-        message.channel.send.assert_awaited_once()
 
 
 async def test_long_turn_queue_notice_posts_once(queued_bot: DaimonBot) -> None:

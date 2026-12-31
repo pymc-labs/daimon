@@ -123,6 +123,9 @@ class ThreadQueue[Key: Hashable, Message]:
         # A turn can open a nested drain while handing off one author group.
         # Keep each drain's batch separately so the inner one cannot replace it.
         self._owned: dict[Key, list[list[Message]]] = {}
+        # A started turn may already have answered through its own recovery
+        # path. Only groups that never started can move to a later owner.
+        self._restored: dict[Key, dict[int, bool]] = {}
 
     def enqueue(self, key: Key, message: Message) -> None:
         """Append synchronously, before a port awaits its wait response."""
@@ -131,22 +134,52 @@ class ThreadQueue[Key: Hashable, Message]:
     def claim(self, key: Key) -> None:
         self.processing.add(key)
 
-    def release_pending(self, key: Key, release: Callable[[], None]) -> list[Message]:
+    def release_pending(
+        self,
+        key: Key,
+        release: Callable[[], None],
+        *,
+        retain_restored: bool = False,
+        retain_fresh: bool = False,
+    ) -> list[Message]:
         """Transfer leftovers to adapter cleanup and release without an await.
 
-        A drain has restored its unresolved batch before this point. No other
+        A drain has restored its unresolved batch before this point. When
+        `retain_restored` is set, never-started groups wait for the next owner;
+        groups that started keep the adapter's existing outcome. No
         arrival can interleave the empty check, transfer and release.
         """
         if self._owned.get(key):
             raise RuntimeError("cannot release a thread with an owned batch")
         unstarted = self.pending.pop(key, [])
+        restored = self._restored.pop(key, {})
+        retained = [
+            item
+            for item in unstarted
+            if (retain_restored and restored.get(id(item)))
+            or (retain_fresh and id(item) not in restored)
+        ]
+        retained_ids = {id(item) for item in retained}
+        transferred = [
+            item
+            for item in unstarted
+            if id(item) not in retained_ids and (not retain_restored or id(item) not in restored)
+        ]
+        if retained:
+            self.pending[key] = retained
+            kept_restored = {id(item): True for item in retained if id(item) in restored}
+            if kept_restored:
+                self._restored[key] = kept_restored
         try:
             release()
         except BaseException:
             if unstarted:
-                self.pending[key] = unstarted + self.pending.get(key, [])
+                retained_ids = {id(item) for item in retained}
+                later = [item for item in self.pending.get(key, []) if id(item) not in retained_ids]
+                self.pending[key] = unstarted + later
+                self._restored[key] = restored
             raise
-        return unstarted
+        return transferred
 
     async def drain(
         self,
@@ -166,20 +199,29 @@ class ThreadQueue[Key: Hashable, Message]:
         front of pending for the adapter's existing cleanup. `defer` lets a
         shutting-down adapter transfer them to its durable hold instead.
         """
+        if initial is not None and (not initial or isinstance(initial[0], list)):
+            # Teams still supplies pre-grouped turns. Preserve its existing
+            # admission and shutdown boundaries until that adapter owns ends.
+            turns = cast("list[list[Message]]", initial)
+            while turns:
+                for turn in turns:
+                    self._start_turn(key)
+                    await run(turn)
+                queued = self.pending.pop(key, [])
+                if steered is not None:
+                    key_of, finish = steered
+                    taken = {id(item) for item in queued if await steering.took(key_of(item))}
+                    if taken:
+                        await finish([item for item in queued if id(item) in taken])
+                    queued = [item for item in queued if id(item) not in taken]
+                turns = compose(queued)
+            return
+
         owned: list[Message] = []
         self._owned.setdefault(key, []).append(owned)
         confirmed: set[int] = set()
+        started: set[int] = set()
         turns: list[list[Message]] | None = None
-        # A caller that supplies pre-grouped initial turns owns them at the
-        # old turn boundary. Other callers supply arrival-ordered messages.
-        pregrouped = initial is not None and bool(initial) and isinstance(initial[0], list)
-        legacy_handoff = pregrouped
-        if pregrouped:
-            turns = cast("list[list[Message]]", initial)
-            owned.extend(message for turn in turns for message in turn)
-            initial = None
-        elif initial is not None:
-            owned.extend(cast("list[Message]", initial))
         try:
             while True:
                 if defer():
@@ -194,27 +236,34 @@ class ThreadQueue[Key: Hashable, Message]:
                     if not queued:
                         # No await separates this check from the caller's release.
                         return
-                    if not owned:
-                        owned.extend(queued)
+                    old_restored = self._restored.get(key)
+                    if old_restored is not None:
+                        for item in queued:
+                            old_restored.pop(id(item), None)
+                    owned.extend(queued)
                     if steered is not None:
                         key_of, finish = steered
                         for message in queued:
                             if await steering.took(key_of(message)):
                                 confirmed.add(id(message))
-                                await finish([message])
-                                self._drop_owned(owned, [message])
-                                confirmed.discard(id(message))
-                    turns = compose(owned)
+                        taken = [message for message in queued if id(message) in confirmed]
+                        if taken:
+                            await finish(taken)
+                            self._drop_owned(owned, taken)
+                            confirmed.difference_update(id(message) for message in taken)
+                    active_ids = {id(message) for message in owned}
+                    active = [message for message in queued if id(message) in active_ids]
+                    turns = compose(active)
                     # Author grouping affects execution, never the owner's order.
                     included = {id(message) for turn in turns for message in turn}
-                    omitted = [message for message in owned if id(message) not in included]
+                    owned_ids = {id(message) for message in owned}
+                    omitted = [
+                        message
+                        for message in queued
+                        if id(message) in owned_ids and id(message) not in included
+                    ]
                     if omitted and omit is None:
-                        if legacy_handoff:
-                            # The pre-grouped caller may move work back to its
-                            # existing shutdown hold during composition.
-                            self._drop_owned(owned, omitted)
-                        else:
-                            raise RuntimeError("composed messages need an explicit handoff")
+                        raise RuntimeError("composed messages need an explicit handoff")
                     if omitted and omit is not None:
                         await omit(omitted)
                         owned_ids = {id(message) for message in owned}
@@ -222,24 +271,16 @@ class ThreadQueue[Key: Hashable, Message]:
                             raise RuntimeError("omitted messages were not handed off")
                     if not turns:
                         turns = None
-                        if legacy_handoff:
-                            return
                         continue
                 for turn in turns:
                     if defer():
                         return
                     self._start_turn(key)
-                    if pregrouped:
-                        self._drop_owned(owned, turn)
+                    started.update(id(message) for message in turn)
                     await run(turn)
-                    if legacy_handoff:
-                        self._drop_owned(owned, turn)
                     # Adapters explicitly hand off terminal messages. A return
                     # without handoff leaves them for the adapter's recovery.
-                if owned:
-                    return
                 turns = None
-                pregrouped = False
         finally:
             stack = self._owned[key]
             stack[:] = [batch for batch in stack if batch is not owned]
@@ -248,6 +289,9 @@ class ThreadQueue[Key: Hashable, Message]:
             unresolved = [message for message in owned if id(message) not in confirmed]
             if unresolved:
                 self.pending[key] = unresolved + self.pending.get(key, [])
+                self._restored.setdefault(key, {}).update(
+                    {id(message): id(message) not in started for message in unresolved}
+                )
 
     def _drop_owned(self, owned: list[Message], items: list[Message]) -> None:
         ids = {id(item) for item in items}

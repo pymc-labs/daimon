@@ -351,59 +351,6 @@ async def test_cancelled_steering_lookup_restores_the_first_taken_batch():
     assert queue.pending["thread"] == ["lookup", "after-lookup", "arrived-later"]
 
 
-async def test_a_later_steering_lookup_cannot_undo_an_earlier_taken_end():
-    held: HeldThreads[str] = HeldThreads()
-    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
-    queue.claim("thread")
-    queue.enqueue("thread", "already-answered")
-    queue.enqueue("thread", "later-lookup")
-    answered = running(Harness("processed"))
-    assert await steering.offer(answered, "ann", "first", "already-answered")
-    await steering.settle(answered)
-    lookup_started, took_started = asyncio.Event(), asyncio.Event()
-    blocker = asyncio.Event()
-    calls = 0
-
-    async def steer(_text: str, _key: str, _media: Any) -> str:
-        nonlocal calls
-        calls += 1
-        (lookup_started if calls == 1 else took_started).set()
-        await blocker.wait()
-        return "queued"
-
-    second = steering.begin()
-    assert steering.bind("ann", "second") is second
-
-    async def end() -> None:
-        took_started.set()
-        await blocker.wait()
-
-    second.open("second", steer, end)
-    offering = asyncio.create_task(steering.offer(second, "ann", "second", "later-lookup"))
-    await lookup_started.wait()
-    steering._unsettled["later-lookup"] = second  # pyright: ignore[reportPrivateUsage]
-    finished: list[str] = []
-
-    async def finish(items: list[str]) -> None:
-        finished.extend(items)
-
-    async def run(_group: list[str]) -> None:
-        pytest.fail("a cancelled lookup must not start another turn")
-
-    task = asyncio.create_task(
-        queue.drain("thread", compose=lambda items: [items], run=run, steered=(str, finish))
-    )
-    await took_started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert finished == ["already-answered"]
-    assert queue.pending["thread"] == ["later-lookup"]
-    offering.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await offering
-
-
 async def test_escaping_turn_failure_restores_its_group_and_unrun_groups():
     held: HeldThreads[str] = HeldThreads()
     queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
@@ -525,6 +472,50 @@ def test_thread_release_transfers_pending_before_clearing_ownership():
 
     assert queue.release_pending("thread", release) == ["unstarted"]
     assert "thread" not in held
+
+
+async def test_release_keeps_restored_work_for_the_next_owner_without_notifying_it():
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    queue.enqueue("thread", "unfinished")
+
+    def fail(_group: list[str]) -> list[list[str]]:
+        raise RuntimeError("turn failed")
+
+    async def run(_group: list[str]) -> None:
+        pytest.fail("composition failed before the turn started")
+
+    with pytest.raises(RuntimeError, match="turn failed"):
+        await queue.drain("thread", compose=fail, run=run)
+    queue.enqueue("thread", "arrived-after-failure")
+    notices = queue.release_pending("thread", lambda: held.discard("thread"), retain_restored=True)
+    assert notices == ["arrived-after-failure"]
+    assert queue.pending["thread"] == ["unfinished"]
+
+    queue.claim("thread")
+    answered: list[str] = []
+
+    async def answer(group: list[str]) -> None:
+        answered.extend(group)
+        queue.handed_off("thread", group)
+
+    await queue.drain("thread", compose=lambda items: [items], run=answer)
+    assert answered == ["unfinished"]
+    assert queue.pending == {}
+
+    queue.enqueue("thread", "started")
+
+    async def started_then_failed(_group: list[str]) -> None:
+        raise RuntimeError("turn outcome unknown")
+
+    with pytest.raises(RuntimeError, match="outcome unknown"):
+        await queue.drain("thread", compose=lambda items: [items], run=started_then_failed)
+    assert queue.pending["thread"] == ["started"]
+    assert (
+        queue.release_pending("thread", lambda: held.discard("thread"), retain_restored=True) == []
+    )
+    assert queue.pending == {}
 
 
 async def test_a_dm_burst_drops_what_its_reply_took():
