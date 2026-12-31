@@ -12,12 +12,15 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from daimon.core import agent_identity
 from daimon.core._models import Base
+from daimon.core.turn.helper_sessions import HELPER_SESSIONS
+from daimon.core.turn.openai_late_usage import LATE_USAGE, LateUsage
 from daimon.testing import db as db_fixtures
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
@@ -439,6 +442,37 @@ async def test_db_teardown_reports_a_context_exit_that_does_not_finish(
         assert task.get_name() in str(error.value)
         await _drain_background_tasks()  # reported once, so later tests don't fail for it
         assert not task.done()
+
+
+@pytest.mark.parametrize("queue", [LATE_USAGE, HELPER_SESSIONS], ids=["usage", "helpers"])
+async def test_db_teardown_ends_a_job_that_would_try_again_for_an_hour(
+    db_committing_pool: AsyncEngine,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    queue: LateUsage,
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
+    baseline, reading, release = pool.checkedout(), asyncio.Event(), asyncio.Event()
+
+    async def job(_: datetime) -> bool:
+        async with AsyncSession(db_committing_pool) as session:
+            await session.execute(text("SELECT 1"))
+            reading.set()
+            await release.wait()
+        return True
+
+    monkeypatch.setattr(queue, "_delays", (0.0,))
+    queue.defer("left-behind", job)
+    try:
+        await reading.wait()
+        assert pool.checkedout() == baseline + 1
+        await _drain_background_tasks()
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    finally:
+        release.set()
+        await queue.wait()
 
 
 async def test_committing_pool_guard_rejects_a_session_fence_permit_never_released(

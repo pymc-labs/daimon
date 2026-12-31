@@ -1093,19 +1093,24 @@ async def _drain_identity_writers() -> None:
 add_background_drain(_drain_identity_writers)
 
 
-async def _end_card_polls() -> None:
-    """End the reads of shown approval cards: every two seconds, for up to 90 s, each opens a
-    session of the test's own. One already cancelled is only awaited, because a second cancel
-    would interrupt the rollback on its pooled connection."""
-    polls = [
+# Tasks that go on long after their test, each time on a session of the test's own: the reads
+# of a shown approval card (every two seconds, for up to 90 s), and the re-reads of late usage
+# and the endings of helpers' sessions (each tried again for over an hour).
+_REPEATING_TASKS = frozenset({"door.approval_notice", "openai_late_usage", "helper_session"})
+
+
+async def _end_repeating_tasks() -> None:
+    """End them. One already cancelled is only awaited, because a second cancel would
+    interrupt the rollback on its pooled connection."""
+    tasks = [
         task
         for task in asyncio.all_tasks()
-        if task.get_name() == "door.approval_notice" and not task.done()
+        if task.get_name() in _REPEATING_TASKS and not task.done()
     ]
-    for task in polls:
+    for task in tasks:
         if not task.cancelling():
             task.cancel()
-    await asyncio.gather(*polls, return_exceptions=True)
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _drain_background_tasks() -> None:
@@ -1129,7 +1134,7 @@ async def _drain_background_tasks() -> None:
 
     for drain in _PACKAGE_DRAINS:
         await finish(drain)
-    await finish(_end_card_polls)
+    await finish(_end_repeating_tasks)
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events

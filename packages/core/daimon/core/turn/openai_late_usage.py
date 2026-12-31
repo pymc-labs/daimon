@@ -149,7 +149,8 @@ async def reread_turn(
 
 
 class LateUsage:
-    """Background re-reads with bounded backoff, at most one per turn; `name` leads its logs."""
+    """Background re-reads with bounded backoff, at most one per turn; `name` leads its logs
+    and names its tasks."""
 
     def __init__(
         self,
@@ -176,7 +177,9 @@ class LateUsage:
             log.warning(f"{self._name}.skipped", key=key, pending=len(self._tasks))
             return
         # A fresh context: nothing of the turn that scheduled it (its lease) carries over.
-        task = asyncio.create_task(self._run(key, reread), context=contextvars.Context())
+        task = asyncio.create_task(
+            self._run(key, reread), name=self._name, context=contextvars.Context()
+        )
         self._tasks[key] = task
         task.add_done_callback(lambda _: self._tasks.pop(key, None))
 
