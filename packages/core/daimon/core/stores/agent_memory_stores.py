@@ -262,6 +262,48 @@ async def clear_personal_memory_store(
     await session.flush()
 
 
+async def clear_memory_store_if_matches(
+    session: AsyncSession,
+    *,
+    kind: str,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    memory_store_id: str,
+    account_id: uuid.UUID | None = None,
+    platform: str | None = None,
+    channel_id: str | None = None,
+) -> bool:
+    """Clear one binding only while it still names the verified store.
+
+    The operator purge uses this in its own transaction. Existing archival and
+    erasure callers keep their unconditional clear functions.
+    """
+    if kind == "agent":
+        model = AgentMemoryStore
+        conditions = (model.tenant_id == tenant_id, model.agent_id == agent_id)
+    elif kind == "personal" and account_id is not None:
+        model = AgentPersonalMemoryStore
+        conditions = (
+            model.tenant_id == tenant_id,
+            model.agent_id == agent_id,
+            model.account_id == account_id,
+        )
+    elif kind == "room" and platform is not None and channel_id is not None:
+        model = AgentChannelMemoryStore
+        conditions = (
+            model.tenant_id == tenant_id,
+            model.agent_id == agent_id,
+            model.platform == platform,
+            model.channel_id == channel_id,
+        )
+    else:
+        raise ValueError("invalid memory binding kind or missing key")
+    result = await session.execute(
+        delete(model).where(*conditions, model.memory_store_id == memory_store_id)
+    )
+    return bool(getattr(result, "rowcount", 0) == 1)
+
+
 # --- Channel stores: one per (tenant, agent, platform, parent channel) -------
 
 

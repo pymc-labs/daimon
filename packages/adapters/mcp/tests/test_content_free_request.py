@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import h11
 import httpx
 import jwt
+import mcp_types
 import pytest
 import sentry_sdk
 import structlog
@@ -47,6 +48,7 @@ from daimon.testing.sentry_capture import capture_sentry
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.tools.base import ToolResult
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
 from sentry_sdk.integrations.starlette import StarletteIntegration
@@ -591,6 +593,7 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
     signed, ordinary = _token(marked=True), _token(marked=False)
     mcp = ContentFreeFastMCP(
         name="reply-test",
+        fixed_replies=frozenset({"Read this first."}),
         auth=StaticTokenVerifier(
             tokens={
                 signed: {"sub": "caller", "client_id": "test"},
@@ -600,17 +603,117 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
     )
 
     @mcp.tool  # pyright: ignore[reportArgumentType]
-    async def explicit_error() -> str:  # pyright: ignore[reportUnusedFunction]
+    async def fixed_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        raise ToolError("Read this first.")
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def quoted_error() -> str:  # pyright: ignore[reportUnusedFunction]
         raise ToolError(f"tool quoted {marker}")
 
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def runtime_same_text() -> str:  # pyright: ignore[reportUnusedFunction]
+        raise RuntimeError("Read this first.")
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def needs_arg(n: int) -> str:  # pyright: ignore[reportUnusedFunction]
+        return str(n)
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def success() -> str:  # pyright: ignore[reportUnusedFunction]
+        return "Read this first."
+
     app = ContentFreeRequest(mcp.http_app(), secret=SECRET.encode())  # pyright: ignore[reportArgumentType]
-    marked_reply = await call_mcp_tool(app, token=signed, name="explicit_error", arguments={})
-    ordinary_reply = await call_mcp_tool(app, token=ordinary, name="explicit_error", arguments={})
-    assert marked_reply["result"]["content"] == [
-        {"type": "text", "text": "Tool call failed (ToolError)."}
+    cases: tuple[tuple[str, dict[str, object], str, str, bool], ...] = (
+        ("fixed_error", {}, "Read this first.", "Read this first.", True),
+        (
+            "quoted_error",
+            {},
+            "Tool call failed (ToolError).",
+            "tool quoted PRIVATE_MAIL_MARKER_5d91a",
+            True,
+        ),
+        (
+            "runtime_same_text",
+            {},
+            "Tool call failed (ToolError).",
+            "Error calling tool 'runtime_same_text': Read this first.",
+            True,
+        ),
+        (
+            "needs_arg",
+            {"n": "Read this first."},
+            "Tool call failed (ToolError).",
+            "1 validation error for call[needs_arg]\nn\n"
+            "  Input should be a valid integer, unable to parse string as an integer "
+            "[type=int_parsing, input_value='Read this first.', input_type=str]\n",
+            True,
+        ),
+        ("success", {}, "Read this first.", "Read this first.", False),
+    )
+    for name, arguments, marked_text, ordinary_text, is_error in cases:
+        for token, text in ((signed, marked_text), (ordinary, ordinary_text)):
+            reply = await call_mcp_tool(app, token=token, name=name, arguments=arguments)
+            result = cast("dict[str, object]", reply["result"])
+            (item,) = cast("list[dict[str, str]]", result["content"])
+            if name == "needs_arg" and token == ordinary:
+                # The validation library adds a link that changes with its version.
+                assert item["type"] == "text"
+                assert item["text"].startswith(text)
+            else:
+                assert item == {"type": "text", "text": text}
+            assert result.get("isError", False) is is_error
+
+
+async def test_marked_tool_errors_are_cut_without_a_fixed_reply_set() -> None:
+    signed = _token(marked=True)
+    mcp = ContentFreeFastMCP(
+        name="default-reply-test",
+        auth=StaticTokenVerifier(tokens={signed: {"sub": "caller", "client_id": "test"}}),
+    )
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def fixed_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        raise ToolError("Read this first.")
+
+    app = ContentFreeRequest(mcp.http_app(), secret=SECRET.encode())  # pyright: ignore[reportArgumentType]
+    reply = await call_mcp_tool(app, token=signed, name="fixed_error", arguments={})
+    result = cast("dict[str, object]", reply["result"])
+    assert result["content"] == [{"type": "text", "text": "Tool call failed (ToolError)."}]
+    assert result["isError"] is True
+
+
+async def test_marked_tool_error_with_two_text_items_is_cut() -> None:
+    signed, ordinary = _token(marked=True), _token(marked=False)
+    mcp = ContentFreeFastMCP(
+        name="multipart-reply-test",
+        fixed_replies=frozenset({"Read this first."}),
+        auth=StaticTokenVerifier(
+            tokens={token: {"sub": "caller", "client_id": "test"} for token in (signed, ordinary)}
+        ),
+    )
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def two_items() -> ToolResult:  # pyright: ignore[reportUnusedFunction]
+        return ToolResult(
+            content=[
+                mcp_types.TextContent(type="text", text="Read this first."),
+                mcp_types.TextContent(type="text", text="PRIVATE_MAIL_MARKER_68b87"),
+            ],
+            is_error=True,
+        )
+
+    app = ContentFreeRequest(mcp.http_app(), secret=SECRET.encode())  # pyright: ignore[reportArgumentType]
+    ordinary_reply = await call_mcp_tool(app, token=ordinary, name="two_items", arguments={})
+    ordinary_result = cast("dict[str, object]", ordinary_reply["result"])
+    assert ordinary_result["isError"] is True
+    assert ordinary_result["content"] == [
+        {"type": "text", "text": "Read this first."},
+        {"type": "text", "text": "PRIVATE_MAIL_MARKER_68b87"},
     ]
-    assert marked_reply["result"]["isError"] is True
-    assert marker in json.dumps(ordinary_reply)
+    reply = await call_mcp_tool(app, token=signed, name="two_items", arguments={})
+    result = cast("dict[str, object]", reply["result"])
+    assert result["content"] == [{"type": "text", "text": "Tool call failed (ToolError)."}]
+    assert result["isError"] is True
 
 
 async def test_reply_mark_is_scoped_to_each_verified_request_on_one_connection() -> None:
