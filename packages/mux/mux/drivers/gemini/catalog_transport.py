@@ -6,7 +6,14 @@ from typing import Protocol, cast
 from google import genai
 from pydantic import JsonValue
 
-from mux.drivers.gemini.transport import API_REVISION, Object, object_value, provider_call, string
+from mux.drivers.gemini.transport import (
+    API_REVISION,
+    Object,
+    object_value,
+    path_segment,
+    provider_call,
+    string,
+)
 
 
 class AgentCatalogTransport(Protocol):
@@ -38,7 +45,11 @@ class SDKAgentCatalogTransport:
 
     async def get_agent(self, id_: str) -> Object:
         response = await provider_call(
-            self._agents.get(id=id_, extra_headers={"Api-Revision": API_REVISION})
+            self._agents.get(
+                # The client puts the id into the path as it is given.
+                id=path_segment(id_, "an agent"),
+                extra_headers={"Api-Revision": API_REVISION},
+            )
         )
         # Keep explicit nulls as evidence; absent SDK defaults are not readback.
         return object_value(cast(JsonValue, response.model_dump(mode="json", exclude_unset=True)))
