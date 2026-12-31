@@ -15,6 +15,7 @@ AGENT_WRAPPERS = {
     "retrieve_agent_version",
     "update_agent",
     "update_agent_with_version_retry",
+    "archive_agent",
     "create_agent",
     "list_agents",
     "find_environment_by_daimon_tag",

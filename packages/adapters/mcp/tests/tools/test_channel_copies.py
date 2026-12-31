@@ -21,7 +21,7 @@ from daimon.adapters.mcp.tools.channel_copies import (
 from daimon.adapters.mcp.tools.channel_rules import (
     _set_channel_rule_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, ChannelRule
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
@@ -34,17 +34,13 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
-from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import access_policy
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.testing.db import archive_policy_condition
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -239,88 +235,6 @@ async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
     assert {row.channel_id: row.agent_name for row in channels}[ROOM] == COPY
 
 
-@pytest.mark.parametrize(
-    ("live_name", "space_name", "other_name"),
-    [
-        ("channel-111111", "ＣＨＡＮＮＥＬ-１１１１１１", "unrelated"),
-        ("legacy-copy", "legacy-copy", "legacy-copy"),
-        ("channel-111111", "channel-111111", "channel-111111"),
-    ],
-)
-async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
-    live_name: str,
-    other_name: str,
-    space_name: str,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    world, runtime = await _own_copy(committing_sessionmaker)
-    copy = next(agent for agent in world.state.agents.values() if agent["name"] == COPY)
-    copy["name"] = live_name
-    other = ma_agent(id="ag_other", name="replacement", tenant_id=world.tenant_id)
-    world.state.agents[other.id] = {**other.model_dump(mode="json"), "name": other_name}
-    async with committing_sessionmaker.begin() as session:
-        policy = await load_access_policy(session, tenant_id=world.tenant_id)
-        await set_fields(
-            session,
-            scope=ChannelScopeRef(tenant_id=world.tenant_id, channel_id=ROOM),
-            tenant_id=world.tenant_id,
-            agent_name=live_name,
-            mode="agent",
-        )
-        named = from_yaml_spaces(
-            {"clients": {"guest_roles": ["456"], "agent": space_name}},
-            strict_ids=False,
-        )
-        await access_policy.set_access_policy(
-            session,
-            tenant_id=world.tenant_id,
-            policy=TenantAccessPolicy.model_validate(
-                {**policy.model_dump(mode="json"), "spaces": named["spaces"]}
-            ),
-        )
-
-    with pytest.raises(
-        ToolError,
-        match=r"^channel-111111 answers for clients\. Give those Spaces another agent first\. Nothing was changed\.$",
-    ):
-        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
-    assert copy.get("archived_at") is None
-    async with committing_sessionmaker() as session:
-        stored = await load_access_policy(session, tenant_id=world.tenant_id)
-        tenant, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
-    assert stored.spaces == named["spaces"]
-    assert COPY in stored.agent_rules
-    assert {row.channel_id: row.agent_name for row in channels}[ROOM] == live_name
-
-
-@pytest.mark.parametrize(
-    ("kind", "message"),
-    [
-        (
-            "unreadable",
-            "The access settings here could not be read, so nothing was changed. Ask an admin to check them.",
-        ),
-        ("busy", "policy is busy, try again"),
-    ],
-)
-async def test_archive_channel_copy_tool_refuses_an_unavailable_policy(
-    kind: str,
-    message: str,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    world, runtime = await _own_copy(committing_sessionmaker)
-    with monkeypatch.context() as patch:
-        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
-        async with archive_policy_condition(
-            committing_sessionmaker, tenant_id=world.tenant_id, kind=kind
-        ):
-            with pytest.raises(ToolError) as refused:
-                await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
-    assert str(refused.value) == message
-    assert not world.archived(COPY)
-
-
 async def test_a_channel_retires_only_its_own_copy(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -395,7 +309,7 @@ async def test_a_copy_made_the_workspace_default_is_refused(
             session,
             scope=TenantScopeRef(tenant_id=world.tenant_id),
             tenant_id=world.tenant_id,
-            agent_name="ＣＨＡＮＮＥＬ-１１１１１１",
+            agent_name=COPY,
             mode="agent",
         )
     with pytest.raises(ToolError, match="default for everyone here"):

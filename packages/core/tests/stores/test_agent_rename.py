@@ -369,7 +369,11 @@ _AGENT_LIKE = re.compile(r"agent|responder|helper|target")
 _POLICY_AGENT_INVENTORY = {
     "agent_rules": ("moved name key", "cleared on archive"),
     "agent_channel_pins": ("moved legacy name key", "cleared after legacy conversion"),
-    "spaces[*].agent": ("moved name value", "archive refused while named"),
+    "spaces[*].agent": (
+        "moved name value",
+        "left; if nothing resolves the name, admission refuses without the room or workspace "
+        "cascade; archive refusal is owed before rollout",
+    ),
     "agent_approvals": ("kept id key", "kept id key"),
 }
 
@@ -412,7 +416,7 @@ def test_stored_policy_agent_name_inventory_matches_rename_lists_and_schema() ->
         f"rename or keep each policy agent field: {fields - moved - kept}"
     )
     assert all(archive for _rename, archive in _POLICY_AGENT_INVENTORY.values())
-    assert _POLICY_AGENT_INVENTORY["spaces[*].agent"][1] == "archive refused while named"
+    assert "owed before rollout" in _POLICY_AGENT_INVENTORY["spaces[*].agent"][1]
 
 
 # JSON payloads that could hold an agent name, with why none is moved.

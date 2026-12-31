@@ -15,7 +15,7 @@ import anyio
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
+from anthropic.types.beta import SkillListResponse
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -31,7 +31,6 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
-from daimon.adapters.mcp.tools.setup_target import resolve_setup_agent
 from daimon.core import agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
@@ -45,24 +44,13 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.routing_facts import UNROUTED_LINE
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
-from daimon.core.spaces import from_yaml_spaces
 from daimon.core.specs import AgentSpec, SkillRef, SkillRepo
-from daimon.core.stores import access_policy
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
 from daimon.testing.asgi import call_mcp_tool
-from daimon.testing.db import (
-    agent_name_lock_attempts,
-    archive_policy_condition,
-    build_test_engine,
-    isolated_test_schema,
-    make_policy_unreadable,
-)
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -1082,11 +1070,7 @@ async def test_fork_agent_impl_creates_ma_agent_from_source_spec(
     assert queued == [(tenant_id, "myfork")], "the copy's face renders when it is created"
 
 
-def _fork_router(
-    tenant_id: uuid.UUID,
-    created: list[dict[str, Any]],
-    refused_archives: list[str] | None = None,
-) -> MARouter:
+def _fork_router(tenant_id: uuid.UUID, created: list[dict[str, Any]]) -> MARouter:
     """Two agents to copy: the one answering this turn (ag_src) and another (ag_other).
 
     A created copy is listed and read back with exactly what was asked (its metadata
@@ -1155,9 +1139,6 @@ def _fork_router(
     router.add("POST", r"/v1/agents/([^/]+)", on_update)
 
     def on_archive(req: httpx.Request, m: re.Match[str]) -> httpx.Response:
-        if refused_archives is not None:
-            refused_archives.append(m.group(1))
-            return httpx.Response(400, json={"error": {"message": "archive refused"}})
         created.append({"archived": m.group(1)})
         return httpx.Response(200, json=agents[m.group(1)].model_dump(mode="json"))
 
@@ -1203,11 +1184,11 @@ async def test_a_member_copies_the_agent_answering_their_turn_and_owns_the_copy(
     assert owner == auth.account_id, "the member who made the copy owns it"
 
 
-async def _member_copy(db_session_factory, monkeypatch, *, refused_archives=None, **auth_changes):
+async def _member_copy(db_session_factory, monkeypatch, **auth_changes):
     monkeypatch.setattr(agent_fork, "queue_agent_face", lambda *a, **k: None)
     tenant_id, auth = await _member(db_session_factory, **auth_changes)
     created: list[dict[str, Any]] = []
-    client = build_fake_anthropic(_fork_router(tenant_id, created, refused_archives).dispatch)
+    client = build_fake_anthropic(_fork_router(tenant_id, created).dispatch)
     runtime = _runtime(client, session_factory=db_session_factory)
     return tenant_id, auth, created, runtime
 
@@ -1440,16 +1421,10 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
 async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
-    db_nullpool_engine: AsyncEngine,
     failure_at: str,
     archive_fails: bool,
 ) -> None:
-    refused_archives: list[str] = []
-    _, auth, created, runtime = await _member_copy(
-        db_session_factory,
-        monkeypatch,
-        refused_archives=refused_archives if archive_fails else None,
-    )
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
     error = RuntimeError(f"{failure_at} failed")
     if failure_at == "owner":
         monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
@@ -1470,11 +1445,11 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
 
     monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_name_lock)
 
+    archive = AsyncMock(side_effect=OSError("archive refused"))
+    if archive_fails:
+        monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     expected_error = ToolError if archive_fails else RuntimeError
-    with (
-        agent_name_lock_attempts(db_nullpool_engine) as archive_names,
-        pytest.raises(expected_error) as failed,
-    ):
+    with pytest.raises(expected_error) as failed:
         await _fork_agent_impl(
             runtime,
             auth,
@@ -1488,13 +1463,13 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     if archive_fails:
         assert "Ask an admin to archive src-2." in str(failed.value)
         assert "Nothing was created" not in str(failed.value)
-        assert refused_archives == ["ag_new1"]
+        archive.assert_awaited_once()
+        assert archive.await_args.args[1] == "ag_new1"
         assert not created[1:]
     else:
         assert failed.value is error
         assert created[1:] == [{"archived": "ag_new1"}]
-    assert locked_names == ["src"]
-    assert archive_names == ["src-2"]
+    assert locked_names == ["src", "src-2"]
 
 
 async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(
@@ -1858,168 +1833,6 @@ async def test_archive_agent_impl_calls_ma_archive(
     await _archive_agent_impl(_runtime(client, session_factory=db_session_factory), auth, "doomed")
 
     assert archived == ["ag_d"], "should archive the correct MA agent"
-
-
-@pytest.mark.parametrize(
-    ("target", "sibling_tag", "sibling_name", "managed", "expected"),
-    [
-        (
-            "doomed",
-            "replacement",
-            "doomed",
-            "false",
-            "doomed answers for clients. Give those Spaces another agent first.",
-        ),
-        (
-            "daimon",
-            "default",
-            "default",
-            "true",
-            "daimon answers for clients. Give those Spaces another agent first.",
-        ),
-    ],
-)
-async def test_archive_agent_tool_names_a_blocking_space(
-    target: str,
-    sibling_tag: str,
-    sibling_name: str,
-    managed: str,
-    expected: str,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session)
-    account_id = uuid.uuid4()
-    named = from_yaml_spaces(
-        {"clients": {"guest_roles": ["456"], "agent": target}}, strict_ids=False
-    )
-    channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
-    async with db_session_factory.begin() as session:
-        await set_fields(session, scope=channel, tenant_id=tenant.id, agent_name=target)
-        await set_access_policy(
-            session,
-            tenant_id=tenant.id,
-            policy=TenantAccessPolicy.model_validate(
-                {"spaces": named["spaces"], "agent_rules": {target: {"runs_in": ["c1"]}}}
-            ),
-        )
-    archived: list[str] = []
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _match: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_d",
-                    name=target,
-                    metadata={
-                        "daimon_tenant": str(tenant.id),
-                        "daimon_name": target,
-                        "daimon_account": str(account_id),
-                    },
-                ),
-                ma_agent_payload(
-                    id="ag_other",
-                    name=sibling_name,
-                    metadata={
-                        "daimon_tenant": str(tenant.id),
-                        "daimon_name": sibling_tag,
-                        "daimon_managed": managed,
-                    },
-                ),
-            ]
-        ),
-    )
-
-    def on_archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        archived.append(match.group(1))
-        return httpx.Response(200, json=ma_agent_payload(id=match.group(1)))
-
-    router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
-    client = build_fake_anthropic(router.dispatch)
-    auth = auth_identity(account_id, tenant.id)
-    with pytest.raises(ToolError) as refused:
-        await _archive_agent_impl(
-            _runtime(client, session_factory=db_session_factory), auth, target
-        )
-    assert str(refused.value) == expected
-    token = "archive-space-agent"
-    app = _agents_mcp_app(
-        client,
-        token,
-        {
-            "sub": str(account_id),
-            "tenant_id": str(tenant.id),
-            "role": "admin",
-            "client_id": "test",
-        },
-        db_session_factory,
-    )
-    response = await call_mcp_tool(
-        app, token=token, name="archive_agent", arguments={"name": target}
-    )
-    assert response["result"]["isError"] is True
-    assert expected in str(response["result"]["content"])
-    assert archived == []
-
-    async with db_session_factory() as session:
-        stored = await load_access_policy(session, tenant_id=tenant.id)
-        setting = await get_scope(session, scope=channel)
-    assert stored.agent_rules == {target: AgentRule(runs_in=("c1",))}
-    assert setting is not None and setting.agent_name == target
-
-
-@pytest.mark.parametrize(
-    ("kind", "message"),
-    [
-        (
-            "unreadable",
-            "The access settings here could not be read, so daimon can't tell which agents this conversation may reach. Nothing was changed.",
-        ),
-        (
-            "after-resolution",
-            "The access settings here could not be read, so nothing was changed. Ask an admin to check them.",
-        ),
-        ("busy", "policy is busy, try again"),
-    ],
-)
-async def test_archive_agent_tool_refuses_an_unavailable_policy(
-    kind: str,
-    message: str,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async with committing_sessionmaker.begin() as session:
-        tenant = await make_tenant(session)
-    account_id = uuid.uuid4()
-    router = _archive_router(tenant.id, account_id)
-
-    def serve(request: httpx.Request) -> httpx.Response:
-        assert not request.url.path.endswith("/archive")
-        return router.dispatch(request)
-
-    runtime = _runtime(build_fake_anthropic(serve), session_factory=committing_sessionmaker)
-    auth = auth_identity(account_id, tenant.id)
-    if kind == "after-resolution":
-
-        async def resolve_then_damage(*args: Any, **kwargs: Any) -> BetaManagedAgentsAgent:
-            agent = await resolve_setup_agent(*args, **kwargs)
-            await make_policy_unreadable(committing_sessionmaker, tenant_id=tenant.id)
-            return agent
-
-        monkeypatch.setattr(agents_mod, "resolve_setup_agent", resolve_then_damage)
-        with pytest.raises(ToolError) as refused:
-            await _archive_agent_impl(runtime, auth, "doomed")
-    else:
-        with monkeypatch.context() as patch:
-            patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
-            async with archive_policy_condition(
-                committing_sessionmaker, tenant_id=tenant.id, kind=kind
-            ):
-                with pytest.raises(ToolError) as refused:
-                    await _archive_agent_impl(runtime, auth, "doomed")
-    assert str(refused.value) == message
 
 
 async def test_archive_agent_impl_succeeds_when_store_archive_fails(

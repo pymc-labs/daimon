@@ -43,7 +43,6 @@ from dataclasses import dataclass, field, replace
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_records_in_transaction,
     lock_agent_names,
@@ -65,7 +64,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.signed_server_access import applying_lists, rename_refusal
-from daimon.core.stores.access_policy import lock_policy_writes_exclusive_retrying
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_rename import (
     agent_name_collisions,
     count_agent_references,
@@ -328,8 +327,6 @@ async def rename_user_agent(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": reconcile_lock_key(tenant_id)},
         )
-        # Local archive owns the policy fence before acquiring the record writer.
-        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         records = await agent_records_in_transaction(session)
         try:
             plan = plan_from_listing(
@@ -350,7 +347,8 @@ async def rename_user_agent(
                     await _move(agent, src=new, dst=plan.retired_name)
             for agent in (plan.agent, *plan.readers):
                 await _move(agent, src=old, dst=new)
-            # A policy SQL error must leave the outer transaction usable for provider undo.
+            # Match archive's records-before-policy lock order. A policy SQL
+            # error must leave the outer transaction usable for provider undo.
             async with session.begin_nested():
                 await rename_policy_keys(session, tenant_id=tenant_id, old=old, new=new)
         except BaseException:
@@ -358,7 +356,7 @@ async def rename_user_agent(
             await _move_back(client, records, done, tenant_id=tenant_id)
             raise
     _log.info("agents.renamed", tenant_id=str(tenant_id), old=old, new=new, agent_id=plan.agent.id)
-    unarchived = await _archive_retired(client, plan)
+    unarchived = await _archive_retired(client, session_factory, plan)
     return AgentRenameResult(plan, tuple(unarchived))
 
 
@@ -381,6 +379,7 @@ async def _move_back(
 
 async def _archive_retired(
     client: AsyncAnthropic,
+    session_factory: async_sessionmaker[AsyncSession],
     plan: AgentRenamePlan,
 ) -> list[str]:
     failed: list[str] = []
@@ -390,6 +389,7 @@ async def _archive_retired(
                 client,
                 agent.id,
                 scope=agent_scope(agent.id, plan.tenant_id),
+                records=session_factory,
             )
         except Exception:
             _log.exception("agents.retired_archive_failed", agent_id=agent.id)

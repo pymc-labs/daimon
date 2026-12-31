@@ -65,7 +65,6 @@ import os
 import re
 import secrets
 import sys
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -80,7 +79,6 @@ import pytest_asyncio
 from cryptography.fernet import Fernet
 from daimon.core import platform_names
 from daimon.core._models import SUPPORT_REVISION_SEQ, Base
-from daimon.core.db import use_archive_database
 from daimon.core.features.snapshot import CACHE as FEATURE_CACHE
 from daimon.testing.watch_fixtures import install_poll_ports
 from sqlalchemy import event, text
@@ -123,26 +121,6 @@ def statements(engine: AsyncEngine) -> Iterator[list[str]]:
     event.listen(engine.sync_engine, "before_cursor_execute", record)
     try:
         yield seen
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", record)
-
-
-@contextmanager
-def agent_name_lock_attempts(engine: AsyncEngine) -> Iterator[list[str]]:
-    """Observe the actual name passed to PostgreSQL by a writer."""
-    names: list[str] = []
-
-    def record(
-        _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], *_: object
-    ) -> None:
-        if "advisory_xact_lock" in statement:
-            for value in parameters:
-                if isinstance(value, str) and value.startswith("agent_name:"):
-                    names.append(value.split(":", 2)[2])
-
-    event.listen(engine.sync_engine, "before_cursor_execute", record)
-    try:
-        yield names
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", record)
 
@@ -1057,7 +1035,6 @@ platform_names.defer_writes()
 async def db_clean(
     db_preflight: DatabasePreflight,
     db_engine: AsyncEngine,
-    db_nullpool_engine: AsyncEngine,
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> AsyncIterator[None]:
@@ -1085,8 +1062,7 @@ async def db_clean(
     # Production reads only committed rows through its own pool, so it never sees this.
     FEATURE_CACHE.clear()
     try:
-        with use_archive_database(db_nullpool_engine):
-            yield
+        yield
     finally:
         await _drain_background_tasks()
         _last_db_test = item.nodeid
@@ -1449,42 +1425,6 @@ async def committing_sessionmaker(
     already pinned to the worker schema.
     """
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
-
-
-async def make_policy_unreadable(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID
-) -> None:
-    """Store invalid policy JSON without going through the validated writer."""
-    async with sessionmaker.begin() as session:
-        await session.execute(
-            text(
-                "INSERT INTO tenant_access_policies (tenant_id, policy) "
-                "VALUES (:id, 'null'::jsonb) "
-                "ON CONFLICT (tenant_id) DO UPDATE SET policy = EXCLUDED.policy"
-            ),
-            {"id": tenant_id},
-        )
-
-
-@asynccontextmanager
-async def archive_policy_condition(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    kind: str,
-) -> AsyncIterator[None]:
-    """Exercise an unreadable row or a policy lock held on a separate connection."""
-    from daimon.core.stores import access_policy
-
-    if kind == "unreadable":
-        await make_policy_unreadable(sessionmaker, tenant_id=tenant_id)
-        yield
-    elif kind == "busy":
-        async with sessionmaker.begin() as holder:
-            await access_policy.lock_policy_writes_exclusive(holder, tenant_id=tenant_id)
-            yield
-    else:
-        raise ValueError(kind)
 
 
 def fail_agent_checkout(

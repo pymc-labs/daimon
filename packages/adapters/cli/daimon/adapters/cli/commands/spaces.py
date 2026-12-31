@@ -60,7 +60,6 @@ from daimon.core.agent_names import (
     catalog_agent_spelling,
     same_configured_agent,
 )
-from daimon.core.agent_ownership import agent_records_in_transaction, lock_agent_names
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings, load_settings
@@ -98,7 +97,7 @@ from daimon.core.stores.access_policy import (
     PolicyBase,
     audience_mode,
     load_access_policy_and_revision,
-    lock_policy_writes_exclusive_retrying,
+    policy_write_transaction,
     set_access_policy,
     spaces_on,
 )
@@ -1462,36 +1461,18 @@ async def spaces_apply(
     """Write the Spaces of the file at `path` as the next settings revision; that number."""
     doc = _read(path)
     tenant_id = await _tenant(sessions, selector)
-    try:
-        lock_names = tuple(
-            space.agent
-            for space in spaces_of(load_yaml_spaces_doc(doc, strict_repo_ids=False).policy).values()
-            if space.agent is not None
-        )
-    except ValueError as err:
-        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
+    known_agents = (
+        await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+        if anthropic is not None
+        else None
+    )
+    agent_names = (
+        frozenset(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents)
+        if known_agents is not None
+        else None
+    )
     raw = await read_raw_facts(sessions, tenant_id=tenant_id)
-    async with sessions.begin() as session:
-        # Archive takes these locks before the policy lock. Read the catalog
-        # only after acquiring them, so an archive cannot invalidate the plan.
-        await lock_agent_names(session, tenant_id=tenant_id, names=lock_names)
-        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
-        known_agents = (
-            await list_agents_by_tenant(
-                anthropic,
-                tenant_id=tenant_id,
-                records=await agent_records_in_transaction(session),
-            )
-            if anthropic is not None
-            else None
-        )
-        agent_names = (
-            frozenset(
-                agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name for agent in known_agents
-            )
-            if known_agents is not None
-            else None
-        )
+    async with policy_write_transaction(sessions, tenant_id=tenant_id) as session:
         plan = await _plan(
             session, tenant_id, doc, raw, datetime.now(UTC), agent_names, known_agents
         )

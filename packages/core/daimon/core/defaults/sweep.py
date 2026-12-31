@@ -32,10 +32,9 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.errors import AgentNeededBySpace, DefaultsError
+from daimon.core.errors import DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, archive_environment
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -68,25 +67,12 @@ async def sweep_removed_agents(
         if name in present_names or is_renamed_seeded_agent(ag.metadata):
             # The renamed seeded agent is spared: see `LEGACY_BUILTIN_AGENT_NAME`.
             continue
-        try:
-            await archive_agent(
-                client,
-                ag.id,
-                scope=resource_scope(tenant_id=str(tenant_id)),
-                dry_run=dry_run,
-                wait_for_names=False,
-            )
-        except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:
+        if dry_run:
             outcomes.append(
-                ResourceOutcome(
-                    kind="agent",
-                    name=name,
-                    action=Action.DEFERRED,
-                    anthropic_id=ag.id,
-                    error=f"Kept {name}. {exc}",
-                )
+                ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
             )
             continue
+        await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
         outcomes.append(
             ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
         )

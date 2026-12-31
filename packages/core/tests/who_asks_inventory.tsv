@@ -88,6 +88,7 @@ packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|1|other
 packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|2|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/admin_authority.py|_attest|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/agent_convert.py|convert_agent_to_anthropic|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/agent_lifecycle.py|archive_agent_and_cleanup|_forget_archived_agent|1|owed||archiving an agent that a Space names is refused or settled before rollout
 packages/core/daimon/core/agent_details.py|load_agent_details|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
 packages/core/daimon/core/agent_details.py|load_agent_details|load_rule_viewer|1|person|person|the asking person determines the routed answer or access
 packages/core/daimon/core/agent_details.py|load_agent_details|resolve|1|person|context|the asking person determines the routed answer or access

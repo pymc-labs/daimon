@@ -32,8 +32,6 @@ from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-pytestmark = pytest.mark.usefixtures("db_clean")
-
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
 _reconcile_agent = partial(reconcile_agent, tenant_id=TENANT_ID, dry_run=False, settings=None)

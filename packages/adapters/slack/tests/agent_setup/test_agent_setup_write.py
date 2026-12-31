@@ -22,20 +22,13 @@ from daimon.adapters.slack.agent_setup import write as write_mod
 from daimon.adapters.slack.agent_setup.write import (
     owner_repo_from_url,
 )
-from daimon.adapters.slack.errors import render_error
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.errors import DaimonError
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import TenantScopeRef
-from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    PolicyBusyError,
-    load_access_policy,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
@@ -49,7 +42,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
     make_fake_memory_store_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -180,52 +173,6 @@ async def test_delete_agent_archives_memory_store(db_session, db_session_factory
     assert mem_state.stores[store.id]["archived_at"] is not None
     async with db_session_factory() as s:
         assert await get_memory_store_id(s, tenant_id=tenant.id, agent_id=agent_uuid) is None
-
-
-async def test_slack_delete_keeps_the_space_refusal_and_does_not_archive(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    tenant = await make_tenant(db_session, platform="slack", workspace_id="T_SPACE_DELETE")
-    client = build_fake_anthropic(
-        combine_handlers(make_archive_agent_handler(), make_fake_ma_handler())
-    )
-    await client.beta.agents.create(
-        name="doomed",
-        model="claude-sonnet-4-6",
-        metadata={"daimon_tenant": str(tenant.id), "daimon_name": "doomed"},
-    )
-    named = from_yaml_spaces(
-        {"clients": {"guest_roles": ["456"], "agent": "ＤＯＯＭＥＤ"}}, strict_ids=False
-    )
-    await set_access_policy(
-        db_session,
-        tenant_id=tenant.id,
-        policy=TenantAccessPolicy.model_validate({"spaces": named["spaces"]}),
-    )
-    await db_session.commit()
-    runtime = MagicMock(spec=SlackRuntime)
-    runtime.anthropic = client
-    runtime.sessionmaker = db_session_factory
-    with pytest.raises(UserFacingError, match="doomed answers for clients") as refused:
-        await write_mod.delete_agent(runtime, tenant_id=tenant.id, name="doomed")
-    assert "Give those Spaces another agent first." in render_error(refused.value, request_id="")
-    agents = await client.beta.agents.list()
-    assert any(agent.name == "doomed" and agent.archived_at is None for agent in agents.data)
-
-
-@pytest.mark.parametrize("kind", ["unreadable", "busy"])
-def test_slack_archive_policy_errors_render_as_refusals(kind: str) -> None:
-    error = (
-        AccessPolicyUnreadable(tenant_id=uuid.uuid4())
-        if kind == "unreadable"
-        else PolicyBusyError()
-    )
-    rendered = render_error(error, request_id="")
-    assert rendered and "Ref" not in rendered
-    if kind == "unreadable":
-        assert "access settings" in rendered
-    else:
-        assert "busy" in rendered.lower() or "wait" in rendered.lower()
 
 
 def _make_failing_store_archive_handler() -> Callable[[httpx.Request], httpx.Response]:

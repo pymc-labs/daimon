@@ -422,7 +422,7 @@ def deleters(
         # The provider can only archive an agent. Only agents stamped with this tenant
         # are listed, so deployment-wide ones are never touched.
         for agent in await list_agents_by_tenant(client, tenant_id=tenant_id):
-            await archive_agent(client, agent.id, scope=scope, deleting_tenant=True)
+            await archive_agent(client, agent.id, scope=scope)
 
     async def environments(_tagged: str) -> None:
         for environment in await list_environments_by_tenant(client, tenant_id=tenant_id):

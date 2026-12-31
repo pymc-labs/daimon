@@ -32,7 +32,6 @@ from daimon.core.errors import DaimonError
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import (
-    archive_agent,
     delete_skill,
     delete_skill_version,
     legacy_call,
@@ -400,7 +399,13 @@ async def delete_entire_workspace_for_testing(
         if agent_id == sentinel.id:
             continue
         try:
-            await archive_agent(client, agent_id, scope=scope, deleting_tenant=True)
+            await legacy_call(
+                backend.agents.archive(
+                    scope,
+                    resource_ref(backend, "agent", agent_id, scope=scope),
+                    key=uuid.uuid4().hex,
+                )
+            )
         except APIStatusError as err:
             if err.status_code != 404:
                 errors.append(err)

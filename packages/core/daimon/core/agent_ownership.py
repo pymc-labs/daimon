@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager
 import anyio
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_names import normalize_agent_name
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
@@ -26,6 +25,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_owners, security_audit
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_owners import ForeignOwnerError as ForeignOwnerError
 from daimon.core.stores.agent_owners import InactiveOwnerError as InactiveOwnerError
 from daimon.core.stores.identity import find_platform_principal
@@ -36,22 +36,15 @@ _log = structlog.get_logger(__name__)
 
 
 async def lock_agent_names(
-    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str], wait: bool = True
+    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
 ) -> None:
     """Hold the tenant's name locks in sorted order until the transaction ends."""
     await allow_provider_lock_wait(session)
     for name in sorted({normalize_agent_name(name) for name in names}):
-        key = {"key": f"agent_name:{tenant_id}:{name}"}
-        if wait:
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), key
-            )
-        elif not await session.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), key
-        ):
-            from daimon.core.stores.access_policy import PolicyBusyError
-
-            raise PolicyBusyError()
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"agent_name:{tenant_id}:{name}"},
+        )
 
 
 @asynccontextmanager
@@ -86,11 +79,6 @@ def own_agent_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]
     if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
         own = (*own, LEGACY_BUILTIN_AGENT_NAME)
     return tuple(dict.fromkeys(n for n in own if n))
-
-
-def archive_names_are_locked(agent: BetaManagedAgentsAgent, names: tuple[str, ...]) -> bool:
-    """After locking, refuse if the live record needs an alias we did not lock."""
-    return set(own_agent_names("", agent)).issubset(names)
 
 
 async def agent_records_in_transaction(

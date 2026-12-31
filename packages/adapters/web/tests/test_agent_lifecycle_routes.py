@@ -8,21 +8,10 @@ from typing import Any
 import httpx
 import pytest
 from daimon.adapters.web import agent_lifecycle as web_lifecycle
-from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.scope import ChannelScopeRef
-from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import access_policy, agent_owners, agent_tool_rules, web_audit
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-    set_access_policy,
-)
-from daimon.core.stores.scoped_config_read import get_scope
-from daimon.core.stores.scoped_config_write import set_fields
-from daimon.testing.db import archive_policy_condition
-from daimon.testing.ma_models import ma_agent
+from daimon.core.stores import agent_owners, agent_tool_rules, web_audit
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -91,111 +80,6 @@ async def test_an_admin_archives_an_agent(
     async with db_session_factory() as session:
         rows = await web_audit.list_recent(session, tenant_id=owner.tenant_id)
     assert [(r.action, r.target) for r in rows] == [("Archived agent", "helper")]
-
-
-@pytest.mark.parametrize(
-    ("target", "other_name", "other_tag", "managed", "expected"),
-    [
-        (
-            "helper",
-            "helper",
-            "replacement",
-            "false",
-            "helper answers for clients. Give those Spaces another agent first.",
-        ),
-        (
-            "daimon",
-            "default",
-            "default",
-            "true",
-            "daimon answers for clients. Give those Spaces another agent first.",
-        ),
-    ],
-)
-async def test_archive_names_the_space_and_does_not_call_the_provider(
-    target: str,
-    other_name: str,
-    other_tag: str,
-    managed: str,
-    expected: str,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    agents, owner, other = await agent_people(db_session)
-    agents.agent = agents.agent.model_copy(
-        update={"name": target, "metadata": {**agents.agent.metadata, "daimon_name": target}}
-    )
-    sibling = ma_agent(
-        id="ag_other",
-        name=other_name,
-        tenant_id=owner.tenant_id,
-        metadata={"daimon_name": other_tag, "daimon_managed": managed},
-    )
-    agents.siblings.append(sibling)
-    await make_admin(db_session_factory, other)
-    named = from_yaml_spaces(
-        {"clients": {"guest_roles": ["456"], "agent": target}}, strict_ids=False
-    )
-    channel = ChannelScopeRef(tenant_id=owner.tenant_id, channel_id="c1")
-    async with db_session_factory.begin() as session:
-        await set_fields(session, scope=channel, tenant_id=owner.tenant_id, agent_name=target)
-        policy = await load_access_policy(session, tenant_id=owner.tenant_id)
-        await set_access_policy(
-            session,
-            tenant_id=owner.tenant_id,
-            policy=TenantAccessPolicy.model_validate(
-                {
-                    **policy.model_dump(mode="json"),
-                    "spaces": named["spaces"],
-                    "agent_rules": {target: {"runs_in": ["c1"]}},
-                }
-            ),
-        )
-    archived = _archiving(agents)
-    token = await sign_in_token(db_session_factory, other)
-    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
-        res = await client.post("/api/agents/ag_w/archive", headers=OWN)
-    assert res.status_code == 409
-    assert res.json()["detail"] == expected
-    assert archived == []
-    async with db_session_factory() as session:
-        stored = await load_access_policy(session, tenant_id=owner.tenant_id)
-        setting = await get_scope(session, scope=channel)
-    assert stored.agent_rules == {target: AgentRule(runs_in=("c1",))}
-    assert setting is not None and setting.agent_name == target
-
-
-@pytest.mark.parametrize(
-    ("kind", "detail"),
-    [
-        (
-            "unreadable",
-            "the access settings here can't be read, so Daimon can't reply; ask an admin to fix them",
-        ),
-        ("busy", "policy is busy, try again"),
-    ],
-)
-async def test_archive_policy_unavailable_is_a_web_refusal(
-    kind: str,
-    detail: str,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async with committing_sessionmaker() as session:
-        agents, owner, other = await agent_people(session)
-    await make_admin(committing_sessionmaker, other)
-    archived = _archiving(agents)
-    token = await sign_in_token(committing_sessionmaker, other)
-    with monkeypatch.context() as patch:
-        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
-        async with (
-            archive_policy_condition(committing_sessionmaker, tenant_id=owner.tenant_id, kind=kind),
-            agent_client(agents, owner.tenant_id, committing_sessionmaker, token) as client,
-        ):
-            res = await client.post("/api/agents/ag_w/archive", headers=OWN)
-    assert res.status_code == 503
-    assert res.json()["detail"] == detail
-    assert archived == []
 
 
 async def test_an_owner_who_is_not_an_admin_cannot_archive_or_copy(

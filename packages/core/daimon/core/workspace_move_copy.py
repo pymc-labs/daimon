@@ -47,7 +47,7 @@ from anthropic.types.beta import (
 from anthropic.types.beta.skills import VersionCreateResponse, VersionListResponse
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import managed_agents, platform_scope
-from daimon.core.mux_compat import archive_agent, legacy_call, legacy_iter
+from daimon.core.mux_compat import legacy_call, legacy_iter
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
     VERSION_BUMP_KEY,
@@ -203,18 +203,14 @@ class Workspace:
     authorization; failures keep the SDK's own exception types.
     """
 
-    def __init__(self, port: WorkspaceCopy, client: AsyncAnthropic | None = None) -> None:
+    def __init__(self, port: WorkspaceCopy) -> None:
         self._port = port
-        self._client = client
         self._scope = _move_scope()
 
     @classmethod
     def of(cls, client: AsyncAnthropic) -> Workspace:
         backend = managed_agents(client)
-        return cls(
-            backend.extension(WorkspaceCopy, namespace=WORKSPACE_COPY_NAMESPACE, version=1),
-            client,
-        )
+        return cls(backend.extension(WorkspaceCopy, namespace=WORKSPACE_COPY_NAMESPACE, version=1))
 
     async def agents(self, *, include_archived: bool = False) -> list[BetaManagedAgentsAgent]:
         listed = await _all(self._port.agents(self._scope, include_archived=include_archived))
@@ -234,8 +230,8 @@ class Workspace:
         updated = await legacy_call(self._port.update_agent(self._scope, agent_id, payload))
         return _provider(BetaManagedAgentsAgent, updated)
 
-    async def retire_agent(self, agent_id: str) -> None:
-        await archive_agent(self._client, agent_id, scope=self._scope)
+    async def archive_agent(self, agent_id: str) -> None:
+        await legacy_call(self._port.archive_agent(self._scope, agent_id))
 
     async def environments(self, *, include_archived: bool = False) -> list[BetaEnvironment]:
         listed = await _all(self._port.environments(self._scope, include_archived=include_archived))
@@ -823,7 +819,7 @@ async def retire_dropped_copies(
         if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
         if row.kind == "agent":
-            await target.retire_agent(row.new_id)
+            await target.archive_agent(row.new_id)
             retired = "archived"
         elif row.kind == "environment":
             await target.archive_environment(row.new_id)

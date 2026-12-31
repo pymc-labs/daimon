@@ -31,6 +31,8 @@ NAMES = frozenset(
         "is_agent_reachable",
         "is_agent_reachable_in_tenant",
         "is_agent_shared_for_key_changes",
+        # What archiving leaves in a Space, owed before the rollout.
+        "_forget_archived_agent",
     }
 )
 Key = tuple[str, str, str, int]
@@ -211,4 +213,4 @@ def test_space_rollout_waits_for_every_person_answer_reader() -> None:
     )
     _rollout_ready(ROLLOUT_MAY_START, rows)
     with pytest.raises(AssertionError, match="owed before rollout"):
-        _rollout_ready(True, rows)
+        _rollout_ready(True, {("example.py", "owner", "call", 1): Row("owed", "", "pending")})

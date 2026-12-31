@@ -226,6 +226,7 @@ async def competing_start(
         channel_id=CHANNEL,
         role=Role.USER,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         agent_name=agent,
         platform="slack",

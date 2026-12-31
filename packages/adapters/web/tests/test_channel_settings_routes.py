@@ -6,26 +6,18 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 
-import httpx
 import pytest
 from daimon.adapters.web import channels as channels_module
 from daimon.core import routine_service
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import Settings, TurnSettings
-from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY
 from daimon.core.routine_service import RoutineRefused
-from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import access_policy, agent_tool_rules
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.connections import create_connection
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.builders import new_routine
-from daimon.testing.db import archive_policy_condition
-from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_router import AGENT_ID
-from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -41,68 +33,6 @@ _WRITES: list[tuple[str, dict[str, object]]] = [
     ),
     ("/api/channel-defaults/agent", {"agent": None, "expected": None}),
 ]
-
-
-@pytest.mark.parametrize(
-    ("kind", "status", "detail"),
-    [
-        ("space", 422, "helper answers for clients. Give those Spaces another agent first."),
-        ("unreadable", 503, "The access settings could not be read. Try again later."),
-        ("busy", 503, "policy is busy, try again"),
-    ],
-)
-async def test_channel_copy_retire_refusals_use_the_channel_error_response(
-    kind: str,
-    status: int,
-    detail: str,
-    web_client: WebClientFactory,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    state = FakeMAState()
-    provider = make_fake_ma_handler(state)
-
-    def serve(request: httpx.Request) -> httpx.Response:
-        assert not request.url.path.endswith("/archive")
-        return provider(request)
-
-    async with build_fake_anthropic(serve) as anthropic:
-
-        def with_agents(*args: object, **kwargs: object):
-            return web_client(*args, **kwargs, anthropic=anthropic)
-
-        async with _channels(with_agents, committing_sessionmaker, tmp_path) as admin:
-            tenant_id = admin.ws.tenant_id
-            copy = ma_agent(
-                id="ag_w",
-                name="helper",
-                tenant_id=tenant_id,
-                metadata={MA_METADATA_KEY_CHANNEL_COPY: "c1"},
-            )
-            state.agents[copy.id] = copy.model_dump(mode="json")
-            url = "/api/channels/c1/channel-copy/retire"
-            body = {"name": "helper", "agent_id": "ag_w"}
-            if kind == "space":
-                spaces = from_yaml_spaces(
-                    {"clients": {"guest_roles": ["456"], "agent": "helper"}}, strict_ids=False
-                )
-                async with committing_sessionmaker.begin() as session:
-                    await set_access_policy(
-                        session,
-                        tenant_id=tenant_id,
-                        policy=TenantAccessPolicy.model_validate(spaces),
-                    )
-                response = await admin.client.post(url, json=body)
-            else:
-                with monkeypatch.context() as patch:
-                    patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
-                    async with archive_policy_condition(
-                        committing_sessionmaker, tenant_id=tenant_id, kind=kind
-                    ):
-                        response = await admin.client.post(url, json=body)
-    assert response.status_code == status
-    assert response.json()["detail"] == detail
 
 
 async def test_members_read_settings_but_never_write(

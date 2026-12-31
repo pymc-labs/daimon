@@ -40,7 +40,6 @@ from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
-from daimon.testing.db import agent_name_lock_attempts
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import door_settings
@@ -108,7 +107,6 @@ async def test_creation_logs_the_final_agent_name(event: str) -> None:
 async def test_failed_creation_discards_the_provider_record(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     surface: str,
     failure: str,
@@ -123,28 +121,6 @@ async def test_failed_creation_discards_the_provider_record(
     )
     original = asyncio.CancelledError() if failure == "cancelled_commit" else RuntimeError(failure)
     cleanup_error = RuntimeError("cleanup failed")
-    provider_archives: list[str] = []
-
-    def archive(_req: httpx.Request, _match: object) -> httpx.Response:
-        provider_archives.append("ag_new")
-        if cleanup_failure == "provider":
-            return httpx.Response(400, json={"error": {"message": "cleanup failed"}})
-        return httpx.Response(200, json=made.model_dump(mode="json"))
-
-    router.add("POST", r"/v1/agents/ag_new/archive", archive)
-
-    lock_refused = False
-
-    def refuse_lock(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
-        nonlocal lock_refused
-        if cleanup_failure == "lock" and "pg_try_advisory_xact_lock" in statement:
-            lock_refused = True
-            raise cleanup_error
-
-    def refuse_commit(_conn: object) -> None:
-        if cleanup_failure == "commit":
-            raise cleanup_error
-
     real_lock = agent_lifecycle.agent_name_lock
     lock_count = 0
     locked = False
@@ -162,17 +138,24 @@ async def test_failed_creation_discards_the_provider_record(
     ) -> AsyncIterator[AsyncSession]:
         nonlocal lock_count, locked
         lock_count += 1
+        cleanup = lock_count == 2
+        if cleanup and cleanup_failure == "lock":
+            raise cleanup_error
         async with real_lock(factory, tenant_id=tenant_id, name=name) as session:
             locked = True
             try:
                 yield session
             finally:
                 locked = False
-            if failure in ("commit", "cancelled_commit"):
+            if cleanup and cleanup_failure == "commit":
+                raise cleanup_error
+            if not cleanup and failure in ("commit", "cancelled_commit"):
                 raise original
 
+    archive = AsyncMock(side_effect=cleanup_error if cleanup_failure == "provider" else None)
     module = agent_editing if surface == "edit" else agent_lifecycle
     monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     if failure == "name":
         monkeypatch.setattr(agent_editing, "reject_name_taken", AsyncMock(side_effect=original))
     if failure == "create":
@@ -185,13 +168,8 @@ async def test_failed_creation_discards_the_provider_record(
     expected: type[BaseException] = type(original)
     if cleanup_failure and isinstance(original, Exception):
         expected = AgentDiscardFailedError if surface == "edit" else DaimonError
-    event.listen(db_nullpool_engine.sync_engine, "before_cursor_execute", refuse_lock)
-    event.listen(db_nullpool_engine.sync_engine, "commit", refuse_commit)
     try:
-        with (
-            agent_name_lock_attempts(db_nullpool_engine) as archive_names,
-            pytest.raises(expected) as raised,
-        ):
+        with pytest.raises(expected) as raised:
             deps = _deps(router, committing_sessionmaker)
             spec = AgentSpec(name="new", model="claude-sonnet-4-6")
             if surface == "edit":
@@ -212,16 +190,16 @@ async def test_failed_creation_discards_the_provider_record(
                 )
     finally:
         event.remove(engine.sync_engine, "checkout", checkout)
-        event.remove(db_nullpool_engine.sync_engine, "before_cursor_execute", refuse_lock)
-        event.remove(db_nullpool_engine.sync_engine, "commit", refuse_commit)
     made_agent = failure not in ("name", "create")
-    assert lock_count == 1
-    assert lock_refused is (cleanup_failure == "lock")
-    assert archive_names == (["new"] if made_agent and not lock_refused else [])
+    assert lock_count == (2 if made_agent else 1)
     assert raised.value is original or raised.value.__cause__ is original
     if cleanup_failure and isinstance(original, Exception):
         assert "new" in str(raised.value)
-    assert provider_archives == (["ag_new"] if made_agent and cleanup_failure != "lock" else [])
+    if not made_agent or cleanup_failure == "lock":
+        archive.assert_not_awaited()
+    else:
+        archive.assert_awaited_once()
+        assert archive.await_args.args[1] == made.id
 
 
 async def test_cancellation_during_start_survives_failed_archive(

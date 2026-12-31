@@ -16,9 +16,6 @@ ROOT = Path(__file__).parents[3]
 NAME_READERS = (
     "packages/core/daimon/core/who_answers.py",
     "packages/core/daimon/core/turn/prepare.py",
-    "packages/core/daimon/core/agent_lifecycle.py",
-    "packages/core/daimon/core/agent_space_references.py",
-    "packages/core/daimon/core/channel_copies.py",
     "packages/core/daimon/core/answering_map.py",
     "packages/core/daimon/core/stores/answering.py",
     "packages/core/daimon/core/scope.py",
@@ -69,41 +66,12 @@ LOOKUP_EXCEPTIONS = {
         "packages/adapters/cli/daimon/adapters/cli/commands/spaces.py",
         "policy.agent_rules.get(space.agent)",
     ),
-    ("packages/core/daimon/core/channel_copies.py", "policy.agent_rules.get(each)"),
     # Main's authorization gates use exact policy keys and retain their
     # separate inputs. Routing's normalized answer may not change those gates.
     ("packages/core/daimon/core/access_policy.py", "policy.agent_rules.get(name)"),
     ("packages/core/daimon/core/permissions.py", "policy.agent_rules[name]"),
     ("packages/core/daimon/core/agent_view.py", "policy.agent_rules.get(name)"),
 }
-
-
-def test_spaces_apply_reads_the_catalog_only_under_agent_then_policy_locks() -> None:
-    source = ROOT / "packages/adapters/cli/daimon/adapters/cli/commands/spaces.py"
-    apply = next(
-        node
-        for node in ast.walk(ast.parse(source.read_text()))
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "spaces_apply"
-    )
-    order = (
-        "lock_agent_names",
-        "lock_policy_writes_exclusive_retrying",
-        "list_agents_by_tenant",
-        "_plan",
-        "set_access_policy",
-    )
-    lines = {
-        name: [
-            node.lineno
-            for node in ast.walk(apply)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == name
-        ]
-        for name in order
-    }
-    assert all(len(lines[name]) == 1 for name in order), lines
-    assert [lines[name][0] for name in order] == sorted(lines[name][0] for name in order)
 
 
 def test_replacement_notice_uses_admissions_ownership_decision() -> None:
@@ -379,24 +347,6 @@ REFERENCE_ROWS = (
         "packages/core/daimon/core/scope.py",
         "same_configured_agent(row.agent_name",
         "Reachability treats configured case and width variants as one agent.",
-    ),
-    (
-        1,
-        "packages/core/daimon/core/agent_lifecycle.py",
-        "await archive_agent(",
-        "Agent archive uses the shared archive boundary.",
-    ),
-    (
-        1,
-        "packages/core/daimon/core/agent_space_references.py",
-        "same_configured_agent(space.agent",
-        "One core reader finds stored Spaces naming the agent under any spelling.",
-    ),
-    (
-        1,
-        "packages/core/daimon/core/channel_copies.py",
-        "await archive_agent(",
-        "Channel-copy archive uses the shared archive boundary.",
     ),
     (
         1,

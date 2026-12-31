@@ -28,11 +28,10 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.errors import DaimonError
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends, web_people
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import ValidationError
 
@@ -139,22 +138,22 @@ async def archive(
 
     A defaults-managed agent is refused, admins included.
     """
-    try:
-        target = await load_admin_target(
-            deps, actor=actor, ma_agent_id=ma_agent_id, what="Archiving an agent"
+    target = await load_admin_target(
+        deps, actor=actor, ma_agent_id=ma_agent_id, what="Archiving an agent"
+    )
+    agent = target.agent
+    if system_agent_rejection(agent) is not None:
+        raise AgentEditError(
+            f"{agent.name} is managed by the server and can't be archived.", kind="forbidden"
         )
-        agent = target.agent
-        if system_agent_rejection(agent) is not None:
-            raise AgentEditError(
-                f"{agent.name} is managed by the server and can't be archived.", kind="forbidden"
-            )
-        name = _display_name(agent)
-        async with deps.session_factory() as session:
-            refusal = await archive_sealed_refusal(
-                session, tenant_id=actor.tenant_id, name=name, agent=agent, subject=actor.subject
-            )
-        if refusal is not None:
-            raise AgentEditError(refusal, kind="forbidden")
+    name = _display_name(agent)
+    async with deps.session_factory() as session:
+        refusal = await archive_sealed_refusal(
+            session, tenant_id=actor.tenant_id, name=name, agent=agent, subject=actor.subject
+        )
+    if refusal is not None:
+        raise AgentEditError(refusal, kind="forbidden")
+    try:
         await archive_agent_and_cleanup(
             deps.client,
             deps.session_factory,
@@ -164,10 +163,6 @@ async def archive(
             scope=actor.scope(),
         )
     except AgentArchiveChanged as exc:
-        raise AgentEditError(str(exc), kind="conflict") from exc
-    except (AccessPolicyUnreadable, PolicyBusyError) as exc:
-        raise AgentEditError(str(exc), kind="unavailable") from exc
-    except UserFacingError as exc:
         raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():

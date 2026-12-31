@@ -453,13 +453,7 @@ async def _reconcile_core(
         }
         if not skip_agents:
             await _run_sweep(
-                report,
-                sweep_removed_agents,
-                "agent",
-                client,
-                present_agents,
-                tenant_id,
-                dry_run,
+                report, sweep_removed_agents, "agent", client, present_agents, tenant_id, dry_run
             )
         await _run_sweep(
             report,

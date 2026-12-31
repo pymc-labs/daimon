@@ -40,7 +40,6 @@ from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.who_answers import Answers, Person, Place, Setup, who_answers
 from daimon.testing.factories import make_account, make_routine, make_tenant
-from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef
 from mux.testing.drivers.anthropic.ma import (
@@ -49,7 +48,7 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_ma_handler,
 )
-from sqlalchemy import bindparam, event, select, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -721,13 +720,12 @@ async def test_rename_user_agent_when_replacing_seeded_then_keeps_id_and_retires
     archived: dict[str, dict[str, object]] = {}
     result = await _rename_own(db_session_factory, state, replace_seeded=True, archived=archived)
 
-    assert result.unarchived == ("ag_seeded",), "report the agent kept because policy is unreadable"
+    assert result.unarchived == (), "the retired agents archived cleanly"
     live = _live(state)
     retired = "default-seeded-retired-20261121"
-    assert set(live) == {"default", "default-reader", retired, f"{retired}-reader"}, (
-        f"the renamed pair and both retired agents are live: {live}"
+    assert set(live) == {"default", "default-reader", f"{retired}-reader"}, (
+        f"the renamed pair and the seeded reader are live: {live}"
     )
-    assert live[retired]["id"] == "ag_seeded"
     assert live["default"]["id"] == "ag_internal", "the agent keeps its id"
     metadata = live["default"]["metadata"]
     assert isinstance(metadata, dict)
@@ -740,7 +738,9 @@ async def test_rename_user_agent_when_replacing_seeded_then_keeps_id_and_retires
     assert isinstance(kept_metadata, dict)
     assert kept_metadata[MA_METADATA_KEY_NAME] == f"{retired}-reader", "its tag follows its name"
     assert kept_metadata[MA_METADATA_KEY_READER_SOURCE] == retired, "and names the retired source"
-    assert archived == {}, "an unreadable policy prevents every archive request"
+    assert {a["id"] for a in archived.values()} == {"ag_seeded"}, (
+        "only the seeded source is archived"
+    )
     rows = dict(
         (await db_session.execute(text("SELECT id, agent_name FROM routines"))).tuples().all()
     )
@@ -997,7 +997,7 @@ async def test_rename_user_agent_when_daimon_keeps_the_record_then_renames_it_an
     assert policy == {"helper": {"x": 1}}
 
 
-async def test_rename_waits_for_archive_policy_fence_before_moving_the_record(
+async def test_rename_and_archive_take_records_before_the_policy_row(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
@@ -1012,8 +1012,7 @@ async def test_rename_waits_for_archive_policy_fence_before_moving_the_record(
         ),
     )
     await db_session.commit()
-    archive_committed = asyncio.Event()
-    rename_asked_for_policy = asyncio.Event()
+    archive_has_records = asyncio.Event()
     rename_entered_move = asyncio.Event()
     move = agent_rename.rename_on_provider
     cleanup = agent_lifecycle._forget_archived_agent  # pyright: ignore[reportPrivateUsage]
@@ -1022,56 +1021,47 @@ async def test_rename_waits_for_archive_policy_fence_before_moving_the_record(
         rename_entered_move.set()
         await move(*args, **kwargs)
 
-    def watch_policy_wait(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
-        if "pg_try_advisory_xact_lock" in statement:
-            rename_asked_for_policy.set()
-
     async def clean_up_after_archive(session: AsyncSession, **kwargs: Any) -> None:
-        async with sessions() as reader:
-            archived = await reader.scalar(
-                text("SELECT archived_at IS NOT NULL FROM selfhosted_agents WHERE id = :id"),
-                {"id": ids["b"]},
-            )
-        assert archived is True
-        archive_committed.set()
-        await rename_asked_for_policy.wait()
-        assert not rename_entered_move.is_set()
+        archive_has_records.set()
+        await rename_entered_move.wait()
+        blocked = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory' "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        while not await session.scalar(blocked):
+            await asyncio.sleep(0)
+        # The rename is waiting for the archive's record lock. Probe the policy
+        # row without waiting so an inversion fails before forming a deadlock.
+        await session.execute(
+            select(TenantAccessPolicyRecord.tenant_id)
+            .where(TenantAccessPolicyRecord.tenant_id == _TENANT)
+            .with_for_update(nowait=True)
+        )
         await cleanup(session, **kwargs)
 
     monkeypatch.setattr(agent_rename, "rename_on_provider", move_agent)
     monkeypatch.setattr(agent_lifecycle, "_forget_archived_agent", clean_up_after_archive)
-    try:
-        async with (
-            _client_for_records(False) as client,
-            hang_limit("rename waiting for the archive policy fence"),
-            asyncio.TaskGroup() as tasks,
-        ):
-            tasks.create_task(
-                archive_agent_and_cleanup(
-                    client,
-                    sessions,
-                    tenant_id=_TENANT,
-                    name="b",
-                    agent=ma_agent(id=ids["b"], name="b", tenant_id=_TENANT),
-                    scope=agent_scope(ids["b"], _TENANT),
-                )
+    async with (
+        _client_for_records(False) as client,
+        asyncio.timeout(30),
+        asyncio.TaskGroup() as tasks,
+    ):
+        tasks.create_task(
+            archive_agent_and_cleanup(
+                client,
+                sessions,
+                tenant_id=_TENANT,
+                name="b",
+                agent=ma_agent(id=ids["b"], name="b", tenant_id=_TENANT),
+                scope=agent_scope(ids["b"], _TENANT),
             )
-            await archive_committed.wait()
-            event.listen(
-                db_committing_engine.sync_engine, "before_cursor_execute", watch_policy_wait
+        )
+        await archive_has_records.wait()
+        rename = tasks.create_task(
+            rename_user_agent(
+                client, sessions, tenant_id=_TENANT, old="a", new="a2", relay_servers=()
             )
-            rename = tasks.create_task(
-                rename_user_agent(
-                    client, sessions, tenant_id=_TENANT, old="a", new="a2", relay_servers=()
-                )
-            )
-    finally:
-        if event.contains(
-            db_committing_engine.sync_engine, "before_cursor_execute", watch_policy_wait
-        ):
-            event.remove(
-                db_committing_engine.sync_engine, "before_cursor_execute", watch_policy_wait
-            )
+        )
 
     assert rename.result().plan.agent.id == ids["a"]
     assert await _names(

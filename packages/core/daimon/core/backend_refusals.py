@@ -194,7 +194,6 @@ async def _convert_record_to_claude(
 ) -> str:
     from daimon.core.agent_convert import convert_agent_to_anthropic, move_receipt
     from daimon.core.agent_editing import AgentEditError
-    from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 
     if not anthropic_configured(edit.client):
         raise AgentEditError(
@@ -213,8 +212,6 @@ async def _convert_record_to_claude(
             account_id=actor.account_id,
             settings=edit.settings,
         )
-    except (AccessPolicyUnreadable, PolicyBusyError) as error:
-        raise AgentEditError(str(error), kind="unavailable") from error
     except UserFacingError as error:
         raise AgentEditError(str(error), kind="conflict") from error
     moved = f"Moved {agent.name} to {provider_name(DEFAULT_BACKEND)}."

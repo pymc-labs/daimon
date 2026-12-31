@@ -398,14 +398,6 @@ async def test_tenant_sweeps_use_tenant_scope_for_mutation(
         # sweep and again under the delete's reference lock.
         assert observed_scopes[0].is_platform and observed_scopes[1].is_platform
         assert_tenant_scopes(observed_scopes[2:], 2)
-    elif resource == "agents":
-        assert [(r.method, r.path) for r in transport.requests] == [
-            ("GET", "/v1/agents"),
-            ("GET", "/v1/agents"),
-            ("GET", "/v1/agents"),
-            ("POST", "/v1/agents/owned/archive"),
-        ]
-        assert_tenant_scopes(observed_scopes, 4)
     else:
         assert [(r.method, r.path) for r in transport.requests] == [
             ("GET", f"/v1/{resource}"),

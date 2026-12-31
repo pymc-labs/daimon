@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from anthropic import APIStatusError
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_editing, agent_lifecycle, agent_ownership
 from daimon.core._models import ThreadModelConsent
@@ -29,13 +28,13 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_SOURCE,
 )
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import access_policy, connection_consents, connections
+from daimon.core.stores import connection_consents, connections
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -48,7 +47,7 @@ from daimon.core.stores.agent_owners import owner_of
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.testing.db import archive_policy_condition, build_test_engine, isolated_test_schema
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
@@ -58,7 +57,6 @@ from mux.testing.drivers.anthropic.ma import (
     make_archive_agent_handler,
     make_fake_memory_store_handler,
 )
-from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
@@ -147,18 +145,12 @@ async def _archive_with_fake_provider(
     tenant_id: uuid.UUID,
     name: str,
     agent: BetaManagedAgentsAgent,
-    active: list[BetaManagedAgentsAgent] | None = None,
 ) -> None:
     archive = make_archive_agent_handler(name=agent.name)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/agents":
-            return list_response(
-                [
-                    item.model_dump(mode="json")
-                    for item in (active if active is not None else [agent])
-                ]
-            )
+            return list_response([agent.model_dump(mode="json")])
         return archive(request)
 
     async with build_fake_anthropic(respond) as client:
@@ -213,78 +205,37 @@ async def test_archive_drops_its_rules_and_scope_rows(
         assert await get_scope(s, scope=ma_scope) is None, "under each of its own names"
 
 
-async def test_archive_refuses_an_agent_named_by_any_stored_space(
-    db_session: AsyncSession, db_committing_engine: AsyncEngine
-) -> None:
-    from daimon.core.spaces import from_yaml_spaces
-
-    tenant = await make_tenant(db_session)
-    policy = TenantAccessPolicy.model_validate(
-        from_yaml_spaces(
-            {
-                "clients": {"guest_roles": ["456"], "agent": "ＳＵＰＰＯＲＴ"},
-                "partners": {"guest_roles": ["789"], "agent": "Support"},
-            },
-            strict_ids=False,
-        )
-    )
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
-    await db_session.commit()
-    agent = ma_agent(id="ag_support", name="support", tenant_id=tenant.id)
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-
-    with pytest.raises(UserFacingError, match="support answers for clients, partners"):
-        await _archive_with_fake_provider(
-            sessions, tenant_id=tenant.id, name="support", agent=agent
-        )
-
-    async with sessions() as session:
-        kept = await load_access_policy(session, tenant_id=tenant.id)
-    assert kept == policy
-
-
 async def _busy(*_args: object, **_kwargs: object) -> None:
     raise PolicyBusyError()
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "busy"])
-async def test_archive_refuses_when_the_policy_cannot_be_checked(
+async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """The archive cannot clear an agent until it can rule out a Space naming it."""
+    """The agent is archived already; a policy that can't be read or locked
+    must not leave channels resolving to it. The rule is left for an operator."""
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
 
+    async def unreadable(_session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
+        raise AccessPolicyUnreadable(tenant_id=tenant_id)
+
+    if failure == "unreadable":
+        monkeypatch.setattr(agent_lifecycle, "load_access_policy", unreadable)
+    else:
+        monkeypatch.setattr(agent_lifecycle, "lock_policy_writes_exclusive_retrying", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-    with monkeypatch.context() as patch:
-        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
-        async with archive_policy_condition(sessions, tenant_id=tenant.id, kind=failure):
-            with pytest.raises(
-                AccessPolicyUnreadable if failure == "unreadable" else PolicyBusyError
-            ):
-                await _archive_with_fake_provider(
-                    sessions, tenant_id=tenant.id, name="doomed", agent=agent
-                )
-    async with sessions() as session:
-        assert await get_scope(session, scope=scope) is not None
-        if failure == "unreadable":
-            assert (
-                await session.scalar(
-                    text(
-                        "SELECT jsonb_typeof(policy) FROM tenant_access_policies WHERE tenant_id=:id"
-                    ),
-                    {"id": tenant.id},
-                )
-                == "null"
-            )
-        else:
-            assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == {
-                "doomed": AgentRule(runs_in=("c1",))
-            }
+
+    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+
+    async with sessions() as s:
+        assert await get_scope(s, scope=scope) is None
+        assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
 
 
 async def test_archive_drops_rows_keyed_by_its_id(
@@ -495,6 +446,7 @@ async def test_agent_rule_refuses_when_its_agent_is_archived_while_waiting(
 async def test_archive_cleanup_waits_for_name_reuse(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
     requested_name: str,
     reused_name: str,
 ) -> None:
@@ -520,6 +472,10 @@ async def test_archive_cleanup_waits_for_name_reuse(
     )
     active: list[BetaManagedAgentsAgent] = [archived]
 
+    async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
+        return list(active)
+
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
     rules = {
         name: AgentRule(runs_in=("c1",))
         for name in (requested_name, "provider-name", "config-name")
@@ -547,7 +503,7 @@ async def test_archive_cleanup_waits_for_name_reuse(
     ):
         cleanup = tasks.create_task(
             _archive_with_fake_provider(
-                sessions, tenant_id=tenant.id, name=requested_name, agent=archived, active=active
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
             )
         )
         await _wait_for_name_lock(sessions, tenant.id, reused_name, cleanup)
@@ -592,21 +548,12 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-    archive = make_archive_agent_handler(name=agent.name)
-    archived: list[str] = []
-    listing_available = False
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/v1/agents":
-            if not listing_available:
-                return httpx.Response(400, json={"error": {"message": "agent list unavailable"}})
-            return list_response([agent.model_dump(mode="json")])
-        if request.method == "POST" and request.url.path.endswith("/archive"):
-            archived.append(agent.id)
-        return archive(request)
-
-    client = build_fake_anthropic(respond)
+    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    listing = AsyncMock(side_effect=[RuntimeError("agent list unavailable"), [agent]])
+    archive = AsyncMock()
     memory = AsyncMock()
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", listing)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
 
     async def try_archive() -> None:
@@ -619,18 +566,17 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
             scope=resource_scope(tenant_id=str(tenant.id)),
         )
 
-    with pytest.raises(APIStatusError, match="agent list unavailable"):
+    with pytest.raises(RuntimeError, match="agent list unavailable"):
         await try_archive()
 
-    assert archived == []
+    archive.assert_not_awaited()
     memory.assert_not_awaited()
     async with sessions() as session:
         assert await get_scope(session, scope=scope) is not None
         assert "doomed" in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
 
-    listing_available = True
     await try_archive()
-    assert archived == ["ag_doomed"]
+    archive.assert_awaited_once()
     memory.assert_awaited_once()
     async with sessions() as session:
         assert await get_scope(session, scope=scope) is None
@@ -758,15 +704,9 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
     release_cleanup = asyncio.Event()
     creator_done = asyncio.Event()
 
-    provider_archive = make_archive_agent_handler(name=agent.name)
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/v1/agents":
-            return list_response([agent.model_dump(mode="json")])
-        if request.method == "POST" and request.url.path.endswith("/archive"):
-            archive_started.set()
-            await release_archive.wait()
-        return provider_archive(request)
+    async def archive(*_args: object, **_kwargs: object) -> None:
+        archive_started.set()
+        await release_archive.wait()
 
     clear_references = agent_lifecycle._clear_references  # pyright: ignore[reportPrivateUsage]
 
@@ -796,11 +736,11 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
             await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name="doomed")
         creator_done.set()
 
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", AsyncMock(return_value=[agent]))
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "_clear_references", cleanup)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
-    client = build_async_anthropic(
-        transport=httpx.MockTransport(respond), api_key="test", max_retries=0
-    )
+    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
     try:
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
             tasks.create_task(
@@ -832,6 +772,7 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
 async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
     renamed: bool,
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -840,12 +781,17 @@ async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
     old = ma_agent(id="ag_target", name="old", tenant_id=tenant.id)
     moved = ma_agent(id=old.id, name="new", tenant_id=tenant.id)
     active = [old]
+    archive = AsyncMock()
+
+    async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
+        return list(active)
+
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
 
     async def refuse_stale_archive() -> None:
         with pytest.raises(DaimonError, match="changed.*try again"):
-            await _archive_with_fake_provider(
-                sessions, tenant_id=tenant.id, name="old", agent=old, active=active
-            )
+            await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="old", agent=old)
 
     async with (
         asyncio.timeout(4),
@@ -855,6 +801,7 @@ async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
         archiver = tasks.create_task(refuse_stale_archive())
         await _wait_for_name_lock(sessions, tenant.id, "old", archiver)
         active[:] = [moved] if renamed else []
+    archive.assert_not_awaited()
 
 
 async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(

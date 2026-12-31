@@ -42,7 +42,6 @@ from daimon.adapters.cli.commands.agents import (
     agents_rename,
     agents_update,
 )
-from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import FACE_WAIT_S, CliRuntime
 from daimon.core import agent_fork, agent_identity, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
@@ -53,23 +52,11 @@ from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServ
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.errors import (
-    AgentNameReserved,
-    DaimonError,
-    SpecError,
-    StoreError,
-    UserFacingError,
-)
+from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    PolicyBusyError,
-    load_access_policy,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_google_binding import get_agent_google_binding
 from daimon.core.stores.agent_tool_rules import get_rule
 from daimon.core.stores.connections import create_connection
@@ -77,7 +64,6 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.testing.db import agent_name_lock_attempts
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
@@ -658,7 +644,6 @@ async def test_agents_create_with_another_provider_sets_its_backend(
 async def test_cli_agent_creation_failures(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
-    db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     failure: str,
@@ -682,7 +667,7 @@ async def test_cli_agent_creation_failures(
         return httpx.Response(200, json=made)
 
     def archive(_req: httpx.Request, _match: object) -> httpx.Response:
-        assert archive_names == [name], "the archive did not acquire the new name"
+        assert locked, "the provider archive ran outside the shared name lock"
         if failure == "archive":
             return httpx.Response(400, json={"error": {"message": "archive refused"}})
         return httpx.Response(200, json=live.pop("ag_new"))
@@ -730,10 +715,7 @@ async def test_cli_agent_creation_failures(
     }[failure]
     event.listen(engine.sync_engine, "checkout", checkout)
     try:
-        with (
-            agent_name_lock_attempts(db_nullpool_engine) as archive_names,
-            pytest.raises(expected, match=message),
-        ):
+        with pytest.raises(expected, match=message):
             if command == "create":
                 await agents_create(rt=rt, console=console, path=spec_path)
             else:
@@ -863,42 +845,6 @@ async def test_agents_update_passes_version(
     assert update_bodies[0].get("version") == 7, (
         f"update body must include version=7 from MA agent, got {update_bodies[0].get('version')!r}"
     )
-
-
-async def test_agents_update_reports_when_space_protects_duplicate(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    tmp_path: Path,
-) -> None:
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="cli", workspace_id="local")
-        await get_or_create_cli_principal(session, tenant_id=tenant.id, os_user="testuser")
-        named = from_yaml_spaces(
-            {"clients": {"guest_roles": ["456"], "agent": "my-agent"}}, strict_ids=False
-        )
-        await set_access_policy(
-            session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(named)
-        )
-    agents = [
-        _agent_json(agent_id=agent_id, name="my-agent", tenant_id=tenant.id)
-        for agent_id in ("ag_canonical", "ag_duplicate")
-    ]
-    router = MARouter()
-    router.add("GET", r"/v1/agents", lambda _req, _match: list_response(agents))
-    # No POST is allowed for this deferred update.
-    output = StringIO()
-    console = Console(file=output, force_terminal=False, highlight=False, width=120)
-    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
-    spec_path = tmp_path / "agent.yaml"
-    spec_path.write_text("name: my-agent\nmodel: claude-sonnet-4-6\nsystem: hello\n")
-
-    with pytest.raises(UserFacingError) as refused:
-        await agents_update(rt=rt, console=console, name="my-agent", path=spec_path)
-
-    assert str(refused.value) == (
-        "Kept an extra agent named my-agent. "
-        "my-agent answers for clients. Give those Spaces another agent first."
-    )
-    assert "updated agent" not in output.getvalue()
 
 
 @pytest.mark.asyncio
@@ -1236,94 +1182,6 @@ async def test_agents_archive_calls_sdk_archive(
     assert archive_paths[0].endswith("/ag_doomed/archive"), (
         f"archive must use MA agent id in URL, got {archive_paths[0]!r}"
     )
-
-
-@pytest.mark.parametrize(
-    ("target", "sibling_tag", "sibling_name", "managed", "expected"),
-    [
-        (
-            "doomed",
-            "replacement",
-            "doomed",
-            "false",
-            "doomed answers for clients. Give those Spaces another agent first.",
-        ),
-        (
-            "daimon",
-            "default",
-            "default",
-            "true",
-            "daimon answers for clients. Give those Spaces another agent first.",
-        ),
-    ],
-)
-async def test_agents_archive_keeps_the_space_refusal_and_does_not_archive(
-    target: str,
-    sibling_tag: str,
-    sibling_name: str,
-    managed: str,
-    expected: str,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="cli", workspace_id="local")
-        await get_or_create_cli_principal(session, tenant_id=tenant.id, os_user="testuser")
-        named = from_yaml_spaces(
-            {"clients": {"guest_roles": ["456"], "agent": target}}, strict_ids=False
-        )
-        channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
-        await set_fields(session, scope=channel, tenant_id=tenant.id, agent_name=target)
-        await set_access_policy(
-            session,
-            tenant_id=tenant.id,
-            policy=TenantAccessPolicy.model_validate(
-                {"spaces": named["spaces"], "agent_rules": {target: {"runs_in": ["c1"]}}}
-            ),
-        )
-    agent_data = _agent_json(agent_id="ag_doomed", name=target, tenant_id=tenant.id)
-    sibling = _agent_json(agent_id="ag_other", name=sibling_tag, tenant_id=tenant.id)
-    sibling["name"] = sibling_name
-    sibling["metadata"]["daimon_managed"] = managed
-    archived: list[str] = []
-
-    def on_archive(request: httpx.Request, _match: object) -> httpx.Response:
-        archived.append(request.url.path)
-        return httpx.Response(200, json=agent_data)
-
-    router = MARouter()
-    router.add("GET", r"/v1/agents", lambda _req, _match: list_response([agent_data, sibling]))
-    router.add("POST", r"/v1/agents/ag_doomed/archive", on_archive)
-    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
-    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
-    with pytest.raises(UserFacingError) as refused:
-        await agents_archive(rt=rt, console=console, name=target, yes=True)
-    assert str(refused.value) == expected
-    assert archived == []
-    async with db_session_factory() as session:
-        stored = await load_access_policy(session, tenant_id=tenant.id)
-        setting = await get_scope(session, scope=channel)
-    assert stored.agent_rules == {target: AgentRule(runs_in=("c1",))}
-    assert setting is not None and setting.agent_name == target
-
-
-@pytest.mark.parametrize("kind", ["space", "unreadable", "busy"])
-def test_cli_archive_refusals_print_a_failure_and_exit(kind: str) -> None:
-    error = {
-        "space": UserFacingError(
-            "doomed answers for clients. Give those Spaces another agent first."
-        ),
-        "unreadable": AccessPolicyUnreadable(tenant_id=uuid.uuid4()),
-        "busy": PolicyBusyError(),
-    }[kind]
-    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
-
-    async def unavailable() -> None:
-        raise error
-
-    with pytest.raises(typer.Exit) as refused:
-        run_cli(unavailable(), console=console)
-    assert refused.value.exit_code == 1
-    assert str(error) in cast(StringIO, console.file).getvalue()
 
 
 async def test_agents_archive_archives_an_agent_daimon_stores_itself(

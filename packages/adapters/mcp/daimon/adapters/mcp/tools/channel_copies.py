@@ -24,7 +24,7 @@ from daimon.core.authz import Action
 from daimon.core.channel_copies import ChannelCopyArchiveRefused, archive_channel_copy
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
 from daimon.core.security_audit import record_authz_denial
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -80,8 +80,6 @@ async def _archive_channel_copy_impl(
         )
     except AccessPolicyUnreadable as exc:
         raise ToolError(POLICY_UNREADABLE_REFUSAL) from exc
-    except PolicyBusyError as exc:
-        raise ToolError(str(exc)) from exc
     except anthropic.APIError as exc:
         raise ToolError("Archiving failed upstream. Nothing was changed; try again later.") from exc
     except ChannelCopyArchiveRefused as exc:

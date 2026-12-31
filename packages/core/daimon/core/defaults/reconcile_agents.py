@@ -18,7 +18,6 @@ from anthropic.types.beta import (
     SkillListResponse,
 )
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
-from daimon.core.agent_names import normalize_agent_name
 from daimon.core.anthropic_guard import AnthropicUnconfigured, anthropic_configured
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import (
@@ -50,7 +49,7 @@ from daimon.core.defaults.spec_merge import (
     merge_skills_with_ma,
     merge_tools_with_ma,
 )
-from daimon.core.errors import AgentNeededBySpace, SpecError
+from daimon.core.errors import SpecError
 from daimon.core.features.model_input import MEMORY_KEYS, guidance_applies, memory_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
@@ -58,7 +57,7 @@ from daimon.core.mcp_connection_names import definition_refusal, server_pairs
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 
 _log = structlog.get_logger(__name__)
@@ -235,23 +234,7 @@ async def reconcile_agent(
                 canonical_id=ma_match.id if ma_match else None,
                 duplicate_id=dup.id,
             )
-            try:
-                # Defaults already hold the reconcile lock. Never wait here for
-                # a rename that acquired the name lock before that lock.
-                await archive_agent(
-                    client,
-                    dup.id,
-                    scope=resource_scope(tenant_id=str(tenant_id)),
-                    wait_for_names=False,
-                )
-            except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:
-                return ResourceOutcome(
-                    kind="agent",
-                    name=spec.name,
-                    action=Action.DEFERRED,
-                    anthropic_id=ma_match.id if ma_match else None,
-                    error=f"Kept an extra agent named {spec.name}. {exc}",
-                )
+            await archive_agent(client, dup.id, scope=resource_scope(tenant_id=str(tenant_id)))
     # The safety preamble always, then the guidance unless it is Off or the agent is
     # isolated (no vault, no mounted env: the guidance would be wrong). Applied before
     # the hash, so a changed `guidance` updates the agent once, then stabilises.
