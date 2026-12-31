@@ -547,30 +547,32 @@ async def session_installations_needing_rotation(
             and row.expires_at > now
             and (row.revoke_after is None or row.revoke_after > now)
         )
+        # A known loss counts while another answer is missing; a missing answer does not.
+        # Undecided rows come last: they raise a repository to the most it may still be.
+        holdable = (*admissible, *reach.undecided)
         # The retirement's own test, so a renewal makes due every token named here.
-        target = {repo.repo_id: PERMISSION_PROFILES[profile] for _, repo, profile in admissible}
+        target = {repo.repo_id: PERMISSION_PROFILES[profile] for _, repo, profile in holdable}
         differing_installations.update(
             row.installation_id
             for row in retained
             if tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), target)
         )
-        if reach.settled:
-            differing_installations.update(tokens_too_wide(current, admissible))
-            if snapshot is not None and snapshot.token_scopes:
-                recorded = {
-                    (installation_id, chunk, tuple(sorted(repo_ids)))
-                    for installation_id, chunk, repo_ids, _, _ in map(
-                        token_scope_parts, snapshot.token_scopes
-                    )
-                }
-                live = {
-                    (row.installation_id, row.chunk, tuple(sorted(row.repo_ids))) for row in current
-                }
-                differing_installations.update(
-                    installation_id for installation_id, _, _ in recorded - live
+        differing_installations.update(tokens_too_wide(current, holdable))
+        if reach.settled and snapshot is not None and snapshot.token_scopes:
+            recorded = {
+                (installation_id, chunk, tuple(sorted(repo_ids)))
+                for installation_id, chunk, repo_ids, _, _ in map(
+                    token_scope_parts, snapshot.token_scopes
                 )
-                if len(live) != len(current):
-                    differing_installations.update(row.installation_id for row in current)
+            }
+            live = {
+                (row.installation_id, row.chunk, tuple(sorted(row.repo_ids))) for row in current
+            }
+            differing_installations.update(
+                installation_id for installation_id, _, _ in recorded - live
+            )
+            if len(live) != len(current):
+                differing_installations.update(row.installation_id for row in current)
     else:
         differing_installations = _legacy_differing_installations(
             current, snapshot, admissible, excluded_urls

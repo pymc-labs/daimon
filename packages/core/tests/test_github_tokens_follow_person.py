@@ -8,7 +8,8 @@ import ast
 import asyncio
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
@@ -44,6 +45,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     decide_session_compatibility,
 )
+from daimon.core.session_preparation import PreparationFailure
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.sessions import create_session
 from daimon.core.shared_threads import shared_owner, shared_slot
@@ -74,6 +76,7 @@ from daimon.core.stores.github_issued_tokens import (
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.testing.builders import plain_turn_deps
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_api import GitHubUsers
 from daimon.testing.membership import FixtureMembershipResolver
@@ -82,6 +85,7 @@ from mux.testing.drivers.anthropic.ma import NotHandled
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.util import await_only
 
 from .test_github_grant_reader_contract import ROOT, _modules, _relevant_source
 from .test_session_preparation import _AGENT_ID, _admission, _live_row, _prepare, _Transport
@@ -506,6 +510,37 @@ async def test_unheld_over_budget_installation_does_not_trigger_rotation(world: 
     assert {row.installation_id for row in await world.current(session_id)} == set(range(1, 13))
     assert await world.due(session_id) == ((), False)
     assert await world.due(session_id) == ((), False)
+
+
+async def test_missing_answer_over_the_budget_displaces_one_installation_once(world: World) -> None:
+    """Installation 13 is refused for its newest repository; without that answer it goes first."""
+    grants = [*((number, number, "write") for number in range(1, 14)), (13, 14, "write")]
+    await seed_person(world, grants, levels=dict.fromkeys(range(1, 15), "write"), working=1)
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        for repo in range(1, 15):
+            age = 30 if repo == 13 else 20 - repo
+            await db.execute(
+                update(TenantGitHubRepo)
+                .where(TenantGitHubRepo.repo_id == repo)
+                .values(authorized_at=now - timedelta(days=age))
+            )
+    session_id = (await world.turn()).ma_session_id
+    assert {row.installation_id for row in await world.current(session_id)} == {*range(1, 13)}
+    assert await world.due(session_id) == ((), False)
+    await lapse_answer(world, 14)
+    start = len(world.github.mints)
+
+    named: list[tuple[int, ...]] = []
+    for _ in range(3):
+        due, _ = await world.due(session_id)
+        named.append(due)
+        if due:
+            await world.rotate(session_id, installation_ids=due)
+
+    assert named == [(12,), (), ()]
+    assert world.github.mints[start:] == []
+    assert {row.installation_id for row in await world.current(session_id)} == {*range(1, 12)}
 
 
 @pytest.mark.parametrize(
@@ -1056,7 +1091,7 @@ async def interrupt_before_recording(world: World, session_id: str, installation
         event.remove(engine, "before_cursor_execute", stop)
 
 
-@pytest.mark.parametrize("lost", ["answer", "grant-while-unsettled"])
+@pytest.mark.parametrize("lost", ["answer", "answer-while-unsettled", "grant-while-unsettled"])
 @pytest.mark.parametrize("route", ["turn", "scheduler"])
 async def test_unrecorded_current_token_is_dropped_after_an_interrupted_renewal(
     world: World, fresh_scheduler: None, route: str, lost: str
@@ -1072,8 +1107,10 @@ async def test_unrecorded_current_token_is_dropped_after_an_interrupted_renewal(
     snapshot = await world.snapshot()
     assert [scope[:3] for scope in snapshot.token_scopes] == [(I1, 0, (R2,)), (I2, 0, (R3,))]
     [extra] = [row for row in await world.current(session_id) if row.installation_id == I3]
-    if lost == "answer":
+    if lost != "grant-while-unsettled":
         await set_level(world, R9, "none")
+        if lost == "answer-while-unsettled":
+            await lapse_visibility(world, R3)
     else:
         async with world.sm.begin() as db:
             await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R9))
@@ -1244,7 +1281,7 @@ async def test_session_asker_reads_only_its_own_workspaces_shared_threads(world:
     assert tuple(values) == (world.tenant.id,)
 
 
-async def test_equal_retained_token_is_renewed_once_when_its_answer_lapses(world: World) -> None:
+async def test_equal_retained_token_is_left_alone_when_its_answer_lapses(world: World) -> None:
     await seed_person(world, TWO, levels={R2: "write", R3: "write"})
     session_id = (await world.turn()).ma_session_id
     await world.rotate(session_id)
@@ -1254,30 +1291,18 @@ async def test_equal_retained_token_is_renewed_once_when_its_answer_lapses(world
             .where(GitHubAccountAccess.repo_id == R2)
             .values(fresh_until=datetime.now(UTC) - timedelta(minutes=1))
         )
-    assert await world.due(session_id) == ((I1,), True)
+    held = inventory(await world.current(session_id))
     start = len(world.github.mints)
 
-    await world.rotate(session_id, installation_ids=(I1,))
+    for _ in range(3):
+        assert await world.due(session_id) == ((), False)
 
-    assert world.github.mints[start:] == [(I2, (R3,), dict(WRITE_PERMISSIONS))]
-    assert inventory(await world.current(session_id)) == [(I2, None, (R3,), "write")]
-    assert await world.due(session_id) == ((), False)
+    assert world.github.mints[start:] == []
+    assert held == [(I1, 0, (R2,), "write"), (I2, 0, (R3,), "write")]
 
 
-@pytest.mark.parametrize("settled", [False, True], ids=["unsettled", "settled"])
-@pytest.mark.parametrize(
-    ("levels", "minted"),
-    [
-        ({R2: "write", R3: "write"}, [(I2, (R2, R3))]),
-        ({R1: "write", R2: "write", R3: "write"}, [(I1, (R1,)), (I2, (R2, R3))]),
-    ],
-    ids=["one-installation-left", "two-installations-left"],
-)
-async def test_repository_moved_between_installations_is_renewed_once(
-    world: World, settled: bool, levels: Any, minted: list[tuple[int, tuple[int, ...]]]
-) -> None:
-    await seed_person(world, TWO, levels=levels)
-    session_id = (await world.turn()).ma_session_id
+async def move_second_repo(world: World) -> None:
+    """GitHub moves R2 from the first installation to the second, still at write."""
     now = datetime.now(UTC)
     async with world.sm.begin() as db:
         await lock_tenant_grants(db, tenant_id=world.tenant.id)
@@ -1300,6 +1325,23 @@ async def test_repository_moved_between_installations_is_renewed_once(
         await db.flush()
         for installation in (I1, I2):
             await world.installation(db, installation)
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["unsettled", "settled"])
+@pytest.mark.parametrize(
+    ("levels", "minted"),
+    [
+        ({R2: "write", R3: "write"}, [(I2, (R2, R3))]),
+        ({R1: "write", R2: "write", R3: "write"}, [(I1, (R1,)), (I2, (R2, R3))]),
+    ],
+    ids=["one-installation-left", "two-installations-left"],
+)
+async def test_repository_moved_between_installations_is_renewed_once(
+    world: World, settled: bool, levels: Any, minted: list[tuple[int, tuple[int, ...]]]
+) -> None:
+    await seed_person(world, TWO, levels=levels)
+    session_id = (await world.turn()).ma_session_id
+    await move_second_repo(world)
     if not settled:
         await lapse_visibility(world, R3)
     assert await world.due(session_id) == ((I1,), True)
@@ -1321,11 +1363,293 @@ async def test_scheduler_narrows_a_known_loss_while_another_answer_is_missing(
     session_id = await mcp_session(world) if mcp else (await world.turn()).ma_session_id
     await set_level(world, R2, "none")
     await lapse_visibility(world, R3)
-    assert await world.due(session_id) == ((), False)
+    assert await world.due(session_id) == ((I1,), True)
 
     assert await scheduler_pass(world) == [(I2, (R3,), dict(WRITE_PERMISSIONS))]
     assert inventory(await world.current(session_id)) == [(I2, None, (R3,), "write")]
     assert await world.due(session_id) == ((), False)
+
+
+THREE = [(I1, R2, "write"), (I2, R3, "write"), (I3, R9, "write")]
+RENEWAL_STARTS = "FROM github_router_sessions"
+READS_TOKENS = (
+    "FROM github_issued_tokens WHERE github_issued_tokens.session_id = $1::VARCHAR "
+    "AND github_issued_tokens.status IN ($2::VARCHAR, $3::VARCHAR)"
+)
+
+
+@contextmanager
+def before_statement(
+    world: World,
+    statements: list[str],
+    action: Callable[[async_sessionmaker[AsyncSession]], Awaitable[None]],
+) -> Iterator[None]:
+    """Another process acts just before the last of these statements, seen in this order."""
+    left = list(statements)
+    engine = world.sm.kw["bind"]
+
+    async def act() -> None:
+        other = sibling_nullpool_engine(engine)
+        try:
+            await action(async_sessionmaker(other, expire_on_commit=False))
+        finally:
+            await other.dispose()
+
+    def watch(
+        _connection: Any, _cursor: Any, statement: str, _values: Any, _context: Any, _many: bool
+    ) -> None:
+        if left and left[0] in " ".join(statement.split()):
+            left.pop(0)
+            if not left:
+                await_only(act())
+
+    event.listen(engine.sync_engine, "before_cursor_execute", watch)
+    try:
+        yield
+        assert left == [], "the other process acted"
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", watch)
+
+
+async def lapse_answer(world: World, repo: int) -> None:
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GitHubAccountAccess)
+            .where(GitHubAccountAccess.repo_id == repo)
+            .values(fresh_until=datetime.now(UTC) - timedelta(minutes=1))
+        )
+
+
+async def three_with_first_revoked(world: World, *, working: int | None = None) -> str:
+    """Three installations; only the first one's token is due."""
+    await seed_person(world, THREE, levels={R2: "write", R3: "write", R9: "write"}, working=working)
+    session_id = (await world.turn()).ma_session_id
+    [first] = [row for row in await world.current(session_id) if row.installation_id == I1]
+    async with world.sm.begin() as db:
+        await github_issued_tokens.mark_revoked(db, token_id=first.token_id)
+    assert await world.due(session_id) == ((I1,), True)
+    return session_id
+
+
+@pytest.mark.parametrize("answer", ["missing", "known-lost"])
+async def test_moved_repository_is_not_renewed_again_when_its_answer_lapses(
+    world: World, answer: str
+) -> None:
+    await seed_person(world, TWO, levels={R1: "write", R2: "write", R3: "write"})
+    session_id = (await world.turn()).ma_session_id
+    await move_second_repo(world)
+    await world.rotate(session_id)
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R1,), "write"),
+        (I2, 0, (R2, R3), "write"),
+    ]
+    assert await world.due(session_id) == ((), False)
+    await (lapse_answer(world, R2) if answer == "missing" else set_level(world, R2, "none"))
+    start = len(world.github.mints)
+
+    named: list[tuple[int, ...]] = []
+    for _ in range(3):
+        due, _ = await world.due(session_id)
+        named.append(due)
+        if due:
+            await world.rotate(session_id, installation_ids=due)
+
+    write = dict(WRITE_PERMISSIONS)
+    assert (named, world.github.mints[start:]) == (
+        ([(), (), ()], [])
+        if answer == "missing"
+        else ([(I1, I2), (), ()], [(I1, (R1,), write), (I2, (R3,), write)])
+    )
+
+
+async def test_token_revoked_during_a_partial_renewal_is_not_kept(
+    world: World, fresh_scheduler: None
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    start = len(world.github.mints)
+
+    async def lose_grant(sm: async_sessionmaker[AsyncSession]) -> None:
+        async with sm.begin() as db:
+            await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R3))
+
+    async def sweep(sm: async_sessionmaker[AsyncSession]) -> None:
+        await scheduler._sweep_github_app_tokens(sm, fernet=world.fernet)
+
+    with (
+        before_statement(world, [RENEWAL_STARTS], lose_grant),
+        before_statement(world, [RENEWAL_STARTS, READS_TOKENS, READS_TOKENS], sweep),
+    ):
+        turn = await world.turn()
+
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+    assert [scope[:3] for scope in (await world.snapshot()).token_scopes] == [
+        (I1, 0, (R2,)),
+        (I3, 0, (R9,)),
+    ]
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I3, 0, (R9,), "write"),
+    ]
+    assert world.secrets() == {"GH_TOKEN_I771_0": "token-771-4", "GH_TOKEN_I773_0": "token-773-3"}
+    assert await world.due(session_id) == ((), False)
+    assert await scheduler_pass(world) == []
+    assert world.github.mints[start:] == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+
+
+async def test_lost_access_restored_by_a_failed_turn_start_renewal_ends_at_the_next_turn(
+    world: World,
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    refuse_at = world.vault_writes + 1
+    world.fail_vault_write = lambda number: number == refuse_at
+
+    async def lose_answer(sm: async_sessionmaker[AsyncSession]) -> None:
+        async with sm.begin() as db:
+            await db.execute(
+                update(GitHubAccountAccess)
+                .where(GitHubAccountAccess.repo_id == R3)
+                .values(level="none")
+            )
+
+    with before_statement(world, [RENEWAL_STARTS], lose_answer):
+        got = await _prepare(
+            world.deps,
+            _admission(account=world.account),
+            tenant=world.tenant,
+            account=world.account,
+            now=datetime.now(UTC),
+        )
+
+    assert isinstance(got, PreparationFailure)
+    assert (got.stage, got.reasons) == ("update", ("repo_token_age",))
+    # The head's restore: the lost token is back until the next successful check.
+    assert world.secrets() == {"GH_TOKEN_I772_0": "token-772-2", "GH_TOKEN_I773_0": "token-773-3"}
+    assert await world.due(session_id) == ((I1, I2), True)
+    after = await world.turn()
+    assert after.ma_session_id != session_id
+    assert [scope[:3] for scope in (await world.snapshot()).token_scopes] == [
+        (I1, 0, (R2,)),
+        (I3, 0, (R9,)),
+    ]
+
+
+async def test_lost_access_restored_by_a_failed_renewal_ends_at_the_next_pass(
+    world: World, fresh_scheduler: None
+) -> None:
+    await seed_person(world, THREE, levels={R2: "write", R3: "write", R9: "write"})
+    session_id = (await world.turn()).ma_session_id
+    await set_level(world, R3, "none")
+    await fail_vault_write_after(world, session_id, 2)
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I2, 0, (R3,), "write"),
+        (I3, 0, (R9,), "write"),
+    ]
+    assert await world.due(session_id) == ((I2,), True)
+    await mark_running(world, session_id)
+
+    write = dict(WRITE_PERMISSIONS)
+    assert await scheduler_pass(world) == [(I1, (R2,), write), (I3, (R9,), write)]
+
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I3, 0, (R9,), "write"),
+    ]
+    assert world.secrets() == {"GH_TOKEN_I771_0": "token-771-6", "GH_TOKEN_I773_0": "token-773-7"}
+    [lost] = [row for row in await world.rows(session_id) if row.installation_id == I2]
+    assert lost.revoke_after is not None and lost.revoke_after <= datetime.now(UTC)
+    assert await world.due(session_id) == ((), False)
+
+
+async def mark_running(world: World, session_id: str) -> None:
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(ThreadSession)
+            .where(ThreadSession.ma_session_id == session_id)
+            .values(active_turn_message_id="m-1", active_turn_started_at=datetime.now(UTC))
+        )
+
+
+async def test_failed_narrowing_to_one_installation_restores_the_running_turns_credentials(
+    world: World,
+) -> None:
+    await seed_person(world, THREE[:2], levels={R2: "write", R3: "write"})
+    session_id = (await world.turn()).ma_session_id
+    await mark_running(world, session_id)
+    await set_level(world, R3, "none")
+
+    await fail_vault_write_after(world, session_id, 1)
+
+    # Both layouts were touched: the numbered names went before `GH_TOKEN` was refused.
+    assert set(world.secrets()) == {"GH_TOKEN_I771_0", "GH_TOKEN_I772_0"}
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I2, 0, (R3,), "write"),
+    ]
+    async with world.sm() as db:
+        [mapping] = await db.scalars(select(ThreadSession))
+    assert (mapping.ma_session_id, mapping.status, mapping.active_turn_message_id) == (
+        session_id,
+        "live",
+        "m-1",
+    )
+
+
+async def test_missing_answer_keeps_a_healthy_token_through_a_partial_renewal(
+    world: World,
+) -> None:
+    session_id = await three_with_first_revoked(world, working=R3)
+    [healthy] = [row for row in await world.current(session_id) if row.installation_id == I2]
+    before = world.secrets()
+    assert before["GH_TOKEN"] == before["GH_TOKEN_I772_0"] == "token-772-2"
+    await lapse_answer(world, R3)
+    start = len(world.github.mints)
+
+    await world.rotate(session_id, installation_ids=(I1,))
+
+    for _ in range(3):
+        assert await world.due(session_id) == ((), False)
+    assert world.github.mints[start:] == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+    assert world.secrets() == before | {"GH_TOKEN_I771_0": "token-771-4"}
+    [after] = [row for row in await world.current(session_id) if row.installation_id == I2]
+    assert after.token_id == healthy.token_id
+
+
+@pytest.mark.parametrize(
+    ("held", "now_level", "missing", "expected"),
+    [
+        ("write", "write", "answer", ((), False)),
+        ("write", "write", "visibility", ((), False)),
+        ("write", "read", "visibility", ((I1,), True)),
+        ("write", "none", "visibility", ((I1,), True)),
+        ("read", "none", "visibility", ((), False)),
+        ("write", "ceiling-read", "answer", ((I1,), True)),
+    ],
+)
+async def test_only_what_the_missing_fact_cannot_explain_is_a_loss(
+    world: World, held: str, now_level: str, missing: str, expected: Any
+) -> None:
+    """`read` from a public repository survives a lapsed visibility; lost `write` does not."""
+    await seed_person(world, ONE, levels={R2: held})
+    session_id = (await world.turn()).ma_session_id
+    if now_level == "ceiling-read":
+        async with world.sm.begin() as db:
+            await db.execute(
+                update(AgentGitHubGrant)
+                .where(AgentGitHubGrant.repo_id == R2)
+                .values(baseline_access="read", ceiling_access="read")
+            )
+    else:
+        await set_level(world, R2, now_level)
+    await (lapse_answer if missing == "answer" else lapse_visibility)(world, R2)
+    async with world.sm() as db:
+        reach = await request_repositories(
+            db, tenant_id=world.tenant.id, agent_id=world.agent_id, asker=world.account.id
+        )
+    assert reach.settled is False
+
+    for _ in range(3):
+        assert await world.due(session_id) == expected
 
 
 async def test_turn_replaces_session_when_narrowing_changes_github_helper(world: World) -> None:
@@ -1513,13 +1837,16 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
         if isinstance(node, ast.If)
         and ast.unparse(node.test) == "reach is not None and reach.mode == 'on'"
     ]
-    [settled] = [
-        node
-        for node in on.body
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "reach.settled"
+    # The comparison runs whether or not every answer is in; the record check waits.
+    assert [ast.unparse(node) for node in on.body if _wider_references(node)] == [
+        "differing_installations.update(tokens_too_wide(current, holdable))"
     ]
-    assert len(_wider_references(settled)) == 1
-    assert "tokens_too_wide(current, admissible)" in ast.unparse(settled)
+    [settled] = [
+        node for node in on.body if isinstance(node, ast.If) and "settled" in ast.unparse(node.test)
+    ]
+    assert ast.unparse(settled.test) == (
+        "reach.settled and snapshot is not None and snapshot.token_scopes"
+    )
     held = "tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), {})"
     retirement = _function(store, "mark_session_tokens_superseded")
     for function, desired in ((on, "target"), (retirement, "replacements")):
@@ -1531,9 +1858,12 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
     [kept_tokens] = [
         node
         for node in ast.walk(rotate)
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "person_reach"
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "holdable is not None"
+        and _wider_references(node)
     ]
-    assert len(_wider_references(kept_tokens)) == 1
+    assert "tokens_too_wide(retained, holdable)" in ast.unparse(kept_tokens)
+    assert len(_wider_references(rotate)) == 1
     renewal = "packages/core/daimon/core/github_app_session.py"
     assert sorted(path for path, tree in _modules() for _ in _wider_references(tree)) == [
         renewal,
