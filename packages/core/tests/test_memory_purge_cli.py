@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.adapters.cli.commands.memory_purge import (
     PurgeRefused,
     apply,
@@ -47,8 +48,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 
 @pytest.fixture(autouse=True)
-def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
-    monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL", 0)
+def _no_pacing(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:  # pyright: ignore[reportUnusedFunction]
+    name = cast(str, request.node.name)  # pyright: ignore[reportUnknownMemberType]
+    if name.split("[")[0] not in {
+        "test_memory_evidence_paces_each_http_attempt",
+        "test_mutation_wait_finishes_before_opening_ownership_session",
+    }:
+        monkeypatch.setattr("daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL", 0)
 
 
 def _runtime(
@@ -56,12 +62,15 @@ def _runtime(
     state: FakeMemoryStoreState,
     handler: Callable[[httpx.Request], httpx.Response] | None = None,
     features: dict[str, str] | None = None,
+    *,
+    client: AsyncAnthropic | None = None,
 ) -> CliRuntime:
     return cast(
         CliRuntime,
         SimpleNamespace(
             sessionmaker=sessions,
-            anthropic=build_fake_anthropic(handler or make_fake_memory_store_handler(state)),
+            anthropic=client
+            or build_fake_anthropic(handler or make_fake_memory_store_handler(state)),
             settings=SimpleNamespace(
                 anthropic=SimpleNamespace(
                     api_key=SecretStr("test-key"), base_url="https://api.test"
@@ -1717,3 +1726,352 @@ async def test_verify_json_command_writes_one_document_on_success_and_failure(
     failed = await asyncio.to_thread(CliRunner().invoke, app, ["memory", "purge-verify", *options])
     assert failed.exit_code == 1
     assert "The provider listing failed." in json.loads(failed.stdout)["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_note", "expected_pages"),
+    [
+        ("empty_then_live", "delete_not_deleted", [None, "2", None, "2"]),
+        ("empty_object", "delete_uncertain", [None, None, None]),
+        ("null_data", "delete_uncertain", [None, None, None]),
+        ("bad_page_two", "delete_uncertain", [None, "2", None, "2", None, "2"]),
+        ("text_fetch", "delete_not_deleted", [None, None]),
+        ("text_fetch_null_listing", "delete_uncertain", [None, None, None]),
+    ],
+)
+async def test_bad_evidence_after_delete_keeps_the_pointer(
+    scenario: str,
+    expected_note: str,
+    expected_pages: list[str | None],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    attempts: list[str] = []
+    fetches: list[str] = []
+    pages: list[str | None] = []
+
+    def disputed(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            attempts.append(request.url.path)
+            return httpx.Response(503, json={"type": "error"})
+        if not attempts:
+            return base(request)
+        if request.url.path.endswith("/" + store_id):
+            fetches.append(request.method)
+            if scenario.startswith("text_fetch"):
+                return httpx.Response(200, text="gateway trouble")
+            return httpx.Response(404, json={"type": "error"})
+        if request.url.path == "/v1/memory_stores":
+            cursor = request.url.params.get("page")
+            pages.append(cursor)
+            if scenario == "empty_then_live":
+                return httpx.Response(
+                    200,
+                    json={"data": [], "next_page": "2"}
+                    if cursor is None
+                    else {"data": [state.stores[store_id]]},
+                )
+            if scenario == "empty_object":
+                return httpx.Response(200, json={})
+            if scenario == "null_data":
+                return httpx.Response(200, json={"data": None})
+            if scenario == "bad_page_two":
+                return httpx.Response(
+                    200,
+                    json={"data": [state.stores[store_id]], "next_page": "2"}
+                    if cursor is None
+                    else {"error": "x"},
+                )
+            if scenario == "text_fetch_null_listing":
+                return httpx.Response(
+                    200, content=b"null", headers={"Content-Type": "application/json"}
+                )
+        return base(request)
+
+    reports: list[dict[str, Any]] = []
+    rt = _runtime(db_session_factory, state, disputed)
+    with pytest.raises(PurgeRefused):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append)
+    assert attempts == [f"/v1/memory_stores/{store_id}"]
+    assert fetches
+    assert pages == expected_pages
+    assert await _pointer_exists(db_session_factory, store_id)
+    assert store_id in state.stores
+    assert [(n["event"], n["store_id"]) for n in json.loads(path.read_text())["notes"]] == [
+        (expected_note, store_id)
+    ]
+    assert len(reports) == 1
+    assert reports[0]["run_activity"]["provider_attempted"] == 1
+    assert reports[0]["run_activity"]["provider_sent"] == 1
+    assert reports[0]["run_activity"]["provider_confirmed"] == 0
+    if scenario.startswith("text_fetch"):
+        text = _text(reports[0])
+        assert '"provider_attempted": 1' in text
+        assert '"provider_sent": 1' in text
+
+
+@pytest.mark.asyncio
+async def test_redirected_absence_evidence_never_clears_purge_pointer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    requests: list[tuple[str, str]] = []
+    sent = False
+
+    def redirect(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/away/missing":
+            return httpx.Response(404, json={"type": "error"})
+        if request.url.path == "/away/empty":
+            return httpx.Response(200, json={"data": []})
+        if request.method == "DELETE":
+            sent = True
+        if sent:
+            location = "/away/empty" if request.url.path == "/v1/memory_stores" else "/away/missing"
+            return httpx.Response(307, headers={"Location": location})
+        return base(request)
+
+    async with (
+        build_fake_anthropic(redirect) as native,
+        httpx.AsyncClient(transport=httpx.MockTransport(redirect), follow_redirects=True) as http,
+    ):
+        rt = _runtime(db_session_factory, state, client=native.with_options(http_client=http))
+        with pytest.raises(PurgeRefused):
+            await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert ("DELETE", f"/v1/memory_stores/{store_id}") in requests
+    assert [request for request in requests if request[1].startswith("/away/")] == []
+    assert await _pointer_exists(db_session_factory, store_id)
+    assert [(n["event"], n["store_id"]) for n in json.loads(path.read_text())["notes"]] == [
+        ("delete_uncertain", store_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_absence_after_unconfirmed_request_clears_without_counting_a_send(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    sends: list[str] = []
+
+    def timeout_after_removal(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            sends.append(request.url.path)
+            assert base(request).status_code == 200
+            raise httpx.ReadTimeout("synthetic response timeout", request=request)
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, timeout_after_removal)
+    result = await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert sends == [f"/v1/memory_stores/{store_id}"]
+    assert not await _pointer_exists(db_session_factory, store_id)
+    assert result["run_activity"]["provider_attempted"] == 1
+    assert result["run_activity"]["provider_sent"] == 0
+    assert result["run_activity"]["provider_confirmed"] == 0
+    assert result["run_activity"]["provider_absent_unconfirmed"] == 1
+    assert (
+        json.loads(path.read_text())["notes"][0]["event"] == "not_found_after_unconfirmed_request"
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_refuses_malformed_second_page(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    stored = state.stores.pop(store_id)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    await clear_missing(rt, path, store_id, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    pages: list[str | None] = []
+
+    def malformed(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores":
+            cursor = request.url.params.get("page")
+            pages.append(cursor)
+            if cursor == "bad":
+                return httpx.Response(200, json={"error": "x"})
+            # An unrelated store keeps page one nonempty.
+            other: dict[str, Any] = {**stored, "id": "memstore_other", "metadata": {}}
+            return httpx.Response(200, json={"data": [other], "next_page": "bad"})
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, malformed)
+    with pytest.raises(PurgeRefused, match="^The provider listing failed"):
+        await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert pages == [None, "bad"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_on_first", "expected"),
+    [
+        (True, "^The provider listing failed"),
+        (False, "^The store's absence could not be checked. No row was cleared.$"),
+    ],
+)
+async def test_manual_clear_rejects_malformed_listing(
+    bad_on_first: bool,
+    expected: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    state.stores.pop(store_id)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    pages: list[str] = []
+
+    def malformed(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores":
+            pages.append("listing")
+            if bad_on_first or len(pages) > 1:
+                return httpx.Response(200, json={})
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, malformed)
+    with pytest.raises(PurgeRefused, match=expected):
+        await clear_missing(rt, path, store_id, workspace_id=tenant, all_workspaces=False)
+    assert len(pages) == (1 if bad_on_first else 2)
+    assert await _pointer_exists(db_session_factory, store_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_memory_evidence_paces_each_http_attempt(
+    rate_limited: bool,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import (  # pyright: ignore[reportPrivateUsage]
+        _Paced,  # pyright: ignore[reportPrivateUsage]
+        _Provider,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    now = 0.0
+    sleeps: list[float] = []
+    requests: list[str] = []
+
+    def clock() -> float:
+        return now
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    store = {"type": "memory_store", "id": "memstore_1"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={**store, "type": "memory_store_deleted"})
+        if request.url.path.endswith("/memstore_1"):
+            if rate_limited:
+                return httpx.Response(429, headers={"Retry-After": "7"}, json={"type": "error"})
+            return httpx.Response(200, json=store)
+        cursor = request.url.params.get("page")
+        return httpx.Response(
+            200,
+            json={
+                "data": [],
+                "next_page": {None: "2", "2": "3", "3": None}[cursor],
+            },
+        )
+
+    rt = _runtime(db_session_factory, FakeMemoryStoreState(), handler)
+    provider = _Provider(rt, paced=_Paced(clock=clock, sleep=sleep))
+    if rate_limited:
+        assert await provider.fetch("memstore_1") == ("error", None)
+        assert (await provider.delete("memstore_1")).confirmed is True
+        assert requests == ["GET", "DELETE"]
+        assert sleeps == [pytest.approx(7.0)]  # pyright: ignore[reportUnknownMemberType]
+    else:
+        assert await provider.list() == []
+        assert (await provider.fetch("memstore_1"))[0] == "found"
+        assert (await provider.delete("memstore_1")).confirmed is True
+        assert requests == ["GET", "GET", "GET", "GET", "DELETE"]
+        assert sleeps == [pytest.approx(0.2)] * 4  # pyright: ignore[reportUnknownMemberType]
+
+
+@pytest.mark.asyncio
+async def test_mutation_wait_finishes_before_opening_ownership_session(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import (  # pyright: ignore[reportPrivateUsage]
+        _delete_live_target,  # pyright: ignore[reportPrivateUsage]
+        _Paced,  # pyright: ignore[reportPrivateUsage]
+        _Provider,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    base = make_fake_memory_store_handler(state)
+    events: list[str] = []
+    fetched = False
+    now = 0.0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fetched
+        fetched = True
+        return base(request)
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        if fetched:
+            events.append("sleep")
+        now += seconds
+
+    class ObservedSession(AsyncSession):
+        async def __aenter__(self) -> AsyncSession:
+            events.append("session")
+            return await super().__aenter__()
+
+    sessions = async_sessionmaker(
+        db_session_factory.kw["bind"], class_=ObservedSession, expire_on_commit=False
+    )
+    rt = _runtime(cast(async_sessionmaker[AsyncSession], sessions), state, handler)
+    paced = _Paced(clock=lambda: now, sleep=sleep)
+    paced.next_at = 0.2
+    target = {
+        "store_id": store_id,
+        "workspace_id": str(tenant),
+        "row": None,
+        "metadata": {"daimon_tenant": str(tenant)},
+    }
+    # The moved store must have no pointer for the final ownership check.
+    await db_session.execute(
+        delete(AgentMemoryStore).where(AgentMemoryStore.memory_store_id == store_id)
+    )
+    db_session.add(WorkspaceMoveMap(kind="memory_store", old_id="pace-source", new_id=store_id))
+    await db_session.commit()
+    assert (
+        await _delete_live_target(
+            rt,
+            _Provider(rt, paced=paced),
+            {"created_at": datetime.now(UTC).isoformat()},
+            str(tenant),
+            target,
+        )
+    ).confirmed is True
+    assert events == ["sleep", "session"]

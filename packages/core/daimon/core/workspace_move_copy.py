@@ -67,6 +67,7 @@ from mux.drivers.anthropic import (
     WORKSPACE_COPY_AUTHORIZATION,
     WORKSPACE_COPY_NAMESPACE,
     MemoryStoreDeleteAttempt,
+    MemoryStoreRead,
     WorkspaceCopy,
 )
 from pydantic import BaseModel, JsonValue
@@ -325,17 +326,37 @@ class Workspace:
         created = await legacy_call(self._port.create_skill_version(self._scope, skill_id, files))
         return _provider(VersionCreateResponse, created)
 
+    async def read_memory_store(self, store_id: str) -> MemoryStoreRead:
+        return await legacy_call(self._port.read_memory_store(self._scope, store_id))
+
+    async def list_memory_stores(
+        self, *, include_archived: bool
+    ) -> list[BetaManagedAgentsMemoryStore] | None:
+        listed = await legacy_call(
+            self._port.list_memory_stores(self._scope, include_archived=include_archived)
+        )
+        return None if listed is None else [self.memory_store_model(store) for store in listed]
+
+    @staticmethod
+    def memory_store_model(store: Mapping[str, JsonValue]) -> BetaManagedAgentsMemoryStore:
+        return _provider(BetaManagedAgentsMemoryStore, store)
+
     async def memory_stores(
         self, *, include_archived: bool = False
     ) -> list[BetaManagedAgentsMemoryStore]:
-        listed = await _all(
-            self._port.memory_stores(self._scope, include_archived=include_archived)
-        )
-        return [_provider(BetaManagedAgentsMemoryStore, item) for item in listed]
+        listed = await self.list_memory_stores(include_archived=include_archived)
+        if listed is None:
+            raise WorkspaceMoveError(
+                "The provider's memory store listing could not be read completely."
+            )
+        return listed
 
     async def memory_store(self, store_id: str) -> BetaManagedAgentsMemoryStore:
-        found = await legacy_call(self._port.memory_store(self._scope, store_id))
-        return _provider(BetaManagedAgentsMemoryStore, found)
+        read = await self.read_memory_store(store_id)
+        if read.state != "found":
+            raise WorkspaceMoveError("A memory store could not be read.")
+        assert read.store is not None
+        return self.memory_store_model(read.store)
 
     async def create_memory_store(
         self, payload: Mapping[str, JsonValue]
@@ -463,7 +484,13 @@ async def _why_not_live(source: Workspace, token: str) -> str:
         elif token.startswith("env_"):
             archived_at = (await source.environment(token)).archived_at
         else:
-            archived_at = (await source.memory_store(token)).archived_at
+            read = await source.read_memory_store(token)
+            if read.state == "absent":
+                return "not found"
+            if read.state == "unknown":
+                raise WorkspaceMoveError("A source memory store could not be read.")
+            assert read.store is not None
+            archived_at = read.store.get("archived_at")
     except anthropic.NotFoundError:
         return "not found"
     return "archived" if archived_at is not None else "live but not listed"
@@ -841,25 +868,37 @@ async def _dropped_store_outcome(target: Workspace, store_id: str) -> MemoryStor
     async def fetch() -> bool | None:
         if attempt.retry_after_s:
             await asyncio.sleep(attempt.retry_after_s)
-        try:
-            found = await target.memory_store(store_id)
-        except anthropic.NotFoundError:
-            return False
-        except (anthropic.APIError, json.JSONDecodeError):
-            return None
-        return True if found.id == store_id else None
+        return {"found": True, "absent": False, "unknown": None}[
+            (await target.read_memory_store(store_id)).state
+        ]
 
     async def listing() -> bool | None:
-        try:
-            stores = await target.memory_stores(include_archived=True)
-        except (anthropic.APIError, json.JSONDecodeError):
-            return None
-        return any(store.id == store_id for store in stores)
+        stores = await target.list_memory_stores(include_archived=True)
+        return None if stores is None else any(store.id == store_id for store in stores)
 
     return await resolve_memory_store_deletion(attempt, fetch=fetch, listing=listing)
 
 
+async def _source_store_gone(
+    source: Workspace,
+    store_id: str,
+    listed: list[BetaManagedAgentsMemoryStore] | None,
+) -> bool | None:
+    """True for archived or absent by both reads. False for live. None for unknown."""
+    read = await source.read_memory_store(store_id)
+    if read.state == "found":
+        return (read.store or {}).get("archived_at") is not None
+    if (
+        read.state == "absent"
+        and listed is not None
+        and all(store.id != store_id for store in listed)
+    ):
+        return True
+    return None
+
+
 async def retire_dropped_copies(
+    source: Workspace,
     target: Workspace,
     inventory: SourceInventory,
     *,
@@ -877,6 +916,8 @@ async def retire_dropped_copies(
         | {environment.id for environment in inventory.environments}
         | {store.id for store in inventory.memory_stores}
     )
+    listed: list[BetaManagedAgentsMemoryStore] | None = None
+    checked_listing = False
     for row in copies:
         if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
@@ -887,6 +928,16 @@ async def retire_dropped_copies(
             await target.archive_environment(row.new_id)
             retired = "archived"
         else:
+            if not checked_listing:
+                listed = await source.list_memory_stores(include_archived=True)
+                checked_listing = True
+            gone = await _source_store_gone(source, row.old_id, listed)
+            if gone is None:
+                raise WorkspaceMoveError(
+                    "The source memory store's state could not be proven. No copy was deleted."
+                )
+            if gone is False:
+                continue
             if await _dropped_store_outcome(target, row.new_id) != "deleted":
                 raise WorkspaceMoveError(
                     "The provider did not confirm the requested store deletion."
@@ -987,5 +1038,7 @@ async def copy_deployment(
         progress=progress,
     )
     progress(f"memory stores checked: {len(inventory.memory_stores)}")
-    await retire_dropped_copies(target, inventory, copies=known, record=remember, report=report)
+    await retire_dropped_copies(
+        source, target, inventory, copies=known, record=remember, report=report
+    )
     return inventory, report

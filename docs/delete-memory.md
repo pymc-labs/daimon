@@ -48,9 +48,10 @@ those tagged with an unknown workspace.
 Before each provider or own-memory deletion, apply checks that all three
 switches remain off and locked, no erasure or retirement work is pending, and
 the inventory is at most 24 hours old. Provider requests follow a fresh fetch
-and a final database check of ownership and pending work. Each request gets
-one attempt with redirects disabled. The command waits for any retry delay
-the provider asks for before making another request.
+and a final database check of ownership and pending work. Every request the
+command sends about a memory store is sent once and follows no redirect. A
+reply it cannot read counts as unknown and authorizes no change. The command
+waits for any retry delay the provider asks for before making another request.
 
 Daimon's own memory files are deleted before their store rows. Under the store
 lock, a file belonging to another workspace blocks deletion of the entire store.

@@ -171,9 +171,12 @@ def _sdk_cause(error: BaseException) -> AnthropicError | None:
     return None
 
 
-def retry_after_seconds(error: APIStatusError) -> float | None:
-    headers = error.response.headers
+def retry_after_from_headers(headers: httpx.Headers) -> float | None:
     return parse_retry_after(headers, now=_server_now(headers))
+
+
+def retry_after_seconds(error: APIStatusError) -> float | None:
+    return retry_after_from_headers(error.response.headers)
 
 
 def _classify_status(error: APIStatusError) -> MutationFailure:

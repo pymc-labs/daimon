@@ -7,12 +7,20 @@ client, so a move holds one for the source and one for the target. Scope is
 supplied by the host's operator authorization.
 """
 
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from json import JSONDecodeError
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
-from anthropic import APIError, APIResponseValidationError, APIStatusError, AsyncAnthropic
+from anthropic import (
+    APIError,
+    APIResponseValidationError,
+    APIStatusError,
+    AsyncAnthropic,
+    NotFoundError,
+    omit,
+)
 from anthropic.types.beta.agent_create_params import AgentCreateParams
 from anthropic.types.beta.agent_update_params import AgentUpdateParams
 from anthropic.types.beta.environment_create_params import EnvironmentCreateParams
@@ -33,6 +41,7 @@ from mux.errors import ScopeViolation
 from mux.state.mutation_retry import MutationFailure
 
 WORKSPACE_COPY_AUTHORIZATION = "workspace-move"
+_MAX_LIST_PAGES = 1000
 
 Json = dict[str, JsonValue]
 Files = Sequence[tuple[str, bytes]]
@@ -47,6 +56,15 @@ class MemoryStoreDeleteAttempt:
     failure: MutationFailure | None = None
     retry_after_s: float | None = None
     in_use: bool = False
+
+
+@dataclass(frozen=True)
+class MemoryStoreRead:
+    """What one read of one store proved. Unknown proves nothing."""
+
+    state: Literal["found", "absent", "unknown"]
+    store: Json | None = None
+    wrong_id: bool = False
 
 
 class WorkspaceCopy(Protocol):
@@ -74,8 +92,10 @@ class WorkspaceCopy(Protocol):
     ) -> bytes: ...
     async def create_skill(self, scope: Scope, display_title: str | None, files: Files) -> Json: ...
     async def create_skill_version(self, scope: Scope, skill_id: str, files: Files) -> Json: ...
-    def memory_stores(self, scope: Scope, *, include_archived: bool) -> AsyncIterator[Json]: ...
-    async def memory_store(self, scope: Scope, store_id: str) -> Json: ...
+    async def read_memory_store(self, scope: Scope, store_id: str) -> MemoryStoreRead: ...
+    async def list_memory_stores(
+        self, scope: Scope, *, include_archived: bool
+    ) -> tuple[Json, ...] | None: ...
     async def create_memory_store(self, scope: Scope, payload: Mapping[str, JsonValue]) -> Json: ...
     async def update_memory_store(
         self, scope: Scope, store_id: str, payload: Mapping[str, JsonValue]
@@ -199,15 +219,84 @@ class AnthropicWorkspaceCopy:
         )
         return _json(created)
 
-    async def memory_stores(self, scope: Scope, *, include_archived: bool) -> AsyncIterator[Json]:
-        self._authorize(scope)
-        listing = self._client.beta.memory_stores.list(limit=100, include_archived=include_archived)
-        async for item in provider_iter(listing):
-            yield _json(item)
+    def _evidence_client(self) -> AsyncAnthropic:
+        return mutation_client(self._client, single_attempt=True)
 
-    async def memory_store(self, scope: Scope, store_id: str) -> Json:
+    async def read_memory_store(self, scope: Scope, store_id: str) -> MemoryStoreRead:
         self._authorize(scope)
-        return _json(await provider_call(self._client.beta.memory_stores.retrieve(store_id)))
+        try:
+            raw = await self._evidence_client().beta.memory_stores.with_raw_response.retrieve(
+                store_id
+            )
+            response = raw.http_response
+            if response.status_code != 200 or response.history:
+                return MemoryStoreRead("unknown")
+            body: object = json.loads(response.content)
+            if isinstance(body, dict):
+                store = cast(Json, body)
+                found_id = store.get("id")
+                if store.get("type") == "memory_store" and isinstance(found_id, str) and found_id:
+                    if found_id == store_id:
+                        return MemoryStoreRead("found", store=store)
+                    return MemoryStoreRead("unknown", wrong_id=True)
+        except NotFoundError as error:
+            if not error.response.history:
+                return MemoryStoreRead("absent")
+        except Exception:
+            return MemoryStoreRead("unknown")
+        return MemoryStoreRead("unknown")
+
+    async def list_memory_stores(
+        self, scope: Scope, *, include_archived: bool
+    ) -> tuple[Json, ...] | None:
+        self._authorize(scope)
+        seen: set[str] = set()
+        cursor: str | None = None
+        stores: list[Json] = []
+        try:
+            client = self._evidence_client()
+            for _ in range(_MAX_LIST_PAGES):
+                raw = await client.beta.memory_stores.with_raw_response.list(
+                    limit=100,
+                    include_archived=include_archived,
+                    page=cursor if cursor is not None else omit,
+                )
+                response = raw.http_response
+                if response.status_code != 200 or response.history:
+                    return None
+                body: object = json.loads(response.content)
+                if not isinstance(body, dict):
+                    return None
+                page = cast(Json, body)
+                data = page.get("data")
+                if type(data) is not list:
+                    return None
+                for item in data:
+                    if not isinstance(item, dict):
+                        return None
+                    store_id = item.get("id")
+                    if (
+                        item.get("type") != "memory_store"
+                        or not isinstance(store_id, str)
+                        or not store_id
+                    ):
+                        return None
+                    stores.append(item)
+                next_cursor = page.get("next_page")
+                if next_cursor is None:
+                    return None if page.get("has_more") is True else tuple(stores)
+                if (
+                    not isinstance(next_cursor, str)
+                    or not next_cursor
+                    or next_cursor != next_cursor.strip()
+                    or next_cursor in seen
+                ):
+                    return None
+                seen.add(next_cursor)
+                cursor = next_cursor
+        except Exception:
+            return None
+        return None
 
     async def create_memory_store(self, scope: Scope, payload: Mapping[str, JsonValue]) -> Json:
         self._authorize(scope)
@@ -225,8 +314,8 @@ class AnthropicWorkspaceCopy:
 
     async def delete_memory_store(self, scope: Scope, store_id: str) -> MemoryStoreDeleteAttempt:
         self._authorize(scope)
-        client = mutation_client(self._client, single_attempt=True)
         try:
+            client = self._evidence_client()
             answer = await client.beta.memory_stores.delete(store_id)
         except JSONDecodeError:
             # The SDK received a response, but its body did not confirm an ID.
@@ -245,6 +334,8 @@ class AnthropicWorkspaceCopy:
                 and error.status_code in (400, 409)
                 and "in use" in str(error).lower(),
             )
+        except Exception:
+            return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=False)
         return MemoryStoreDeleteAttempt(
             confirmed=(
                 getattr(answer, "id", None) == store_id

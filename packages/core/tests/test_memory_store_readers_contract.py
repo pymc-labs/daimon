@@ -230,3 +230,120 @@ def test_forget_choice_surfaces_use_the_own_pointer_listing_not_the_agent_catalo
             or name.endswith(".list_agents")
             for name in (*aliases.values(), *calls)
         ), f"forget choices must not come from the agent catalog: {rel}"
+
+
+_EVIDENCE_DRIVER = "packages/mux/mux/drivers/anthropic/resources/workspace_copy.py"
+_EVIDENCE_HOSTS = (
+    "packages/adapters/cli/daimon/adapters/cli/commands/memory_purge.py",
+    "packages/core/daimon/core/workspace_move_copy.py",
+)
+
+
+def _evidence_bypasses(source: str, *, driver: bool) -> list[str]:
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    routes = {
+        "read_memory_store": "with_raw_response.retrieve",
+        "list_memory_stores": "with_raw_response.list",
+        "delete_memory_store": "delete",
+        # These are writes used during copy, or file operations within a known store.
+        "create_memory_store": "create",
+        "update_memory_store": "update",
+        "memories": "memories.list",
+        "memory_digests": "memories.list",
+        "create_memory": "memories.create",
+        "update_memory": "memories.update",
+        "delete_memory": "memories.delete",
+    }
+    bypasses: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        if not driver:
+            if (
+                node.attr == "beta"
+                or node.attr == "_port"
+                and isinstance(node.ctx, ast.Load)
+                and not isinstance(parents.get(node), ast.Attribute)
+                or node.attr in {"memory_store", "memory_stores"}
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "_port"
+            ):
+                bypasses.append(ast.unparse(node))
+            continue
+        if node.attr != "memory_stores":
+            continue
+        cursor: ast.AST = node
+        while isinstance(parents.get(cursor), ast.Attribute):
+            cursor = parents[cursor]
+        chain = ast.unparse(cursor)
+        parent = parents.get(cursor)
+        owner = parent
+        while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = parents.get(owner)
+        route = (
+            routes.get(owner.name)
+            if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef))
+            else None
+        )
+        if not (
+            isinstance(parent, ast.Call)
+            and parent.func is cursor
+            and route is not None
+            and chain.endswith(f".memory_stores.{route}")
+        ):
+            bypasses.append(chain)
+    return bypasses
+
+
+def test_workspace_driver_has_one_raw_read_and_one_mutation_route() -> None:
+    source = (ROOT / _EVIDENCE_DRIVER).read_text()
+    assert source.count("memory_stores.with_raw_response.retrieve") == 1
+    assert source.count("memory_stores.with_raw_response.list") == 1
+    assert source.count("memory_stores.delete(") == 1
+    assert source.count("memory_stores.retrieve(") == 0
+    assert source.count("memory_stores.list(") == 0
+    assert source.count("self._evidence_client()") == 3
+    reads = {"read_memory_store", "list_memory_stores"}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in reads:
+            assert not any(
+                isinstance(call, ast.Call) and _name(call.func, {}) == "provider_iter"
+                for call in ast.walk(node)
+            )
+    assert _evidence_bypasses(source, driver=True) == []
+
+
+def test_purge_and_workspace_copy_do_not_read_memory_stores_through_sdk() -> None:
+    for rel in _EVIDENCE_HOSTS:
+        source = (ROOT / rel).read_text()
+        assert "beta.memory_stores" not in source, rel
+        assert "_port.memory_store(" not in source, rel
+        assert "_port.memory_stores(" not in source, rel
+        assert _evidence_bypasses(source, driver=False) == [], rel
+    assert "NotFoundError" not in (ROOT / _EVIDENCE_HOSTS[0]).read_text()
+
+
+def test_memory_evidence_scan_rejects_an_alias_helper_and_other_caller() -> None:
+    assert _evidence_bypasses(
+        "async def read_memory_store(self):\n"
+        "    stores = self._client.beta.memory_stores\n"
+        "    return await stores.retrieve('memstore_1')",
+        driver=True,
+    ) == ["self._client.beta.memory_stores"]
+    assert _evidence_bypasses(
+        "def read_through_helper(client):\n"
+        "    return client.beta.memory_stores.with_raw_response.list()",
+        driver=True,
+    ) == ["client.beta.memory_stores.with_raw_response.list"]
+    assert _evidence_bypasses(
+        "async def suspect(workspace):\n"
+        "    port = workspace._port\n"
+        "    return await port.memory_stores(workspace._scope)",
+        driver=False,
+    ) == ["workspace._port"]
+    assert _evidence_bypasses(
+        "async def verify(workspace, store_id):\n"
+        "    return await workspace._port.memory_store(workspace._scope, store_id)",
+        driver=False,
+    ) == ["workspace._port.memory_store"]

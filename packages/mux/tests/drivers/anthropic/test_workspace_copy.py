@@ -43,3 +43,227 @@ async def test_workspace_copy_sends_the_payload_it_is_given() -> None:
         "a null metadata value reaches the API, so the key is removed"
     )
     assert result["version"] == 3, "the provider's JSON comes back as is"
+
+
+def _reply(body: object, *, status: int = 200) -> httpx.Response:
+    if status == 204:
+        return httpx.Response(204)
+    if body == "text":
+        return httpx.Response(status, text="gateway trouble")
+    return httpx.Response(
+        status, content=json.dumps(body), headers={"Content-Type": "application/json"}
+    )
+
+
+async def test_memory_listing_walks_through_empty_middle_page() -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    first = {"id": "memstore_1", "type": "memory_store"}
+    third = {"id": "memstore_3", "type": "memory_store"}
+    pages: dict[str | None, object] = {
+        None: {"data": [first], "next_page": "a"},
+        "a": {"data": [], "next_page": "b"},
+        "b": {"data": [third]},
+    }
+    requests: list[tuple[str, str | None, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("page")
+        requests.append(
+            (
+                request.method,
+                cursor,
+                request.url.params.get("limit"),
+                request.url.params.get("include_archived"),
+            )
+        )
+        return _reply(pages[cursor])
+
+    async with build_fake_anthropic(handler) as client:
+        assert await AnthropicWorkspaceCopy(client).list_memory_stores(
+            MOVE, include_archived=True
+        ) == (first, third)
+    assert requests == [
+        ("GET", None, "100", "true"),
+        ("GET", "a", "100", "true"),
+        ("GET", "b", "100", "true"),
+    ]
+
+
+_INVALID_PAGES: list[object] = [
+    ([{}], 1),
+    ([{"data": None}], 1),
+    ([{"error": "x"}], 1),
+    ([None], 1),
+    ([[]], 1),
+    (["text"], 1),
+    (["204"], 1),
+    (
+        [
+            {"data": [{"type": "memory_store", "id": "memstore_1"}], "next_page": "a"},
+            {"error": "x"},
+        ],
+        2,
+    ),
+    ([{"data": [{"type": "memory_store"}]}], 1),
+    ([{"data": [{"type": "memory_store_deleted", "id": "memstore_1"}]}], 1),
+    ([{"data": [], "next_page": ""}], 1),
+    ([{"data": [], "next_page": " a"}], 1),
+    ([{"data": [], "next_page": "a"}, {"data": [], "next_page": "a"}], 2),
+    ([{"data": [], "has_more": True}], 1),
+    (["503"], 1),
+    (["429"], 1),
+    (["timeout"], 1),
+    pytest.param(["redirect"], 1, id="redirect"),
+]
+
+
+@pytest.mark.parametrize(("pages", "expected_requests"), _INVALID_PAGES)
+async def test_memory_listing_returns_no_evidence_for_any_invalid_page(
+    pages: list[object],
+    expected_requests: int,
+) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/empty":
+            return _reply({"data": []})
+        body = pages[len(requests) - 1]
+        if body == "timeout":
+            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+        if body == "redirect":
+            return httpx.Response(307, headers={"Location": "/empty"})
+        if isinstance(body, str) and body.isdecimal():
+            return _reply({}, status=int(body))
+        return _reply(body)
+
+    async with (
+        build_fake_anthropic(handler) as base,
+        httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as http,
+    ):
+        copy = AnthropicWorkspaceCopy(base.with_options(http_client=http))
+        assert await copy.list_memory_stores(MOVE, include_archived=True) is None
+    assert len(requests) == expected_requests
+    assert "/empty" not in requests
+
+
+async def test_retrieve_redirect_control_and_evidence_request() -> None:
+    from anthropic import NotFoundError
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/away":
+            return _reply({}, status=404)
+        return httpx.Response(307, headers={"Location": "/away"})
+
+    async with (
+        build_fake_anthropic(handler) as base,
+        httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as http,
+    ):
+        client = base.with_options(http_client=http)
+        with pytest.raises(NotFoundError):
+            await client.beta.memory_stores.retrieve("memstore_1")
+        assert requests == ["/v1/memory_stores/memstore_1", "/away"]
+        requests.clear()
+        evidence = await AnthropicWorkspaceCopy(client).read_memory_store(MOVE, "memstore_1")
+        assert evidence.state == "unknown"
+        assert requests == ["/v1/memory_stores/memstore_1"]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "state", "wrong_id", "store"),
+    [
+        (404, {}, "absent", False, None),
+        (
+            200,
+            {"type": "memory_store", "id": "memstore_1"},
+            "found",
+            False,
+            {"type": "memory_store", "id": "memstore_1"},
+        ),
+        (200, {"type": "memory_store", "id": "memstore_2"}, "unknown", True, None),
+        (200, None, "unknown", False, None),
+        (200, [], "unknown", False, None),
+        (200, "text", "unknown", False, None),
+        (200, {}, "unknown", False, None),
+        (204, None, "unknown", False, None),
+        (200, {"type": "memory_store_deleted", "id": "memstore_1"}, "unknown", False, None),
+        (503, {}, "unknown", False, None),
+        (429, {}, "unknown", False, None),
+        (0, None, "unknown", False, None),
+    ],
+)
+async def test_exact_memory_read_reports_only_valid_evidence(
+    status: int,
+    body: object,
+    state: str,
+    wrong_id: bool,
+    store: object,
+) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if status == 0:
+            raise httpx.ReadTimeout("synthetic read timeout", request=request)
+        return _reply(body, status=status)
+
+    async with build_fake_anthropic(handler) as client:
+        result = await AnthropicWorkspaceCopy(client).read_memory_store(MOVE, "memstore_1")
+    assert (result.state, result.wrong_id, result.store) == (state, wrong_id, store)
+
+
+@pytest.mark.parametrize("operation", ["read", "list", "delete"])
+async def test_each_memory_evidence_method_attempts_503_once(operation: str) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
+        return _reply({}, status=503)
+
+    async with build_fake_anthropic(handler) as base:
+        copy = AnthropicWorkspaceCopy(base.with_options(max_retries=2))
+        if operation == "read":
+            assert (await copy.read_memory_store(MOVE, "memstore_1")).state == "unknown"
+            assert requests == ["GET"]
+        elif operation == "list":
+            assert await copy.list_memory_stores(MOVE, include_archived=True) is None
+            assert requests == ["GET"]
+        else:
+            assert (await copy.delete_memory_store(MOVE, "memstore_1")).confirmed is False
+            assert requests == ["DELETE"]
+
+
+async def test_delete_runtime_error_supplies_no_transmission_evidence() -> None:
+    from typing import Any
+
+    from anthropic import AsyncCallNext, Middleware
+    from anthropic._request import APIRequest
+    from anthropic._response import AsyncAPIResponse
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    reached: list[str] = []
+
+    class BrokenSDKCall(Middleware):
+        async def handle_async(
+            self,
+            request: APIRequest,
+            call_next: AsyncCallNext,
+        ) -> AsyncAPIResponse[Any]:
+            reached.append("sdk call")
+            raise RuntimeError("synthetic SDK call failure")
+
+    async with build_fake_anthropic(lambda _: _reply({}, status=503)) as client:
+        attempt = await AnthropicWorkspaceCopy(
+            client.with_middleware(BrokenSDKCall())
+        ).delete_memory_store(MOVE, "memstore_1")
+    assert reached == ["sdk call"]
+    assert attempt.confirmed is False
+    assert attempt.transmission_confirmed is False

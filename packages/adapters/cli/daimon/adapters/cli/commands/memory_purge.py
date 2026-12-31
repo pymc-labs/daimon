@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Annotated, Any, cast
 
 import typer
-from anthropic import APIError, APIStatusError, NotFoundError
+from anthropic import AsyncCallNext, Middleware
+from anthropic._request import APIRequest
+from anthropic._response import AsyncAPIResponse
 from anthropic.types.beta import BetaManagedAgentsMemoryStore
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -47,12 +49,13 @@ from daimon.core.stores.memory_purge import (
     selfhosted_entries,
     workspace_ids,
 )
+from daimon.core.workspace_move import WorkspaceMoveError
 from daimon.core.workspace_move_copy import (
     Workspace,
     memory_store_deletion_outcome,
     resolve_memory_store_deletion,
 )
-from mux.drivers.anthropic import MemoryStoreDeleteAttempt, retry_after_seconds
+from mux.drivers.anthropic import MemoryStoreDeleteAttempt, retry_after_from_headers
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -126,6 +129,7 @@ def _new_progress() -> dict[str, int]:
             "provider_attempted",
             "provider_sent",
             "provider_confirmed",
+            "provider_absent_unconfirmed",
             "provider_failed",
             "provider_uncertain",
             "provider_in_use",
@@ -143,12 +147,16 @@ def _deletion_summary() -> str:
             "0 provider requests sent, 0 provider deletes confirmed, "
             "0 pointer rows cleared, 0 own stores deleted"
         )
-    return (
+    summary = (
         f"{progress['provider_sent']} provider requests sent, "
         f"{progress['provider_confirmed']} provider deletes confirmed, "
         f"{progress['rows_cleared']} pointer rows cleared, "
         f"{progress['own_deleted']} own stores deleted"
     )
+    unknown_sent = progress["provider_absent_unconfirmed"]
+    if unknown_sent:
+        summary += f", {unknown_sent} stores gone after an unconfirmed request"
+    return summary
 
 
 def _file_operation[T](operation: Callable[[], T], *, saving: bool) -> T:
@@ -299,43 +307,59 @@ def _save_observations(path: Path, data: dict[str, Any], snapshot: dict[str, Any
     _save(path, data)
 
 
-class _Provider:
-    def __init__(self, rt: CliRuntime) -> None:
-        self.workspace = Workspace.of(rt.anthropic.with_options(max_retries=0))
+class _Paced(Middleware):
+    """Wait before each HTTP attempt, including each page of a listing."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.next_at = 0.0
+        self._clock = clock or time.monotonic
+        self._sleep = sleep
 
-    def defer(self, retry_after: float | None) -> None:
-        if retry_after is not None:
-            self.next_at = max(self.next_at, time.monotonic() + retry_after)
-
-    async def pace(self) -> None:
-        remaining = self.next_at - time.monotonic()
+    async def wait(self) -> None:
+        remaining = self.next_at - self._clock()
         if remaining > 0:
-            await asyncio.sleep(remaining)
-        self.next_at = time.monotonic() + _MIN_REQUEST_INTERVAL
+            await self._sleep(remaining)
+
+    async def handle_async(
+        self, request: APIRequest, call_next: AsyncCallNext
+    ) -> AsyncAPIResponse[Any]:
+        await self.wait()
+        self.next_at = self._clock() + _MIN_REQUEST_INTERVAL
+        response = await call_next(request)
+        after = retry_after_from_headers(response.headers)
+        if after is not None:
+            self.next_at = max(self.next_at, self._clock() + after)
+        return response
+
+
+class _Provider:
+    def __init__(self, rt: CliRuntime, *, paced: _Paced | None = None) -> None:
+        self.paced = paced or _Paced()
+        self.workspace = Workspace.of(
+            rt.anthropic.with_options(max_retries=0).with_middleware(self.paced)
+        )
 
     async def list(self) -> list[BetaManagedAgentsMemoryStore]:
-        await self.pace()
         try:
             return await self.workspace.memory_stores(include_archived=True)
-        except (APIError, json.JSONDecodeError) as exc:
-            if isinstance(exc, APIStatusError):
-                self.defer(retry_after_seconds(exc))
+        except WorkspaceMoveError as exc:
             raise PurgeRefused(
                 f"The provider listing failed. This run has {_deletion_summary()}."
             ) from exc
 
     async def fetch(self, store_id: str) -> tuple[str, BetaManagedAgentsMemoryStore | None]:
-        await self.pace()
-        try:
-            found = await self.workspace.memory_store(store_id)
-        except (APIError, json.JSONDecodeError) as exc:
-            if isinstance(exc, APIStatusError):
-                self.defer(retry_after_seconds(exc))
-            return ("not_found" if isinstance(exc, NotFoundError) else "error"), None
-        if found.id != store_id:
-            return "wrong_id", None
-        return "found", found
+        read = await self.workspace.read_memory_store(store_id)
+        if read.state == "found":
+            assert read.store is not None
+            return "found", self.workspace.memory_store_model(read.store)
+        if read.state == "absent":
+            return "not_found", None
+        return ("wrong_id" if read.wrong_id else "error"), None
 
     async def fetched(self, store_id: str) -> bool | None:
         status, _ = await self.fetch(store_id)
@@ -348,10 +372,7 @@ class _Provider:
             return None
 
     async def delete(self, store_id: str) -> MemoryStoreDeleteAttempt:
-        # Pacing and all provider reads precede the final database proof.
-        attempt = await self.workspace.delete_memory_store(store_id)
-        self.defer(attempt.retry_after_s)
-        return attempt
+        return await self.workspace.delete_memory_store(store_id)
 
 
 def _fetch_presence(status: str) -> bool | None:
@@ -784,6 +805,7 @@ async def _delete_live_target(
         or (selected is not None and workspace != selected)
     ):
         raise PurgeRefused("Current store ownership changed; take a new inventory.")
+    await provider.paced.wait()
     async with rt.sessionmaker() as session:
         matches, erasures, retirements = await deletion_source_matches(
             session,
@@ -895,13 +917,13 @@ async def apply(
                 remember_review(_observation(store_id, target["workspace_id"], kind, str(exc)))
                 _note(path, data, "provider_fetch_failed", store_id)
                 continue
+            progress["provider_attempted"] += 1
+            progress["provider_sent"] += attempt.transmission_confirmed
             outcome = await resolve_memory_store_deletion(
                 attempt,
                 fetch=partial(provider.fetched, store_id),
                 listing=partial(provider.listed, store_id),
             )
-            progress["provider_attempted"] += 1
-            progress["provider_sent"] += attempt.transmission_confirmed
             if outcome != "deleted":
                 progress["provider_failed"] += outcome == "not_deleted"
                 progress["provider_uncertain"] += outcome == "uncertain"
@@ -915,8 +937,15 @@ async def apply(
                 remember_review(_observation(store_id, target["workspace_id"], kind, reason))
                 _note(path, data, "in_use" if attempt.in_use else f"delete_{outcome}", store_id)
                 continue
-            progress["provider_confirmed"] += 1
-            note = "provider_deleted" if attempt.confirmed else "sent_then_not_found"
+            if attempt.confirmed:
+                note = "provider_deleted"
+                progress["provider_confirmed"] += 1
+            elif attempt.transmission_confirmed:
+                note = "sent_then_not_found"
+                progress["provider_confirmed"] += 1
+            else:
+                note = "not_found_after_unconfirmed_request"
+                progress["provider_absent_unconfirmed"] += 1
             if target["row"] is not None:
                 cleared = await _clear_pointer_now(rt, data, target["row"])
                 _note(path, data, note, target["store_id"])
