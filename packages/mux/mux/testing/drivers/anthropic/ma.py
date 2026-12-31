@@ -679,6 +679,17 @@ class FakeMemoryStoreState:
     memories: dict[str, list[dict[str, Any]]] = field(
         default_factory=dict[str, list[dict[str, Any]]]
     )
+    delete_failures: set[str] = field(default_factory=set[str])
+    fetch_failures: set[str] = field(default_factory=set[str])
+    delete_in_use: set[str] = field(default_factory=set[str])
+    delete_ambiguous_deleted: set[str] = field(default_factory=set[str])
+    delete_ambiguous_kept: set[str] = field(default_factory=set[str])
+    delete_interruptions: set[str] = field(default_factory=set[str])
+    delete_calls: list[str] = field(default_factory=list[str])
+
+
+class FakeProviderInterrupted(BaseException):
+    """Synthetic process stop after a provider mutation, before the HTTP reply."""
 
 
 def _memory_store_response(
@@ -749,6 +760,21 @@ def make_fake_memory_store_handler(
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+
+        if method == "GET" and path == "/v1/memory_stores":
+            # Observed in the staging shape probe: the final page omits next_page.
+            include_archived = request.url.params.get("include_archived") == "true"
+            stores = [
+                store
+                for store in st.stores.values()
+                if include_archived or store.get("archived_at") is None
+            ]
+            page = int(request.url.params.get("page", "0"))
+            limit = int(request.url.params.get("limit", "100"))
+            segment = stores[page : page + limit]
+            if page + limit < len(stores):
+                return httpx.Response(200, json={"data": segment, "next_page": str(page + limit)})
+            return list_response(segment)
 
         if method == "POST" and path == "/v1/memory_stores":
             body = json_body(request)
@@ -846,14 +872,67 @@ def make_fake_memory_store_handler(
         m = re.fullmatch(r"/v1/memory_stores/(?P<sid>[^/]+)", path)
         if m and method == "DELETE":
             sid = m.group("sid")
+            st.delete_calls.append(sid)
+            if sid in st.delete_ambiguous_deleted or sid in st.delete_ambiguous_kept:
+                deleted = sid in st.delete_ambiguous_deleted
+                st.delete_ambiguous_deleted.discard(sid)
+                st.delete_ambiguous_kept.discard(sid)
+                if deleted:
+                    st.stores.pop(sid, None)
+                    st.memories.pop(sid, None)
+                # Synthetic ambiguous reply: the caller cannot infer the mutation.
+                return httpx.Response(
+                    503,
+                    json={
+                        "type": "error",
+                        "error": {"type": "api_error", "message": "unavailable"},
+                    },
+                )
+            if sid in st.delete_in_use:
+                # Synthetic contingency: staging accepted deletion while attached.
+                return httpx.Response(
+                    409,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "conflict_error",
+                            "message": "store is in use by a conversation",
+                        },
+                    },
+                )
+            if sid in st.delete_failures:
+                st.delete_failures.remove(sid)
+                return httpx.Response(
+                    400,
+                    json={
+                        "type": "error",
+                        "error": {"type": "invalid_request_error", "message": "simulated refusal"},
+                    },
+                )
             if sid not in st.stores:
                 return not_found_response("no such store")
             del st.stores[sid]
             st.memories.pop(sid, None)
+            if sid in st.delete_interruptions:
+                # Synthetic process interruption after the provider mutation.
+                st.delete_interruptions.remove(sid)
+                raise FakeProviderInterrupted("interrupted after provider delete")
             return httpx.Response(200, json={"id": sid, "type": "memory_store_deleted"})
 
         if m and method == "GET":
             sid = m.group("sid")
+            if sid in st.fetch_failures:
+                st.fetch_failures.remove(sid)
+                return httpx.Response(
+                    503,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "api_error",
+                            "message": "simulated transient fetch failure",
+                        },
+                    },
+                )
             store = st.stores.get(sid)
             if store is None:
                 return not_found_response("no such store")
