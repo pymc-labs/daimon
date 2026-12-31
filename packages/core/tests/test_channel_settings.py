@@ -196,7 +196,6 @@ async def test_thread_overrides_list_under_their_channel_and_clear_one_by_one(
     assert [(o.thread_id, o.kind) for o in listed] == [
         ("C1:171.1", "progress_plans"),
         ("C1:171.2", "thread_rule"),
-        ("C1:171.3", "handoff"),
     ]
     with pytest.raises(StaleChannelValue):
         await clear_thread_override(
@@ -224,7 +223,6 @@ async def test_thread_overrides_list_under_their_channel_and_clear_one_by_one(
     )
     records = await list_changes(db_session, tenant_id=tenant_id, channel_id="C1")
     assert sorted(r.setting for r in records) == [
-        "thread_handoff",
         "thread_progress_plans",
         "thread_rule",
     ]

@@ -39,6 +39,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_config,
 )
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.openai_conformance import (
     C12_EXCLUSION,
     OpenAIHostTransport,
@@ -216,7 +217,7 @@ async def native_host(
         )
         request = ProviderPreparationRequest(
             deps,
-            admission(),
+            replace(admission(), agent=ma_agent(id="ag_parity_test", name="test-agent")),
             SCOPE,
             TENANT,
             "slack",
@@ -504,6 +505,7 @@ async def test_c14_normal_current_config_retains_native_binding(
                 requester_org=RequesterOrg.HOST,
                 platform="slack",
                 external_user_id="caller",
+                event_role_ids=None,
                 channel_id="channel",
                 thread_id=thread,
                 now=datetime.now(UTC),

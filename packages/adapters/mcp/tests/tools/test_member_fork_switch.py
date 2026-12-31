@@ -225,6 +225,7 @@ async def fresh_chat(request, db_preflight, db_nullpool_engine, monkeypatch):
 async def test_a_member_copies_the_answering_agent_and_switches_their_copy(fresh_chat):
     from daimon.core.channel_backend import AgentBackendService, load_backend_agent
     from daimon.core.stores import agent_owners
+    from daimon.core.stores.thread_sessions import get_live_thread_session
 
     chat = fresh_chat
     # "Make a copy of yourself": always a NEW copy, owned by whoever asked.
@@ -262,8 +263,17 @@ async def test_a_member_copies_the_answering_agent_and_switches_their_copy(fresh
         expected_revision=0,
     )
     assert changed.status == "changed"
-    # The thread is the copy's now, so the switch moves this very conversation.
-    assert "This conversation moves to OpenAI from the next message" in changed.summary
+    # The old room hand-over record does not own the current answer or its session.
+    assert "isn't the one answering here" in changed.summary
+    async with chat.runtime.session_factory() as session:
+        live = await get_live_thread_session(
+            session,
+            tenant_id=chat.auth.tenant_id,
+            platform="discord",
+            thread_id="thread",
+            account_id=chat.auth.account_id,
+        )
+    assert live is not None and live.ma_agent_id == "agent_daimon"
     service = AgentBackendService(chat.runtime.session_factory, enabled=True)
     switched = await load_backend_agent(
         chat.runtime.client,

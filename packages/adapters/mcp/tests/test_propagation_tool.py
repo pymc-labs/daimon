@@ -441,7 +441,7 @@ async def test_explanation_calls_a_handed_over_thread_a_handoff_not_a_setup(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     db_session: AsyncSession,
 ) -> None:
-    """Both kinds outrank channel routing; only one of them is a setup conversation."""
+    """An old handoff row does not choose who answers this person."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -466,14 +466,9 @@ async def test_explanation_calls_a_handed_over_thread_a_handoff_not_a_setup(
 
     explained = await _explain_agent_resolution_impl(runtime, auth, "parent", "handed-over")
 
-    assert explained.effective_agent_name == "research-bot", "the agent holding the task answers"
-    assert explained.winning_tier == "thread", "the thread still outranks the channel default"
-    assert "this task was handed to it" in explained.explanation, (
-        "the reason the thread has its own responder must be stated accurately"
-    )
-    assert "setup thread" not in explained.explanation, (
-        "a handed-over thread is not a setup conversation"
-    )
+    assert explained.effective_agent_name == "specialist"
+    assert explained.winning_tier == "channel"
+    assert "handed" not in explained.explanation
     assert explained.channel_default == "specialist", "the channel's own routing is unchanged"
     assert explained.recent_setup_conversations == (), (
         "a handoff binding is not a setup conversation and must not be listed as one"

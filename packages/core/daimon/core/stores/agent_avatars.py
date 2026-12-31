@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import io
 import secrets
-import unicodedata
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -26,6 +25,7 @@ from daimon.core.agent_faces import (
     render,
     thumbnail,
 )
+from daimon.core.agent_names import normalize_agent_name
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from sqlalchemy import case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -57,10 +57,6 @@ class AvatarLink:
     sha256: str
     source: str
     has_face_assignment: bool
-
-
-def normalize_agent_name(name: str) -> str:
-    return unicodedata.normalize("NFKC", name).casefold()
 
 
 async def avatar_names(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[str]:

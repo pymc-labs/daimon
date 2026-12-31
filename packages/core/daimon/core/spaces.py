@@ -67,6 +67,7 @@ from functools import cached_property, partial
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
 from daimon.core.access_policy import (
+    SPACE_POLICY_KEY,
     TenantAccessPolicy,
     attach_automatic_rules,
     is_discord_snowflake,
@@ -921,7 +922,7 @@ class _Policy:
         return frozenset(r for sp in self.spaces.values() for r in sp.member_roles)
 
 
-_SPACE_POLICY_KEYS: Final = ("spaces", "excluded_room_ids")
+_SPACE_POLICY_KEYS: Final = (SPACE_POLICY_KEY, "excluded_room_ids")
 
 
 def _policy(facts: Mapping[str, Any]) -> _Policy | None:

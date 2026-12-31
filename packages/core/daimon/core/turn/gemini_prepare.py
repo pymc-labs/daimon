@@ -22,6 +22,7 @@ from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -37,6 +38,7 @@ from daimon.core.turn.prepare import (
     ContinuityOutcome,
     PreparedTurn,
     ProviderPreparationRequest,
+    record_provider_answer_change,
 )
 from daimon.core.turn.provider_env import PATH, turn_env_file
 from daimon.core.turn.replace_binding import (
@@ -59,6 +61,7 @@ from daimon.core.turn.session_skills import (
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -225,8 +228,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
     prior = await store.get_binding(slot)
+    source = (
+        await binding_origin(prior, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker)
+        if prior is not None
+        else None
+    )
     space_label = resolve_space_label(
-        prior.native_refs.get("space_binding") if prior is not None else None,
+        source.space if source is not None else None,
         request.space_binding,
     )
     request = replace(request, space_binding=space_label.value)
@@ -346,6 +354,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 "legacy_account_id": None if shared is not None else scope.account_id,
                 "native_refs": {
                     **session.binding.native_refs,
+                    "answers": admission.agent.id,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
@@ -368,7 +377,10 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            crossed_space=space_label.changed,
+            now_origin=Origin(agent=admission.agent.id, space=request.space_binding),
+            continuity_decision=request.continuity,
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -380,29 +392,39 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         return replacement.binding, replacement.continuity
 
+    now_origin = Origin(agent=admission.agent.id, space=request.space_binding)
+    answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if prior is None
-        else binding_decision(
-            replace(recorded_facts(prior), environment=prior.native_refs.get(SETUP_REF, "")),
-            # Gemini records no model or scope ref: those follow config_revision. Its plan
-            # is the skills it loads, so a changed set replaces it.
-            BindingFacts(
-                profile=PROFILE,
-                provider=INLINE_REUSE.provider,
-                config_revision=config.local,
-                agent=(
-                    deployment.native_agent.ref.id
-                    if deployment.native_agent is not None
-                    else prior.native_refs.get("agent", "")
+        else request.continuity.select_replacement(
+            binding_decision(
+                replace(
+                    recorded_facts(prior, source=source),
+                    environment=prior.native_refs.get(SETUP_REF, ""),
                 ),
-                account_scope="",
-                model="",
-                plan_digest=loadable,
-                environment=setup,
-                space_binding=request.space_binding,
+                # Gemini records no model or scope ref: those follow config_revision. Its plan
+                # is the skills it loads, so a changed set replaces it.
+                BindingFacts(
+                    profile=PROFILE,
+                    provider=INLINE_REUSE.provider,
+                    config_revision=config.local,
+                    agent=(
+                        deployment.native_agent.ref.id
+                        if deployment.native_agent is not None
+                        else prior.native_refs.get("agent", "")
+                    ),
+                    account_scope="",
+                    model="",
+                    plan_digest=loadable,
+                    environment=setup,
+                    space_binding=request.space_binding,
+                ),
+                reuse_existing=request.reuse_existing and request.transfer is None,
             ),
-            reuse_existing=request.reuse_existing and request.transfer is None,
+            prior,
+            source,
+            now_origin,
         )
     )
     continuity = CONTINUED
@@ -416,6 +438,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if carried is not None:
             continuity = carried.continuity
+            answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         binding = await created(era)
         try:
@@ -487,7 +510,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             session_ref = session.ref
     if prior is not None and binding is prior:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
         )
     current = await reauthorize(request.deps, admission)
     if (
@@ -538,6 +567,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, checked_price(observation))
         return True
 
+    if answer_notice:
+        await record_provider_answer_change(request)
     return PreparedTurn(
         admission=replace(current, backend_revision=config),
         ma_session_id=session_ref.id,
@@ -555,7 +586,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         _finalize=runtime.end_of_turn,
         _start_credential_renewal=runtime.start_credential_renewal,
         continuity=continuity,
-        space_binding=binding.native_refs.get("space_binding"),
+        space_binding=request.space_binding,
         _builtins_withheld=withheld and not (prior is not None and continuity.state == "continued"),
         env_sha256=env.sha256 if env is not None and placed else None,
     )

@@ -27,7 +27,9 @@ from daimon.core.stores.thread_models import (
 )
 from daimon.core.thread_models import ThreadModelChange
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.turn_fakes import deps_for
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _PARENT_ID = 555
@@ -45,6 +47,17 @@ def _runtime(sessionmaker: async_sessionmaker[AsyncSession]) -> DiscordRuntime:
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
         turn_deps=replace(deps_for(), membership_resolver=None),
+    )
+
+
+def _runtime_with_agent(
+    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> DiscordRuntime:
+    runtime = _runtime(sessionmaker)
+    return replace(
+        runtime,
+        anthropic=build_fake_anthropic(resolved_agent_env_router(tenant_id=tenant_id).dispatch),
+        deployment_default=DeploymentDefault(agent_name="test-agent"),
     )
 
 
@@ -111,7 +124,9 @@ async def test_a_member_switches_the_thread_and_sees_it_on_the_next_look(
 ) -> None:
     guild_id = 720000001
     await _registered_guild(db_session_factory, guild_id)
-    runtime = _runtime(db_session_factory)
+    runtime = _runtime_with_agent(
+        db_session_factory, derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
+    )
 
     assert await _run(_interaction(runtime, guild_id=guild_id), None) == (
         "This conversation runs on the agent's own model."
@@ -158,7 +173,9 @@ def _with_selection(monkeypatch: pytest.MonkeyPatch) -> None:
         return True
 
     monkeypatch.setattr(channel_backend, "backend_selection_enabled", enabled)
-    monkeypatch.setattr(model_command, "thread_pick_of", AsyncMock(return_value=MagicMock()))
+    picked = MagicMock()
+    picked.agent.agent_id = uuid.UUID("00000000-0000-0000-0000-000000000042")
+    monkeypatch.setattr(model_command, "thread_pick_of", AsyncMock(return_value=picked))
 
 
 async def test_a_cross_provider_pick_applies_at_once_and_says_what_is_off(
@@ -248,7 +265,7 @@ async def test_a_direct_message_switches_its_own_conversation_and_keeps_the_effo
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant_id = await _dm_conversation(db_session_factory, 720000010)
-    runtime = _runtime(db_session_factory)
+    runtime = _runtime_with_agent(db_session_factory, tenant_id)
     key = {"tenant_id": tenant_id, "platform": "discord", "thread_id": _DM_SCOPE}
 
     assert await _run(_dm_interaction(runtime), None) == (
@@ -283,7 +300,9 @@ async def test_an_unknown_effort_is_refused_and_changes_nothing(
 ) -> None:
     guild_id = 720000011
     await _registered_guild(db_session_factory, guild_id)
-    runtime = _runtime(db_session_factory)
+    runtime = _runtime_with_agent(
+        db_session_factory, derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
+    )
 
     content = await _run(_interaction(runtime, guild_id=guild_id), "opus", "turbo")
 
@@ -357,6 +376,7 @@ async def test_an_effort_with_a_pick_on_another_provider_is_kept_where_it_is_tak
                 thread_id=str(_THREAD_ID),
                 model=model,
                 provider=provider,  # pyright: ignore[reportArgumentType]
+                agent_id=tenant_id,
             )
         return ThreadModelChange(model_id=model, note="Now on it.")
 
@@ -448,7 +468,7 @@ async def test_the_menus_switch_the_thread_and_redraw_the_emoji_the_last_turn_sh
         return True
 
     monkeypatch.setattr(model_command, "redraw_model_marks", redraw)
-    runtime = _runtime(db_session_factory)
+    runtime = _runtime_with_agent(db_session_factory, tenant.id)
     shown = _interaction(runtime, guild_id=guild_id)
     await _run(shown, None)
     picker = shown.edit_original_response.call_args.kwargs["view"]

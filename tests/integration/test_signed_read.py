@@ -64,7 +64,6 @@ from daimon.core.mcp_vault import (
 )
 from daimon.core.membership import Membership
 from daimon.core.mux_backend import resource_scope
-from daimon.core.native_admins import AdminCaller
 from daimon.core.private_job_words import (
     PRIVATE_CONNECTION_PROOF_REFUSAL,
     PRIVATE_CONNECTION_TOOL_REFUSAL,
@@ -106,7 +105,6 @@ from daimon.core.stores.thread_sessions import (
     record_snapshot,
 )
 from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
-from daimon.core.thread_handoff import switch_thread_on_request
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant, is_direct_mention_admission
 from daimon.core.turn.errors import SessionBusyError
@@ -919,7 +917,7 @@ async def test_setup_room_cannot_read_company_data(world):
 
 
 @pytest.mark.parametrize("in_flight", [False, True], ids=["idle", "active"])
-async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
+async def test_a_room_pin_change_signs_reads_as_each_new_responder(world, in_flight):
     await world.start(management=True, agents=("reader", "research"), dm=True)
     tenant_id = world.room.tenant_id
     original = world.admission.agent
@@ -972,20 +970,13 @@ async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
         )
 
     async def switch(agent):
-        result = await switch_thread_on_request(
-            world.deps.anthropic,
-            world.sessions,
-            tenant_id=tenant_id,
-            platform="discord",
-            parent_channel_id=GENERAL,
-            thread_id=THREAD,
-            ma_agent_id=agent.id,
-            caller=AdminCaller(platform_user_id=ASKER, is_server_admin=True),
-            default=world.deps.deployment_default,
-            channel="#general",
-            now=datetime.now(UTC),
-        )
-        assert result.switched and result.destination_name == agent.name, result.text
+        async with world.sessions.begin() as db:
+            await set_fields(
+                db,
+                tenant_id=tenant_id,
+                scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=GENERAL),
+                agent_name=agent.name,
+            )
 
     async def ask_as(prepared, agent, message_id=MESSAGE, during=None):
         assert prepared.snapshot.ma_agent_id == agent.id
@@ -1019,7 +1010,7 @@ async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
         await ask_as(first, original)
         await switch(other)
     second = await world.bind(await mention())
-    assert second.admission.config.thread_binding_kind == "handoff"
+    assert second.admission.config.thread_binding_kind is None
     assert (await world.stored(second)).predecessor_id == first.mapping_id
     await ask_as(second, other, str(int(MESSAGE) + 1))
 
@@ -1174,7 +1165,7 @@ async def test_an_existing_thread_reads_only_in_an_eligible_turn(world, place):
     still_open = await world.bind(admission)
     if place == "outside-space":
         assert not still_open.reused and still_open.mapping_id != old.mapping_id
-        assert still_open.continuity.crossed_space
+        assert still_open.continuity.clean_start
         assert len(world.creates) == 2
     else:
         assert still_open.reused and still_open.mapping_id == old.mapping_id
@@ -1251,7 +1242,7 @@ async def test_what_a_space_change_left_behind_is_told_until_a_send_is_accepted(
     if crossing == "at-bind":
         await _set_spaces(world.room, {})
         first = await world.bind()
-        assert first.continuity.crossed_space
+        assert first.continuity.clean_start
     else:
         first = await world.bind()
         assert first.ma_session_id == old.ma_session_id
@@ -1259,7 +1250,7 @@ async def test_what_a_space_change_left_behind_is_told_until_a_send_is_accepted(
     outcome = await turn(first)
     assert (outcome.state.error is not None) is refused
     assert outcome.recovered is (crossing == "at-recovery")
-    assert outcome.continuity.crossed_space
+    assert outcome.continuity.clean_start
     refusing = False
     for _ in range(2):
         again = await world.bind()
@@ -2093,7 +2084,12 @@ class PrivateChats:
                 context=[],
             )
         admission = await admit_cold_dm(
-            world.deps, tenant_id=self.tenant_id, channel_id=ROUTE, agent_name="reader", **person
+            world.deps,
+            tenant_id=self.tenant_id,
+            channel_id=ROUTE,
+            agent_name="reader",
+            event_role_ids=person["role_ids"],
+            **person,
         )
         assert admission.budget_channel_id is None
         conversation = await start_cold_dm(

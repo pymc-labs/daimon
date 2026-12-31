@@ -38,6 +38,7 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -185,7 +186,10 @@ async def _mention(
             thread_ts=place.thread_id,
         )
     driver, unsuperseded = (
-        (DiscordDriver(), patch(_DISCORD_HISTORY, new_callable=AsyncMock, return_value=None))
+        (
+            DiscordDriver(),
+            patch(_DISCORD_HISTORY, new_callable=AsyncMock, return_value=RecentMessages()),
+        )
         if place.platform == "discord"
         else (TeamsDriver(), unsuperseded_continuations())
     )

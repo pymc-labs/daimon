@@ -14,6 +14,11 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from daimon.testing.stopped_clock import StoppedClock, stopped_clock
 
+
+async def _no_answer() -> str | None:
+    return None
+
+
 # The cases are generated from the classes. A new public operation needs an
 # invocation here before it can silently act on an ended burst.
 BURST_ARGS: dict[str, tuple[object, ...]] = {
@@ -27,6 +32,7 @@ BURST_ARGS: dict[str, tuple[object, ...]] = {
     "answer": (),
     "ask_again": (["first"],),
     "offer": ("person", "next"),
+    "offer_for_answer": ("person", "next", _no_answer),
     "discard_started": (["first"],),
     "close": (),
 }

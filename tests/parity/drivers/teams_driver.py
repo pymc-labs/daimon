@@ -49,6 +49,7 @@ from daimon.core.config import (
     SupportSettings,
     TeamsSettings,
 )
+from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -260,7 +261,7 @@ def unsuperseded_continuations() -> Iterator[None]:
     """
 
     async def _dispatch(*args: Any, **kwargs: Any) -> None:
-        latest = AsyncMock(return_value=None)
+        latest = AsyncMock(return_value=RecentMessages())
         await dispatch_pending_continuations(*args, **kwargs | {"latest_user_message_at": latest})
 
     with patch("daimon.adapters.teams.app.dispatch_pending_continuations", _dispatch):

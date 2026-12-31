@@ -28,6 +28,7 @@ from daimon.adapters.discord import thread_participation
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.thread_participation import ThreadParticipant
+from daimon.core import participation_gates
 from daimon.core.config import McpSettings, ThreadParticipationSettings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -80,7 +81,8 @@ def _make_runtime(
         sessionmaker=sessionmaker,
         notebook_rate_limiter=RateLimiter(max_requests=999),
         billing_config=None,
-        deployment_default=DeploymentDefault(),
+        # With no agent to answer, a burst is skipped before the classifier.
+        deployment_default=DeploymentDefault(agent_name="daimon"),
         resolver_cache=new_resolver_cache(),
         turn_deps=deps_for(),  # _handle_mention stubbed
     )
@@ -567,24 +569,64 @@ async def test_mention_claiming_thread_during_cap_read_stops_participation(
         await mention
 
 
+@pytest.mark.parametrize("newest_first", [False, True], ids=["in-order", "reversed-arrival"])
 async def test_a_batch_keeps_only_the_newest_messages(
     db_session_factory: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     classifier: _FakeClassifier,
+    newest_first: bool,
 ) -> None:
     await _follow_thread(db_session_factory, tenant_id)
     bot = make_bot(_make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=30.0))
     _stub_turn(bot)
     thread = _make_thread()
 
-    for i in range(13):
-        await bot.on_message(_thread_message(thread, content=f"m{i}"))
+    messages = [_thread_message(thread, content=f"m{i}") for i in range(13)]
+    for message in reversed(messages) if newest_first else messages:
+        await bot.on_message(message)
     await _fire_pending_batch(bot, tenant_id)
 
     (call,) = classifier.calls
     assert [c.content for c in call["candidates"]] == [f"m{i}" for i in range(3, 13)], (
         "a batch keeps the newest messages only, so the prompt stays bounded"
     )
+
+
+async def test_a_batch_that_arrived_out_of_order_is_answered_for_its_newest_message(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    classifier: _FakeClassifier,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _follow_thread(db_session_factory, tenant_id)
+    bot = make_bot(_make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=30.0))
+    turns = _stub_turn(bot)
+    thread = _make_thread()
+    older, newest = (_thread_message(thread, content=text) for text in ("older", "newest"))
+    for message, role_id, name in ((older, 41, "Old Name"), (newest, 42, "New Name")):
+        message.author = MagicMock(spec=discord.Member, display_name=name, bot=False)
+        message.author.id = 111
+        message.author.roles = [SimpleNamespace(id=role_id, is_default=lambda: False)]
+    answered_for: list[tuple[str, ...] | None] = []
+    real_refused = participation_gates.is_thread_turn_refused
+
+    async def refused(*args: Any, **kwargs: Any) -> bool:
+        answered_for.append(kwargs["event_role_ids"])
+        return await real_refused(*args, **kwargs)
+
+    monkeypatch.setattr(participation_gates, "is_thread_turn_refused", refused)
+
+    await bot.on_message(newest)
+    await bot.on_message(older)
+    await _fire_pending_batch(bot, tenant_id)
+
+    assert answered_for == [("42",)]
+    assert turns == [(newest, True)], "the turn runs as the newest message"
+    (call,) = classifier.calls
+    assert [(c.author_name, c.content) for c in call["candidates"]] == [
+        ("New Name", "older"),
+        ("New Name", "newest"),
+    ], "one person, so one speaker"
 
 
 async def test_a_thread_that_never_goes_quiet_still_fires_on_a_bounded_delay(

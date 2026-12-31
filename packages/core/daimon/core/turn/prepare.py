@@ -70,7 +70,6 @@ from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
     ChangeReason,
     MaCapabilities,
-    space_binding_changed,
 )
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
@@ -111,8 +110,14 @@ from daimon.core.turn.admission import (
     reauthorize,
     restrict_inherited_memory,
 )
-from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
+from daimon.core.turn.agent_notices import (
+    MODEL_RESTART_NOTICE,
+    RESPONDER_CHANGED_NOTICE,
+    loadable_skills_notice,
+    missing_skills_notice,
+)
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
 from daimon.core.turn.outcomes import TurnObservation, current_outcome
@@ -121,6 +126,7 @@ from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
+from daimon.core.who_answers import Origin
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
@@ -176,7 +182,7 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
-    crossed_space: bool = False
+    clean_start: bool = False
     """The known room Space changed, independent of why this session was replaced."""
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
@@ -200,7 +206,7 @@ class ContinuityOutcome:
                 "hand-off summary",
                 "carried context",
             )
-            if self.crossed_space
+            if self.clean_start
             else _LOST_BY_TRANSFER.get(self.transfer_kind, ())
         )
         return SessionState(state=self.state, applied=self.applied, lost=lost)
@@ -328,6 +334,28 @@ class ProviderPreparationRequest:
     # features resolve as the strictest across them; empty reads `platform` alone.
     answers_on: tuple[str, ...] = field(default=(), kw_only=True)
     space_binding: str | None = field(default=None, kw_only=True)
+    continuity_decision: ContinuityDecision | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.continuity_decision is not None:
+            return
+        grant = self.admission.grant
+        room_answer = bool(
+            grant is not None
+            and grant.surface == Surface.CHANNEL
+            and not grant.is_dm
+            and self.admission.config.answer_source in {"space", "place"}
+        )
+        object.__setattr__(
+            self,
+            "continuity_decision",
+            ContinuityDecision(self.admission.config.answer_source, room_answer),
+        )
+
+    @property
+    def continuity(self) -> ContinuityDecision:
+        assert self.continuity_decision is not None
+        return self.continuity_decision
 
 
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
@@ -1002,6 +1030,40 @@ async def create_ma_session(
         raise
 
 
+async def record_changed_answer_notices(
+    db: AsyncSession,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+) -> None:
+    """Tell a replacement agent what changed, whichever provider runs its next turn."""
+    notices = [RESPONDER_CHANGED_NOTICE]
+    if admission.model_fell_back:
+        notices.append(MODEL_RESTART_NOTICE)
+    await record_agent_notices(
+        db,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        agent_id=admission.agent.id,
+        texts=notices,
+    )
+
+
+async def record_provider_answer_change(request: ProviderPreparationRequest) -> None:
+    """Store the same notice after a non-Claude provider publishes its new binding."""
+    async with request.deps.sessionmaker.begin() as db:
+        await record_changed_answer_notices(
+            db,
+            request.admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+        )
+
+
 async def insert_mapping(
     db: AsyncSession,
     created: CreatedSession,
@@ -1060,6 +1122,16 @@ async def insert_mapping(
             agent_id=admission.agent.id,
             texts=[created.left_out],
         )
+    if predecessor_id is not None:
+        predecessor = await get_thread_session_by_id(db, id=predecessor_id)
+        if (
+            predecessor is not None
+            and predecessor.ma_agent_id is not None
+            and predecessor.ma_agent_id != admission.agent.id
+        ):
+            await record_changed_answer_notices(
+                db, admission, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+            )
     return FreshSession(
         ma_session_id=created.ma_session_id,
         mapping_id=row.id,
@@ -1315,7 +1387,22 @@ async def _shared_thread(
         or admission.config.thread_binding_kind == "setup"
     ):
         return None
+    assert revision is not None
     async with deps.sessionmaker() as session:
+        # A Space may choose the room agent or a different one. Only the room
+        # agent may acquire its shared slot, including on the first turn.
+        if admission.config.answer_source == "space":
+            from daimon.core.agent_names import same_configured_agent
+            from daimon.core.scope import ScopeContext
+            from daimon.core.stores.scoped_config_read import resolve as resolve_config
+
+            room_config = await resolve_config(
+                session,
+                context=ScopeContext(tenant_id=tenant_id, platform=platform, channel_id=channel_id),
+                default=deps.deployment_default,
+            )
+            if not same_configured_agent(room_config.agent_name, admission.config.agent_name):
+                return None
         try:
             shared = await resolve_shared_thread(
                 session,
@@ -1737,6 +1824,7 @@ async def bind_session_impl(
         ) -> tuple[Callable[[str], Awaitable[ContinuityOutcome]], str | None] | None:
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
+            from daimon.core.turn.binding_origin import binding_origin
             from daimon.core.turn.carry_over import (
                 carry_into_managed_agents,
                 carry_over_channel,
@@ -1758,13 +1846,30 @@ async def bind_session_impl(
             if predecessor is None:
                 return None
 
-            if space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding):
+            source = await binding_origin(
+                predecessor, tenant_id=tenant_id, sessions=deps.sessionmaker
+            )
+            answer_changed = carrying.continuity.changed_agent(
+                source, Origin(agent=current.agent.id, space=space_binding)
+            )
+            if not carrying.continuity.permits(
+                predecessor, source, Origin(agent=current.agent.id, space=space_binding)
+            ):
 
                 async def clean(_session_id: str) -> ContinuityOutcome:
+                    if answer_changed:
+                        async with deps.sessionmaker.begin() as db:
+                            await record_changed_answer_notices(
+                                db,
+                                current,
+                                tenant_id=tenant_id,
+                                platform=platform,
+                                thread_id=thread_id,
+                            )
                     return ContinuityOutcome(
                         state="replaced",
                         predecessor_session_id=predecessor.native_refs.get("session"),
-                        crossed_space=True,
+                        clean_start=True,
                     )
 
                 return clean, space_binding
@@ -1781,7 +1886,7 @@ async def bind_session_impl(
                 )
                 return carried.continuity
 
-            inherited_space = predecessor.native_refs.get("space_binding")
+            inherited_space = source.space if source is not None else None
             return seed, inherited_space
 
         # `SessionOps` is built here rather than at import time so that

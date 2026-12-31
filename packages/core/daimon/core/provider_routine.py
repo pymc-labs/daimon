@@ -176,6 +176,7 @@ async def admit_provider_routine(
     """
     admission = await admit(
         deps,
+        event_role_ids=subject.role_ids if subject.verified_membership is True else None,
         tenant_id=row.tenant_id,
         platform=platform,
         external_user_id=owner,

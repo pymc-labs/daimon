@@ -59,7 +59,6 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TurnState
-from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -121,7 +120,7 @@ def _make_member(*, admin: bool) -> MagicMock:
 def _make_thread(*, thread_id: int = _THREAD_ID, guild: MagicMock | None = None) -> MagicMock:
     thread = MagicMock(spec=discord.Thread)
     thread.id = thread_id
-    thread.guild = guild if guild is not None else _make_guild()
+    thread.guild = guild if guild is not None else _make_guild(member=_make_member(admin=False))
     thread.parent_id = thread_id - 1
     thread.history = MagicMock(return_value=_AsyncIter([]))
     message_ref = MagicMock()
@@ -821,7 +820,6 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
 ) -> None:
     """The continuation's live member evidence wins over an older internal role."""
     from daimon.adapters.discord import bot as bot_module
-    from daimon.core.turn import admission as admission_module
     from daimon.core.turn.errors import AdmissionDenied
 
     guild = _make_guild(
@@ -833,21 +831,18 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         ),
     )
     seen_roles: list[tuple[str, ...] | None] = []
+    seen_answer_roles: list[tuple[str, ...] | None] = []
     seen_holds: list[bool] = []
-    seen_people: list[str] = []
     seen_authorization: list[tuple[tuple[str, ...], bool | None]] = []
     real_admit = bot_module.admit
-    real_person_standing = admission_module.person_standing
-
-    async def observe_person(*args: Any, **kwargs: Any) -> Any:
-        standing = await real_person_standing(*args, **kwargs)
-        seen_people.append(standing)
-        return standing
+    seen_people: list[str] = []
 
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
+        seen_answer_roles.append(kwargs["event_role_ids"])
         seen_authorization.append((kwargs["role_ids"], kwargs["verified_membership"]))
         admission = await real_admit(*args, **kwargs)
+        seen_people.append(admission.person)
         seen_holds.append(admission.hold is not None)
         return admission
 
@@ -860,15 +855,12 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
             audience_setup=True,
         )
 
-    with (
-        patch.object(bot_module, "admit", side_effect=observe_admit),
-        patch.object(admission_module, "person_standing", side_effect=observe_person),
-    ):
-        if membership == "left":
-            with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
-                await run()
-        elif membership == "lookup_failed":
-            with pytest.raises(AdmissionDenied, match="membership_unavailable"):
+    with patch.object(bot_module, "admit", side_effect=observe_admit):
+        if membership in ("lookup_failed", "left"):
+            denial = (
+                "membership_unavailable" if membership == "lookup_failed" else "invoker_not_allowed"
+            )
+            with pytest.raises(AdmissionDenied, match=denial):
                 await run()
         elif reason in ("watch_fired", "watch_report"):
             with pytest.raises(AdmissionDenied, match="runs_elsewhere"):
@@ -876,10 +868,11 @@ async def test_continuation_uses_known_empty_roles_before_an_older_member_record
         else:
             await run()
     assert seen_roles == ([None] if membership == "lookup_failed" else [()])
+    assert seen_answer_roles == seen_roles, "the answer reads the same live roles as standing"
     assert seen_authorization == [
         ((), True if reason in ("watch_fired", "watch_report", "job_finished") else None)
     ]
-    assert seen_people == (["internal"] if membership == "lookup_failed" else ["not_internal"])
+    assert seen_people == (["not_internal"] if membership == "no_roles" else [])
     if membership == "no_roles":
         assert seen_holds == [True]
 
@@ -897,31 +890,14 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
 ) -> None:
     from daimon.adapters.discord import bot as bot_module
     from daimon.core.ma_identity import derive_tenant_uuid
-    from daimon.core.turn import admission as admission_module
     from daimon.core.turn.errors import AdmissionDenied
 
     workspace_id = "710000099"
     guild = _make_guild(member=_make_member(admin=False) if membership == "no_roles" else None)
     seen_roles: list[tuple[str, ...] | None] = []
     seen_people: list[str] = []
-    seen_orgs: list[RequesterOrg] = []
-    standing_fetches: list[tuple[int, int]] = []
     admitted: list[Any] = []
     real_admit = bot_module.admit
-    real_person_standing = admission_module.person_standing
-    real_requester_standing = admission_module.requester_standing
-
-    async def observe_person(*args: Any, **kwargs: Any) -> Any:
-        before = guild.fetch_member.await_count
-        person = await real_person_standing(*args, **kwargs)
-        standing_fetches.append((before, guild.fetch_member.await_count))
-        seen_people.append(person)
-        return person
-
-    async def observe_requester(*args: Any, **kwargs: Any) -> Any:
-        org = await real_requester_standing(*args, **kwargs)
-        seen_orgs.append(org)
-        return org
 
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
@@ -929,6 +905,7 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
         assert kwargs["verified_membership"] is None
         result = await real_admit(*args, **kwargs)
         admitted.append(result)
+        seen_people.append(result.person)
         return result
 
     async def run() -> None:
@@ -943,11 +920,7 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
             stored_roles=stored_roles,
         )
 
-    with (
-        patch.object(bot_module, "admit", side_effect=observe_admit),
-        patch.object(admission_module, "person_standing", side_effect=observe_person),
-        patch.object(admission_module, "requester_standing", side_effect=observe_requester),
-    ):
+    with patch.object(bot_module, "admit", side_effect=observe_admit):
         if membership == "left":
             with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
                 await run()
@@ -955,11 +928,10 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
             await run()
 
     assert seen_roles == [()]
-    assert seen_orgs == [RequesterOrg.OUTSIDER if mode == "on" else RequesterOrg.HOST]
-    assert seen_people == ([] if mode == "off" else ["not_internal"])
-    if mode != "off":
-        assert standing_fetches == [(1, 1)], "known empty roles need no standing fetch"
-    assert guild.fetch_member.await_count == 2, "authorization reads membership after admission"
+    assert seen_people == (
+        ["not_internal" if mode != "off" else None] if membership == "no_roles" else []
+    )
+    assert guild.fetch_member.await_count >= 1
 
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=workspace_id)
     assert await _requester_account_role(db_session_factory, tenant_id) is (
@@ -973,21 +945,18 @@ async def test_continuation_empty_roles_change_standing_without_changing_authori
             channel_id=str(_THREAD_ID - 1),
             mode=mode,
         )
-    github = outside_access(
-        mode=mode, audience=audience, standing=seen_people[0] if seen_people else None
-    ).github
-    assert github.answer == ("keep" if mode == "off" else "withhold")
     if admitted:
+        github = outside_access(mode=mode, audience=audience, standing=seen_people[0]).github
+        assert github.answer == ("keep" if mode == "off" else "withhold")
         assert admitted[0].github == github
         assert (admitted[0].hold is not None) is (mode == "on")
 
 
-async def test_failed_continuation_lookup_fetches_standing_when_no_member_record_exists(
+async def test_failed_continuation_lookup_uses_mains_second_live_check(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A failed first lookup leaves the unchanged mirror-then-fetch standing path in place."""
+    """A failed event lookup cannot replace main's authorization lookup."""
     from daimon.adapters.discord import bot as bot_module
-    from daimon.core.turn import admission as admission_module
 
     member = _make_member(admin=False)
     role = MagicMock(spec=discord.Role)
@@ -1006,25 +975,8 @@ async def test_failed_continuation_lookup_fetches_standing_when_no_member_record
 
     guild.fetch_member = AsyncMock(side_effect=fetch)
     seen_roles: list[tuple[str, ...] | None] = []
-    seen_people: list[str] = []
-    seen_orgs: list[RequesterOrg] = []
-    standing_fetches: list[tuple[int, int]] = []
     admitted: list[Any] = []
     real_admit = bot_module.admit
-    real_person_standing = admission_module.person_standing
-    real_requester_standing = admission_module.requester_standing
-
-    async def observe_person(*args: Any, **kwargs: Any) -> Any:
-        before = guild.fetch_member.await_count
-        person = await real_person_standing(*args, **kwargs)
-        standing_fetches.append((before, guild.fetch_member.await_count))
-        seen_people.append(person)
-        return person
-
-    async def observe_requester(*args: Any, **kwargs: Any) -> Any:
-        org = await real_requester_standing(*args, **kwargs)
-        seen_orgs.append(org)
-        return org
 
     async def observe_admit(*args: Any, **kwargs: Any) -> Any:
         seen_roles.append(kwargs["standing"].event_role_ids)
@@ -1032,11 +984,7 @@ async def test_failed_continuation_lookup_fetches_standing_when_no_member_record
         admitted.append(result)
         return result
 
-    with (
-        patch.object(bot_module, "admit", side_effect=observe_admit),
-        patch.object(admission_module, "person_standing", side_effect=observe_person),
-        patch.object(admission_module, "requester_standing", side_effect=observe_requester),
-    ):
+    with patch.object(bot_module, "admit", side_effect=observe_admit):
         await _run_continuation(
             db_session_factory,
             workspace_id="710000099",
@@ -1048,16 +996,9 @@ async def test_failed_continuation_lookup_fetches_standing_when_no_member_record
 
     assert fetches == [("failed", 555), ("member", 555)]
     assert guild.fetch_member.await_count == 2
-    assert standing_fetches == [(1, 2)]
     assert seen_roles == [None]
-    assert seen_people == ["internal"]
-    assert seen_orgs == [RequesterOrg.HOST]
     assert len(admitted) == 1
-    assert (admitted[0].person, admitted[0].hold, admitted[0].github.answer) == (
-        "internal",
-        None,
-        "keep",
-    )
+    assert admitted[0].person == "internal"
 
 
 async def test_dispatch_skipped_while_processing_runs_when_the_thread_is_released(

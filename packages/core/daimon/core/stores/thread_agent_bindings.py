@@ -17,6 +17,23 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def answers_here(binding: ThreadAgentBindingRow | None, thread_id: str) -> bool:
+    """Whether a stored thread binding still chooses its answering agent.
+
+    Room hand-offs and owner records are historical. A private hand-off still
+    owns its private conversation; setup and web bindings retain their purpose.
+    """
+    if binding is None:
+        return False
+    if binding.kind in ("setup", "web"):
+        return True
+    if binding.kind == "handoff":
+        from daimon.core.session_seal import is_private_conversation
+
+        return is_private_conversation(thread_id)
+    return False
+
+
 async def create_binding(
     session: AsyncSession,
     *,
@@ -205,13 +222,11 @@ async def list_bound_parent_channel_ids(
     A thread bound to `responder_ma_agent_id` counts under any name, so a
     rename since the binding cannot hide it.
 
-    Archived and locked threads count: reopening one routes to the agent again.
-    Only a deleted thread no longer answers. Private conversation scopes are
-    left out; see `list_dm_bindings`.
+    Archived and locked setup conversations count. Historical room hand-overs
+    and deleted threads do not. DM scopes are left out; see `list_dm_bindings`.
     """
-    ids = await session.execute(
-        select(ThreadAgentBinding.parent_channel_id)
-        .where(
+    rows = await session.execute(
+        select(ThreadAgentBinding).where(
             ThreadAgentBinding.tenant_id == tenant_id,
             or_(
                 ThreadAgentBinding.responder_name.in_(responder_names),
@@ -220,10 +235,14 @@ async def list_bound_parent_channel_ids(
             ThreadAgentBinding.deleted.is_(False),
             ThreadAgentBinding.thread_id.not_like(f"{DM_SCOPE_PREFIX}%"),
         )
-        .distinct()
-        .order_by(ThreadAgentBinding.parent_channel_id)
     )
-    return list(ids.scalars())
+    return sorted(
+        {
+            row.parent_channel_id
+            for row in rows.scalars()
+            if answers_here(ThreadAgentBindingRow.model_validate(row), row.thread_id)
+        }
+    )
 
 
 async def list_handoff_bindings(
@@ -250,10 +269,10 @@ async def list_handoff_bindings(
 async def list_answering_bindings(
     session: AsyncSession, *, tenant_id: uuid.UUID, platform: str
 ) -> list[ThreadAgentBindingRow]:
-    """Every thread binding that still answers in one tenant's server, by parent then thread.
+    """Every binding that still answers in one server, by parent then thread.
 
-    Setup and handoff alike; archived and locked threads count, as in
-    `list_bound_parent_channel_ids`. Deleted bindings and DM scopes are left out.
+    Archived and locked setup conversations count. Historical room hand-overs,
+    deleted bindings and DM scopes do not.
     """
     bindings = await session.execute(
         select(ThreadAgentBinding)
@@ -265,7 +284,8 @@ async def list_answering_bindings(
         )
         .order_by(ThreadAgentBinding.parent_channel_id, ThreadAgentBinding.thread_id)
     )
-    return [ThreadAgentBindingRow.model_validate(binding) for binding in bindings.scalars()]
+    rows = [ThreadAgentBindingRow.model_validate(binding) for binding in bindings.scalars()]
+    return [row for row in rows if answers_here(row, row.thread_id)]
 
 
 async def list_dm_bindings(

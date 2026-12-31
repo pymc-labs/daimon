@@ -385,10 +385,10 @@ async def test_load_agent_details_lists_skills_only_when_a_custom_skill_is_attac
     )
 
 
-async def test_load_agent_details_reports_answers_here_from_a_bound_threads_responder(
+async def test_load_agent_details_ignores_a_retired_handoff_responder(
     db_session: AsyncSession,
 ) -> None:
-    """Inside a bound thread the question is who answers in the thread, not the channel."""
+    """A retired hand-off binding cannot override the room's current answer."""
     tenant = await make_tenant(db_session)
     agent = ma_agent(id="ag_alpha", name="alpha", tenant_id=tenant.id)
     await scoped_config_write.set_fields(
@@ -427,7 +427,7 @@ async def test_load_agent_details_reports_answers_here_from_a_bound_threads_resp
         deployment_default=DeploymentDefault(),
     )
 
-    assert in_thread.answers_here, "the thread's own responder is this agent"
+    assert not in_thread.answers_here, "the room answers even inside an old hand-off thread"
     assert not in_channel.answers_here, "the parent channel is routed to another agent"
 
 

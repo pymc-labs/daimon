@@ -609,6 +609,7 @@ async def admit_cold_dm(
     channel_id: str,
     role: Role,
     role_ids: tuple[str, ...],
+    event_role_ids: tuple[str, ...] | None,
     verified_membership: bool | None,
     agent_name: str | None = None,
     platform: str = "discord",
@@ -628,6 +629,7 @@ async def admit_cold_dm(
         raise AdmissionDenied(reason="invoker_not_allowed")
     return await admit(
         deps,
+        event_role_ids=event_role_ids,
         origin="chat",
         tenant_id=tenant_id,
         requester_org=requester_org,
@@ -1125,6 +1127,7 @@ async def reply_to_dm_result(
             await _require_source_still_unsealed(deps, conversation)
             admission = await admit(
                 deps,
+                event_role_ids=role_ids if verified_membership is True else None,
                 tenant_id=conversation.tenant_id,
                 requester_org=requester_org,
                 platform=platform,
@@ -1185,7 +1188,7 @@ async def reply_to_dm_result(
                     asking_ma_agent_id=asking,
                 )
             if on_agent is not None:
-                await on_agent(admission.agent.name)
+                await on_agent(admission.config.agent_name or admission.agent.name)
             execution_id = uuid.uuid4() if platform == "slack" else None
             admission = replace(
                 admission,
@@ -1530,6 +1533,7 @@ async def run_channel_timer(
     try:
         admission = await admit(
             deps,
+            event_role_ids=role_ids,
             tenant_id=row.tenant_id,
             requester_org=requester_org,
             platform="discord",
@@ -1623,6 +1627,7 @@ async def _run_dm_fire(
         try:
             admission = await admit(
                 deps,
+                event_role_ids=None,
                 tenant_id=tenant_id,
                 requester_org=requester_org,
                 platform="discord",

@@ -51,6 +51,8 @@ class HistoryMessage:
     """Teams: the agent's own post."""
     extra_attrs: Mapping[str, str] = field(default_factory=dict[str, str])
     """More attributes, in order, after the platform's own."""
+    agent_name: str | None = None
+    """The recorded author agent of a bot post, when known."""
 
 
 @dataclass(frozen=True)
@@ -151,7 +153,10 @@ def _message_attrs(platform: str, m: HistoryMessage) -> str:
 
 def render_message(message: HistoryMessage, platform: str = "slack") -> list[str]:
     """One message as XML lines; attribute values quoted, text escaped."""
-    attrs = _message_attrs(platform, message) + _attr_text(message.extra_attrs)
+    attrs = _message_attrs(platform, message)
+    if message.is_bot and message.agent_name is not None:
+        attrs += f" agent={quoteattr(message.agent_name)}"
+    attrs += _attr_text(message.extra_attrs)
     text = escape(message.text)
     if not message.attachments:
         return [f"<message{attrs}>{text}</message>"]

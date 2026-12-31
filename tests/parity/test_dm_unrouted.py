@@ -47,6 +47,10 @@ SETTINGS = Settings.model_validate(
 # Each module that turns a DM decision into what the person sees, and the tests pinning
 # what an unrouted workspace gets there (the same as before routing).
 ADAPTERS: dict[str, tuple[str, ...]] = {
+    "adapters/cli/daimon/adapters/cli/commands/who_answers.py": (
+        "packages/adapters/cli/tests/commands/test_who_answers.py::"
+        "test_dm_preview_when_unrouted_ignores_saved_pick",
+    ),
     "adapters/discord/daimon/adapters/discord/commands/direct_messages.py": (
         "packages/adapters/discord/tests/commands/test_cold_direct_messages.py::"
         "test_cold_dm_when_unrouted_then_only_the_default_answers",

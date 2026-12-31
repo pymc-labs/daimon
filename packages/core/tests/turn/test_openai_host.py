@@ -16,6 +16,7 @@ import httpx
 import pytest
 from daimon.core import channel_backend, usage_recording
 from daimon.core.turn import openai_host
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai, runtime_for
 from daimon.core.turn.openai_late_usage import LateUsage
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
@@ -38,6 +39,8 @@ from mux.state.operations import request_digest
 from openai import AsyncOpenAI
 from structlog.testing import capture_logs
 
+from ._observed_store import ObservedStore
+from ._room_grant import with_room_grant
 from .test_provider_dispatch import (
     ACCOUNT,
     PROFILE,
@@ -537,9 +540,21 @@ async def test_native_preparation_binding_and_reuse(composed):
 @pytest.mark.parametrize("final_space", ["south", ""])
 @pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_openai_adopts_room_space_without_losing_its_session(
-    composed, final_space, reuse_existing
+    composed, final_space, reuse_existing, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline")
     request, _, store, _, _ = composed
+    request = replace(
+        request,
+        admission=with_room_grant(
+            request.admission,
+            tenant_id=TENANT,
+            channel_id=REVISION.channel.channel_id,
+            thread_id="thread",
+        ),
+        continuity_decision=None,
+    )
+    assert request.continuity.room_answer
     before = await prepare_openai(request)
     after = await prepare_openai(replace(request, space_binding="north"))
     assert after.reused and after.session_ref == before.session_ref
@@ -562,7 +577,92 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert south.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
-    assert moved.continuity.crossed_space
+    assert moved.continuity.clean_start
+    if reuse_existing:
+        assert moved.continuity.applied == ("space_binding",)
+
+
+async def test_openai_place_continuation_prepares_without_a_write_or_lease(composed):
+    from daimon.testing.hang_limit import hang_limit
+
+    request, wire, store, _, _ = composed
+    await prepare_openai(request)
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        account_id=SCOPE.account_id,
+    )
+    stamped = await store.get_binding(slot)
+    assert stamped is not None
+    unstamped = stamped.model_copy(
+        update={
+            "native_refs": {k: v for k, v in stamped.native_refs.items() if k != "answers"},
+            "generation": stamped.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=stamped.generation)
+    held = await store.acquire_lease(
+        slot, holder="first", turn_id="first-root", now=datetime.now(UTC), ttl=timedelta(minutes=5)
+    )
+    observed = ObservedStore(store)
+    second_request = replace(
+        request,
+        deps=replace(request.deps, state_store=observed),  # pyright: ignore[reportArgumentType]
+        continuity_decision=ContinuityDecision("place", True),
+    )
+    second = await prepare_openai(second_request)
+    assert second.reused and observed.binding_writes == observed.lease_attempts == 0
+    assert await store.get_binding(slot) == unstamped
+    sends_before = len(
+        [r for r in wire.requests if r.method == "POST" and r.url.path.endswith("/events")]
+    )
+    task = asyncio.create_task(run_host_turn(second_request, second, "queued question"))
+    async with hang_limit("the prepared room turn to queue behind its predecessor"):
+        await observed.blocked.wait()
+        await store.release_lease(held)
+        await task
+    sends_after = len(
+        [r for r in wire.requests if r.method == "POST" and r.url.path.endswith("/events")]
+    )
+    assert sends_after == sends_before + 1
+    assert await store.get_binding(slot) == unstamped
+
+
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_openai_checks_recorded_answer_before_native_session_reuse(composed, recorded):
+    request, _, store, _, _ = composed
+    request = replace(request, continuity_decision=ContinuityDecision("space", True))
+    await prepare_openai(request)
+    slot = Slot(
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_openai(request)
+    assert not next_turn.reused
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with request.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+            agent_id=request.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
 
 
 @pytest.mark.parametrize("moved", [False, True])
@@ -575,7 +675,7 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
     wire.artifacts["chart"] = b"plot"
     wire.upload_size = 4
     second = await prepare_openai(replace(dm, space_binding="south") if moved else dm)
-    assert not second.reused and second.continuity.crossed_space is moved
+    assert not second.reused and second.continuity.clean_start is moved
     creates = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
     files = [f for f in json.loads(creates[-1].content)["environment"].get("files", ())]
     if moved:
@@ -1994,10 +2094,12 @@ async def prechange_controls(composed, request):
     return application, wire, store, runtime, spec, slot, digest, key
 
 
-async def test_prechange_binding_reuses_native_session_without_replacement(prechange_controls):
+@pytest.mark.parametrize("answer_source", ["space", "place"])
+async def test_prechange_binding_follows_the_answer_source(prechange_controls, answer_source):
     from daimon.core.stores.mux_state import PostgresStateStore
 
     application, wire, store, runtime, _, slot, digest, _ = prechange_controls
+    application = replace(application, continuity_decision=ContinuityDecision(answer_source, True))
     binding = ProviderBinding(
         id=str(uuid5(NAMESPACE_URL, "openai:binding:" + slot.model_dump_json())),
         thread=slot.thread,
@@ -2021,11 +2123,18 @@ async def test_prechange_binding_reuses_native_session_without_replacement(prech
         store = PostgresStateStore(application.deps.sessionmaker)
         application = replace(application, deps=replace(application.deps, state_store=store))
     prepared = await prepare_openai(application)
-    assert prepared.reused and prepared.session_ref.id == SESSION_ID
+    assert prepared.reused is (answer_source == "place")
+    assert prepared.continuity.clean_start is (answer_source == "space")
+    assert not prepared.continuity.user_prefix and not prepared.continuity.files
     retained = await store.get_binding(slot)
-    assert retained == binding and retained.native_refs["plan_digest"] == digest
-    assert not any(request.method == "POST" for request in wire.requests)
-    assert all(request.method == "GET" for request in wire.requests)
+    assert retained is not None
+    if answer_source == "space":
+        assert retained.generation == binding.generation + 1
+        assert retained.native_refs["answers"] == application.admission.agent.id
+        assert any(request.method == "POST" for request in wire.requests)
+    else:
+        assert retained == binding
+        assert not any(request.method == "POST" for request in wire.requests)
 
 
 async def test_prechange_processed_creation_receipt_recovers_same_key_and_session(

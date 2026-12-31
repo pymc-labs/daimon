@@ -24,6 +24,7 @@ import pytest
 from daimon.core import mcp_tool_call
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings
+from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.host_calls import press_host_call
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding
@@ -238,7 +239,7 @@ async def _say(app: _App, sessions: async_sessionmaker[AsyncSession], turns: _Tu
         # patch-ok: the model's step, as every parity driver scripts it
         patch(seam, turns.run),
         # patch-ok: the suite's Discord thread has no history to read
-        patch(history, new_callable=AsyncMock, return_value=None),
+        patch(history, new_callable=AsyncMock, return_value=RecentMessages()),
         unsuperseded_continuations(),
     ):
         if app.platform == "slack":
