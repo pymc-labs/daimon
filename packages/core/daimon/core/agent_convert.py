@@ -1,11 +1,11 @@
 """Convert an agent between Managed Agents and a Daimon-owned record, either way.
 
-Convert by delete: the new agent is created under the same name, every row keyed
-by the old one moves to it in one transaction (`stores.agent_rekey`), then the old
-one is archived through the raw port. The replacement keeps the rules for the
-shared name.
-It keeps the servers in its definition, whose keys are among those rows.
+Create a replacement under the same name, re-key the old agent's rows in one
+transaction (`stores.agent_rekey`), then archive the old agent through the raw
+port. The replacement keeps the rules for the shared name and the servers in its
+definition. A memory pointer follows the agent if its key is free at the destination.
 Each step is safe to repeat, so a re-run after a crash finishes the move.
+Both entry points accept settings for compatibility with existing callers.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import create_owned_record, keyless_model, owned_scope
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.memory_carry import CarriedMemory, carry_memory, memory_receipt
 from daimon.core.model_hosts import agent_host_rule
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
@@ -69,19 +68,18 @@ _SKILL_ERRORS = (AnthropicError, DaimonError, MuxError, ValueError, zipfile.BadZ
 
 @dataclass(frozen=True)
 class ConvertedAgent:
-    """The new agent, the skills and memory it carries over, and the skills left off."""
+    """The new agent, the skills it carries over, and the skills left off."""
 
     agent: BetaManagedAgentsAgent
     dropped_skills: tuple[str, ...]
     copied_skills: tuple[str, ...] = ()
     kept_skills: tuple[str, ...] = ()
     """Skills an earlier run of the same move already copied."""
-    memory: CarriedMemory | None = None
 
 
 def move_receipt(converted: ConvertedAgent) -> tuple[str, ...]:
-    """The lines telling the person what came along (skills, memory) and what did not."""
-    lines: list[str] = [] if converted.memory is None else [memory_receipt(converted.memory)]
+    """Tell the person which skills came along and which were left off."""
+    lines: list[str] = []
     if converted.copied_skills:
         lines.append(f"Skills copied: {', '.join(converted.copied_skills)}.")
     if converted.kept_skills:
@@ -162,15 +160,6 @@ async def convert_agent_to_daimon(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=source.id, new_id=created.id
         )
-        memory = await carry_memory(
-            anthropic,
-            sessionmaker,
-            tenant_id=tenant_id,
-            old_ma_agent_id=source.id,
-            ma_agent_id=created.id,
-            agent_name=name,
-            settings=settings,
-        )
         backend = managed_agents(
             anthropic, scope=scope, resources=frozenset({("agent", source.id)})
         )
@@ -193,7 +182,7 @@ async def convert_agent_to_daimon(
         agent_id=created.id,
         provider=target.provider,
     )
-    return ConvertedAgent(created, dropped, copied, kept, memory)
+    return ConvertedAgent(created, dropped, copied, kept)
 
 
 async def convert_agent_to_anthropic(
@@ -253,15 +242,6 @@ async def convert_agent_to_anthropic(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=record.ref.id, new_id=created.id
         )
-        memory = await carry_memory(
-            anthropic,
-            sessionmaker,
-            tenant_id=tenant_id,
-            old_ma_agent_id=record.ref.id,
-            ma_agent_id=created.id,
-            agent_name=name,
-            settings=settings,
-        )
         records, writer = SelfHostedAgents(sessionmaker), owned_scope(tenant_id, None)
         await records.archive(
             writer, records.record_ref(writer, record.ref.id), key=f"convert:{record.ref.id}"
@@ -280,7 +260,7 @@ async def convert_agent_to_anthropic(
         agent_id=created.id,
         provider=DEFAULT_BACKEND,
     )
-    return ConvertedAgent(created, dropped, copied, memory=memory)
+    return ConvertedAgent(created, dropped, copied)
 
 
 async def _copy_skills_to_record(

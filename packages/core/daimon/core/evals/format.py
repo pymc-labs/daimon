@@ -718,7 +718,9 @@ class ContextEntry(FormatModel):
 
 
 class AgentContext(FormatModel):
-    memory: list[MemoryEntry] | None = None
+    memory: list[MemoryEntry] | None = Field(
+        default=None, description="Accepted in stored cases and ignored during runs."
+    )
     context: list[ContextEntry] | None = None
     previous_session: str | None = None
 

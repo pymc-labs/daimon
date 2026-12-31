@@ -443,3 +443,13 @@ async def test_setup_foreign_tag_keeps_exact_unavailable_copy() -> None:
             await get_setup_agent(after, tenant_id=TENANT, ma_agent_id="exact")
         assert str(error.value) == ("That agent is no longer available here. Choose another agent.")
     equal_requests(old, new)
+
+
+async def test_a_create_that_loses_the_race_for_a_path_on_anthropic_says_so() -> None:
+    taken = httpx.Response(409, json={"type": "error", "error": {"type": "conflict_error"}})
+    transport = ScriptedTransport(
+        deque([ScriptedReply("POST", "/v1/memory_stores/store/memories", taken)] * 3)
+    )
+    async with transport.client() as client:
+        store = AnthropicMemoryStore(client, "store", resource_scope(tenant_id="1"))
+        assert await store.create("/a.md", "one") is False
