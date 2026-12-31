@@ -19,6 +19,10 @@ This repo holds generic platform and workflow primitives only. A workflow or
 process that belongs to one company, including the company that maintains
 Daimon, lives in that company's own private repo.
 
+PyMC Labs staff: also set up the team's private companion repo. Company
+workflows and deployment live there, and its setup script loads the staff rules
+into this checkout.
+
 Commits and PR titles follow Conventional Commits
 (`feat|fix|docs|test|refactor|perf|chore|ci`, optional scope, lowercase subject); a
 commit-msg hook and the `pr-title` check reject anything else.
