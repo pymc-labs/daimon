@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import uuid
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +39,7 @@ from daimon.core.scope_cascade import CascadeMode
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import set_turn_cap
+from daimon.core.stores.thread_participation import count_auto_responses_since
 from daimon.core.thread_classifier import ClassifierOutcome
 from daimon.core.thread_participation import (
     ClassifierVerdict,
@@ -335,6 +338,34 @@ async def test_classifier_silence_runs_no_turn(
     assert len(classifier.calls) == 1 and turns == [] and recorded == [], (
         "a silenced burst costs one classifier call and leaves no turn or ledger row"
     )
+
+
+async def test_no_configured_agent_and_no_spaces_spends_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    classifier: _FakeClassifier,
+) -> None:
+    await _follow_thread(db_session_factory, tenant_id)
+    runtime = _make_runtime(db_session_factory, quiet_seconds=30.0)
+    bot = make_bot(replace(runtime, deployment_default=DeploymentDefault()))
+    turns = _stub_turn(bot)
+
+    await bot.on_message(_thread_message(_make_thread(), content="what do you think?"))
+    with structlog.testing.capture_logs() as logs:
+        await _fire_pending_batch(bot, tenant_id)
+
+    skipped = [e.get("reason") for e in logs if e["event"] == "thread_participation.skipped"]
+    assert skipped == ["agent_refused"], "the missing agent is what stopped it"
+    assert [e for e in logs if e["event"] == "thread_participation.decision_failed"] == []
+    async with db_session_factory() as session:
+        ledger_rows = await count_auto_responses_since(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            thread_id=str(THREAD_ID),
+            since=datetime.now(UTC) - timedelta(hours=1),
+        )
+    assert (len(classifier.calls), len(turns), ledger_rows) == (0, 0, 0)
 
 
 async def test_a_mention_during_the_quiet_window_takes_the_batch(
