@@ -27,9 +27,6 @@ _HANDOFFS: dict[str, dict[str, tuple[int, str]]] = {
     "packages/core/daimon/core/backend_refusals.py": {
         "convert_agent_to_anthropic": (1, "edit.settings"),
     },
-    "packages/core/daimon/core/evals/runner/turns.py": {
-        "ensure_memory_store_and_mount": (1, "deps.settings"),
-    },
     "packages/core/daimon/core/headless_runner.py": {"create_session": (1, "feature_settings")},
     "packages/core/daimon/core/host_memory.py": {
         "selfhosted_store": (1, "self._settings"),
