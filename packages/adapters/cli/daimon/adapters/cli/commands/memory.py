@@ -1,9 +1,9 @@
-"""`daimon memory` — read-only view of an agent's MA memory store.
+"""`daimon memory` — inspect stored agent memory or run an inventory-led purge.
 
 `personal-report` scans every agent's SHARED store for entries that look
 personal (`daimon.core.memory_personal_scan`) and prints, per agent, a count
-and a few redacted examples. Like the rest of this group it only reads: it
-never moves, edits or deletes a memory.
+and a few redacted examples without changing memory. The purge commands
+inventory, delete and verify stored agent memory.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
 from pydantic import BaseModel
 from rich.console import Console
 
-memory_app = typer.Typer(help="Inspect an agent's persistent memory (read-only)")
+memory_app = typer.Typer(help="Inspect or remove stored agent memory")
 
 _VALID_PLATFORMS = ("discord", "cli", "slack", "teams")
 
@@ -276,3 +276,8 @@ def memory_personal_report_command(
             )
 
     run_cli(_with_defaults(), console=console)
+
+
+from daimon.adapters.cli.commands.memory_purge import register as _register_purge  # noqa: E402
+
+_register_purge(memory_app)

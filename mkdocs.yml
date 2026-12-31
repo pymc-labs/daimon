@@ -21,6 +21,7 @@ nav:
       - Self-hosted harness: self-hosted-harness.md
       - Who runs a model: model-hosts.md
       - Operations: operations.md
+      - Delete stored agent memory: delete-memory.md
       - Switch day: switch-day.md
       - Operator tokens: operator-tokens.md
       - Allowed workspaces: allowed-workspaces.md
