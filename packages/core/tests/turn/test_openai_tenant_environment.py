@@ -1,10 +1,14 @@
 """A tenant's hosted OpenAI environment is created once, on its first real GPT root turn."""
 
 import asyncio
+import itertools
 import json
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -17,10 +21,12 @@ from daimon.core.turn.openai_environment import (
     operation_key,
     tenant_environment,
 )
+from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
-from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
+from mux.contracts.ids import Page, PageRequest, Provider, ResourceRef, Revision, Scope
 from mux.contracts.resources import Environment, EnvironmentFilter, EnvironmentSpec
 from mux.state.memory import MemoryStateStore
+from mux.testing.drivers.anthropic.ma import MARouter
 
 from .test_declared_drop_preparation import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
@@ -437,7 +443,7 @@ async def test_the_setup_refusal_reaches_the_person_through_preparation(provisio
 
 
 @pytest.fixture
-async def fresh_tenant(switched_request, monkeypatch, tmp_path):
+async def fresh_tenant(db_clean, switched_request, monkeypatch, tmp_path):
     from daimon.core.turn.prepare import admitted_session_scope
     from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
     from daimon.core.turn.runtimes import build_channel_runtime
@@ -538,6 +544,920 @@ async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fres
     assert {r.headers.get("OpenAI-Project") for r in wire.requests} == {None}, (
         "unset, no call names a project: the key's default project applies"
     )
+
+
+# Saved ID, target, destination, place choice, sandbox pin, check verdict, fire outcome.
+# For the unsavable rows, the last column identifies the write the fixture cannot make.
+_JOB_FIRE_EXPECTATIONS = """\
+current anthropic channel off off listed ran
+current anthropic channel off on listed ran
+current anthropic channel on off listed ran
+current anthropic channel on on listed ran
+current anthropic pinned off off breaks backend_unsupported
+current anthropic pinned off on breaks backend_unsupported
+current anthropic pinned on off breaks sandbox_required
+current anthropic pinned on on breaks sandbox_required
+current anthropic cleared off off listed ran
+current anthropic cleared off on listed ran
+current anthropic cleared on off listed ran
+current anthropic cleared on on listed ran
+current anthropic thread off off unknown ran
+current anthropic thread off on unknown ran
+current anthropic thread on off unknown ran
+current anthropic thread on on unknown ran
+current anthropic dm off off unknown ran
+current anthropic dm off on unknown ran
+current anthropic dm on off unknown ran
+current anthropic dm on on unknown ran
+current openai channel off off breaks backend_unsupported
+current openai channel off on breaks backend_unsupported
+current openai channel on off breaks sandbox_required
+current openai channel on on unknown ran
+current openai pinned off off breaks backend_unsupported
+current openai pinned off on breaks backend_unsupported
+current openai pinned on off breaks sandbox_required
+current openai pinned on on unknown backend_unsupported
+current openai cleared off off breaks backend_unsupported
+current openai cleared off on breaks backend_unsupported
+current openai cleared on off breaks sandbox_required
+current openai cleared on on unknown ran
+current openai thread off off unknown ran
+current openai thread off on unknown ran
+current openai thread on off unknown ran
+current openai thread on on unknown ran
+current openai dm off off unknown ran
+current openai dm off on unknown ran
+current openai dm on off unknown private_provider
+current openai dm on on unknown private_provider
+current gemini channel off off breaks backend_unsupported
+current gemini channel off on breaks backend_unsupported
+current gemini channel on off listed ran
+current gemini channel on on listed ran
+current gemini pinned off off breaks backend_unsupported
+current gemini pinned off on breaks backend_unsupported
+current gemini pinned on off breaks sandbox_required
+current gemini pinned on on breaks sandbox_required
+current gemini cleared off off breaks backend_unsupported
+current gemini cleared off on breaks backend_unsupported
+current gemini cleared on off listed ran
+current gemini cleared on on listed ran
+current gemini thread off off unknown ran
+current gemini thread off on unknown ran
+current gemini thread on off unknown ran
+current gemini thread on on unknown ran
+current gemini dm off off unknown ran
+current gemini dm off on unknown ran
+current gemini dm on off unknown private_provider
+current gemini dm on on unknown private_provider
+current selfhosted channel off off cannot_save target_save
+current selfhosted channel off on cannot_save target_save
+current selfhosted channel on off cannot_save target_save
+current selfhosted channel on on cannot_save target_save
+current selfhosted pinned off off cannot_save target_save
+current selfhosted pinned off on cannot_save target_save
+current selfhosted pinned on off cannot_save target_save
+current selfhosted pinned on on cannot_save target_save
+current selfhosted cleared off off cannot_save target_save
+current selfhosted cleared off on cannot_save target_save
+current selfhosted cleared on off cannot_save target_save
+current selfhosted cleared on on cannot_save target_save
+current selfhosted thread off off cannot_save target_save
+current selfhosted thread off on cannot_save target_save
+current selfhosted thread on off cannot_save target_save
+current selfhosted thread on on cannot_save target_save
+current selfhosted dm off off cannot_save target_save
+current selfhosted dm off on cannot_save target_save
+current selfhosted dm on off cannot_save target_save
+current selfhosted dm on on cannot_save target_save
+retired_same anthropic channel off off listed ran
+retired_same anthropic channel off on listed ran
+retired_same anthropic channel on off listed ran
+retired_same anthropic channel on on listed ran
+retired_same anthropic pinned off off breaks backend_unsupported
+retired_same anthropic pinned off on breaks backend_unsupported
+retired_same anthropic pinned on off breaks sandbox_required
+retired_same anthropic pinned on on breaks sandbox_required
+retired_same anthropic cleared off off listed ran
+retired_same anthropic cleared off on listed ran
+retired_same anthropic cleared on off listed ran
+retired_same anthropic cleared on on listed ran
+retired_same anthropic thread off off unknown ran
+retired_same anthropic thread off on unknown ran
+retired_same anthropic thread on off unknown ran
+retired_same anthropic thread on on unknown ran
+retired_same anthropic dm off off unknown ran
+retired_same anthropic dm off on unknown ran
+retired_same anthropic dm on off unknown ran
+retired_same anthropic dm on on unknown ran
+retired_same openai channel off off breaks backend_unsupported
+retired_same openai channel off on breaks backend_unsupported
+retired_same openai channel on off breaks sandbox_required
+retired_same openai channel on on unknown ran
+retired_same openai pinned off off breaks backend_unsupported
+retired_same openai pinned off on breaks backend_unsupported
+retired_same openai pinned on off breaks sandbox_required
+retired_same openai pinned on on unknown backend_unsupported
+retired_same openai cleared off off breaks backend_unsupported
+retired_same openai cleared off on breaks backend_unsupported
+retired_same openai cleared on off breaks sandbox_required
+retired_same openai cleared on on unknown ran
+retired_same openai thread off off unknown ran
+retired_same openai thread off on unknown ran
+retired_same openai thread on off unknown ran
+retired_same openai thread on on unknown ran
+retired_same openai dm off off cannot_save private_save
+retired_same openai dm off on cannot_save private_save
+retired_same openai dm on off cannot_save private_save
+retired_same openai dm on on cannot_save private_save
+retired_same gemini channel off off breaks backend_unsupported
+retired_same gemini channel off on breaks backend_unsupported
+retired_same gemini channel on off listed ran
+retired_same gemini channel on on listed ran
+retired_same gemini pinned off off breaks backend_unsupported
+retired_same gemini pinned off on breaks backend_unsupported
+retired_same gemini pinned on off breaks sandbox_required
+retired_same gemini pinned on on breaks sandbox_required
+retired_same gemini cleared off off breaks backend_unsupported
+retired_same gemini cleared off on breaks backend_unsupported
+retired_same gemini cleared on off listed ran
+retired_same gemini cleared on on listed ran
+retired_same gemini thread off off unknown ran
+retired_same gemini thread off on unknown ran
+retired_same gemini thread on off unknown ran
+retired_same gemini thread on on unknown ran
+retired_same gemini dm off off cannot_save private_save
+retired_same gemini dm off on cannot_save private_save
+retired_same gemini dm on off cannot_save private_save
+retired_same gemini dm on on cannot_save private_save
+retired_same selfhosted channel off off cannot_save retired_save
+retired_same selfhosted channel off on cannot_save retired_save
+retired_same selfhosted channel on off cannot_save retired_save
+retired_same selfhosted channel on on cannot_save retired_save
+retired_same selfhosted pinned off off cannot_save retired_save
+retired_same selfhosted pinned off on cannot_save retired_save
+retired_same selfhosted pinned on off cannot_save retired_save
+retired_same selfhosted pinned on on cannot_save retired_save
+retired_same selfhosted cleared off off cannot_save retired_save
+retired_same selfhosted cleared off on cannot_save retired_save
+retired_same selfhosted cleared on off cannot_save retired_save
+retired_same selfhosted cleared on on cannot_save retired_save
+retired_same selfhosted thread off off cannot_save retired_save
+retired_same selfhosted thread off on cannot_save retired_save
+retired_same selfhosted thread on off cannot_save retired_save
+retired_same selfhosted thread on on cannot_save retired_save
+retired_same selfhosted dm off off cannot_save retired_save
+retired_same selfhosted dm off on cannot_save retired_save
+retired_same selfhosted dm on off cannot_save retired_save
+retired_same selfhosted dm on on cannot_save retired_save
+retired_other anthropic channel off off breaks backend_unsupported
+retired_other anthropic channel off on breaks backend_unsupported
+retired_other anthropic channel on off breaks backend_unsupported
+retired_other anthropic channel on on breaks backend_unsupported
+retired_other anthropic pinned off off breaks backend_unsupported
+retired_other anthropic pinned off on breaks backend_unsupported
+retired_other anthropic pinned on off breaks sandbox_required
+retired_other anthropic pinned on on breaks sandbox_required
+retired_other anthropic cleared off off breaks backend_unsupported
+retired_other anthropic cleared off on breaks backend_unsupported
+retired_other anthropic cleared on off breaks backend_unsupported
+retired_other anthropic cleared on on breaks backend_unsupported
+retired_other anthropic thread off off unknown ran
+retired_other anthropic thread off on unknown ran
+retired_other anthropic thread on off unknown ran
+retired_other anthropic thread on on unknown ran
+retired_other anthropic dm off off cannot_save private_save
+retired_other anthropic dm off on cannot_save private_save
+retired_other anthropic dm on off cannot_save private_save
+retired_other anthropic dm on on cannot_save private_save
+retired_other openai channel off off listed ran
+retired_other openai channel off on listed ran
+retired_other openai channel on off listed ran
+retired_other openai channel on on listed ran
+retired_other openai pinned off off breaks backend_unsupported
+retired_other openai pinned off on breaks backend_unsupported
+retired_other openai pinned on off breaks sandbox_required
+retired_other openai pinned on on unknown backend_unsupported
+retired_other openai cleared off off listed ran
+retired_other openai cleared off on listed ran
+retired_other openai cleared on off listed ran
+retired_other openai cleared on on listed ran
+retired_other openai thread off off unknown ran
+retired_other openai thread off on unknown ran
+retired_other openai thread on off unknown ran
+retired_other openai thread on on unknown ran
+retired_other openai dm off off unknown ran
+retired_other openai dm off on unknown ran
+retired_other openai dm on off unknown private_provider
+retired_other openai dm on on unknown private_provider
+retired_other gemini channel off off breaks backend_unsupported
+retired_other gemini channel off on breaks backend_unsupported
+retired_other gemini channel on off listed ran
+retired_other gemini channel on on listed ran
+retired_other gemini pinned off off breaks backend_unsupported
+retired_other gemini pinned off on breaks backend_unsupported
+retired_other gemini pinned on off breaks sandbox_required
+retired_other gemini pinned on on breaks sandbox_required
+retired_other gemini cleared off off breaks backend_unsupported
+retired_other gemini cleared off on breaks backend_unsupported
+retired_other gemini cleared on off listed ran
+retired_other gemini cleared on on listed ran
+retired_other gemini thread off off unknown ran
+retired_other gemini thread off on unknown ran
+retired_other gemini thread on off unknown ran
+retired_other gemini thread on on unknown ran
+retired_other gemini dm off off cannot_save private_save
+retired_other gemini dm off on cannot_save private_save
+retired_other gemini dm on off cannot_save private_save
+retired_other gemini dm on on cannot_save private_save
+retired_other selfhosted channel off off cannot_save target_save
+retired_other selfhosted channel off on cannot_save target_save
+retired_other selfhosted channel on off cannot_save target_save
+retired_other selfhosted channel on on cannot_save target_save
+retired_other selfhosted pinned off off cannot_save target_save
+retired_other selfhosted pinned off on cannot_save target_save
+retired_other selfhosted pinned on off cannot_save target_save
+retired_other selfhosted pinned on on cannot_save target_save
+retired_other selfhosted cleared off off cannot_save target_save
+retired_other selfhosted cleared off on cannot_save target_save
+retired_other selfhosted cleared on off cannot_save target_save
+retired_other selfhosted cleared on on cannot_save target_save
+retired_other selfhosted thread off off cannot_save target_save
+retired_other selfhosted thread off on cannot_save target_save
+retired_other selfhosted thread on off cannot_save target_save
+retired_other selfhosted thread on on cannot_save target_save
+retired_other selfhosted dm off off cannot_save private_save
+retired_other selfhosted dm off on cannot_save private_save
+retired_other selfhosted dm on off cannot_save private_save
+retired_other selfhosted dm on on cannot_save private_save
+retired_none anthropic channel off off listed ran
+retired_none anthropic channel off on listed ran
+retired_none anthropic channel on off listed ran
+retired_none anthropic channel on on listed ran
+retired_none anthropic pinned off off breaks backend_unsupported
+retired_none anthropic pinned off on breaks backend_unsupported
+retired_none anthropic pinned on off breaks sandbox_required
+retired_none anthropic pinned on on breaks sandbox_required
+retired_none anthropic cleared off off listed ran
+retired_none anthropic cleared off on listed ran
+retired_none anthropic cleared on off listed ran
+retired_none anthropic cleared on on listed ran
+retired_none anthropic thread off off unknown ran
+retired_none anthropic thread off on unknown ran
+retired_none anthropic thread on off unknown ran
+retired_none anthropic thread on on unknown ran
+retired_none anthropic dm off off unknown ran
+retired_none anthropic dm off on unknown ran
+retired_none anthropic dm on off unknown ran
+retired_none anthropic dm on on unknown ran
+retired_none openai channel off off breaks backend_unsupported
+retired_none openai channel off on breaks backend_unsupported
+retired_none openai channel on off breaks sandbox_required
+retired_none openai channel on on unknown ran
+retired_none openai pinned off off breaks backend_unsupported
+retired_none openai pinned off on breaks backend_unsupported
+retired_none openai pinned on off breaks sandbox_required
+retired_none openai pinned on on unknown backend_unsupported
+retired_none openai cleared off off breaks backend_unsupported
+retired_none openai cleared off on breaks backend_unsupported
+retired_none openai cleared on off breaks sandbox_required
+retired_none openai cleared on on unknown ran
+retired_none openai thread off off unknown ran
+retired_none openai thread off on unknown ran
+retired_none openai thread on off unknown ran
+retired_none openai thread on on unknown ran
+retired_none openai dm off off unknown ran
+retired_none openai dm off on unknown ran
+retired_none openai dm on off unknown private_provider
+retired_none openai dm on on unknown private_provider
+retired_none gemini channel off off breaks backend_unsupported
+retired_none gemini channel off on breaks backend_unsupported
+retired_none gemini channel on off listed ran
+retired_none gemini channel on on listed ran
+retired_none gemini pinned off off breaks backend_unsupported
+retired_none gemini pinned off on breaks backend_unsupported
+retired_none gemini pinned on off breaks sandbox_required
+retired_none gemini pinned on on breaks sandbox_required
+retired_none gemini cleared off off breaks backend_unsupported
+retired_none gemini cleared off on breaks backend_unsupported
+retired_none gemini cleared on off listed ran
+retired_none gemini cleared on on listed ran
+retired_none gemini thread off off unknown ran
+retired_none gemini thread off on unknown ran
+retired_none gemini thread on off unknown ran
+retired_none gemini thread on on unknown ran
+retired_none gemini dm off off unknown ran
+retired_none gemini dm off on unknown ran
+retired_none gemini dm on off unknown private_provider
+retired_none gemini dm on on unknown private_provider
+retired_none selfhosted channel off off cannot_save target_save
+retired_none selfhosted channel off on cannot_save target_save
+retired_none selfhosted channel on off cannot_save target_save
+retired_none selfhosted channel on on cannot_save target_save
+retired_none selfhosted pinned off off cannot_save target_save
+retired_none selfhosted pinned off on cannot_save target_save
+retired_none selfhosted pinned on off cannot_save target_save
+retired_none selfhosted pinned on on cannot_save target_save
+retired_none selfhosted cleared off off cannot_save target_save
+retired_none selfhosted cleared off on cannot_save target_save
+retired_none selfhosted cleared on off cannot_save target_save
+retired_none selfhosted cleared on on cannot_save target_save
+retired_none selfhosted thread off off cannot_save target_save
+retired_none selfhosted thread off on cannot_save target_save
+retired_none selfhosted thread on off cannot_save target_save
+retired_none selfhosted thread on on cannot_save target_save
+retired_none selfhosted dm off off cannot_save target_save
+retired_none selfhosted dm off on cannot_save target_save
+retired_none selfhosted dm on off cannot_save target_save
+retired_none selfhosted dm on on cannot_save target_save
+"""
+
+
+def _job_fire_cases():
+    cases: dict[tuple[str, str, str, bool, bool], tuple[str, str]] = {}
+    for line in _JOB_FIRE_EXPECTATIONS.splitlines():
+        agent_id, target, destination, place_choice, opt_in, verdict, fire = line.split()
+        key = (agent_id, target, destination, place_choice == "on", opt_in == "on")
+        assert key not in cases, line
+        cases[key] = (verdict, fire)
+    grid = tuple(
+        itertools.product(
+            ("current", "retired_same", "retired_other", "retired_none"),
+            ("anthropic", "openai", "gemini", "selfhosted"),
+            ("channel", "pinned", "cleared", "thread", "dm"),
+            (False, True),
+            (False, True),
+        )
+    )
+    assert cases.keys() == set(grid)
+    return tuple(
+        pytest.param(
+            *key, *cases[key], id=f"{key[0]}-{key[1]}-{key[2]}-place-{key[3]}-opt-{key[4]}"
+        )
+        for key in grid
+    )
+
+
+JOB_FIRE_STATES = _job_fire_cases()
+
+
+@pytest.mark.parametrize(
+    "agent_id_state,target,destination,channel_choices,opt_in,expected_verdict,expected_fire",
+    JOB_FIRE_STATES,
+)
+async def test_a_saved_job_check_matches_its_scheduler_fire(
+    fresh_tenant: tuple[ProviderPreparationRequest, object, FakeEnvironments],
+    switched_request: tuple[object, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id_state: str,
+    target: Provider,
+    destination: str,
+    channel_choices: bool,
+    opt_in: bool,
+    expected_verdict: str,
+    expected_fire: str,
+    record_property: Callable[[str, object], None],
+    tmp_path: Path,
+) -> None:
+    from decimal import Decimal
+
+    from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
+    from daimon.core import output_delivery
+    from daimon.core.authz import Subject
+    from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
+    from daimon.core.channel_backend import (
+        AgentBackendRefused,
+        AgentBackendService,
+        BackendActor,
+        clear_channel_backend,
+        current_backend,
+        kept_thread_backend,
+        load_backend_agent,
+        set_channel_backend,
+    )
+    from daimon.core.errors import StoreError
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.ma_resolver import new_resolver_cache
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.scheduler import run_one_tick
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.agent_backends import current
+    from daimon.core.stores.backend_check import has_thread_kept_state
+    from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
+    from daimon.core.stores.domain import BackendAgent, FeatureTarget, SandboxPin, pin_json
+    from daimon.core.stores.feature_values import get_feature_value, set_feature_value
+    from daimon.core.stores.identity import (
+        find_platform_principal,
+        get_or_create_platform_principal,
+    )
+    from daimon.core.stores.routines import create_routine, get_routine
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.testing.factories import make_ledger_entry, make_tenant_config
+    from daimon.testing.settings_mock import bare_settings
+    from mux.contracts.config import BackendConfig
+    from mux.contracts.ids import ChannelRef, ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.profiles import MANAGED_AGENTS
+
+    request, _, _ = fresh_tenant
+    router = switched_request[5]
+    assert isinstance(router, MARouter)
+    sessions = request.deps.sessionmaker
+
+    async def member(_tenant: UUID, _guild: str, _user: str) -> Membership:
+        return Membership(is_member=True)
+
+    members = CachedMembershipResolver(member)
+    if target == "gemini":
+        import httpx
+        from google import genai
+        from mux.drivers.gemini.deployment import GeminiClients
+        from mux.testing.drivers.gemini.catalog_wire import Wire as GeminiCatalogWire
+        from mux.testing.isolated_sdk import build_gemini_client
+
+        from .test_gemini_codec import interaction
+
+        catalog = GeminiCatalogWire()
+
+        def gemini_reply(native_request: httpx.Request) -> httpx.Response:
+            path = native_request.url.path
+            if "/agents" in path:
+                return catalog.handle(native_request)
+            if native_request.method == "POST" and path.endswith("/interactions"):
+                return httpx.Response(200, json=interaction("grid-interaction"))
+            if native_request.method == "GET" and path.endswith("/interactions/grid-interaction"):
+                return httpx.Response(200, json=interaction("grid-interaction"))
+            if native_request.method == "GET" and "/environments/" in path and "/files" in path:
+                return httpx.Response(200, json={"files": []})
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+
+        gemini_sdk = build_gemini_client(transport=httpx.MockTransport(gemini_reply))
+
+        class GeminiClientsForTest(GeminiClients):
+            def get(self, api_key: str) -> genai.Client:
+                return gemini_sdk
+
+            async def aclose(self) -> None:
+                await gemini_sdk.aio.aclose()
+                gemini_sdk.close()
+
+        request.deps.provider_clients._gemini = GeminiClientsForTest()  # pyright: ignore[reportPrivateUsage]
+    source = request.admission.agent
+    record_property(
+        "saved_state",
+        f"{agent_id_state}/{target}/{destination}/{channel_choices}/{opt_in}",
+    )
+    old_id = agent_id_state != "current"
+    retired_backend = (
+        target
+        if agent_id_state == "retired_same"
+        else ("openai" if target != "openai" else "anthropic")
+        if agent_id_state == "retired_other"
+        else None
+    )
+    router.add_agent_list(source)
+    router.add_agent(source)
+    if target == "anthropic" or retired_backend == "anthropic" or destination in ("thread", "dm"):
+        import httpx
+        from mux.testing.drivers.anthropic.ma import sse_response
+        from mux.testing.drivers.anthropic.ma_models import ma_session
+
+        session_body = ma_session(agent=source, environment_id=request.admission.environment.id)
+
+        def create_managed_session(incoming: httpx.Request, _match: object) -> httpx.Response:
+            nonlocal session_body
+            metadata = {
+                str(key): str(value)
+                for key, value in json.loads(incoming.content).get("metadata", {}).items()
+            }
+            session_body = ma_session(
+                agent=source,
+                environment_id=request.admission.environment.id,
+                metadata=metadata,
+            )
+            return httpx.Response(200, json=session_body.model_dump(mode="json"))
+
+        router.add("POST", r"/v1/sessions", create_managed_session)
+        router.add(
+            "GET",
+            r"/v1/sessions/[^/]+",
+            lambda _request, _match: httpx.Response(200, json=session_body.model_dump(mode="json")),
+        )
+        router.add(
+            "POST",
+            r"/v1/sessions/[^/]+/events",
+            lambda _request, _match: httpx.Response(200, json={}),
+        )
+        router.add(
+            "GET",
+            r"/v1/sessions/[^/]+/events/stream",
+            lambda _request, _match: sse_response(
+                [
+                    {
+                        "id": "evt_1",
+                        "type": "agent.message",
+                        "processed_at": datetime.now(UTC).isoformat(),
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                    {
+                        "id": "evt_2",
+                        "type": "session.status_idle",
+                        "processed_at": datetime.now(UTC).isoformat(),
+                        "stop_reason": {"type": "end_turn"},
+                    },
+                ]
+            ),
+        )
+        router.add(
+            "GET", r"/v1/files", lambda _request, _match: httpx.Response(200, json={"data": []})
+        )
+    if old_id:
+        import httpx
+
+        router.add(
+            "GET",
+            r"/v1/agents/retired-agent",
+            lambda _request, _match: httpx.Response(404, json={"error": {"message": "not found"}}),
+        )
+    router.add_environment_list(request.admission.environment)
+    tenant_id = request.tenant_id
+    starting_revision = request.admission.backend_revision
+    assert starting_revision is not None
+    channel_id = starting_revision.channel.channel_id
+    owner_id = "999" if destination == "dm" else request.external_user_id
+    agent_name = request.admission.config.agent_name
+    assert agent_name is not None
+    settings = bare_settings()
+    settings = settings.model_copy(
+        update={
+            "turn": settings.turn.model_copy(
+                update={"channel_backends": channel_choices, "agent_backends": True}
+            )
+        }
+    )
+    loaded_agent = await load_backend_agent(
+        request.deps.anthropic,
+        sessions,
+        tenant_id=tenant_id,
+        agent_name=agent_name,
+        actual_agent=source,
+    )
+    async with sessions() as session:
+        original = await current(
+            session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id)
+        )
+        assert original is not None
+    service = AgentBackendService(sessions, enabled=True)
+    actor = BackendActor(tenant_id, request.admission.account_id, Subject(is_admin=True))
+    if retired_backend is not None:
+        retired = BackendAgent(
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
+            name=agent_name,
+            configuration_digest="retired",
+        )
+        try:
+            await service.set_backend(retired, retired_backend, 0, actor)
+        except AgentBackendRefused as refused:
+            assert (expected_verdict, expected_fire) == ("cannot_save", "retired_save")
+            assert retired_backend == "selfhosted" and refused.reason == "model_not_selectable"
+            record_property("cannot_be_saved_by", "AgentBackendService.set_backend")
+            return
+        async with sessions() as session:
+            stored_retired = await current(session, tenant_id, retired.agent_id)
+            assert stored_retired is not None and stored_retired.backend == retired_backend
+    before = await service.set_backend(loaded_agent, "anthropic", original.local, actor)
+    assert settings.turn.channel_backends is channel_choices
+    async with sessions.begin() as session:
+        tenant = await get_tenant(session, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(
+            session,
+            tenant=tenant,
+            agent_name=agent_name,
+            environment_name=request.admission.config.environment_name,
+        )
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+        principal = None
+        if destination != "dm":
+            principal = await get_or_create_platform_principal(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                external_id=request.external_user_id,
+            )
+        if destination == "dm":
+            await set_dm_enabled(session, tenant_id=tenant_id, enabled=True)
+            await set_dm_agent_name(session, tenant_id=tenant_id, agent_name=agent_name)
+        try:
+            job = await create_routine(
+                session,
+                tenant_id=tenant_id,
+                created_by_user_id=owner_id,
+                agent_id="retired-agent" if old_id else source.id,
+                agent_name=agent_name,
+                cron_expr="0 9 * * *",
+                timezone_="UTC",
+                trigger_message="report",
+                destination_kind=(
+                    "thread"
+                    if destination == "thread"
+                    else "dm"
+                    if destination == "dm"
+                    else "channel"
+                ),
+                destination_id=(
+                    "kept-thread"
+                    if destination == "thread"
+                    else "999"
+                    if destination == "dm"
+                    else channel_id
+                ),
+                channel_id=channel_id,
+                next_fire_at=datetime.now(UTC) - timedelta(seconds=1),
+                private=destination == "dm",
+            )
+        except StoreError as refused:
+            assert (expected_verdict, expected_fire) == ("cannot_save", "private_save")
+            assert destination == "dm" and "private job" in str(refused).lower()
+            record_property("cannot_be_saved_by", "create_routine")
+            return
+        if opt_in:
+            await set_feature_value(
+                session,
+                tenant_id=tenant_id,
+                target=FeatureTarget("routine", routine_id=job.id),
+                key="routine_sandbox_tools",
+                value="on",
+                set_by=None,
+                surface="cli",
+                pin=pin_json(
+                    SandboxPin(
+                        source.id,
+                        source.version,
+                        request.admission.environment.id,
+                        datetime.fromisoformat(
+                            str(request.admission.environment.updated_at).replace("Z", "+00:00")
+                        ),
+                        provider=target,
+                    )
+                ),
+            )
+        if destination == "thread":
+            assert principal is not None
+            await mux_state.put_binding(
+                session,
+                ProviderBinding(
+                    id=f"binding-{tenant_id}",
+                    thread=ThreadRef(
+                        channel=ChannelRef(
+                            tenant_id=str(tenant_id),
+                            platform=tenant.platform,
+                            channel_id=channel_id,
+                        ),
+                        thread_id="kept-thread",
+                    ),
+                    provider="anthropic",
+                    profile=MANAGED_AGENTS.profile_id,
+                    native_refs={"session": f"kept-session-{tenant_id}"},
+                    generation=1,
+                    config_revision=0,
+                    legacy_account_id=str(principal.account_id),
+                ),
+                expected_generation=0,
+            )
+        if destination in ("pinned", "cleared"):
+            place = ChannelRef(
+                tenant_id=str(tenant_id), platform=tenant.platform, channel_id=channel_id
+            )
+            await set_channel_backend(
+                session,
+                place,
+                BackendConfig(
+                    backend="openai", profile="openai.persistent_workspace", model="gpt-6-luna"
+                ),
+            )
+            if destination == "cleared":
+                await clear_channel_backend(session, place)
+    async with sessions() as session:
+        stored_job = await get_routine(session, job.id, tenant_id=tenant_id)
+        assert stored_job is not None
+        assert stored_job.agent_id == ("retired-agent" if old_id else source.id)
+        assert stored_job.agent_name == agent_name
+        assert stored_job.private is (destination == "dm")
+        assert stored_job.created_by_user_id == owner_id
+        assert stored_job.channel_id == channel_id
+        assert stored_job.source_provenance_known
+        assert stored_job.destination_kind == destination.replace("pinned", "channel").replace(
+            "cleared", "channel"
+        )
+        assert stored_job.destination_id == (
+            "kept-thread"
+            if destination == "thread"
+            else "999"
+            if destination == "dm"
+            else channel_id
+        )
+        stored_source = await current(session, tenant_id, loaded_agent.agent_id)
+        assert stored_source is not None and stored_source == before
+        assert stored_source.backend == "anthropic"
+        if agent_id_state == "retired_none":
+            assert (
+                await current(
+                    session,
+                    tenant_id,
+                    derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
+                )
+            ) is None
+        stored_owner = await find_platform_principal(
+            session,
+            tenant_id=tenant_id,
+            platform=tenant.platform,
+            external_id=owner_id,
+        )
+        assert (stored_owner is None) is (destination == "dm")
+        stored_opt_in = await get_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("routine", routine_id=job.id),
+            key="routine_sandbox_tools",
+        )
+        if opt_in:
+            assert stored_opt_in is not None and stored_opt_in.value == "on"
+            assert stored_opt_in.pin is not None
+            assert stored_opt_in.pin["agent_id"] == source.id
+            assert stored_opt_in.pin.get("provider", "anthropic") == target
+        else:
+            assert stored_opt_in is None
+        if destination == "thread":
+            assert await has_thread_kept_state(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                thread_id="kept-thread",
+            )
+            assert (
+                await kept_thread_backend(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=tenant.platform,
+                    channel_id=channel_id,
+                    thread_id="kept-thread",
+                    caller_id=stored_job.created_by_user_id,
+                )
+                == "anthropic"
+            )
+        place = ChannelRef(
+            tenant_id=str(tenant_id), platform=tenant.platform, channel_id=channel_id
+        )
+        saved_pin = await current_backend(session, place)
+        if destination in ("pinned", "cleared"):
+            assert saved_pin is not None and saved_pin.backend == (
+                "anthropic" if destination == "cleared" else "openai"
+            )
+            assert (await mux_state.config_origin(session, saved_pin.channel, saved_pin.local)) == (
+                "channel_clear" if destination == "cleared" else "channel"
+            )
+            if destination == "pinned":
+                # This workload has a saved pin and an agent template, but no fixed
+                # deployment for the channel. The real fire can refuse after preflight.
+                (tmp_path / "runtime.json").write_text(
+                    json.dumps(
+                        [
+                            {
+                                "profile": "openai.persistent_workspace",
+                                "tenant_id": str(tenant_id),
+                                "platform": tenant.platform,
+                                "channel_id": channel_id,
+                                "account_id": "*",
+                                "config_digest": saved_pin.digest,
+                                "project": "proj_test",
+                                "environment_id": "native-template",
+                                "api_key_env": "DAIMON_CHANNEL_OPENAI_KEY",
+                                "root_materialization": True,
+                                "spend_limit_usd_cents": 50,
+                            }
+                        ]
+                    )
+                )
+        else:
+            assert saved_pin is None
+    async with sessions() as session:
+        try:
+            proposed = await service.plan_revision(
+                session, loaded_agent, target, before.local, "set"
+            )
+        except AgentBackendRefused as refused:
+            assert (expected_verdict, expected_fire) == ("cannot_save", "target_save")
+            assert target == "selfhosted" and refused.reason == "model_not_selectable"
+            with pytest.raises(AgentBackendRefused) as writer_refused:
+                await service.set_backend(loaded_agent, target, before.local, actor)
+            assert writer_refused.value.reason == refused.reason
+            record_property("cannot_be_saved_by", "AgentBackendService.set_backend")
+            return
+        assert expected_verdict != "cannot_save"
+        assert proposed.backend == target
+        items = await check_backend(
+            session,
+            CheckContext(
+                platform=request.platform,
+                identity=CheckIdentity.of(
+                    tenant_id,
+                    routing_name=agent_name,
+                    agent_id=source.id,
+                    names=(agent_name,),
+                ),
+                current=before,
+                planned=proposed,
+                settings=settings,
+                anthropic=request.deps.anthropic,
+                sessionmaker=sessions,
+                loaded_agent=loaded_agent,
+            ),
+            tenant_id=tenant_id,
+            target=target,
+        )
+    shown = next(item for item in items if item.section == "jobs" and item.ref == str(job.id))
+    saved = await service.set_backend(loaded_agent, target, before.local, actor)
+    assert saved.backend == target
+    async with sessions() as session:
+        stored_target = await current(session, tenant_id, loaded_agent.agent_id)
+        assert stored_target is not None and stored_target == saved
+        assert stored_target.agent_name == agent_name
+    named_agent = await load_backend_agent(
+        request.deps.anthropic,
+        sessions,
+        tenant_id=tenant_id,
+        agent_name=agent_name,
+    )
+    assert named_agent.agent_id == loaded_agent.agent_id
+    fire = await _build_fire(
+        client=request.deps.anthropic,
+        sm=sessions,
+        settings=settings,
+        deployment_default=DeploymentDefault(
+            agent_name=agent_name,
+            environment_name=request.admission.config.environment_name,
+        ),
+        resolver_cache=new_resolver_cache(),
+        membership_resolver=members,
+        dm_turn_deps=replace(
+            request.deps,
+            settings=settings,
+            membership_resolver=members,
+            channel_backends=channel_choices,
+            agent_backends=True,
+        ),
+    )
+    with monkeypatch.context() as during_fire:
+        # Skip the file settlement wait only while running this scheduler tick.
+        during_fire.setattr(output_delivery, "_POLL_DELAYS_S", (0.0, 0.0, 0.0))
+        during_fire.setattr(output_delivery, "_MIN_SETTLE_S", 0.0)
+        await run_one_tick(
+            now=datetime.now(UTC),
+            sm=sessions,
+            fire=fire,
+            max_age=timedelta(minutes=5),
+            max_concurrent_fires=2,
+            dispatch_timeout_s=30,
+            wait_for_completion=True,
+        )
+    async with sessions() as session:
+        fired = await get_routine(session, job.id, tenant_id=tenant_id)
+    assert fired is not None
+    assert fired.last_fired_at is not None
+    record_property("job_verdict", shown.verdict)
+    assert shown.verdict == expected_verdict, shown
+    if destination == "thread":
+        count = next(item for item in items if item.kind == "kept_state_count")
+        assert count.verdict == "unknown"
+        assert "1 job has" in count.reason
+    if expected_verdict == "unknown":
+        if destination == "thread":
+            assert "saved conversation information" in shown.reason
+        elif destination == "dm":
+            assert "The owner has no saved account here." in shown.reason
+        else:
+            assert opt_in and "could not be confirmed" in shown.reason
+    elif expected_verdict == "breaks":
+        if expected_fire == "sandbox_required":
+            assert "tools turned on" in shown.reason.lower()
+        else:
+            assert "backend_unsupported" in shown.reason
+    if expected_fire == "ran":
+        assert fired.last_error is None
+        assert fired.last_result_tail is not None
+    else:
+        assert fired.last_result_tail is None
+        expected_error = {
+            "backend_unsupported": "backend_unsupported",
+            "sandbox_required": (
+                "This routine's agent is on OpenAI, which always runs it with a shell. "
+                "Ask a server admin to turn on sandbox tools for this routine."
+            ),
+            "private_provider": "A private job needs an agent on Claude; this agent runs elsewhere.",
+        }
+        assert fired.last_error == expected_error[expected_fire]
 
 
 async def test_an_open_gpt_thread_continues_in_a_fresh_session_once_the_project_is_named(

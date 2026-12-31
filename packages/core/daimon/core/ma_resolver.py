@@ -533,6 +533,29 @@ async def resolve_agent(
     )
 
 
+async def read_agent_for_fire(
+    client: AsyncAnthropic,
+    *,
+    tenant_id: uuid.UUID,
+    daimon_tag: str,
+    cache: ResolverCache,
+    cached_id: str | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> str | None:
+    """Read the agent the fire would use before any reconciliation."""
+    found, _ = await _read_resolution(
+        kind="agent",
+        client=client,
+        tenant_id=tenant_id,
+        daimon_tag=daimon_tag,
+        cached_id=cached_id,
+        cache=cache,
+        liveness=_is_live_agent,
+        records=records,
+    )
+    return found
+
+
 async def resolve_environment(
     client: AsyncAnthropic,
     *,
@@ -558,6 +581,48 @@ async def resolve_environment(
     )
 
 
+async def _read_resolution(
+    *,
+    kind: Kind,
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    daimon_tag: str,
+    cached_id: str | None,
+    cache: ResolverCache,
+    liveness: Callable[[AsyncAnthropic, str, uuid.UUID], Awaitable[bool]],
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> tuple[str | None, Scope | None]:
+    """An existing id, or the record scope to seed when no provider key is present."""
+    key: _CacheKey = (tenant_id, kind, daimon_tag)
+
+    # 0. a name a Daimon record holds means the record. With no Anthropic key there is
+    # nothing else: the defaults are seeded as records, then read again (as admission does).
+    if records is not None:
+        scope = resource_scope(tenant_id=str(tenant_id))
+        if record := await named_record(records, scope, kind, daimon_tag):
+            return record.ref.id, None
+        if not anthropic_configured(client):
+            return None, scope
+
+    # 1. cached_id liveness probe
+    if cached_id is not None:
+        if await liveness(client, cached_id, tenant_id):
+            cache[key] = cached_id
+            return cached_id, None
+        cache.pop(key, None)
+
+    # 2. TTL cache
+    hit = cache.get(key)
+    if hit is not None:
+        return hit, None
+
+    # 3. tag lookup
+    found = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
+    if found is not None:
+        cache[key] = found
+    return found, None
+
+
 async def _resolve(
     *,
     kind: Kind,
@@ -570,39 +635,26 @@ async def _resolve(
     liveness: Callable[[AsyncAnthropic, str, uuid.UUID], Awaitable[bool]],
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
-    key: _CacheKey = (tenant_id, kind, daimon_tag)
-
-    # 0. a name a Daimon record holds means the record. With no Anthropic key there is
-    # nothing else: the defaults are seeded as records, then read again (as admission does).
-    if records is not None:
-        scope = resource_scope(tenant_id=str(tenant_id))
-        if record := await named_record(records, scope, kind, daimon_tag):
-            return record.ref.id
-        if not anthropic_configured(client):
-            if tenant_id not in cache.seeded:
-                await apply_callable()
-                cache.seeded[tenant_id] = True
-                if record := await named_record(records, scope, kind, daimon_tag):
-                    return record.ref.id
-            raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
-
-    # 1. cached_id liveness probe
-    if cached_id is not None:
-        if await liveness(client, cached_id, tenant_id):
-            cache[key] = cached_id
-            return cached_id
-        cache.pop(key, None)
-
-    # 2. TTL cache
-    hit = cache.get(key)
-    if hit is not None:
-        return hit
-
-    # 3. tag lookup
-    found = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
+    found, seed_scope = await _read_resolution(
+        kind=kind,
+        client=client,
+        tenant_id=tenant_id,
+        daimon_tag=daimon_tag,
+        cached_id=cached_id,
+        cache=cache,
+        liveness=liveness,
+        records=records,
+    )
     if found is not None:
-        cache[key] = found
         return found
+    if seed_scope is not None:
+        assert records is not None
+        if tenant_id not in cache.seeded:
+            await apply_callable()
+            cache.seeded[tenant_id] = True
+            if record := await named_record(records, seed_scope, kind, daimon_tag):
+                return record.ref.id
+        raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
 
     # 4. apply_callable + retry (idempotent per fire)
     _log.info(
@@ -615,7 +667,7 @@ async def _resolve(
 
     retried = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
     if retried is not None:
-        cache[key] = retried
+        cache[(tenant_id, kind, daimon_tag)] = retried
         return retried
 
     # 5. still missing -> raise

@@ -58,17 +58,24 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
 
 ## Route channels to a backend
 
-With nothing configured, every channel runs on Anthropic using the agent's own
-model. Selecting another backend uses its default model unless you pass
-`--model`. Route in one of two ways:
+Channels default to Anthropic and the agent's model. Another backend uses its
+default model unless you pass `--model`.
+
+`backend check` lists work and blocks; rehearse on staging.
+Zero means all reads finished; no known block remains.
+`--accept KIND` accepts eligible breaks; `backend set --dry-run` lists removals.
+Backend commands, including `backend check`, are hidden when selection is off.
+
+```bash
+daimon agents backend check AGENT --to gemini --model gemini-4-neon
+```
 
 ```bash
 docker compose run --rm init "daimon agents backend set <agent-name-or-id> openai"
 ```
 
-This sends every channel that uses the agent to OpenAI. For self-hosted,
-`--model <provider>/<model>` picks a model the harness offers, else the setup's
-default applies. To route single
+This sends the agent's channels to OpenAI. For self-hosted,
+`--model <provider>/<model>` picks an offered model or the default. To route single
 channels instead, use `daimon channels rule set` and scope the runtime file row
 with `--platform`, `--channel-id` and `--account-id` on `daimon openai init`.
 

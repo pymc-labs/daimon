@@ -12,7 +12,10 @@ from typing import Annotated, Final, Literal, cast, get_args
 
 import click
 import typer
+from anthropic import APIError
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.commands.channels import agent_rule_app
+from daimon.adapters.cli.commands.mcp_signed_pairs import signed_pairs_for_agent
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import (
     GUILD_OPTION,
@@ -53,6 +56,18 @@ from daimon.core.agent_lifecycle import (
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.agent_servers import server_url
 from daimon.core.authz import Subject
+from daimon.core.backend_check import (
+    ACCEPTABLE_KINDS,
+    CHECK_SECTION_TITLES,
+    SECTIONS,
+    CheckContext,
+    CheckIdentity,
+    accepted_items,
+    check_blocks,
+    plain_check_item,
+    read_backend_inventory,
+    unreadable_rows,
+)
 from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.defaults.ma_index import (
@@ -60,14 +75,12 @@ from daimon.core.defaults.ma_index import (
     find_agents_by_daimon_tag,
     list_agents_by_tenant,
 )
-from daimon.core.defaults.metadata import (
-    MA_METADATA_KEY_NAME,
-)
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.errors import SpecError, StoreError
+from daimon.core.errors import DaimonError, SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
@@ -81,11 +94,13 @@ from daimon.core.specs import (
 )
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
-from daimon.core.stores.domain import HostRule
+from daimon.core.stores.domain import BackendAgent, HostRule
 from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.contracts.ids import ModelRef
+from mux.contracts.ids import ModelRef, Provider
+from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
 from mux.profiles import DAIMON_RECORD_PROVIDERS, offered_models, open_models
 from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -1082,6 +1097,282 @@ def agents_backend_set_command(
     run_cli(work(), console=console)
 
 
+CHECK_LIMIT_NOTE = (
+    "This check may miss other rules that affect a job. "
+    "Rehearse on staging and watch the first jobs run."
+)
+
+
+def _require_offered_backend_model(target: Provider, model: str | None) -> None:
+    """The CLI's closed-provider model guard, shared by set and check."""
+    if model is not None and not open_models(target) and model not in offered_models(target):
+        raise typer.BadParameter(
+            f"--model must be one of: {', '.join(offered_models(target)) or 'none here'}."
+        )
+
+
+def _backend_check_identity(
+    tenant_id: uuid.UUID,
+    requested_name: str,
+    actual: BetaManagedAgentsAgent | None,
+    agent: BackendAgent,
+) -> CheckIdentity:
+    from daimon.core.agent_ownership import own_agent_names
+
+    if actual is None:
+        routing_name = agent.name
+        source_id = str(agent.agent_id)
+        names = (requested_name, agent.name)
+    else:
+        routing_name = (actual.metadata or {}).get(MA_METADATA_KEY_NAME) or actual.name
+        source_id = actual.id
+        names = own_agent_names(requested_name, actual)
+    return CheckIdentity.of(
+        tenant_id,
+        routing_name=routing_name,
+        agent_id=source_id,
+        names=names,
+        agent_uuid=agent.agent_id,
+    )
+
+
+@backend_app.command("check")
+def agents_backend_check_command(
+    ctx: typer.Context,
+    name: str,
+    to: Annotated[str, typer.Option("--to")],
+    model: Annotated[str | None, typer.Option("--model")] = None,
+    as_json: Annotated[bool, JSON_OPTION] = False,
+    accept: Annotated[list[str] | None, typer.Option("--accept")] = None,
+) -> None:
+    """List saved work and known refusals.
+
+    Zero means nothing known blocks and every read completed; staging proves what works.
+    """
+    from daimon.core.db import read_only_session_factory
+    from daimon.core.defaults.builtin_agent import find_agent_or_builtin
+    from daimon.core.errors import ConfigError
+    from daimon.core.stores.agent_backends import current as current_backend_revision
+    from daimon.core.stores.agent_backends import revision_view
+    from mux.contracts.config import DEFAULT_BACKEND, BackendConfig
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        target = BackendConfig.model_validate({"backend": to}).backend
+    except ValidationError as exc:
+        raise typer.BadParameter("Choose a model provider available here.") from exc
+    if target is None:
+        raise typer.BadParameter("--to needs a model provider.")
+    console = Console(highlight=False)
+
+    async def perform_check() -> None:
+        settings = load_settings()
+        async with build_runtime(settings) as rt:
+            readonly = read_only_session_factory(rt.sessionmaker)
+            async with readonly() as session:
+                override = await resolve_tenant_override(session, ctx.obj)
+                tenant_id = await discover_tenant(session, override=override)
+                tenant = await get_tenant(session, tenant_id)
+                if tenant is None:
+                    raise StoreError("Workspace not found.")
+            actual = await find_agent_or_builtin(
+                rt.anthropic,
+                tenant_id=tenant_id,
+                name=name,
+                records=readonly,
+                surface="load_backend_agent",
+            )
+            canonical = (
+                ((actual.metadata or {}).get(MA_METADATA_KEY_NAME) or actual.name)
+                if actual
+                else name
+            )
+            agent = await channel_backend.load_backend_agent(
+                rt.anthropic,
+                readonly,
+                tenant_id=tenant_id,
+                agent_name=canonical,
+                actual_agent=actual,
+            )
+            identity = _backend_check_identity(tenant_id, name, actual, agent)
+            service = channel_backend.make_backend_service(
+                readonly,
+                settings.turn,
+                capture_source=channel_backend.NO_CAPTURE,
+                deployment=settings,
+            )
+            refusal = None
+            preview = None
+            try:
+                _require_offered_backend_model(target, model)
+                preview = await service.preview(agent, target, model)
+            except channel_backend.AgentBackendRefused as error:
+                refusal = error.reason
+            except (
+                channel_backend.BackendUnsupported,
+                typer.BadParameter,
+                InvalidConfig,
+                UnsupportedCapability,
+            ) as error:
+                refusal = str(error)
+            async with readonly() as session:
+                current = await current_backend_revision(session, tenant_id, agent.agent_id)
+                planned = None
+                if refusal is None:
+                    assert preview is not None
+                    try:
+                        planned = await service.plan_revision(
+                            session,
+                            agent,
+                            target,
+                            preview.setting_revision,
+                            channel_backend.SET_BACKEND_OPERATION,
+                            model=preview.target_model,
+                        )
+                    except channel_backend.AgentBackendRefused as error:
+                        refusal = error.reason
+                    except (
+                        channel_backend.BackendUnsupported,
+                        InvalidConfig,
+                        UnsupportedCapability,
+                    ) as error:
+                        refusal = str(error)
+                signed_pairs = ()
+                signed_error = None
+                if target != DEFAULT_BACKEND:
+                    if actual is None:
+                        signed_error = "The agent's saved information could not be read."
+                    else:
+                        try:
+                            if planned is not None:
+                                async with revision_view(session, planned):
+                                    signed_pairs = tuple(
+                                        await signed_pairs_for_agent(
+                                            rt, tenant, actual, session=session
+                                        )
+                                    )
+                            else:
+                                signed_pairs = tuple(
+                                    await signed_pairs_for_agent(
+                                        rt, tenant, actual, session=session
+                                    )
+                                )
+                        except ConfigError as error:
+                            signed_error = str(error)
+                read = await read_backend_inventory(
+                    session,
+                    CheckContext(
+                        platform=tenant.platform,
+                        identity=identity,
+                        current=current,
+                        planned=planned,
+                        target_refusal=refusal,
+                        signed_pairs=signed_pairs,
+                        signed_error=signed_error,
+                        settings=settings,
+                        anthropic=rt.anthropic,
+                        sessionmaker=readonly,
+                        loaded_agent=agent,
+                    ),
+                    tenant_id=tenant_id,
+                    target=target,
+                )
+            items = read.rows
+            chosen = set(accept or ())
+            if invalid := chosen - ACCEPTABLE_KINDS:
+                raise typer.BadParameter(
+                    "Cannot accept "
+                    + ", ".join(sorted(invalid))
+                    + "; kinds that can be accepted: "
+                    + ", ".join(sorted(ACCEPTABLE_KINDS))
+                )
+            items = accepted_items(items, chosen)
+            sections = {
+                section.name: [item.__dict__ for item in items if item.section == section.name]
+                for section in SECTIONS
+            }
+            notes = (
+                "Run backend set --dry-run to see what the switch would remove; "
+                "rehearse listed work on staging.",
+                "Check skill uploads separately before switching.",
+                CHECK_LIMIT_NOTE,
+            )
+            if as_json:
+                console.print(
+                    json.dumps(
+                        {
+                            "sections": sections,
+                            "complete": read.complete,
+                            "current_revision": current.model_dump(mode="json")
+                            if current
+                            else None,
+                            "planned_revision": planned.model_dump(mode="json")
+                            if planned
+                            else None,
+                            "notes": notes,
+                        },
+                        indent=2,
+                    ),
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+            else:
+                for section in SECTIONS:
+                    console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
+                    for item in items:
+                        if item.section == section.name:
+                            console.print(plain_check_item(item), markup=False)
+                for note in notes:
+                    console.print(note, markup=False)
+            if check_blocks(items):
+                raise typer.Exit(1)
+
+    async def work() -> None:
+        try:
+            await perform_check()
+        except (typer.BadParameter, typer.Exit):
+            raise
+        except (
+            SQLAlchemyError,
+            ValidationError,
+            APIError,
+            DaimonError,
+            MuxError,
+        ) as error:
+            rows = unreadable_rows(error)
+            sections = {
+                section.name: [item.__dict__ for item in rows if item.section == section.name]
+                for section in SECTIONS
+            }
+            if as_json:
+                console.print(
+                    json.dumps(
+                        {
+                            "sections": sections,
+                            "complete": False,
+                            "current_revision": None,
+                            "planned_revision": None,
+                            "notes": (CHECK_LIMIT_NOTE,),
+                        },
+                        indent=2,
+                    ),
+                    markup=False,
+                    highlight=False,
+                    soft_wrap=True,
+                )
+            else:
+                for section in SECTIONS:
+                    console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
+                    for item in rows:
+                        if item.section == section.name:
+                            console.print(plain_check_item(item), markup=False)
+                console.print(CHECK_LIMIT_NOTE, markup=False)
+            raise typer.Exit(1) from error
+
+    run_cli(work(), console=console)
+
+
 @backend_app.command("settings")
 def agents_backend_settings_command(
     ctx: typer.Context,
@@ -1234,11 +1525,7 @@ async def agents_backend_change(
             raise typer.BadParameter(
                 "--model applies to set with a backend; clear and revert take none."
             )
-        # An open backend's models are the tenant's offer, which the service checks.
-        if not open_models(target) and model not in offered_models(target):
-            raise typer.BadParameter(
-                f"--model must be one of: {', '.join(offered_models(target)) or 'none here'}."
-            )
+        _require_offered_backend_model(target, model)
     if as_json and not yes and not dry_run:
         raise typer.BadParameter("Use --yes with --json after reviewing the backend preview.")
     async with rt.sessionmaker.begin() as session:

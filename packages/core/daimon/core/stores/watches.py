@@ -1204,6 +1204,16 @@ async def list_tenant_watches(
     ]
 
 
+async def count_tenant_watches_for_check(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """Count the tenant's watches so an operator can detect a truncated list."""
+    return int(
+        await session.scalar(
+            select(func.count()).select_from(Watch).where(Watch.tenant_id == tenant_id)
+        )
+        or 0
+    )
+
+
 async def require_owned_watch(
     session: AsyncSession,
     watch_id: uuid.UUID,

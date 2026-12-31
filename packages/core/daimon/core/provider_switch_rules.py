@@ -40,9 +40,11 @@ def private_job_provider_allowed(*, native: bool) -> bool:
 
 def require_private_job_provider(*, native: bool) -> None:
     """The private-job admission used by DM fire and switch preflight."""
+    from daimon.core.fire.decision import JobRefused, PrivateProvider, decide_job
     from daimon.core.turn.errors import AdmissionDenied
 
-    if not private_job_provider_allowed(native=native):
+    decision = decide_job(PrivateProvider(native))
+    if isinstance(decision, JobRefused):
         raise AdmissionDenied(reason="backend_unsupported")
 
 

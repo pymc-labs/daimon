@@ -161,11 +161,19 @@ async def test_unattended_capabilities_off_wins_over_an_opt_in(
     await _set(db_session_factory, row, "routine", "on", pin=PIN)
     args = (db_session_factory, SETTINGS, row.tenant_id, "discord", row.agent_id)
     assert await builtins_allowed(*args), "the guardrail is on by default"
+    async with db_session_factory() as session:
+        assert await builtins_allowed(
+            None, SETTINGS, row.tenant_id, "discord", row.agent_id, session=session
+        )
     await change_feature(
         db_session_factory, SETTINGS, _actor(row), key="unattended_capabilities",
         tier="workspace", value="off", place=routine_place(row, "discord"),
     )  # fmt: skip
     assert not await builtins_allowed(*args), "the guardrail off wins"
+    async with db_session_factory() as session:
+        assert not await builtins_allowed(
+            None, SETTINGS, row.tenant_id, "discord", row.agent_id, session=session
+        )
 
 
 async def test_an_on_needs_a_pin_at_the_agent_or_routine_tier(

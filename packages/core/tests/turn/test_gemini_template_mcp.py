@@ -1407,7 +1407,18 @@ async def test_gemini_provider_routine_renews_without_member_roster(template, mo
 )
 @pytest.mark.parametrize("signing", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize(
-    "kind", ["dm_routine", "dm_timer", "room_timer", "room_job", "watch", "person"]
+    "kind",
+    [
+        "dm_routine",
+        "budget_dm_routine",
+        "dm_timer",
+        "room_timer",
+        "room_job",
+        "room_thread_job",
+        "watch",
+        "person",
+        "moved_person",
+    ],
 )
 async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     template, switched_request, monkeypatch, signing: bool, kind: str
@@ -1416,6 +1427,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     from decimal import Decimal
 
     from daimon.core._models import Account, Tenant, ThreadLease, TurnOrigin
+    from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
     from daimon.core.config import McpIdentitySettings
     from daimon.core.direct_messages import (
         DirectMessageAccessRevoked,
@@ -1513,17 +1525,35 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
         await set_dm_agent_name(
             db, tenant_id=request.tenant_id, agent_name=request.admission.agent.name
         )
-        if kind in ("dm_routine", "room_job"):
+        if kind in (
+            "dm_routine",
+            "budget_dm_routine",
+            "room_job",
+            "room_thread_job",
+        ):
             row = await new_routine(
                 db,
                 request.tenant_id,
                 created_by_user_id=owner,
                 agent_id=request.admission.agent.id,
                 agent_name=request.admission.agent.name,
-                destination_kind="dm" if kind == "dm_routine" else "channel",
-                destination_id=owner if kind == "dm_routine" else "room",
+                destination_kind=(
+                    "dm"
+                    if kind in ("dm_routine", "budget_dm_routine")
+                    else "thread"
+                    if kind == "room_thread_job"
+                    else "channel"
+                ),
+                destination_id=(
+                    owner
+                    if kind in ("dm_routine", "budget_dm_routine")
+                    else "room-thread"
+                    if kind == "room_thread_job"
+                    else "room"
+                ),
+                channel_id="room" if kind == "room_thread_job" else None,
             )
-        elif kind == "person":
+        elif kind in ("person", "moved_person"):
             row = await make_dm_conversation(
                 db,
                 tenant=tenant,
@@ -1531,7 +1561,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 route_key="456",
                 external_user_id=owner,
                 scope_id="dm:attended-proof",
-                source_channel_id=None,
+                source_channel_id=None if kind == "person" else "old-room",
             )
         else:
             row = await make_task_continuation(
@@ -1550,10 +1580,11 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
     execution_id = uuid.uuid4()
     relay = (
         DmRoutineRelay(row.id, owner, execution_id, row.updated_at.isoformat(), None)
-        if kind == "dm_routine"
+        if kind in ("dm_routine", "budget_dm_routine")
         else None
     )
     seen: list[tuple[str, str | None, str | None, int | None, bool, bool]] = []
+    running_replies: list[bool] = []
     binding_rows: list[tuple[object, ...]] = []
     full_person_rows: list[dict[str, object]] = []
     original = httpx.MockTransport.handle_async_request
@@ -1569,6 +1600,26 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                     .order_by(TurnOrigin.created_at.desc())
                 )
                 assert origin is not None
+                inventory = await check_backend(
+                    db,
+                    CheckContext(
+                        platform="discord",
+                        identity=CheckIdentity.of(
+                            request.tenant_id,
+                            routing_name=request.admission.agent.name,
+                            agent_id=request.admission.agent.id,
+                            names=(request.admission.agent.name,),
+                        ),
+                    ),
+                    tenant_id=request.tenant_id,
+                    target="gemini",
+                )
+                running_replies.append(
+                    any(
+                        item.kind == "running-reply" and item.verdict == "breaks"
+                        for item in inventory
+                    )
+                )
                 seen.append(
                     (
                         str(origin.id),
@@ -1609,7 +1660,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                             .one()
                         )
                     )
-                if signing and kind == "dm_routine":
+                if signing and kind in ("dm_routine", "budget_dm_routine"):
                     assert origin.chat_session_id == str(origin.id)
                     held_lease = await db.scalar(
                         select(ThreadLease).where(
@@ -1631,11 +1682,17 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
 
     held = (
         current_intake_execution.set((row.id, execution_id))
-        if kind in ("dm_routine", "room_job")
+        if kind
+        in (
+            "dm_routine",
+            "budget_dm_routine",
+            "room_job",
+            "room_thread_job",
+        )
         else None
     )
     try:
-        if kind == "dm_routine":
+        if kind in ("dm_routine", "budget_dm_routine"):
             await run_dm_routine(
                 deps,
                 tenant_id=request.tenant_id,
@@ -1643,7 +1700,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 agent_name=request.admission.agent.name,
                 prompt="Use a Daimon tool",
                 source=None,
-                budget_channel_id=None,
+                budget_channel_id="budget-room" if kind == "budget_dm_routine" else None,
                 requester_org=RequesterOrg.HOST,
                 relay=relay,
                 open_dm=open_dm,
@@ -1652,7 +1709,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
             await run_dm_timer(deps, row, prompt="Use a Daimon tool")
         elif kind == "room_timer":
             await run_channel_timer(deps, row, prompt="Use a Daimon tool", role=Role.USER)
-        elif kind == "room_job":
+        elif kind in ("room_job", "room_thread_job"):
             from daimon.core.authz import build_subject
 
             admission = await admit_provider_routine(
@@ -1674,7 +1731,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
                 owner=owner,
                 prompt="Use a Daimon tool",
             )
-        elif kind == "person":
+        elif kind in ("person", "moved_person"):
             from daimon.core import turn_origin as turn_origin_module
             from daimon.core.turn import persistence
             from daimon.core.turn_origin import wake_turn
@@ -1729,8 +1786,25 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
             )
         return
     assert len(seen) == 1
+    assert running_replies == [True], (kind, signing, running_replies)
+    async with deps.sessionmaker() as db:
+        after = await check_backend(
+            db,
+            CheckContext(
+                platform="discord",
+                identity=CheckIdentity.of(
+                    request.tenant_id,
+                    routing_name=request.admission.agent.name,
+                    agent_id=request.admission.agent.id,
+                    names=(request.admission.agent.name,),
+                ),
+            ),
+            tenant_id=request.tenant_id,
+            target="gemini",
+        )
+    assert not any(item.kind == "running-reply" for item in after), (kind, signing)
     # These are the binder-owned columns observed under origin/main for the same turn.
-    if kind == "dm_routine" and not signing:
+    if kind in ("dm_routine", "budget_dm_routine") and not signing:
         assert binding_rows == [(True, None, None, False, False, False, None, None)]
     if kind == "person":
         assert len(full_person_rows) == 1
@@ -1756,12 +1830,12 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
         assert json.dumps(whole_row, sort_keys=True, default=str, separators=(",", ":")) == baseline
         assert binding_rows[0][3:] == (True, False, True, ["company-data"], None)
         assert seen[0][2] is not None and seen[0][3] is not None
-    if signing and kind == "dm_routine":
+    if signing and kind in ("dm_routine", "budget_dm_routine"):
         assert seen[0][1] == seen[0][0]
         assert seen[0][2] is not None and seen[0][3] is not None
-    elif kind != "person":
+    elif kind not in ("person", "moved_person"):
         assert seen[0][2:4] == (None, None), seen
-    assert seen[0][5] is (kind == "person")
+    assert seen[0][5] is (kind in ("person", "moved_person"))
 
 
 # Without built-in tools, which no provider runs on an agent chat turn.
@@ -1782,6 +1856,7 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
 ):
     """An agent chat turn runs unattended, as nobody can answer a card, yet a person asked."""
     from daimon.core.agent_chat_turns import ChatCaller, DriveRequest, agent_chat_scope, drive_turn
+    from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
     from daimon.core.stores import workspace_members
     from daimon.core.turn import template_mcp
     from daimon.core.turn.admission import AdmitRequest
@@ -1831,11 +1906,31 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
         async with request.deps.sessionmaker.begin() as db:
             members.append((await _requester(db, request)).external_id)
     await member_list(*members)
+    check_context = CheckContext(
+        platform=request.platform,
+        identity=CheckIdentity.of(
+            request.tenant_id,
+            routing_name=request.admission.agent.name,
+            agent_id=request.admission.agent.id,
+            names=(request.admission.agent.name,),
+        ),
+    )
     seen: list[bool] = []
     original = httpx.MockTransport.handle_async_request
 
     async def reload_during_the_turn(self, call):
         if not seen and call.method == "POST" and "interactions" in call.url.path:
+            if admitted == "agent_chat":
+                async with request.deps.sessionmaker() as db:
+                    inventory = await check_backend(
+                        db,
+                        check_context,
+                        tenant_id=request.tenant_id,
+                        target="openai",
+                    )
+                assert any(
+                    item.kind == "running-reply" and item.verdict == "breaks" for item in inventory
+                )
             seen.append(await _live_turn_token(request))
             await member_list(*(members if person == "stays" else ()))
             # Only a renewal that began after the reload reaches past this.
@@ -1875,6 +1970,12 @@ async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_me
     )
     assert state.error is None
     assert seen == [True] * (2 if renews else 3)
+    if admitted == "agent_chat":
+        async with request.deps.sessionmaker() as db:
+            finished = await check_backend(
+                db, check_context, tenant_id=request.tenant_id, target="openai"
+            )
+        assert not any(item.kind == "running-reply" for item in finished)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

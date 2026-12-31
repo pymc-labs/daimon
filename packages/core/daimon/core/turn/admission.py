@@ -128,6 +128,7 @@ from daimon.core.features.snapshot import (
     resolve_features,
 )
 from daimon.core.features.staged import GITHUB_PERSON_ACCESS_KEY
+from daimon.core.fire.decision import AgentOrigin, HostRule, JobRefused, RecordBackend, decide_job
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import (
     MAResolverMissError,
@@ -257,6 +258,7 @@ __all__ = [
     "DmSource",
     "MissingTurnConfigError",
     "admit",
+    "admission_channel_pin",
     "carries_platform_skills",
     "StandingRequest",
     "reauthorize",
@@ -764,6 +766,41 @@ def _backend_refusal(
     return AdmissionDenied(reason="backend_unsupported", cause=cause, provider=provider)
 
 
+def validate_admission_pin(
+    revision: ConfigRevision | None,
+    origin: Literal["channel", "agent", "default"] | None,
+    providers: tuple[Provider, ...] | None,
+) -> BackendAdmission | None:
+    """Validate the selected pin without materializing a turn or its resources."""
+    if revision is None:
+        return None
+    try:
+        return check_backend(revision, providers=providers)
+    except BackendUnsupported as err:
+        _log_backend_unsupported("channel_policy", err)
+        raise _backend_refusal(revision, origin, providers) from err
+
+
+def admission_backend_channel(
+    tenant_id: uuid.UUID, platform: str, channel_id: str, *, enabled: bool
+) -> ChannelRef | None:
+    """A disabled provider switch skips the place's provider selection entirely."""
+    return channel_ref(tenant_id, platform, channel_id) if enabled else None
+
+
+async def read_admission_host_rule(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    provider: Provider | None,
+) -> HostRule:
+    """Read the hold only when the chosen provider cannot enforce it."""
+    held = (provider is None or not open_models(provider)) and (
+        await agent_host_rule(session, tenant_id, agent_id) is not None
+    )
+    return HostRule(held)
+
+
 def _require_backend_origin(
     selection: ResolvedBackend,
     origin: Literal["channel", "agent"],
@@ -772,11 +809,8 @@ def _require_backend_origin(
     agent_backends: bool = False,
     agent_revision: AgentBackendRevision | None = None,
 ) -> None:
-    from daimon.core.turn.runtime_manifest import fixed_plan_origin_allowed
-
-    if selection.profile != MANAGED_AGENTS.profile_id and not (
-        fixed_plan_origin_allowed(origin) or (origin == "agent" and agent_backends)
-    ):
+    decision = decide_job(AgentOrigin(selection.profile, origin, agent_backends))
+    if isinstance(decision, JobRefused):
         _log_backend_unsupported("backend_origin")
         raise AdmissionDenied(reason="backend_unsupported")
 
@@ -843,13 +877,11 @@ def _refuse_managed_fallback(
     *, daimon_record: bool, revision: AgentBackendRevision | ConfigRevision | None
 ) -> None:
     """A Daimon record never runs on Managed Agents: refuse rather than fall back."""
-    if not daimon_record or (revision is not None and revision.backend != MANAGED_AGENTS.provider):
-        return
-    raise AdmissionDenied(
-        reason="backend_unsupported",
-        cause="record_on_claude",
-        provider=MANAGED_AGENTS.provider if revision is None else revision.backend,
-    )
+    decision = decide_job(RecordBackend(daimon_record, revision.backend if revision else None))
+    if isinstance(decision, JobRefused):
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="record_on_claude", provider=decision.provider
+        )
 
 
 async def admit(
@@ -1447,7 +1479,9 @@ async def _admit_gates(
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
-        channel = channel_ref(tenant_id, platform, channel_id) if deps.channel_backends else None
+        channel = admission_backend_channel(
+            tenant_id, platform, channel_id, enabled=deps.channel_backends
+        )
         selection_enabled = deps.backend_selection_enabled
         backend_revision, backend_ever_shared = await admission_channel_pin(
             session, channel, selection_enabled=selection_enabled
@@ -1611,22 +1645,9 @@ async def _admit_gates(
     # --- Channel backend: its profile must meet the channel's configuration
     # and be runnable here. Before any MA call; a channel never configured has
     # no revision and skips it. ---
-    try:
-        backend = (
-            check_backend(
-                backend_revision,
-                providers=providers if selection_enabled else None,
-            )
-            if backend_revision is not None
-            else None
-        )
-    except BackendUnsupported as err:
-        _log_backend_unsupported("channel_policy", err)
-        raise _backend_refusal(
-            backend_revision,
-            backend_revision_origin,
-            providers if selection_enabled else None,
-        ) from err
+    backend = validate_admission_pin(
+        backend_revision, backend_revision_origin, providers if selection_enabled else None
+    )
 
     # A channel's self-hosted pin runs a Daimon record, or a Claude agent's source as an
     # agent's own choice does.
@@ -2412,9 +2433,11 @@ async def _admit_gates(
     async with deps.sessionmaker() as session:
         # A self-hosted turn is held to the agent's hosts as it is prepared (`load_turn_setup`);
         # one on any other provider can't be.
-        if (backend_revision is None or not open_models(backend_revision.backend)) and (
-            await agent_host_rule(session, tenant_id, agent.id) is not None
-        ):
+        host_facts = await read_admission_host_rule(
+            session, tenant_id, agent.id, backend_revision.backend if backend_revision else None
+        )
+        host_decision = decide_job(host_facts)
+        if isinstance(host_decision, JobRefused):
             raise AdmissionDenied(reason="backend_unsupported", cause="host_rule")
         thread_model = await apply_thread_model(
             session,

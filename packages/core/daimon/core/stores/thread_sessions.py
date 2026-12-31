@@ -228,6 +228,24 @@ async def list_live_sessions_for_agent(
     ]
 
 
+async def list_recent_live_sessions_for_agent(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, agent_ids: set[str]
+) -> tuple[list[ThreadSessionRow], bool]:
+    """Count live conversations of an agent, including those older than two weeks."""
+    result = await session.scalars(
+        select(ThreadSession)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.status == "live",
+            ThreadSession.ma_agent_id.in_(agent_ids),
+        )
+        .order_by(ThreadSession.updated_at.desc())
+        .limit(501)
+    )
+    rows = result.all()
+    return [ThreadSessionRow.model_validate(row) for row in rows[:500]], len(rows) > 500
+
+
 async def mark_workspace_fresh_start(
     session: AsyncSession, *, tenant_id: _uuid.UUID, at: datetime, dry_run: bool
 ) -> int:

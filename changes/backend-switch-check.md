@@ -1,0 +1,1 @@
+- **Review a backend switch before making it.** Operators can list an agent's current backend and saved work, see named rules that refuse the target, and spot unreadable facts. The check does not claim that listed work will run. `--accept KIND` acknowledges an eligible break for one command without saving a setting.

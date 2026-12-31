@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
 from daimon.core.errors import SessionRetired
 from daimon.core.scope import ResolvedConfig
 from daimon.core.shared_threads import (
@@ -50,6 +52,160 @@ def admission(account_id: uuid.UUID, tenant_id: uuid.UUID) -> Admission:
         config=ResolvedConfig(agent_name="daimon", environment_name="default"),
         origin_channel_id="channel",
     )
+
+
+@pytest.mark.parametrize(
+    ("platform", "stored_channel", "origin_channel"),
+    [
+        ("slack", "room", "room"),
+        ("discord", "dm", "dm"),
+        ("discord", "moved-dm", "old-dm"),
+        ("cli", "agent-chat", "agent-chat"),
+        ("discord", "budget-channel", "room"),
+        ("discord", None, "room"),
+    ],
+)
+async def test_running_reply_inventory_follows_the_prepared_turn_slot(
+    db_engine: AsyncEngine,
+    db_clean: None,
+    platform: str,
+    stored_channel: str | None,
+    origin_channel: str,
+) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+        mapped = await make_thread_session(
+            db,
+            tenant=tenant,
+            account=account,
+            platform=platform,
+            thread_id="turn-thread",
+            channel_id=stored_channel,
+            ma_session_id="turn-session",
+        )
+    admitted = replace(admission(account.id, tenant.id), origin_channel_id=origin_channel)
+    persistence = await prepared_persistence(
+        deps(factory),
+        admitted,
+        tenant_id=tenant.id,
+        platform=platform,
+        thread_id="turn-thread",
+        session_id="turn-session",
+        mapping_id=mapped.id,
+        operation_key="reply",
+    )
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold_reply() -> None:
+        started.set()
+        await finish.wait()
+
+    turn = asyncio.create_task(persistence.run(hold_reply))
+    try:
+        await started.wait()
+        context = CheckContext(
+            platform=platform,
+            identity=CheckIdentity.of(
+                tenant.id, routing_name="daimon", agent_id="agent", names=("daimon",)
+            ),
+        )
+        async with factory() as db:
+            held = await check_backend(db, context, tenant_id=tenant.id, target="openai")
+        replies = [item for item in held if item.kind == "running-reply"]
+        assert len(replies) == 1 and replies[0].verdict == "breaks"
+        assert f"{platform} thread turn-thread" in next(
+            item.reason for item in held if item.kind == "running-reply"
+        )
+    finally:
+        finish.set()
+        await turn
+    async with factory() as db:
+        ended = await check_backend(db, context, tenant_id=tenant.id, target="openai")
+    assert not any(item.kind == "running-reply" for item in ended)
+
+
+@pytest.mark.parametrize("revision_origin", ["channel", "agent"])
+async def test_running_reply_inventory_follows_hosted_preparation(
+    db_engine: AsyncEngine, db_clean: None, revision_origin: str
+) -> None:
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="slack", channel_id="hosted-room")
+    revision = ConfigRevision.create(
+        channel,
+        3,
+        resolve_default(
+            BackendConfig(
+                backend="openai", profile="openai.persistent_workspace", model="gpt-6-luna"
+            )
+        ),
+    )
+    binding = ProviderBinding(
+        id=f"hosted-{revision_origin}",
+        thread=ThreadRef(channel=channel, thread_id="hosted-thread"),
+        provider="openai",
+        profile=revision.profile,
+        native_refs={"session": "native-session"},
+        generation=1,
+        config_revision=revision.local,
+        legacy_account_id=str(account.id),
+    )
+    store = PostgresStateStore(factory)
+    await store.put_binding(binding, expected_generation=0)
+    admitted = replace(
+        admission(account.id, tenant.id),
+        backend_revision=revision,
+        backend_revision_origin=revision_origin,
+    )
+    ref = ResourceRef(
+        id="native-session",
+        kind="session",
+        provider="openai",
+        account_scope_id="project",
+        tenant_id=str(tenant.id),
+        account_id=str(account.id),
+    )
+    persistence = await prepared_persistence(
+        deps(factory),
+        admitted,
+        tenant_id=tenant.id,
+        platform="slack",
+        thread_id="hosted-thread",
+        session_id=ref.id,
+        mapping_id=None,
+        session_ref=ref,
+        operation_key="reply",
+    )
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def hold_reply() -> None:
+        started.set()
+        await finish.wait()
+
+    turn = asyncio.create_task(persistence.run(hold_reply))
+    context = CheckContext(
+        platform="slack",
+        identity=CheckIdentity.of(
+            tenant.id, routing_name="daimon", agent_id="agent", names=("daimon",)
+        ),
+    )
+    try:
+        await started.wait()
+        async with factory() as db:
+            held = await check_backend(db, context, tenant_id=tenant.id, target="gemini")
+        replies = [item for item in held if item.kind == "running-reply"]
+        assert len(replies) == 1 and replies[0].verdict == "breaks"
+        assert "slack thread hosted-thread" in replies[0].reason
+    finally:
+        finish.set()
+        await turn
+    async with factory() as db:
+        ended = await check_backend(db, context, tenant_id=tenant.id, target="gemini")
+    assert not any(item.kind == "running-reply" for item in ended)
 
 
 async def test_private_prepared_binding_reuses_ids_and_advances_only_for_replacement(

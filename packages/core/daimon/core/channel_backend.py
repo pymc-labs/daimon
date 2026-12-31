@@ -1684,6 +1684,7 @@ class _NoCapture:
 
 
 NO_CAPTURE: Final = _NoCapture()
+SET_BACKEND_OPERATION: Final[Literal["set"]] = "set"
 
 
 class AgentBackendService:
@@ -2190,7 +2191,13 @@ class AgentBackendService:
         """Switch the provider. `settings` None keeps the agent's settings that still apply."""
         model = picked_model(target_backend, model)
         return await self._change(
-            agent, target_backend, expected_revision, actor, "set", model=model, settings=settings
+            agent,
+            target_backend,
+            expected_revision,
+            actor,
+            SET_BACKEND_OPERATION,
+            model=model,
+            settings=settings,
         )
 
     async def clear_backend(
@@ -2725,6 +2732,26 @@ def revision_selection(revision: AgentBackendRevision | None) -> ResolvedBackend
     if revision.backend is None and settings.is_default():
         return None
     return agent_selection(revision.backend or DEFAULT_BACKEND, revision.model, settings)
+
+
+def stored_revision_selection(revision: AgentBackendRevision | None) -> ResolvedBackend | None:
+    """Read a saved selection without applying today's model-pick list to its old model."""
+    if revision is None:
+        return None
+    settings = AgentSettings.of(revision)
+    if revision.backend is None and settings.is_default() and revision.model is None:
+        return None
+    selected = backend_selection(revision.backend or DEFAULT_BACKEND, revision.model)
+    values = selected.model_dump()
+    if settings.profile is not None:
+        values["profile"] = settings.profile
+    if settings.requires:
+        values["requires"] = dict(settings.requires)
+    if settings.thread_mode is not None:
+        values["thread_mode"] = settings.thread_mode
+    if settings.effort is not None:
+        values["effort"] = settings.effort
+    return ResolvedBackend.model_validate(values)
 
 
 def require_pin_meets_agent(pin: ConfigRevision, setting: AgentBackendRevision | None) -> None:

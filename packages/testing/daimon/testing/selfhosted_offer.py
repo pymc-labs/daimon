@@ -8,10 +8,11 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
 
-from daimon.core._models import SelfHostedEnvironmentRecord
+from daimon.core._models import SelfHostedAgentRecord, SelfHostedEnvironmentRecord
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.domain import SelfHostedSetupRow
+from mux.contracts.resources import AgentSpec
 from mux.drivers.selfhosted.wire import ModelEntry
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,3 +62,17 @@ async def offer_hosted_models(
         for model, hosts in models.items()
     ]
     await selfhosted_catalog.replace_models(session, setup, rows)
+
+
+async def offer_hosted_agent(session: AsyncSession, tenant_id: uuid.UUID, spec: AgentSpec) -> None:
+    """Store a local agent for a provider-key-free operator command test."""
+    session.add(
+        SelfHostedAgentRecord(
+            id=f"sh_agent_{uuid.uuid4().hex[:12]}",
+            tenant_id=tenant_id,
+            name=spec.name,
+            spec=spec.model_dump(mode="json"),
+            revision=1,
+        )
+    )
+    await session.flush()

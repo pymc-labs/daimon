@@ -163,6 +163,7 @@ _CORE_RULES = {
         "false",
         "A timer, finished job, or watch report can wake on this provider.",
         (
+            FixedCall(CORE + "backend_check.py", "check_backend", ()),
             FixedCall(CORE + "continuity/timers.py", "can_fire_on", (("arg:1", "timer"),)),
             FixedCall(CORE + "turn/unattended.py", "require_unattended_work", ()),
             FixedCall(
@@ -186,6 +187,12 @@ _CORE_RULES = {
     ),
     ("routine_sandbox.py", "provider_pin_matches_provider"): ProviderRule(
         "static", "false", "Whether an existing sandbox opt-in names the admitted provider."
+    ),
+    ("routine_sandbox.py", "provider_pin_matches_run_agent"): ProviderRule(
+        "static", "false", "saved pin names the admitted agent and provider"
+    ),
+    ("routine_sandbox.py", "provider_pin_allows_tools"): ProviderRule(
+        "static", "false", "saved pin and tool guardrail cover the admitted fire"
     ),
     ("self_helpers.py", "translates_self_roster"): ProviderRule(
         "static", "neither", "stored self roster takes host translation on this profile"
@@ -487,10 +494,9 @@ _CORE_RULES = {
         "An agent's own conversation in a shared thread.",
         (
             FixedCall(
-                CORE + "turn/prepare.py",
-                "bind_session_impl",
+                CORE + "turn/runtimes.py",
+                "require_agent_shared_thread",
                 (("shared", True), ("agent_choice", True)),
-                "admission.shared_owner is not None and admission.backend_revision_origin == 'agent'",
             ),
             FixedCall(CORE + "turn/gemini_prepare.py", "_prepare_gemini_turn", ()),
         ),
@@ -585,6 +591,9 @@ _CORE_RULES = {
     ),
     ("turn/unattended.py", "shell_always_on"): ProviderRule(
         "static", "true", "A provider whose hosted shell runs whatever the agent lists (OpenAI)."
+    ),
+    ("turn/unattended.py", "is_provider_profile"): ProviderRule(
+        "static", "true", "A saved profile uses the provider routine path."
     ),
     ("turn/unattended.py", "unattended_spec_required"): ProviderRule(
         "runtime", "neither", "prepared agent spec needs inspection on this profile"
@@ -758,6 +767,11 @@ _PROFILE_RULES = {
     ),
 }
 _ADDED_RULES = {
+    (CORE + "backend_check.py", "gather_job_admission"): ProviderRule(
+        "static",
+        "raises",
+        "converts a saved backend choice's rejection to the live admission denial",
+    ),
     ("apps/harness/src/daimon_harness/catalog.py", "Catalog.due.is_due"): ProviderRule(
         "unrelated", "neither", "harness catalog schedule, not an agent selection"
     ),
@@ -849,6 +863,9 @@ _ADDED_RULES = {
     ),
     (CORE + "turn/admission.py", "_backend_refusal"): ProviderRule(
         "runtime", "raises", "current admission origin, revision, and provider error"
+    ),
+    (CORE + "turn/admission.py", "validate_admission_pin"): ProviderRule(
+        "runtime", "raises", "validates the pin against the currently configured providers"
     ),
     (CORE + "turn/admission.py", "_require_agent_action"): ProviderRule(
         "unrelated",
@@ -1044,7 +1061,7 @@ _SPECIAL_RULES = {
             SiteGroup(
                 "retained host rule also refused by keeping_hosts and _check_hosts", "writer", 1
             ),
-            SiteGroup("current admission and spend", "runtime", 9, 2),
+            SiteGroup("current admission and spend", "runtime", 8, 2),
         ),
         writer_refusal=(CORE + "channel_backend.py", "_check_hosts"),
     ),
@@ -1409,12 +1426,14 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/thread_models.py", "step_revision"): (1, 0),
     ("packages/core/daimon/core/thread_models.py", "step_selection"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "Admission.__post_init__"): (1, 0),
-    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (12, 2),
+    (CORE + "backend_check.py", "gather_job_admission"): (1, 0),
+    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (11, 2),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.read_retained"): (3, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.resolve_preference"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.take_step_model"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.verify_origin"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_backend_refusal"): (2, 0),
+    (CORE + "turn/admission.py", "validate_admission_pin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_refuse_managed_fallback"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_agent_action"): (2, 2),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
@@ -2827,7 +2846,6 @@ LIVE_CALLERS = (
     ("packages/core/daimon/core/provider_routine.py", "require_routine_sandbox"),
     ("packages/core/daimon/core/turn/run.py", "require_unattended_work"),
     ("packages/core/daimon/core/turn/run.py", "wake_profile_supported"),
-    ("packages/core/daimon/core/turn/prepare.py", "require_shared_agent_thread"),
     ("packages/core/daimon/core/turn/prepare.py", "provider_dm_binding_enabled"),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "require_shared_agent_thread"),
     ("packages/core/daimon/core/fire/run.py", "routine_uses_dm_fire"),
@@ -2912,9 +2930,13 @@ SWITCH_EXPORTS = {
         CORE + "provider_routine.py",
         "with_routine_sandbox",
     ),
+    (CORE + "turn/unattended.py", "is_provider_profile"): (
+        CORE + "turn/unattended.py",
+        "is_provider_turn",
+    ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",
-        "provider_run_matches_pin",
+        "provider_pin_matches_run_agent",
     ),
     (CORE + "continuity/timers.py", "timer_dispatch_scope"): (
         "packages/adapters/discord/daimon/adapters/discord/bot.py",
@@ -2929,8 +2951,8 @@ SWITCH_EXPORTS = {
         "require_shared_agent_thread",
     ),
     (CORE + "turn/runtimes.py", "require_shared_agent_thread"): (
-        CORE + "turn/prepare.py",
-        "bind_session_impl",
+        CORE + "turn/runtimes.py",
+        "require_agent_shared_thread",
     ),
     (CORE + "turn/unattended.py", "automatic_native_tools_refused"): (
         CORE + "turn/unattended.py",
@@ -3053,6 +3075,8 @@ def test_live_backend_selection_locks_then_decides_then_records() -> None:
         ("routine_provider.py", "routine_fire_provider"),
         ("routine_provider.py", "routine_fire_resolution"),
         ("channel_backend.py", "agent_native_choice"),
+        ("channel_backend.py", "decide_turn_backend"),
+        ("turn/admission.py", "admission_channel_pin"),
         ("provider_routine.py", "routine_sandbox_profile"),
         ("workflows/preflight.py", "provider_refusals"),
         ("workflows/preflight.py", "step_provider"),
@@ -3254,24 +3278,26 @@ def test_dm_fire_routing_precedes_the_admitted_provider_branch() -> None:
         for node in tree.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "fire_turn"
     )
-    dm = next(
-        node
-        for node in ast.walk(fire)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Call)
-        and isinstance(node.test.func, ast.Name)
-        and node.test.func.id == "routine_uses_dm_fire"
-    )
-    native = next(
-        node
-        for node in ast.walk(fire)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and isinstance(node.test.left, ast.Attribute)
-        and node.test.left.attr == "native"
-    )
-    assert dm.lineno < native.lineno
-    assert any(isinstance(node, ast.Return) for node in dm.body)
+
+    def dispatch_branch(handler: str) -> tuple[int, ast.If]:
+        [(index, branch)] = [
+            (index, node)
+            for index, node in enumerate(fire.body)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == handler
+                for statement in node.body
+                for call in ast.walk(statement)
+            )
+        ]
+        return index, branch
+
+    dm_index, dm = dispatch_branch("_fire_dm")
+    native_index, _ = dispatch_branch("_fire_native")
+    assert dm_index < native_index
+    assert isinstance(dm.body[-1], ast.Return)
 
 
 @pytest.mark.parametrize("path,decision", LIVE_CALLERS)
@@ -3288,6 +3314,7 @@ def test_live_path_calls_shared_switch_decision(path: str, decision: str) -> Non
     [
         ("packages/core/daimon/core/routine_sandbox.py", "provider_pin_matches_provider"),
         ("packages/core/daimon/core/continuity/timers.py", "timer_dispatch_scope"),
+        ("packages/core/daimon/core/turn/admission.py", "admission_channel_pin"),
     ],
 )
 def test_switch_decision_is_in_module_exports(path: str, name: str) -> None:

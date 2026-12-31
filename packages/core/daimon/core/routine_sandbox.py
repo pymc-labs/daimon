@@ -86,6 +86,8 @@ __all__ = [
     "pinned_opt_in",
     "provider_run_matches_pin",
     "provider_pin_matches_provider",
+    "provider_pin_matches_run_agent",
+    "provider_pin_allows_tools",
     "routine_place",
     "routine_sandbox",
     "run_matches_pin",
@@ -294,7 +296,9 @@ async def provider_run_matches_pin(
     """`run_matches_pin` for an OpenAI or Gemini fire: the pin names the fire's provider,
     and its admitted agent and environment are the pinned ones."""
     revision = admission.backend_revision
-    if revision is None or not provider_pin_matches_provider(pin, revision.backend):
+    if revision is None or not provider_pin_matches_run_agent(
+        pin, revision.backend, admission.agent.id
+    ):
         return False
     return await _matches(
         client,
@@ -310,6 +314,22 @@ async def provider_run_matches_pin(
 def provider_pin_matches_provider(pin: AnySandboxPin, provider: str) -> bool:
     """Whether an existing sandbox opt-in names the admitted provider."""
     return pin.provider == provider
+
+
+def provider_pin_matches_run_agent(pin: AnySandboxPin, provider: str, agent_id: str) -> bool:
+    """The pin must name both the fire's provider and its admitted agent."""
+    return provider_pin_matches_provider(pin, provider) and pin.agent_id == agent_id
+
+
+def provider_pin_allows_tools(
+    pin: AnySandboxPin | None, provider: str, agent_id: str, guardrail_on: bool | None
+) -> bool:
+    """The known pin identity and guardrail part of a fire's sandbox opt-in."""
+    return (
+        pin is not None
+        and provider_pin_matches_run_agent(pin, provider, agent_id)
+        and guardrail_on is True
+    )
 
 
 async def _matches(
@@ -378,15 +398,22 @@ async def builtins_allowed(
     tenant_id: uuid.UUID | None,
     platform: str | None,
     agent_id: str,
+    *,
+    session: AsyncSession | None = None,
 ) -> bool:
     """Whether `unattended_capabilities` lets an opted-in routine keep its built-ins.
 
     With no store nothing is set, so the default applies; unreadable, they stay off.
     Caps both a routine's own opt-in and an agent-level one.
     """
-    if session_factory is None or tenant_id is None:
+    if tenant_id is None or (session_factory is None and session is None):
         return FEATURES["unattended_capabilities"].default == "on"
     place = FeaturePlace.of(tenant_id, platform or "routine", None, agent_id=agent_id)
+    if session is not None:
+        from daimon.core.features.snapshot import feature_in
+
+        return (await feature_in(session, settings, place, "unattended_capabilities")).on
+    assert session_factory is not None
     found = await place_guardrail(session_factory, settings, place, "unattended_capabilities")
     return found.on
 
@@ -431,10 +458,10 @@ def _decision(
     return next((value for value in own if value.tier == found.tier), None)
 
 
-async def _deciding(
+async def read_routine_sandbox_choice(
     session: AsyncSession, settings: Settings | None, row: RoutineFacts, platform: str
 ) -> FeatureValueRow | None:
-    """`_decision` for one routine, from one read of its place."""
+    """Read the effective sandbox choice for one routine and its place."""
     stored = await place_values(
         session,
         tenant_id=row.tenant_id,
@@ -451,7 +478,7 @@ async def pinned_opt_in(
     session: AsyncSession, row: RoutineFacts, platform: str
 ) -> FeatureValueRow | None:
     """The pinned On a routine runs under, its own or its agent's; None when off."""
-    decided = await _deciding(session, None, row, platform)
+    decided = await read_routine_sandbox_choice(session, None, row, platform)
     return None if decided is None or decided.pin is None else decided
 
 
@@ -569,7 +596,7 @@ async def routine_sandbox(
     """
     try:
         async with sessions() as session:
-            found = await _deciding(session, settings, row, platform)
+            found = await read_routine_sandbox_choice(session, settings, row, platform)
         pin = None if found is None else stored_pin(found)
     except Exception:  # unreadable: no opt-in
         log.exception("routine.sandbox_pin_unreadable", routine_id=str(row.id))

@@ -17,7 +17,6 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import (
     build_agent_ref,
 )
@@ -42,6 +41,15 @@ from daimon.core.fire.admit import (
     checks_ran_agent,
     owner_dm_open,
     ran_agent_refusal,
+)
+from daimon.core.fire.decision import (
+    DefaultAgent,
+    DmHold,
+    FireRoute,
+    JobDeliveryRefused,
+    JobRefused,
+    JobRuns,
+    decide_job,
 )
 from daimon.core.fire.failure import record_fire_error, report_failure
 from daimon.core.fire.store import Fence, FireGuardStore, FireResult, FireStatus, FireStore
@@ -473,27 +481,26 @@ async def _fire_dm(
     membership, the cold-DM agent rules and the creation source's seal.
     """
     sm, settings = deps.sm, deps.settings
-    if subject.private and (
-        subject.destination_kind != "dm" or subject.destination_id != owner_user_id
-    ):
+    decision = decide_job(
+        DmHold(
+            subject.private,
+            subject.destination_kind,
+            subject.destination_id,
+            owner_user_id,
+            subject.source_provenance_known,
+        )
+    )
+    if isinstance(decision, JobDeliveryRefused):
         async with sm.begin() as session:
             await store.refuse(
                 session,
-                "private_job_reports_elsewhere",
-                error=private_destination_refusal(subject.destination_id),
-                fence="claim",
-            )
-        return
-    if (
-        not subject.source_provenance_known
-        or subject.destination_kind != "dm"
-        or subject.destination_id != owner_user_id
-    ):
-        async with sm.begin() as session:
-            await store.refuse(
-                session,
-                "source_provenance_unknown",
-                fence="private" if subject.destination_kind == "dm" else "claim",
+                decision.reason,
+                error=(
+                    private_destination_refusal(subject.destination_id)
+                    if decision.reason == "private_job_reports_elsewhere"
+                    else None
+                ),
+                fence=decision.fence,
             )
         return
     if await _refused_over_channel_budget(deps, subject, store, platform="discord"):
@@ -657,13 +664,15 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         store.tell_owner(reason, channel_told=told)
         return
 
-    if routine_uses_dm_fire(subject):
+    route = decide_job(FireRoute(routine_uses_dm_fire(subject), verdict.native is not None))
+    assert isinstance(route, JobRuns)
+    if route.route == "dm":
         # A private job that would report anywhere else is refused there, before it runs.
         await _fire_dm(
             deps, subject, store, subject.created_by_user_id, direct_post=verdict.direct_post
         )
         return
-    if verdict.native is not None:
+    if route.route == "provider":
         await _fire_native(deps, subject, store, verdict, space_binding=space_binding)
         return
 
@@ -709,8 +718,9 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         records=sm,
     )
     # Only Anthropic's own agents run here; a place on another provider fired natively above.
-    if (text := claude_cannot_run(resolved_agent_id, agent_tag)) is not None:
-        await _record_refusal(deps, subject, store, Refused("backend_unsupported", error=text))
+    decision = decide_job(DefaultAgent(resolved_agent_id, agent_tag))
+    if isinstance(decision, JobRefused):
+        await _record_refusal(deps, subject, store, Refused(decision.reason, error=decision.detail))
         return
     async with sm() as scope_s:
         scoped = await resolve(

@@ -40,7 +40,7 @@ _REVIEWED_COUNTS: dict[str, tuple[int, int]] = {
     "core/daimon/core/door_decision.py": (0, 3),
     "core/daimon/core/erasure.py": (0, 1),
     "core/daimon/core/features/registry.py": (0, 5),
-    "core/daimon/core/fire/run.py": (0, 9),
+    "core/daimon/core/fire/run.py": (0, 8),
     "core/daimon/core/ops_catalog.py": (0, 2),
     "core/daimon/core/platform_words.py": (0, 10),
     "core/daimon/core/privacy.py": (0, 11),

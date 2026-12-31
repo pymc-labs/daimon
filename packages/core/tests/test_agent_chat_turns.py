@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
+from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_backends, mux_state
@@ -528,6 +529,18 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) ->
     agent_chats = turns.process(harness)
     row = await agent_chats.start(world.caller, agent_name="helper", message="first")
     await turns.ready(agent_chats, harness, row)
+    context = CheckContext(
+        platform=world.caller.platform,
+        identity=CheckIdentity.of(
+            row.tenant_id,
+            routing_name="helper",
+            agent_id=world.current["admission"].agent.id,
+            names=("helper",),
+        ),
+    )
+    async with world.deps.sessionmaker() as db:
+        held = await check_backend(db, context, tenant_id=row.tenant_id, target="openai")
+    assert any(item.kind == "claimed_work" and item.ref == str(row.id) for item in held)
     key = {"account_id": world.account.id}
     await agent_chats.continue_(row.tenant_id, row.id, **key, message="steered")
     harness.take = False
@@ -540,6 +553,9 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) ->
     assert messages == ["first", "later"], "the one it never took runs next"
     done = await agent_chats.get(row.tenant_id, row.id)
     assert done is not None and done.status == "idle", "then the conversation rests"
+    async with world.deps.sessionmaker() as db:
+        ended = await check_backend(db, context, tenant_id=row.tenant_id, target="openai")
+    assert not any(item.kind == "claimed_work" and item.ref == str(row.id) for item in ended)
 
 
 async def test_each_message_is_admitted_with_its_own_senders_role(

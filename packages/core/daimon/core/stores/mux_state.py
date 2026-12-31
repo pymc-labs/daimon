@@ -59,7 +59,7 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import AgentBackendRevision, TurnOriginRow
 from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
-from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
+from mux.contracts.ids import ChannelRef, Provider, ResourceRef, Scope, ThreadRef
 from mux.contracts.receipts import OperationStatus
 from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.resources import ProviderBinding as BindingContract
@@ -141,6 +141,13 @@ type Clock = Callable[[AsyncSession], Awaitable[datetime]]
 async def database_clock(session: AsyncSession) -> datetime:
     """The database's wall clock at this moment, not at transaction start."""
     db_now = await session.scalar(select(func.clock_timestamp()))
+    assert db_now is not None
+    return db_now
+
+
+async def transaction_clock(session: AsyncSession) -> datetime:
+    """The transaction's snapshot time for a repeatable lease inventory."""
+    db_now = await session.scalar(select(func.transaction_timestamp()))
     assert db_now is not None
     return db_now
 
@@ -1274,6 +1281,121 @@ class AgentThread:
     last_appended_at: datetime
     # The journal's projected state (`ProjectionSnapshot.state`): idle, running, ...
     state: str = "idle"
+
+
+@dataclass(frozen=True)
+class AgentBindingFact:
+    platform: str
+    channel_id: str
+    thread_id: str
+    provider: Provider
+    origin: str
+    model: str | None
+    local: int
+    shared: bool
+
+
+@dataclass(frozen=True)
+class ChannelPinFact:
+    platform: str
+    channel_id: str
+    provider: str
+
+
+async def list_channel_pin_facts(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> list[ChannelPinFact]:
+    """Current explicit channel pins across the workspace, excluding cleared pins."""
+    revision = ChannelConfigRevision
+    latest = (
+        select(
+            revision.platform,
+            revision.channel_id,
+            func.max(revision.local).label("local"),
+        )
+        .where(
+            revision.tenant_id == tenant_id,
+            revision.origin.in_(("channel", "channel_clear")),
+        )
+        .group_by(revision.platform, revision.channel_id)
+        .subquery()
+    )
+    rows = await session.execute(
+        select(revision.platform, revision.channel_id, revision.origin, revision.revision)
+        .join(
+            latest,
+            and_(
+                revision.platform == latest.c.platform,
+                revision.channel_id == latest.c.channel_id,
+                revision.local == latest.c.local,
+            ),
+        )
+        .where(revision.tenant_id == tenant_id)
+    )
+    return [
+        ChannelPinFact(
+            row.platform, row.channel_id, ConfigRevision.model_validate(row.revision).backend
+        )
+        for row in rows
+        if row.origin == "channel"
+    ]
+
+
+async def list_agent_binding_facts(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> list[AgentBindingFact]:
+    """Current thread bindings for one agent, including explicit thread model picks."""
+    slot = ProviderBindingSlot
+    binding = ProviderBinding
+    revision = ChannelConfigRevision
+    rows = await session.execute(
+        select(
+            slot.platform,
+            slot.channel_id,
+            slot.thread_id,
+            binding.provider,
+            revision.origin,
+            binding.binding,
+            revision.revision,
+            revision.local,
+            slot.account_id,
+        )
+        .join(
+            binding,
+            and_(
+                binding.binding_id == slot.binding_id,
+                binding.generation == slot.generation,
+            ),
+        )
+        .join(
+            revision,
+            and_(
+                revision.tenant_id == slot.tenant_id,
+                revision.platform == slot.platform,
+                revision.channel_id == slot.channel_id,
+                revision.local == binding.binding["config_revision"].astext.cast(Integer),
+            ),
+        )
+        .where(
+            slot.tenant_id == tenant_id,
+            revision.origin.in_(("agent", "thread")),
+            revision.agent_backend_ref[0].astext == str(agent_id),
+        )
+    )
+    return [
+        AgentBindingFact(
+            row.platform,
+            row.channel_id,
+            row.thread_id,
+            cast(Provider, row.provider),
+            row.origin,
+            ConfigRevision.model_validate(row.revision).model,
+            row.local,
+            row.account_id is None,
+        )
+        for row in rows
+        if not is_released(BindingContract.model_validate(row.binding))
+    ]
 
 
 async def agent_threads(
