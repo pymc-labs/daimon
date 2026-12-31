@@ -346,8 +346,14 @@ def test_mail_tools_declare_every_fixed_reply() -> None:
             (arg,) = node.exc.args
             if ast.unparse(arg) == "exc.sentence":
                 continue
-            values = texts(arg, assignments)
-            assert values
-            replies = {lead_intake.refusal_words(value) or value for value in values}
-            assert replies <= lead_intake.MAIL_TOOL_REPLIES, (target.name, replies)
+            if isinstance(arg, ast.Name) and arg.id == "WORKFLOW_REFUSED":
+                # This is a refusal code. _in_words converts it before the filter sees it.
+                assert lead_intake.WORKFLOW_REFUSED == "workflow_not_authorized"
+                assert (
+                    lead_intake.refusal_words("workflow_not_authorized")
+                    in lead_intake.MAIL_TOOL_REPLIES
+                )
+                continue
+            replies = texts(arg, assignments)
+            assert replies and replies <= lead_intake.MAIL_TOOL_REPLIES, (target.name, replies)
     assert found == targets

@@ -16,7 +16,6 @@ import httpx
 import structlog
 from cryptography.fernet import InvalidToken
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.middleware.content_free_tool_reply import offer_fixed_reply
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import (
     _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
@@ -337,8 +336,6 @@ STORE_AGAIN: Final = (
     "The decision could not be stored just now. Call lead_intake_decide again in a moment."
 )
 ENDED: Final = " The step has ended."
-_INVALID_MAIL_ARGS: Final = "The mail tool arguments are invalid."
-_MAIL_TOOL_UNREGISTERED: Final = "The mail tool is not registered."
 MAIL_TOOL_REPLIES: Final[frozenset[str]] = (
     FIXED_SENTENCES
     | {
@@ -346,8 +343,8 @@ MAIL_TOOL_REPLIES: Final[frozenset[str]] = (
         NEEDS_MESSAGE_ID,
         READ_FIRST,
         STORE_AGAIN,
-        _INVALID_MAIL_ARGS,
-        _MAIL_TOOL_UNREGISTERED,
+        "The mail tool arguments are invalid.",
+        "The mail tool is not registered.",
     }
     | {
         why + ENDED
@@ -381,14 +378,10 @@ async def _in_words() -> AsyncIterator[None]:
     try:
         yield
     except Exception as exc:
-        text = str(exc)
-        words = refusal_words(text)
+        words = refusal_words(str(exc))
         if words is None:
-            if isinstance(exc, ToolError):
-                offer_fixed_reply(text)
             raise
-        log.info("lead_intake.refused", code=text)
-        offer_fixed_reply(words)
+        log.info("lead_intake.refused", code=str(exc))
         raise ToolError(words) from None
 
 
@@ -981,8 +974,7 @@ def _mail_args[T: BaseModel](model: type[T], raw: dict[str, object]) -> T:
     except ValidationError:
         parsed = None
     if parsed is None:
-        offer_fixed_reply(_INVALID_MAIL_ARGS)
-        raise ToolError(_INVALID_MAIL_ARGS)
+        raise ToolError("The mail tool arguments are invalid.")
     return parsed
 
 
@@ -1000,8 +992,7 @@ class _GuardedMailTool(FunctionTool):
             "lead_intake_decide": _DecideArgs,
         }.get(self.name)
         if model is None:
-            offer_fixed_reply(_MAIL_TOOL_UNREGISTERED)
-            raise ToolError(_MAIL_TOOL_UNREGISTERED)
+            raise ToolError("The mail tool is not registered.")
         checked = _mail_args(model, arguments)
         return await super().run(checked.model_dump(mode="python"))
 
@@ -1156,7 +1147,6 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         try:
             parsed = parse_draft(_step_draft(draft))
         except SubmitRefused as exc:
-            offer_fixed_reply(exc.sentence)
             raise ToolError(exc.sentence) from None
         async with (
             _in_words(),

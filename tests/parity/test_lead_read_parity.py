@@ -1168,6 +1168,15 @@ async def test_a_marked_deciding_step_still_reads_its_tools_fixed_words(
         assert not refused and marker in text
         call["read"] = json.loads(text)["read"]
         assert await world.mcp(
+            "step", "lead_intake_decide", **call, draft={"classification": "", "reason": "ordinary"}
+        ) == (
+            True,
+            "Set classification to consulting, project, other or needs_person, then submit again.",
+        )
+        assert await world.mcp(
+            "step", "lead_intake_decide", **call, draft={"reason": "ordinary"}
+        ) == (True, "Tool call failed (ToolError).")
+        assert await world.mcp(
             "step", "lead_intake_decide", **call, draft={**draft, "reason": [marker]}
         ) == (True, "Tool call failed (ToolError).")
 

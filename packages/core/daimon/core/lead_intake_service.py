@@ -289,7 +289,12 @@ _KNOWN_CODES: frozenset[str] = frozenset(
 declare_safe(
     frozenset(_REFUSALS)
     | _KNOWN_CODES
-    | {"lead_intake.submit_refused", "lead_intake.refused", "lead_intake.failure_not_recorded"}
+    | {
+        "lead_intake.submit_refused",
+        "lead_intake.refused",
+        "lead_intake.failure_not_recorded",
+        "lead_intake.step_read_failed",
+    }
 )
 
 NOT_TAKEN: Final = (

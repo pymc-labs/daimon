@@ -637,11 +637,16 @@ def test_marked_log_keeps_declared_mail_refusal_code(
             log.warning(
                 "lead_intake.submit_refused", code=code, fields=["thread_content"], frames="x"
             )
-    known, unknown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        log.info("lead_intake.step_read_failed", code="provider_http_404")
+    known, unknown, read_failed = [
+        json.loads(line) for line in capsys.readouterr().out.splitlines()
+    ]
     assert known["event"] == "lead_intake.submit_refused"
     assert known["code"] == "classification_unknown"
     assert "fields" not in known and "frames" not in known
     assert unknown["code"] == "[content withheld]"
+    assert read_failed["event"] == "lead_intake.step_read_failed"
+    assert read_failed["code"] == "[content withheld]"
 
 
 def _safe_declaration_sites(source: str) -> list[bool]:
