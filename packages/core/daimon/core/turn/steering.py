@@ -254,10 +254,12 @@ async def took(key: str) -> bool:
     """Whether a reply took the message keyed `key`; it is then answered. One its reply left
     undecided is asked about again, its turn ended; still unknown, the backend could not be
     reached, and the next reply, which needs it too, answers it or fails."""
-    if (reply := _unsettled.pop(key, None)) is not None:
+    if (reply := _unsettled.get(key)) is not None:
+        # A cancelled owner leaves the receipt lookup for the next owner.
         with contextlib.suppress(Exception):
             await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
-        _unsettled.pop(key, None)
+        if _unsettled.get(key) is reply:
+            _unsettled.pop(key)
     return take_processed(key)
 
 

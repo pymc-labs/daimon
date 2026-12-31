@@ -4013,15 +4013,8 @@ class DaimonBot(commands.Bot):
                 user_id=str(message.author.id),
                 state=post_state.value,
             )
-            # Only a rule we could read says "not allowed here"; an unknown
-            # state stays fully silent, and a replayed backlog is not re-told.
-            if post_state is ProtectionState.PROTECTED and not startup_replay:
-                # A server the list refuses (archived, retired or never set up) hears nothing.
-                refused = self._needs_gate(int(guild_id)) and not await self._guild_is_served(
-                    int(guild_id)
-                )
-                if not refused:
-                    await self._signal_protected_channel(message)
+            if not startup_replay:
+                await self._signal_mention_protection(message, int(guild_id), post_state)
             return
         claimed_message = False
         queued_message = False
@@ -4420,7 +4413,7 @@ class DaimonBot(commands.Bot):
         stopped = self._thread_stops.get(thread_id) is not None
         if stopped or clear_reactions or take_pending:
             waiting = self._thread_queue.release_pending(
-                thread_id, lambda: self._release_thread(thread_id), retain_restored=True
+                thread_id, lambda: self._release_thread(thread_id), retain_restored=not stopped
             )
             if stopped:
                 await self._drop_queued(waiting, tenant_id)
@@ -4433,6 +4426,15 @@ class DaimonBot(commands.Bot):
                 retain_restored=True,
                 retain_fresh=True,
             )
+
+    async def _signal_mention_protection(
+        self, message: discord.Message, guild_id: int, state: ProtectionState
+    ) -> None:
+        # An unknown policy or a server Daimon doesn't serve stays silent.
+        if state is ProtectionState.PROTECTED and (
+            not self._needs_gate(guild_id) or await self._guild_is_served(guild_id)
+        ):
+            await self._signal_protected_channel(message)
 
     async def _handle_prologue_failure(
         self,
@@ -4489,16 +4491,28 @@ class DaimonBot(commands.Bot):
                     groups.append(pending)
             return groups
 
-        async def run(messages: list[discord.Message]) -> None:
-            # The turn before this one is over; this group's turn registers its own Stop.
+        async def before_run(messages: list[discord.Message]) -> bool:
             self._typed_stops.release(thread_id)
+            if self._thread_stops.get(thread_id) is None:
+                state = await _channel_protection_state(
+                    self.runtime.sessionmaker, tenant_id=tenant_id, channel=messages[0].channel
+                )
+            else:
+                state = ProtectionState.UNKNOWN
+            # A stop can arrive while the posting policy is being read.
             if self._thread_stops.get(thread_id) is not None:
-                # Checked before every group, so a thread lost mid-drain starts nothing more.
-                for message in messages:
-                    draining.pop(id(message), None)
                 await self._drop_queued(messages, tenant_id)
-                self._thread_queue.handed_off(thread_id, messages)
-                return
+            elif state.may_post:
+                return True
+            else:
+                for message in messages:
+                    await self._signal_mention_protection(message, int(guild_id), state)
+                await self._clear_queued_reactions(messages)
+            for message in messages:
+                draining.pop(id(message), None)
+            return False
+
+        async def run(messages: list[discord.Message]) -> None:
             try:
                 await self._handle_mention(
                     messages[0],
@@ -4520,7 +4534,11 @@ class DaimonBot(commands.Bot):
 
         try:
             await self._thread_queue.drain(
-                thread_id, compose=compose, run=run, steered=(lambda m: str(m.id), taken)
+                thread_id,
+                compose=compose,
+                run=run,
+                steered=(lambda m: str(m.id), taken),
+                before_run=before_run,
             )
         finally:
             # A cancelled/escaping author turn can leave the rest of its popped

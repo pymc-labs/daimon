@@ -2,13 +2,14 @@
 
 import asyncio
 import itertools
+import weakref
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from daimon.core.dm_debounce import DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
-from daimon.core.turn import steering
+from daimon.core.turn import steering, thread_queue
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue, group_by_author
 from mux.contracts.ids import ResourceRef, Scope
@@ -302,7 +303,7 @@ async def test_empty_composed_batch_drains_an_arrival_without_another_wake():
     assert queue.pending == {}
 
 
-async def test_cancelled_steering_lookup_restores_the_first_taken_batch():
+async def test_cancelled_steering_lookup_finds_the_processed_receipt_on_the_next_owner():
     held: HeldThreads[str] = HeldThreads()
     queue: ThreadQueue[str, str] = ThreadQueue(held, {}, start_turn=held.start_turn)
     queue.claim("thread")
@@ -318,8 +319,9 @@ async def test_cancelled_steering_lookup_restores_the_first_taken_batch():
         if calls == 1:
             return "queued"
         (first_retry if calls == 2 else lookup_started).set()
-        await blocker.wait()
-        return "queued"
+        if calls < 4:
+            await blocker.wait()
+        return "processed"
 
     async def end() -> None:
         pass
@@ -349,6 +351,72 @@ async def test_cancelled_steering_lookup_restores_the_first_taken_batch():
     with pytest.raises(asyncio.CancelledError):
         await draining
     assert queue.pending["thread"] == ["lookup", "after-lookup", "arrived-later"]
+    assert queue.release_pending(
+        "thread", lambda: held.discard("thread"), retain_restored=True
+    ) == ["arrived-later"]
+    queue.claim("thread")
+    answered: list[str] = []
+    processed: list[str] = []
+
+    async def answer(batch: list[str]) -> None:
+        answered.extend(batch)
+        queue.handed_off("thread", batch)
+
+    async def finish_processed(items: list[str]) -> None:
+        processed.extend(items)
+
+    await queue.drain(
+        "thread", compose=lambda items: [items], run=answer, steered=(str, finish_processed)
+    )
+    assert answered == ["after-lookup"]
+    assert processed == ["lookup"]
+    assert queue.pending == {}
+
+
+async def test_a_reused_object_id_does_not_make_an_unstarted_group_look_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Message:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    held: HeldThreads[str] = HeldThreads()
+    queue: ThreadQueue[str, Message] = ThreadQueue(held, {}, start_turn=held.start_turn)
+    queue.claim("thread")
+    first = Message("first")
+    freed_id = id(first)
+    first_ref = weakref.ref(first)
+    queue.enqueue("thread", first)
+    del first
+
+    def reusable_id(item: object) -> int:
+        # Model reuse of one freed address without depending on CPython's allocator.
+        if isinstance(item, Message) and item.name == "unstarted":
+            assert first_ref() is None
+            return freed_id
+        return id(item)
+
+    monkeypatch.setitem(vars(thread_queue), "id", reusable_id)
+
+    async def run(group: list[Message]) -> None:
+        match group[0].name:
+            case "first":
+                queue.enqueue("thread", Message("bridge"))
+            case "bridge":
+                queue.enqueue("thread", Message("failure"))
+                queue.enqueue("thread", Message("unstarted"))
+            case "failure":
+                raise ValueError("awaited failure")
+            case _:
+                pytest.fail("the last group must not start")
+        queue.handed_off("thread", group)
+
+    with pytest.raises(ValueError, match="awaited failure"):
+        await queue.drain("thread", compose=lambda items: [[item] for item in items], run=run)
+    assert (
+        queue.release_pending("thread", lambda: held.discard("thread"), retain_restored=True) == []
+    )
+    assert [item.name for item in queue.pending.get("thread", [])] == ["unstarted"]
 
 
 async def test_escaping_turn_failure_restores_its_group_and_unrun_groups():

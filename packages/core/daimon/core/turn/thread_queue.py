@@ -191,13 +191,14 @@ class ThreadQueue[Key: Hashable, Message]:
         steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]]
         | None = None,
         omit: Callable[[list[Message]], Awaitable[None]] | None = None,
-        defer: Callable[[], bool] = lambda: False,
+        before_run: Callable[[list[Message]], Awaitable[bool]] | None = None,
     ) -> None:
         """Keep each taken batch owned through reconciliation and turn handoff.
 
         On an escaping error or cancellation, unresolved items return to the
-        front of pending for the adapter's existing cleanup. `defer` lets a
-        shutting-down adapter transfer them to its durable hold instead.
+        front of pending for the adapter's existing cleanup. `before_run`
+        checks each group after steering. A false result hands the group to
+        that callback's cleanup without starting a turn.
         """
         if initial is not None and (not initial or isinstance(initial[0], list)):
             # Teams still supplies pre-grouped turns. Preserve its existing
@@ -220,26 +221,20 @@ class ThreadQueue[Key: Hashable, Message]:
         owned: list[Message] = []
         self._owned.setdefault(key, []).append(owned)
         confirmed: set[int] = set()
-        started: set[int] = set()
+        started: dict[int, Message] = {}
         turns: list[list[Message]] | None = None
         try:
             while True:
-                if defer():
-                    return
                 if turns is None:
-                    queued = (
-                        cast("list[Message]", initial)
-                        if initial is not None
-                        else self.pending.pop(key, [])
-                    )
-                    initial = None
+                    if initial is None:
+                        queued = self.pending.pop(key, [])
+                        self._restored.pop(key, None)
+                    else:
+                        queued = cast("list[Message]", initial)
+                        initial = None
                     if not queued:
                         # No await separates this check from the caller's release.
                         return
-                    old_restored = self._restored.get(key)
-                    if old_restored is not None:
-                        for item in queued:
-                            old_restored.pop(id(item), None)
                     owned.extend(queued)
                     if steered is not None:
                         key_of, finish = steered
@@ -273,14 +268,16 @@ class ThreadQueue[Key: Hashable, Message]:
                         turns = None
                         continue
                 for turn in turns:
-                    if defer():
-                        return
+                    if before_run is not None and not await before_run(turn):
+                        self._drop_owned(owned, turn)
+                        continue
                     self._start_turn(key)
-                    started.update(id(message) for message in turn)
+                    started.update((id(message), message) for message in turn)
                     await run(turn)
                     # Adapters explicitly hand off terminal messages. A return
                     # without handoff leaves them for the adapter's recovery.
                 turns = None
+                started = {id(message): message for message in owned if id(message) in started}
         finally:
             stack = self._owned[key]
             stack[:] = [batch for batch in stack if batch is not owned]

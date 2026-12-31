@@ -6,6 +6,8 @@ import asyncio
 import dataclasses
 import itertools
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from uuid import UUID
@@ -30,6 +32,19 @@ CLASSES = {"discord": discord.DaimonBot, "slack": slack.SlackApp, "teams": teams
 
 
 _RECORDING = Recording(Path(__file__).with_name("thread_queue_effects.json"))
+
+
+@asynccontextmanager
+async def open_policy_session() -> AsyncIterator[SimpleNamespace]:
+    """Supply empty query results so the real protection check uses its open default."""
+
+    async def execute(_statement: object) -> SimpleNamespace:
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    async def scalars(_statement: object) -> SimpleNamespace:
+        return SimpleNamespace(all=list)
+
+    yield SimpleNamespace(execute=execute, scalars=scalars, get_transaction=lambda: None, info={})
 
 
 def test_notices_and_holds_match_main() -> None:
@@ -71,7 +86,7 @@ class Replay:
             _recovery=None,
             _participation=None,
             draining=draining,
-            runtime=SimpleNamespace(sessionmaker=None, settings=None),
+            runtime=SimpleNamespace(sessionmaker=open_policy_session, settings=None),
             _processing_tasks={},
             _track_processing_task=lambda thread_id: None,
             _dm_bursts=DmBursts(lambda item: item.text),
@@ -92,6 +107,7 @@ class Replay:
                 "dispatch_continuations_in_thread",
             ],
             "slack": [
+                "_admitted_turn_protected",
                 "_drain_pending_mentions",
                 "_release_thread",
                 "dispatch_continuations_in_thread",

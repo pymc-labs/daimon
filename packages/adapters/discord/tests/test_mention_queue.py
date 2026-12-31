@@ -11,6 +11,7 @@ import asyncio
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -1519,3 +1520,78 @@ async def test_every_message_of_a_group_and_a_dropped_one_lose_their_mail_mark(q
     for message in [*grouped, dropped]:
         message.remove_reaction.assert_awaited_with(QUEUED, queued_bot.user)
     assert not queued_bot._queued_reactions
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["protected", "stopped"])
+async def test_returned_discord_follow_up_obeys_the_next_owners_gate(
+    queued_bot: DaimonBot, stopped: bool
+) -> None:
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.discord_message_admissions import MessageClaim, claim_message
+
+    tenant = derive_tenant_uuid(platform="discord", workspace_id="123456")
+    first: Any = _make_thread_message(author_id=111)
+    second: Any = _make_thread_message(author_id=222)
+    first.id, second.id = 8121, 8122
+    for message in (first, second):
+        message.author.send = AsyncMock()
+        async with queued_bot.runtime.sessionmaker() as session:
+            assert (
+                await claim_message(
+                    session,
+                    tenant_id=tenant,
+                    channel_id="789",
+                    message_id=str(message.id),
+                    owner_key=queued_bot.runtime.owner_key,
+                )
+                is MessageClaim.NEW
+            )
+            await session.commit()
+        await queued_bot._queue_behind_inflight_turn(789, message)  # pyright: ignore[reportPrivateUsage]
+    queued_bot._handle_mention = AsyncMock(side_effect=asyncio.CancelledError)  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(asyncio.CancelledError):
+        await queued_bot._drain_pending_mentions(789, "123456", tenant)  # pyright: ignore[reportPrivateUsage]
+
+    if stopped:
+        queued_bot._thread_stops.signal(789, reason="gone", code=None, phase="running")  # pyright: ignore[reportPrivateUsage]
+        await queued_bot._release_and_clear(789, tenant, clear_reactions=True)  # pyright: ignore[reportPrivateUsage]
+        async with queued_bot.runtime.sessionmaker() as session:
+            for message_id in ("8121", "8122"):
+                assert (
+                    await claim_message(
+                        session,
+                        tenant_id=tenant,
+                        channel_id="789",
+                        message_id=message_id,
+                        owner_key=queued_bot.runtime.owner_key,
+                        resume_owned=True,
+                    )
+                    is None
+                )
+    else:
+        await queued_bot._release_and_clear(789, tenant, clear_reactions=True)  # pyright: ignore[reportPrivateUsage]
+        async with queued_bot.runtime.sessionmaker() as session:
+            await set_access_policy(
+                session,
+                tenant_id=tenant,
+                policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(writers="none")}),
+            )
+            await session.commit()
+        turn = AsyncMock()
+        queued_bot._handle_mention = turn  # pyright: ignore[reportPrivateUsage]
+        fresh: Any = _make_thread_message(author_id=333)
+        fresh.id = 8123
+        fresh.author.send = AsyncMock()
+        await queued_bot.on_message(fresh)
+        await queued_bot._drain_pending_mentions(789, "123456", tenant)  # pyright: ignore[reportPrivateUsage]
+        # A fresh protected mention on main gets the existing quiet signal.
+        fresh.author.send.assert_awaited_once()
+        second.author.send.assert_awaited_once()
+        fresh.channel.send.assert_not_awaited()
+        turn.assert_not_awaited()
+
+    assert dict(queued_bot._pending) == {}  # pyright: ignore[reportPrivateUsage]
+    assert queued_bot._thread_queue._restored == {}  # pyright: ignore[reportPrivateUsage]
+    first.channel.send.assert_not_awaited()
+    second.channel.send.assert_not_awaited()

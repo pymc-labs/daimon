@@ -7695,3 +7695,66 @@ async def test_a_turn_still_running_after_the_drain_grace_keeps_its_marker(
 
     orphans = await list_orphaned_turns(db_session, platform="slack")
     assert [o.thread_id for o in orphans] == [thread_ts]
+
+
+async def test_returned_slack_follow_up_is_silent_after_protection_changes(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    team_id, channel, thread_id = "T_RESTORED_PROTECTED", "C_TEST", "9100000013.000011"
+    app, tenant = await _provisioned_drain_app(db_session_factory, team_id)
+    client = fake_slack_web_client.client
+    drain = functools.partial(
+        app._drain_pending_mentions,
+        team_id=team_id,
+        channel=channel,
+        thread_id=thread_id,
+        tenant_id=tenant,
+        web_client=client,
+    )
+    key = (team_id, channel, thread_id)
+    app._pending[key] = [
+        _mention(
+            ts="9100000013.000012", user="U_A", text="one", channel=channel, thread_ts=thread_id
+        ),
+        _mention(
+            ts="9100000013.000013", user="U_B", text="two", channel=channel, thread_ts=thread_id
+        ),
+    ]
+
+    async def cancel_turn(_event: dict[str, Any], **_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    app._run_thread_turn = cancel_turn  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await drain()
+    assert app._thread_queue.release_pending(key, lambda: None, retain_restored=True) == []
+    async with db_session_factory() as session:
+        await set_access_policy(
+            session,
+            tenant_id=tenant,
+            policy=TenantAccessPolicy(channel_rules={channel: ChannelRule(writers="none")}),
+        )
+        await session.commit()
+
+    async def post_turn(_event: dict[str, Any], **_kwargs: Any) -> None:
+        await client.chat_postMessage(channel=channel, thread_ts=thread_id, text="unexpected turn")
+
+    app._run_thread_turn = post_turn  # type: ignore[method-assign]
+    fresh = _mention(
+        ts="9100000013.000014",
+        user="U_NEW",
+        text="<@U_BOT> fresh",
+        channel=channel,
+        thread_ts=thread_id,
+    )
+    await app._handle_app_mention(fresh, team_id=team_id)
+    assert _sent(fake_slack_web_client, "chat.postMessage") == []
+    await drain()
+    # The fresh protected arrival on main posts nothing.
+    assert _sent(fake_slack_web_client, "chat.postMessage") == []
+    assert app._pending == {}
+    assert app._thread_queue._restored == {}
