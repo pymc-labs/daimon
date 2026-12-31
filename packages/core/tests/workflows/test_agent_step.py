@@ -28,7 +28,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
-from daimon.core._models import Account, WorkflowLane
+from daimon.core._models import Account, Tenant, WorkflowLane
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
@@ -131,7 +131,7 @@ from mux.profiles import PROFILES
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
@@ -2041,6 +2041,19 @@ async def test_a_worker_whose_attempt_was_ended_with_no_other_claim_stops_quietl
     assert [(a.status, a.session_id) for a in attempts] == [("abandoned", None)]
 
 
+def _lane_history(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """The session of each lane write from now on; None clears the lane."""
+    lanes: list[str | None] = []
+    put_lane = workflow_runs.put_lane
+
+    async def puts(session: AsyncSession, **lane: Any) -> None:
+        lanes.append(lane["session_id"])
+        await put_lane(session, **lane)
+
+    monkeypatch.setattr(workflow_runs, "put_lane", puts)
+    return lanes
+
+
 @pytest.mark.parametrize(
     ("deciding", "replaced"),
     [(True, False), (True, True), (False, True)],
@@ -2059,14 +2072,7 @@ async def test_a_worker_that_lost_its_attempt_neither_saves_its_session_nor_send
     slow_ready, first_saved = asyncio.Event(), asyncio.Event()
     sent: list[str] = []
     refused: list[BaseException] = []
-    lanes: list[str | None] = []
-    put_lane = workflow_runs.put_lane
-
-    async def puts(session: AsyncSession, **lane: Any) -> None:
-        lanes.append(lane["session_id"])
-        await put_lane(session, **lane)
-
-    monkeypatch.setattr(workflow_runs, "put_lane", puts)
+    lanes = _lane_history(monkeypatch)
 
     async def slow(lane: Lane, work: StepWork, message: str) -> None:
         assert lane.step is not None
@@ -2096,7 +2102,8 @@ async def test_a_worker_that_lost_its_attempt_neither_saves_its_session_nor_send
             later = NOW + timedelta(minutes=10)
             await runs.reclaim(world.sm, world.settings, step_id=claimed.step.id, now=later)
             claimed = await world.claim(run.id, "a", later)
-        await executor(first)(await _work(world, run, claimed))
+        work = await _work(world, run, claimed)
+        await executor(first)(work)
         first_saved.set()
         outcome = await left
     assert sent == ["ses_first"]
@@ -2106,10 +2113,43 @@ async def test_a_worker_that_lost_its_attempt_neither_saves_its_session_nor_send
     async with world.sm() as s:
         attempts = await workflow_runs.list_attempts(s, claimed.step.id)
         briefs = await step_events(s, run.id, step_key="a", types=[step_tools.BRIEF_SENT])
-    assert [sid for sid in lanes if sid] == ([] if deciding else ["ses_first"])
+        lane = await workflow_runs.get_lane(s, run_id=run.id, lane=runs.lane_of(work))
+    if deciding:  # each leaves its own fresh lane archived, which holds no session
+        assert (lanes, lane) == ([None] if replaced else [None, None], None)
+    else:
+        assert (lanes, lane) == (["ses_first"], "ses_first")
     assert [a.session_id for a in attempts] == [None, "ses_first"][not replaced :]
     [event] = briefs
     assert (event.data["attempt"], event.data["session"]) == (str(attempts[-1].id), "ses_first")
+
+
+@pytest.mark.parametrize(
+    ("fields", "act", "ends"),
+    [
+        ({}, raises(RuntimeError("its stream broke")), "failed"),
+        ({"session": "fresh"}, completes(None), "succeeded"),
+    ],
+    ids=["its turn fails", "a fresh step ends"],
+)
+async def test_a_worker_that_holds_its_step_clears_the_lane(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, Any],
+    act: Agent,
+    ends: str,
+) -> None:
+    a = {"kind": "agent", "instructions": "Say hi", "next": "f"}
+    world = await make_world(db_session, {"a": a | fields, "f": {"kind": "finish"}}, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    lanes = _lane_history(monkeypatch)
+    executor = AgentStepExecutor(world.sm, world.settings, Lane(world, [act]), clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    lane = runs.lane_of(await _work(world, run, claimed))
+    async with world.sm() as s:
+        left = await workflow_runs.get_lane(s, run_id=run.id, lane=lane)
+    assert (lanes, left) == (["ses_1", None], None)
+    assert (await world.steps(run.id))["a"].status == ends
 
 
 async def test_an_attempt_keeps_its_first_session_and_a_finished_one_takes_none(
@@ -2134,6 +2174,14 @@ async def test_an_attempt_keeps_its_first_session_and_a_finished_one_takes_none(
 async def _move_to_openai(db_session: AsyncSession, world: World) -> None:
     openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
     await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "c1"), openai)
+    await db_session.commit()
+
+
+async def _prepaid_with_nothing(db_session: AsyncSession, world: World) -> None:
+    """The workspace pays in advance and holds nothing, so the real spending check refuses."""
+    await db_session.execute(
+        update(Tenant).where(Tenant.id == world.tenant_id).values(funding_mode="prepaid")
+    )
     await db_session.commit()
 
 
@@ -2223,14 +2271,8 @@ async def test_a_recorded_decision_stands_where_preflight_would_refuse(
         )
     lane = Lane(world, [], attempt=attempt.id)
     await _records_decision(lane)
-    asked: list[object] = []
-
-    async def exhausted(*_: object, **__: object) -> str:
-        asked.append(refusal)
-        return "allowance_exhausted"
-
     if refusal == "gate":
-        monkeypatch.setattr(preflight, "spend_gate", exhausted)
+        await _prepaid_with_nothing(db_session, world)
     else:
         await _move_to_openai(db_session, world)
     async with world.sm() as s:
@@ -2245,14 +2287,13 @@ async def test_a_recorded_decision_stands_where_preflight_would_refuse(
     refused = await preflight.check(world.sm, world.settings, found[0].place, now=NOW, node_id="a")
     assert isinstance(refused, Refusal)
     assert (refused.reason, refused.gate) == (
-        ("allowance_exhausted", True)
+        ("balance_depleted", True)
         if refusal == "gate"
         else ("content_free_path_unsupported", False)
     )
-    asked.clear()
     executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
-    assert (lane.sessions, asked) == ([], [])
+    assert lane.sessions == []
     await _decision_stands(world, run.id)
 
 
@@ -2286,8 +2327,6 @@ async def test_a_decision_recorded_just_before_its_step_settles_stands(
 async def test_a_decision_recorded_just_before_a_gate_parks_its_step_stands(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, gate: str
 ) -> None:
-    from daimon.core.workflows import preflight
-
     world = await make_world(db_session, _DECIDES, "a", home="c1")
     run = await world.run()
     claimed = await world.claim(run.id, "a")
@@ -2303,11 +2342,7 @@ async def test_a_decision_recorded_just_before_a_gate_parks_its_step_stands(
         later = NOW + timedelta(minutes=10)
         await runs.reclaim(world.sm, world.settings, step_id=claimed.step.id, now=later)
         claimed = await world.claim(run.id, "a", later)
-
-        async def exhausted(*_: object, **__: object) -> str:
-            return "allowance_exhausted"
-
-        monkeypatch.setattr(preflight, "spend_gate", exhausted)
+        await _prepaid_with_nothing(db_session, world)
 
     async def spent(lane: Lane, work: StepWork, message: str) -> Failed:
         return Failed("gate", "spent", "balance_depleted")

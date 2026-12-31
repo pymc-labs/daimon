@@ -44,7 +44,7 @@ BRIEF_SENT: Final = "step.brief_sent"
 SUMMARY_MAX: Final = 40_000
 REJECTED: Final = "step.contract_rejected"
 FailKind = Literal["missing_tool", "missing_data", "blocked", "other"]
-_GONE: Final = "This workflow step is not running any more."
+GONE: Final = "This workflow step is not running any more."
 #: What a step tool says when it recorded the result.
 DONE: Final = "Recorded. Stop here: the step is done."
 
@@ -87,11 +87,11 @@ async def grant(
         or run.tenant_id != tenant_id
         or run.run_as_account_id != account_id
     ):
-        raise StepRefused(_GONE)
+        raise StepRefused(GONE)
     spec = await spec_of(session, run)
     node = node_of(spec, step)
     if not isinstance(node, AgentNode):
-        raise StepRefused(_GONE)
+        raise StepRefused(GONE)
     return Grant(run, step, attempt, spec, node)
 
 
