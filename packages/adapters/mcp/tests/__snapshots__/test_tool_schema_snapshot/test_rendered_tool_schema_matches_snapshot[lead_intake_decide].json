@@ -16,7 +16,7 @@
     "properties": {
       "draft": {
         "additionalProperties": true,
-        "description": "The decision on the step's mail; the service checks its quotes.\n\nA mail that is not a lead needs only the classification and a short reason. A lead adds its description, dossier and quoted evidence. The service names the thread from the mail. The step names the mail, so a `source` or `message_id` is dropped. Any other unknown field is ignored and reported in the result.",
+        "description": "The decision on the step's mail; the service checks its quotes.\n\nA mail that is not a lead needs only the classification and a short reason. A lead adds its description, dossier and quoted evidence. The service names the thread from the mail. The step names the mail, so a `source` or `message_id` is dropped. Any other unknown field is ignored and reported in the result.\n\nFor a contract or legal document sent for review, choose `needs_person` with `held_kind: \"legal\"`. If the mail says little and carries a document but its purpose is unclear, choose `needs_person` without a kind. A genuine enquiry remains a lead when it carries an NDA or other document.",
         "properties": {
           "attribution_evidence": {
             "anyOf": [
@@ -122,7 +122,7 @@
             "default": null
           },
           "held_kind": {
-            "description": "Use legal with needs_person for a legal document sent for review.",
+            "description": "The kind of a needs_person hold, as the draft's description says.",
             "enum": [
               "legal"
             ],

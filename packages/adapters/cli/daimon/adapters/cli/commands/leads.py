@@ -104,7 +104,8 @@ def policy(
     held_owner: Annotated[
         list[str] | None,
         typer.Option(
-            help="KIND=ID[,ID] sets who gets a private link. KIND= clears the recipients."
+            help="KIND=ID[,ID] sets who gets a private link. KIND= clears the recipients. "
+            "Naming a kind replaces that kind's whole list."
         ),
     ] = None,
     route: Annotated[
@@ -145,6 +146,9 @@ def policy(
         recipients = tuple(person.strip() for person in people.split(",")) if people else ()
         if any(len(person) > 20 or not is_discord_snowflake(person) for person in recipients):
             console.print("Use valid Discord user IDs for held mail recipients.")
+            raise typer.Exit(2)
+        if kind in held_changes:
+            console.print("Give each kind once: legal=ID,ID names several people.")
             raise typer.Exit(2)
         held_changes[kind] = recipients
     if clear and changing:

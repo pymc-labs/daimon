@@ -1117,6 +1117,29 @@ async def test_preclassification_read_requires_live_discovery(
     assert ports.writes == []
 
 
+async def test_read_source_refuses_mail_settled_while_the_mailbox_answers(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions)
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("42",)}))
+    message = "18c2f0a1b2c3d4e5"
+    await store.record_discovered(config, [message], uuid4())
+
+    class SettlingMailbox(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            assert await store.capture_named_hold(config, source, "legal") is None
+            return await super().source(config, source, actor_id)
+
+    service = IntakeService(
+        store, SettlingMailbox(ports.source_text), noop, authorize_read=readable
+    )
+    with pytest.raises(ValueError, match="^unexpired_discovery_required$"):
+        await service.read_source(message)
+
+
 async def test_thread_write_revocation_between_dossier_chunks_stops_resume(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -2169,6 +2192,76 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
         assert fetched == [classified.source.message_id]
     assert await store.named_receipt(store.digest_of(classified.source)) is None
     assert mail.writes == []
+
+
+async def test_decision_rechecks_settlement_when_the_preview_was_stale(
+    lead_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.lead_intake import NamedHoldReceipt
+
+    store, service, _ = await setup(lead_sessions)
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("42",)}))
+    classified = draft("needs_person", "18c2f0a1b2c3d4e5")
+    assert classified.source is not None
+    source = classified.source
+    assert await store.capture_named_hold(config, source, "legal") is None
+
+    async def stale_existing(source: LeadSource) -> None:
+        return None
+
+    async def stale_settlement(digest: str) -> None:
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "existing", stale_existing)  # patch-ok: simulate a stale pre-lock read
+        patch.setattr(
+            store, "settled_without_record", stale_settlement
+        )  # patch-ok: stale pre-lock read
+        assert isinstance(await service.decide_in_step(classified, "7", None), NamedHoldReceipt)
+        with pytest.raises(SubmitRefused) as refused:
+            await service.decide(classified, "7")
+        assert refused.value.code == "mail_already_settled"
+    assert await store.existing(source) is None
+
+
+async def test_step_decisions_need_read_access_before_fetch_or_receipt(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions)
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("42",)}))
+    discovered = draft("needs_person", "18c2f0a1b2c3d4e5")
+    held = draft("needs_person", "18c2f0a1b2c3d4e6")
+    assert discovered.source is not None and held.source is not None
+    await store.record_discovered(config, [discovered.source.message_id], uuid4())
+    assert await store.capture_named_hold(config, held.source, "legal") is None
+    fetched: list[str] = []
+
+    class Mailbox(FakePorts):
+        async def source(
+            self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+        ) -> VerifiedSource:
+            fetched.append(source.message_id)
+            return await super().source(config, source, actor_id)
+
+    async def deny(target: LeadReadTarget) -> None:
+        raise LeadReadDenied("sales_channel_history_required")
+
+    service = IntakeService(store, Mailbox(ports.source_text), noop, authorize_read=deny)
+    for classified in (discovered, held):
+        with pytest.raises(SubmitRefused) as refused:
+            await service.decide_in_step(classified, "7", None)
+        assert refused.value.access is True
+        assert fetched == []
+        assert classified.source is not None
+        assert await store.existing(classified.source) is None
+
+    result = await service.decide(discovered, "7")
+    assert result.status == "rejected"
+    assert await store.existing(discovered.source) == result
+    assert fetched == ["18c2f0a1b2c3d4e5"]
 
 
 async def test_decide_stores_a_decision_and_resume_delivers_it(

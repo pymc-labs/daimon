@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 import structlog
@@ -77,6 +77,17 @@ class PolicyChanged(Exception):
     """The recipients changed before the decision could be stored."""
 
 
+class SettledElsewhere(Exception):
+    """The mail settled without an ordinary record."""
+
+    def __init__(self, how: Literal["named", "other"]) -> None:
+        super().__init__(how)
+        self.how = how
+
+
+_FINAL_CAPTURE_REFUSALS: Final = frozenset({"mail_hold_undeliverable", "mail_already_settled"})
+
+
 class IntakeStore:
     """One tenant per instance; all queries retain the tenant predicate."""
 
@@ -87,10 +98,12 @@ class IntakeStore:
         tenant_id: UUID,
         *,
         before_decision: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        decision_refused: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
     ) -> None:
         self.sessions, self.fernet, self.tenant_id = sessions, fernet, tenant_id
         # A workflow checks its claim in the transaction that settles the mail.
         self._before_decision = before_decision
+        self._decision_refused = decision_refused
 
     def seal(self, value: str) -> bytes:
         return encrypt_token(self.fernet, value)
@@ -332,10 +345,12 @@ class IntakeStore:
         async with self.sessions() as session, session.begin():
             if self._before_decision is not None:
                 await self._before_decision(session)
-            if unnamed_kind is not None:
-                await self._lock_source(session, digest)
-                if await self._held_people(session, unnamed_kind):
-                    raise PolicyChanged()
+            await self._lock_source(session, digest)
+            settled = await self._settled(session, digest)
+            if settled is not None:
+                raise SettledElsewhere(settled)
+            if unnamed_kind is not None and await self._held_people(session, unnamed_kind):
+                raise PolicyChanged()
             await session.execute(
                 insert(LeadIntakeRecord)
                 .values(
@@ -453,128 +468,149 @@ class IntakeStore:
         clock: Callable[[], datetime] | None = None,
     ) -> IntakeRecord | None:
         """Settle the ledger and save only a sealed link and fixed people in one transaction."""
-        digest = self.digest_of(source)
+        refused: str | None = None
         existing_id: UUID | None = None
         async with self.sessions() as session, session.begin():
             if self._before_decision is not None:
                 await self._before_decision(session)
-            await self._lock_source(session, digest)
-            people = await self._held_people(session, kind)
-            if not people:
-                raise PolicyChanged()
-            ledger = (
+            try:
+                existing_id = await self._capture(session, config, source, kind, clock)
+            except ValueError as exc:
+                if self._decision_refused is None or str(exc) not in _FINAL_CAPTURE_REFUSALS:
+                    raise
+                refused = str(exc)
+                await self._decision_refused(session, refused)
+        if refused is not None:
+            raise ValueError(refused)
+        return await self.get(existing_id) if existing_id is not None else None
+
+    async def _capture(
+        self,
+        session: AsyncSession,
+        config: IntakeConfig,
+        source: LeadSource,
+        kind: str,
+        clock: Callable[[], datetime] | None,
+    ) -> UUID | None:
+        digest = self.digest_of(source)
+        existing_id: UUID | None = None
+        await self._lock_source(session, digest)
+        people = await self._held_people(session, kind)
+        if not people:
+            raise PolicyChanged()
+        ledger = (
+            await session.execute(
+                select(LeadMailboxMessageRecord)
+                .where(
+                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                    LeadMailboxMessageRecord.source_digest == digest,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        ordinary = (
+            await session.execute(
+                select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.source_digest == digest,
+                )
+            )
+        ).first()
+        now = clock() if clock is not None else datetime.now(UTC)
+        mailbox = source.mailbox
+        message_id = source.message_id
+        guild_id = config.guild_id
+        hold_kind = kind
+        recipient_ids = list(dict.fromkeys(people))
+        if (
+            source.kind != LeadSourceKind.GMAIL
+            or not mailbox
+            or mailbox != mailbox.strip()
+            or mailbox.casefold() != config.gmail_mailbox.casefold()
+            or not is_gmail_message_id(message_id)
+            or not is_discord_snowflake(guild_id)
+            or not hold_kind.strip()
+            or hold_kind != hold_kind.strip()
+            or not recipient_ids
+            or any(not is_discord_snowflake(person) for person in recipient_ids)
+        ):
+            raise ValueError("mail_hold_undeliverable")
+        if ordinary is not None:
+            existing_id = ordinary.id
+            if ledger is not None:
+                await self._settle(session, digest, ordinary.id, ordinary.status)
+        elif ledger is not None and ledger.intake_id is not None:
+            existing_id = ledger.intake_id
+        elif ledger is not None and (
+            ledger.disposition != "discovered" or ledger.expires_at <= now
+        ):
+            exists = await session.scalar(
+                select(LeadNamedHold.source_digest).where(
+                    LeadNamedHold.tenant_id == self.tenant_id,
+                    LeadNamedHold.source_digest == digest,
+                )
+            )
+            if exists is None:
+                raise ValueError("mail_already_settled")
+        else:
+            if ledger is None:
+                retains_until = now + timedelta(days=config.retention_days)
+                if retains_until <= now:
+                    raise ValueError("mail_hold_undeliverable")
                 await session.execute(
-                    select(LeadMailboxMessageRecord)
-                    .where(
-                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                        LeadMailboxMessageRecord.source_digest == digest,
-                    )
-                    .with_for_update()
-                )
-            ).scalar_one_or_none()
-            ordinary = (
-                await session.execute(
-                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
-                        LeadIntakeRecord.tenant_id == self.tenant_id,
-                        LeadIntakeRecord.source_digest == digest,
-                    )
-                )
-            ).first()
-            now = clock() if clock is not None else datetime.now(UTC)
-            mailbox = source.mailbox
-            message_id = source.message_id
-            guild_id = config.guild_id
-            hold_kind = kind
-            recipient_ids = list(dict.fromkeys(people))
-            if (
-                source.kind != LeadSourceKind.GMAIL
-                or not mailbox
-                or mailbox != mailbox.strip()
-                or mailbox.casefold() != config.gmail_mailbox.casefold()
-                or not is_gmail_message_id(message_id)
-                or not is_discord_snowflake(guild_id)
-                or not hold_kind.strip()
-                or hold_kind != hold_kind.strip()
-                or not recipient_ids
-                or any(not is_discord_snowflake(person) for person in recipient_ids)
-            ):
-                raise ValueError("mail_hold_undeliverable")
-            if ordinary is not None:
-                existing_id = ordinary.id
-                if ledger is not None:
-                    await self._settle(session, digest, ordinary.id, ordinary.status)
-            elif ledger is not None and ledger.intake_id is not None:
-                existing_id = ledger.intake_id
-            elif ledger is not None and (
-                ledger.disposition != "discovered" or ledger.expires_at <= now
-            ):
-                exists = await session.scalar(
-                    select(LeadNamedHold.source_digest).where(
-                        LeadNamedHold.tenant_id == self.tenant_id,
-                        LeadNamedHold.source_digest == digest,
-                    )
-                )
-                if exists is None:
-                    raise ValueError("mail_already_settled")
-            else:
-                if ledger is None:
-                    retains_until = now + timedelta(days=config.retention_days)
-                    if retains_until <= now:
-                        raise ValueError("mail_hold_undeliverable")
-                    await session.execute(
-                        insert(LeadMailboxMessageRecord)
-                        .values(
-                            tenant_id=self.tenant_id,
-                            source_digest=digest,
-                            mailbox_key=self.mailbox_key(config),
-                            encrypted_message_id=self.seal(message_id),
-                            disposition="discovered",
-                            discovered_at=now,
-                            expires_at=retains_until,
-                        )
-                        .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
-                    )
-                    ledger = (
-                        await session.execute(
-                            select(LeadMailboxMessageRecord)
-                            .where(
-                                LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                                LeadMailboxMessageRecord.source_digest == digest,
-                            )
-                            .with_for_update()
-                        )
-                    ).scalar_one()
-                    now = clock() if clock is not None else datetime.now(UTC)
-                    if (
-                        ledger.disposition != "discovered"
-                        or ledger.intake_id is not None
-                        or ledger.expires_at <= now
-                    ):
-                        raise ValueError("mail_already_settled")
-                retains_until = ledger.expires_at
-                # Main's seen_source treats only an expired ledger row without a record
-                # as seen. Use that ordinary tombstone so an older scanner cannot put
-                # this unread message id in its scan result during a rolling deploy.
-                session.add(
-                    LeadNamedHold(
+                    insert(LeadMailboxMessageRecord)
+                    .values(
                         tenant_id=self.tenant_id,
                         source_digest=digest,
-                        encrypted_link=self.seal(
-                            json.dumps({"mailbox": mailbox, "message_id": message_id})
-                        ),
-                        guild_id=guild_id,
-                        kind=hold_kind,
-                        recipient_ids=recipient_ids,
-                        deliveries={},
-                        created_at=now,
+                        mailbox_key=self.mailbox_key(config),
+                        encrypted_message_id=self.seal(message_id),
+                        disposition="discovered",
+                        discovered_at=now,
                         expires_at=retains_until,
                     )
+                    .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
                 )
-                ledger.disposition = "expired"
-                ledger.encrypted_message_id = None
-                ledger.mailbox_key = ""
-                ledger.expires_at = datetime(1970, 1, 1, tzinfo=UTC)
-        return await self.get(existing_id) if existing_id is not None else None
+                ledger = (
+                    await session.execute(
+                        select(LeadMailboxMessageRecord)
+                        .where(
+                            LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                            LeadMailboxMessageRecord.source_digest == digest,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                now = clock() if clock is not None else datetime.now(UTC)
+                if (
+                    ledger.disposition != "discovered"
+                    or ledger.intake_id is not None
+                    or ledger.expires_at <= now
+                ):
+                    raise ValueError("mail_already_settled")
+            retains_until = ledger.expires_at
+            # Main's seen_source treats only an expired ledger row without a record
+            # as seen. Use that ordinary tombstone so an older scanner cannot put
+            # this unread message id in its scan result during a rolling deploy.
+            session.add(
+                LeadNamedHold(
+                    tenant_id=self.tenant_id,
+                    source_digest=digest,
+                    encrypted_link=self.seal(
+                        json.dumps({"mailbox": mailbox, "message_id": message_id})
+                    ),
+                    guild_id=guild_id,
+                    kind=hold_kind,
+                    recipient_ids=recipient_ids,
+                    deliveries={},
+                    created_at=now,
+                    expires_at=retains_until,
+                )
+            )
+            ledger.disposition = "expired"
+            ledger.encrypted_message_id = None
+            ledger.mailbox_key = ""
+            ledger.expires_at = datetime(1970, 1, 1, tzinfo=UTC)
+        return existing_id
 
     async def record_failure(
         self,
@@ -628,25 +664,30 @@ class IntakeStore:
 
     async def settled_without_record(self, digest: str) -> Literal["named", "other"] | None:
         """Distinguish a named hold from another settled mail with no intake record."""
+        async with self.sessions() as session:
+            return await self._settled(session, digest)
+
+    async def _settled(
+        self, session: AsyncSession, digest: str
+    ) -> Literal["named", "other"] | None:
         named = (
             select(LeadNamedHold.source_digest)
             .where(LeadNamedHold.tenant_id == self.tenant_id, LeadNamedHold.source_digest == digest)
             .exists()
         )
-        async with self.sessions() as session:
-            row = (
-                await session.execute(
-                    select(
-                        LeadMailboxMessageRecord.disposition,
-                        LeadMailboxMessageRecord.expires_at,
-                        LeadMailboxMessageRecord.intake_id,
-                        named.label("named"),
-                    ).where(
-                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                        LeadMailboxMessageRecord.source_digest == digest,
-                    )
+        row = (
+            await session.execute(
+                select(
+                    LeadMailboxMessageRecord.disposition,
+                    LeadMailboxMessageRecord.expires_at,
+                    LeadMailboxMessageRecord.intake_id,
+                    named.label("named"),
+                ).where(
+                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                    LeadMailboxMessageRecord.source_digest == digest,
                 )
-            ).one_or_none()
+            )
+        ).one_or_none()
         if (
             row is None
             or row.intake_id is not None

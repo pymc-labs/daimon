@@ -69,7 +69,7 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
-from daimon.core.stores.lead_intake import IntakeStore, PolicyChanged
+from daimon.core.stores.lead_intake import IntakeStore, PolicyChanged, SettledElsewhere
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 log = structlog.get_logger()
@@ -610,6 +610,8 @@ class IntakeService:
         verified = await self.ports.source(config, source, None)
         if verified.source != source:
             raise ValueError("source_identity_mismatch")
+        if not await self.store.is_discovered(config, message_id):
+            raise ValueError("unexpired_discovery_required")
         return verified.model_copy(update={"raw": None})
 
     async def submit(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
@@ -644,6 +646,8 @@ class IntakeService:
             if source is None:
                 raise SubmitRefused("message_id_required")
             await self.reauthorize(IntakeAccess(source=source))
+            if step:
+                await self.authorize_read(discovery_target(config, self.store.tenant_id))
             existing = await self.store.existing(source)
             if existing is not None:
                 return existing
@@ -682,15 +686,20 @@ class IntakeService:
                         raise
                     return captured if captured is not None else NamedHoldReceipt()
                 unnamed_kind = kind.value
-            return await self._accept(
-                config,
-                verified,
-                draft,
-                actor_id,
-                policy,
-                provider_notice,
-                unnamed_kind=unnamed_kind,
-            )
+            try:
+                return await self._accept(
+                    config,
+                    verified,
+                    draft,
+                    actor_id,
+                    policy,
+                    provider_notice,
+                    unnamed_kind=unnamed_kind,
+                )
+            except SettledElsewhere as settled:
+                if settled.how == "named" and step:
+                    return NamedHoldReceipt()
+                raise SubmitRefused("mail_already_settled", recorded=False) from None
         except Exception as exc:
             if isinstance(exc, PolicyChanged):
                 refused = SubmitRefused("policy_changed", passing=True)

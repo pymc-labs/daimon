@@ -45,8 +45,8 @@ any delivery. Recipient addresses, sales users and CRM settings are tenant-owned
 Lead classification reads each discovered source through `lead_intake_read_source`
 before submission. It receives the mail text and attachment names and kinds. A workflow's
 deciding step can hold contracts for private review by the configured recipients. A published
-workflow keeps the skill version it was published with: republish it after this skill updates,
-before naming recipients.
+workflow keeps the skill version it was published with. The decide tool states the rule for legal
+holds to every run; republish to give the workflow the updated skill text as well.
 
 `workspace-write` ships explicit Gmail/Drive/Docs/Calendar write scripts for an
 operator-created `workspace-writer` agent using short-lived Google tokens.

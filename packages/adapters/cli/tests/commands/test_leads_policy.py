@@ -107,6 +107,10 @@ def test_held_owners_can_be_set_displayed_preserved_and_cleared() -> None:
         assert shown.exit_code == 0, shown.output
         assert "Held legal: 42, 43" in shown.output
         assert _Store.stored.model_dump()["held_user_ids"] == {"legal": ("42", "43")}
+    repeated = run(leads.leads_app, [*args, "--held-owner", "legal=42", "--held-owner", "legal=43"])
+    assert repeated.exit_code == 2, repeated.output
+    assert "Give each kind once: legal=ID,ID names several people." in repeated.output
+    assert _Store.stored.held_user_ids == {"legal": ("42", "43")}
     for bad_id in ("0", "042", "٤٢", "18446744073709551616", "42,,43", "abc"):
         refused = run(leads.leads_app, [*args, "--held-owner", f"legal={bad_id}", "--owner", "500"])
         assert refused.exit_code == 2, refused.output

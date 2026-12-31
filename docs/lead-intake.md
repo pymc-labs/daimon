@@ -105,7 +105,7 @@ Accepted leads are posted in a private channel thread. The dossier may include r
 
 Mail classified as `other` is held unread when it contains a part the deciding step could not read. Images, calendar invites, signatures, keys and contact cards do not trigger this hold when their type and names use plain mail headers and agree. Unread parts with unusual or damaged headers, including encoded names, are held. An octet-stream part is ignored only if named, with picture, calendar, contact-card or `.p7s` suffixes on all names. Delivery reports and read receipts do not count when walked, even with returned mail inside. Unnamed text alternatives do not count when the step read another form.
 
-A contract sent as a photo with plain mail headers is judged from the mail's text alone. The hold protects ordinary mail from being archived unread; it is not a defence against mail crafted to avoid it. A part without a declared type counts if the deciding text omitted it. Other non-lead mail is marked read and archived when recorded, unless the policy keeps its sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
+A contract sent as a photo with plain mail headers is judged from the text alone. The hold protects ordinary mail from unread archiving. Crafted mail can bypass it. A part without a declared type counts if the deciding text omitted it. Intake marks other non-lead mail read and archives it unless policy keeps the sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
 A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a human selection.
 
@@ -119,7 +119,7 @@ Research stores up to five dossier lines.
 
 ## When intake needs a person
 
-Use `daimon leads policy` to set ordinary notice owners. The routine or workflow owner is the default. Notices arrive by DM without mail text.
+`daimon leads policy` sets notice owners. The routine or workflow owner is the default. DMs omit mail text.
 
 | Notice | Action |
 | --- | --- |
@@ -128,26 +128,28 @@ Use `daimon leads policy` to set ordinary notice owners. The routine or workflow
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-A workflow can send named recipients a private mailbox link. Check their mailbox access. Mail stays unread. Daimon keeps no intake record, mail text or reason.
+A workflow can send named recipients a private mailbox link. Check their mailbox access. Mail stays unread. Daimon keeps no intake record, text or reason.
 
 ```bash
 daimon leads policy TENANT_UUID --held-owner legal=USER_ID[,USER_ID]
 ```
 
-Clear the list with `--held-owner legal=`. With no recipients, the usual owners get the notice.
+Naming a kind replaces that kind's whole list. Clear with `--held-owner legal=`. An empty list uses the usual owners.
 Routine submissions use the ordinary hold path.
 
-Switch this on in this order. 1. Every worker and server runs a release with this option. 2. The workspace has the updated lead-intake skill. 3. Republish the lead intake workflow: a published workflow keeps the skill version it was published with, and the earlier version never asks for a private hold. 4. Let runs started before the republish finish, or cancel them. 5. Name the recipients.
+Switch this on in this order. 1. Every worker and server runs a release with this option: an older one ignores the list. 2. Name the recipients. 3. Republish the lead intake workflow when convenient.
 
-If you name recipients earlier, legal reviews stay ordinary holds that readers of the configured channel can see, until step 3 and 4 are done. An older worker ignores the list in the same way. Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+The decide tool itself tells each deciding step when a hold is legal, so a run of any workflow version, a redriven run included, reads that rule from the running server. A published workflow keeps the skill text it was published with; republishing gives it the updated skill, which repeats the tool's rule beside its other guidance. The deciding agent chooses the kind, as it chooses lead or not: a legal review it records without the kind is an ordinary hold that readers of the configured channel can see.
 
-Each claim spends one of five attempts, including a stop before sending. Retries reuse the delivery identifier. Final refusals and five unconfirmed attempts appear in this list.
+Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+
+A claim spends an attempt even if sending stops. Retries reuse the delivery identifier. List final refusals and deliveries unconfirmed after five attempts.
 
 ```bash
 daimon leads held-issues TENANT_UUID
 ```
 
-Ordinary notice owners need channel access. Notices wait until [Direct messages](direct-messages.md) is enabled. A workflow sends one card per failing streak. Check the run and intake health before retrying.
+Ordinary notice owners need channel access and [Direct messages](direct-messages.md). Workflows send one card per failing streak. Check the run and intake health before retrying.
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID

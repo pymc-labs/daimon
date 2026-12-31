@@ -6,7 +6,7 @@ import hmac
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Final, cast
 from uuid import UUID
@@ -46,6 +46,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake import (
+    LEGAL_KIND_RULE,
     HeldKind,
     IntakeBusy,
     IntakeConfig,
@@ -286,6 +287,7 @@ class IntakeSession:
     reads: Callable[[], AbstractAsyncContextManager[CheckRead]]
     #: The calling workflow step, when a lead intake workflow's step calls.
     step: WorkflowStep | None = None
+    ended: list[str] = field(default_factory=list[str])
 
     async def visible(self, records: list[IntakeRecord]) -> list[IntakeRecord]:
         """The records this reader may read; the rest are omitted, never summarized."""
@@ -403,6 +405,10 @@ async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
     return await intake.service.store.discovered_message(config, mail)
 
 
+def _ending(code: str, *, access: bool) -> str:
+    return CANNOT_DECIDE if code in _MAIL_GONE else REFUSED_NOW if access else NOT_DECIDED
+
+
 async def _end_step(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -493,6 +499,8 @@ async def service(
     ):
         raise ToolError("lead_intake_requires_authenticated_discord_chat")
 
+    ended: list[str] = []
+
     async def holds(transaction: AsyncSession | None = None) -> None:
         """Keep the first admission for the entire call, including its decision."""
         if auth.workflow_run_id is None:
@@ -512,11 +520,32 @@ async def service(
         )
         await step.claim.require(runtime.session_factory, transaction)
 
+    async def refused(transaction: AsyncSession, code: str) -> None:
+        """Record a decision's final refusal before its transaction releases the attempt."""
+        if step is None:
+            raise PermissionError(WORKFLOW_REFUSED)
+        grant = await step_tools.grant(
+            transaction,
+            attempt_id=step.attempt_id,
+            account_id=auth.account_id,
+            tenant_id=auth.tenant_id,
+            lock=True,
+        )
+        await step_tools.fail(
+            transaction,
+            grant,
+            reason=_ending(code, access=False),
+            kind="missing_data",
+            now=datetime.now(UTC),
+        )
+        ended.append(code)
+
     store = IntakeStore(
         runtime.session_factory,
         runtime.fernet,
         auth.tenant_id,
         before_decision=holds if auth.workflow_run_id is not None else None,
+        decision_refused=refused if auth.workflow_run_id is not None else None,
     )
     try:
         config, credentials = await store.configuration()
@@ -801,6 +830,7 @@ async def service(
             ),
             reads,
             step,
+            ended=ended,
         )
 
 
@@ -928,13 +958,14 @@ def _step_draft_schema() -> dict[str, object]:
             " adds its description, dossier and quoted evidence. The service names the thread"
             " from the mail. The step names the mail, so a `source` or `message_id` is dropped."
             " Any other unknown field is ignored and reported in the result."
+            "\n\n" + LEGAL_KIND_RULE
         ),
         "properties": {
             **{k: v for k, v in properties.items() if k not in _MAIL_FIELDS},
             "held_kind": {
                 "type": "string",
                 "enum": [kind.value for kind in HeldKind],
-                "description": "Use legal with needs_person for a legal document sent for review.",
+                "description": "The kind of a needs_person hold, as the draft's description says.",
             },
         },
     }
@@ -1202,14 +1233,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                             " lead_intake_decide again in a moment."
                         ) from None
                     # The mail is gone, a rule refuses, or it fails the same way each try.
-                    why = (
-                        CANNOT_DECIDE
-                        if exc.code in _MAIL_GONE
-                        else REFUSED_NOW
-                        if exc.access
-                        else NOT_DECIDED
-                    )
-                    await _end_step(runtime, auth, intake.step, failed=why)
+                    why = _ending(exc.code, access=exc.access)
+                    if not intake.ended:
+                        await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
             # An admitted attempt can replay its successful named decision without another event.
             named_hold = isinstance(record, NamedHoldReceipt)

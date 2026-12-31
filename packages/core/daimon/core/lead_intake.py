@@ -55,6 +55,14 @@ class LeadClassification(StrEnum):
     OTHER = "other"
 
 
+LEGAL_KIND_RULE: Final = (
+    "For a contract or legal document sent for review, choose `needs_person` with "
+    '`held_kind: "legal"`. If the mail says little and carries a document but its purpose is '
+    "unclear, choose `needs_person` without a kind. A genuine enquiry remains a lead when it "
+    "carries an NDA or other document."
+)
+
+
 class HeldKind(StrEnum):
     """The kinds of held mail that can have private recipients."""
 

@@ -492,6 +492,45 @@ async def _main_public_selection(
     return counts, unclassified, failed, notices, archive, decided
 
 
+async def test_final_capture_refusal_calls_the_hook_in_its_own_transaction(
+    db_nullpool_engine: AsyncEngine,
+    db_clean: None,
+) -> None:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+    pid: int | None = None
+    codes: list[str] = []
+
+    async def before_decision(session: AsyncSession) -> None:
+        nonlocal pid
+        pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert pid is not None
+
+    async def decision_refused(session: AsyncSession, code: str) -> None:
+        assert await session.scalar(text("SELECT pg_backend_pid()")) == pid
+        codes.append(code)
+
+    store = IntakeStore(
+        sessions,
+        build_multifernet((Fernet.generate_key().decode(),)),
+        tenant.id,
+        before_decision=before_decision,
+        decision_refused=decision_refused,
+    )
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="mail")
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("042",)}))
+    with pytest.raises(ValueError, match="^mail_hold_undeliverable$"):
+        await store.capture_named_hold(config, source, "legal")
+    assert codes == ["mail_hold_undeliverable"]
+    await store.set_policy(IntakePolicy())
+    with pytest.raises(PolicyChanged):
+        await store.capture_named_hold(config, source, "legal")
+    assert codes == ["mail_hold_undeliverable"]
+
+
 @pytest.mark.parametrize("prior_discovery", [False, True])
 @pytest.mark.parametrize(
     "case",
@@ -889,7 +928,9 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
         assert all(isinstance(result, IntakeRecord) for result in results), results
     else:
         assert results[0] is None
-        assert isinstance(results[1], NoResultFound), results
+        from daimon.core.stores.lead_intake import SettledElsewhere
+
+        assert isinstance(results[1], SettledElsewhere) and results[1].how == "named", results
     async with sessions() as session:
         assert (
             await session.scalar(
