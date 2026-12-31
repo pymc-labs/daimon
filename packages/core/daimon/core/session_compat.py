@@ -179,6 +179,17 @@ def has_writable_memory(recorded: SessionSnapshot | None) -> bool:
     )
 
 
+def has_writable_shared_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a shared store it can write: an unknown record may."""
+    if recorded is None:
+        return True
+    return (
+        recorded.memory_scope is None
+        and recorded.memory_store_id is not None
+        and not (recorded.shared_memory_read_only or recorded.memory_read_only)
+    )
+
+
 def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
     return desired.shared_memory_read_only and (
         recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)

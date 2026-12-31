@@ -73,7 +73,7 @@ async def create_session_record(
         if resource["type"] == "file":
             authorized.add(("file", resource["file_id"]))
         elif resource["type"] == "memory_store":
-            authorized.add(("memory_store", resource["memory_store_id"]))
+            raise ValueError("a conversation is given no memory store")
 
     secrets: dict[str, str] = {}
 
@@ -92,6 +92,7 @@ async def create_session_record(
         for index, resource in enumerate(resources or ()):
             payload = dict(resource)
             ref = None
+            kind = "repository"
             if resource["type"] == "github_repository":
                 reference = f"session-repo:{token_hex(16)}"
                 secrets[reference] = cast(str, payload.pop("authorization_token"))
@@ -103,20 +104,9 @@ async def create_session_record(
                     else value
                     for name, value in resource.items()
                 }
-                kind = "repository"
-            else:
-                native_id = (
-                    resource["file_id"]
-                    if resource["type"] == "file"
-                    else resource["memory_store_id"]
-                )
-                ref = resource_ref(
-                    backend,
-                    "file" if resource["type"] == "file" else "memory_store",
-                    native_id,
-                    scope=scope,
-                )
-                kind = "artifact" if resource["type"] == "file" else "native"
+            elif resource["type"] == "file":
+                ref = resource_ref(backend, "file", resource["file_id"], scope=scope)
+                kind = "artifact"
             bindings.append(
                 ResourceBinding(
                     id=f"mount:{index}",

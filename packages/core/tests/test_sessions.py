@@ -1586,6 +1586,47 @@ async def test_create_session_mounts_no_memory_store(
     assert memory_requests == []
 
 
+@pytest.mark.parametrize("constructor", ["create_session", "create_isolated_session"])
+@pytest.mark.parametrize("kind", ["memory_store", "file"])
+async def test_a_session_is_never_created_with_a_given_memory_store(
+    constructor: str, kind: str
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    client = build_fake_anthropic_http(
+        _files_and_session_handler(
+            file_id="file_unused", session_id="sess_given", session_create_bodies=bodies
+        )
+    )
+    # A file is what a workspace transfer hands the successor.
+    given: Any = (
+        {"type": "memory_store", "memory_store_id": "memstore_given", "access": "read_write"}
+        if kind == "memory_store"
+        else {"type": "file", "file_id": "file_transfer", "mount_path": "/transfer.tar.gz"}
+    )
+    common: dict[str, Any] = {
+        "agent": _make_agent(anthropic_id="ag_given"),
+        "environment": _make_env(anthropic_id="env_given"),
+        "account_id": None,
+        "tenant_id": None,
+        "tool_safety": OPEN_TOOL_SAFETY,
+    }
+
+    async def create() -> None:
+        if constructor == "create_session":
+            await create_session(client, extra_resources=(given,), **common)
+        else:
+            await create_isolated_session(client, resources=[given], **common)
+
+    if kind == "memory_store":
+        with pytest.raises(ValueError, match="a conversation is given no memory store"):
+            await create()
+        assert bodies == []
+    else:
+        await create()
+        (body,) = bodies
+        assert body["resources"] == [given]
+
+
 # --- Agent-scoped external MCP credentials mirror into the caller's vault ----
 
 

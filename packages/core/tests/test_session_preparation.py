@@ -109,7 +109,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import DmSourceSealedError, SessionAgentMismatch, SessionBusyError
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
@@ -2294,6 +2294,65 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     )
 
 
+@pytest.mark.parametrize("second_try", ["busy", "sealed", "fails"])
+async def test_a_deferred_retry_leaves_no_backoff_and_a_second_failure_doubles_it(
+    second_try: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On separate connections, as in production: a shared one would roll the retry's
+    own writes back with the preparation lock when the deferral raises."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+    transport = _Transport()
+    deps = _deps(committing_sessionmaker, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    moved = _admission(account=account, agent=_agent(model_id="claude-opus-5"))
+    _register(transport.state, moved.agent)
+    due = _NOW + timedelta(minutes=2)
+
+    async def attempt(now: datetime) -> Any:
+        return await _prepare(deps, moved, tenant=tenant, account=account, now=now)
+
+    transport.fail_session_create = True
+    failed = await attempt(_NOW)
+    assert isinstance(failed, PreparationFailure) and failed.stage == "create"
+    assert transport.creates == 2
+
+    if second_try == "fails":
+        assert isinstance(await attempt(due), PreparationFailure)
+        assert transport.creates == 3, "the first failure was waited out in two minutes"
+        refused = await attempt(due)
+        assert isinstance(refused, PreparationFailure)
+        assert refused.retry_after == due + timedelta(minutes=4)
+        assert transport.creates == 3
+        return
+
+    deferral = (
+        SessionBusyError(pending_reasons=("seal",), retry_after=due)
+        if second_try == "busy"
+        else DmSourceSealedError("a source was sealed")
+    )
+
+    async def deferred(*args: Any, **kwargs: Any) -> Any:
+        raise deferral
+
+    transport.fail_session_create = False
+    with monkeypatch.context() as patched:
+        patched.setitem(globals(), "_OPS", replace(_OPS, create_fresh=deferred))
+        with pytest.raises(type(deferral)):
+            await attempt(due)
+    assert transport.creates == 2
+
+    prepared = await attempt(due)
+    assert isinstance(prepared, PreparedTurn), prepared
+    assert prepared.ma_session_id != first.ma_session_id
+    assert prepared.continuity.applied == ("model",)
+    assert transport.creates == 3
+
+
 async def test_a_replacement_for_a_deleted_channel_skill_names_it_instead_of_retrying(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -3151,6 +3210,236 @@ async def test_existing_private_chat_tightens_shared_memory_at_most_once(
     assert isinstance(third, PreparedTurn)
     assert third.ma_session_id == next_turn.ma_session_id
     assert transport.creates == (2 if memory in ("both", "shared-only") else 1)
+
+
+@pytest.mark.parametrize("place", ["dm", "web"])
+async def test_an_unknown_session_never_serves_a_private_chat_while_its_turn_runs(
+    place: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A row with no snapshot, whose session cannot be read, may hold a writable shared store."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = NULL, budget_channel_id = '' "
+                "WHERE id = :id"
+            ),
+            {"id": first.mapping_id},
+        )
+        await mark_turn_active(
+            session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+        )
+    transport.retrieve_error = 400
+    private = (
+        replace(admission, private_dm_id="dm:private-chat")
+        if place == "dm"
+        else replace(admission, origin_channel_id="web:person")
+    )
+    assert not private.memory_read_only and private.hold is None
+    before = len(transport.calls)
+
+    second = await _prepare(deps, private, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparationBusy)
+    assert second.pending_reasons == ("memory_access",)
+    assert transport.creates == 1
+    assert [call for call in transport.calls[before:] if call[0] != "GET"] == []
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+async def test_a_private_handoff_never_runs_the_old_agents_writable_shared_store(
+    active: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    successor_agent = _agent(agent_id="ag_successor")
+    _register(transport.state, successor_agent)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_shared", personal_id=None
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id="memstore_shared", personal_id=None
+        )
+        await insert_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_successor"),
+            memory_store_id="memstore_successor",
+        )
+        binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+    checkpointed: list[str] = []
+
+    async def transfer(**kwargs: Any) -> PreparedReplacement:
+        checkpointed.append(kwargs["old_session_id"])
+        return _prepared_replacement(user_prefix="old work")
+
+    handed = await _prepare(
+        deps,
+        replace(
+            _admission(account=account, agent=successor_agent, thread_binding_id=binding.id),
+            private_dm_id="dm:private-chat",
+        ),
+        tenant=tenant,
+        account=account,
+        transfer=transfer,
+    )
+
+    assert checkpointed == [], "a checkpoint runs the old session, which can write shared memory"
+    if active:
+        assert isinstance(handed, PreparationBusy)
+        assert handed.pending_reasons == ("agent_identity",)
+        assert transport.creates == 1
+        return
+    assert isinstance(handed, PreparedTurn)
+    assert not handed.reused and handed.ma_session_id != first.ma_session_id
+    assert handed.continuity.state == "replaced"
+    assert handed.continuity.applied == ("agent_identity",)
+    assert handed.continuity.transfer_kind is None
+    assert "old work" not in handed.continuity.user_prefix
+    assert _mounted_stores(transport, handed) == []
+
+
+@pytest.mark.parametrize("handed_over", [False, True], ids=["same-agent", "handoff"])
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+async def test_a_held_places_session_never_runs_for_an_unheld_private_chat(
+    active: bool,
+    handed_over: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Its store is the channel's, so leaving the held place is what guards it."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(
+        deps, replace(_admission(account=account), hold=_HELD), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    admission = _admission(account=account)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_channel", personal_id=None
+        )
+        await insert_channel_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+            platform=_HELD.platform,
+            channel_id=_HELD.channel_id,
+            memory_store_id="memstore_channel",
+        )
+        if handed_over:
+            successor_agent = _agent(agent_id="ag_successor")
+            _register(transport.state, successor_agent)
+            binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
+            admission = _admission(
+                account=account, agent=successor_agent, thread_binding_id=binding.id
+            )
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+
+    async def forbidden_checkpoint(**kwargs: Any) -> Any:
+        pytest.fail("a held place's session must not run for a private chat")
+
+    second = await _prepare(
+        deps,
+        replace(admission, private_dm_id="dm:private-chat"),
+        tenant=tenant,
+        account=account,
+        transfer=forbidden_checkpoint,
+    )
+
+    reasons = (
+        ("agent_identity",) if handed_over else ("memory_store", "credential_hold", "memory_scope")
+    )
+    if active:
+        assert isinstance(second, PreparationBusy)
+        assert second.pending_reasons == reasons
+        assert transport.creates == 1
+    else:
+        assert isinstance(second, PreparedTurn)
+        assert second.ma_session_id != first.ma_session_id
+        assert second.continuity.applied == reasons
+        assert second.continuity.transfer_kind is None
+        assert _mounted_stores(transport, second) == []
+
+
+@pytest.mark.parametrize("memory", ["none", "read-only-shared", "held-channel"])
+async def test_a_private_chat_keeps_a_session_that_cannot_write_shared_memory(
+    memory: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = replace(_admission(account=account), private_dm_id="dm:private-chat")
+    if memory == "held-channel":
+        admission = replace(admission, hold=_HELD)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        if memory == "held-channel":
+            await insert_channel_memory_store(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+                platform=_HELD.platform,
+                channel_id=_HELD.channel_id,
+                memory_store_id="memstore_1",
+            )
+        else:
+            await _insert_memory_pointers(
+                session, tenant=tenant, account=account, shared_id="memstore_1", personal_id=None
+            )
+        if memory != "none":
+            await _seed_legacy_memory(
+                session,
+                transport,
+                first,
+                shared_id="memstore_1",
+                personal_id=None,
+                read_only=memory == "read-only-shared",
+            )
+
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparedTurn)
+    assert second.reused and second.ma_session_id == first.ma_session_id
+    assert second.continuity == ContinuityOutcome()
+    assert transport.creates == 1
+    assert [(m.memory_store_id, m.access) for m in _mounted_stores(transport, second)] == {
+        "none": [],
+        "read-only-shared": [("memstore_1", "read_only")],
+        "held-channel": [("memstore_1", "read_write")],
+    }[memory]
 
 
 async def _repoint_shared_store(

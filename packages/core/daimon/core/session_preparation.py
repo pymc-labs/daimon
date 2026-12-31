@@ -69,9 +69,9 @@ from daimon.core.session_compat import (
     UpdateOp,
     decide_session_compatibility,
     has_writable_memory,
+    has_writable_shared_memory,
     resolve_space_label,
     space_binding_changed,
-    tightens_shared_memory,
 )
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import lock_session_mutation
@@ -524,6 +524,8 @@ async def _run_replacement(
             return PreparationFailure(
                 reasons=reasons, stage=failed_stage(preparation.failure_reason), retry_after=due
             )
+        # The retry starts now: a deferral below must not leave the old failure to wait out.
+        await _advance(deps, preparation.id, "decided", now)
 
     replacement: PreparedReplacement | None = None
     stage: PreparationStageName = "create"
@@ -676,7 +678,7 @@ def _replaced_outcome(
 async def _advance(
     deps: TurnDeps,
     preparation_id: uuid.UUID,
-    stage: Literal["checkpointed", "uploaded"],
+    stage: Literal["decided", "checkpointed", "uploaded"],
     now: dt.datetime,
     *,
     transfer_file_id: str | None = None,
@@ -1252,9 +1254,13 @@ async def _prepare_session_for_turn_locked(
             model_choice_id(admission.agent.model) if recorded is None else recorded.pricing_id
         )
 
-        tightening_memory = (
-            admission.memory_read_only and has_writable_memory(recorded)
-        ) or tightens_shared_memory(recorded, desired)
+        # Asked of what the old session holds, never of the target, which is given no store.
+        restricted = admission.hold is None and private_chat_shared_memory_read_only(
+            channel_id=admission.origin_channel_id, private_dm_id=admission.private_dm_id
+        )
+        tightening_memory = (admission.memory_read_only and has_writable_memory(recorded)) or (
+            restricted and has_writable_shared_memory(recorded)
+        )
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
         # it never runs again once the place has moved on.

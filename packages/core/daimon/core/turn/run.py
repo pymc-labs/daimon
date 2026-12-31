@@ -83,6 +83,7 @@ from daimon.core.repo_memory import (
 )
 from daimon.core.session_compat import (
     has_writable_memory,
+    has_writable_shared_memory,
     resolve_space_label,
     space_binding_changed,
 )
@@ -1239,16 +1240,7 @@ async def _replace_dead_session_locked(
                             channel_id=current.origin_channel_id,
                             private_dm_id=current.private_dm_id,
                         )
-                        and (
-                            snapshot is None
-                            or (
-                                snapshot.memory_scope is None
-                                and snapshot.memory_store_id is not None
-                                and not (
-                                    snapshot.shared_memory_read_only or snapshot.memory_read_only
-                                )
-                            )
-                        )
+                        and has_writable_shared_memory(snapshot)
                     )
                 ):
                     raise SessionBusyError(

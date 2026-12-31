@@ -1853,6 +1853,7 @@ async def test_wizard_turn_opens_without_memory_stores(
 
     (body,) = created
     assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
+    assert body["metadata"].get("daimon_sealed") == sealed_id
     assert stream_hits == ["ses_wizard_policy"]
 
 
