@@ -1271,6 +1271,10 @@ class AgentStepExecutor:
 
         async def on_session(sid: str) -> None:
             async with self.sm.begin() as s:
+                if terms is not None:
+                    # The run before its attempt, as `runs.reclaim` locks them: the event below
+                    # locks the run too, and taken last the two can deadlock.
+                    await workflow_runs.get_run(s, work.run.id, lock=True)
                 saved = await workflow_runs.set_attempt_session(
                     s,
                     attempt_id=attempt.id,

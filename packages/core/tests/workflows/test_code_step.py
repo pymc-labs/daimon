@@ -271,9 +271,12 @@ async def test_a_code_step_cancelled_before_its_session_is_saved_keeps_its_spend
         async def create_or_find(
             self, job: LongJob, mounts: Sequence[BetaManagedAgentsFileResourceParams] = ()
         ) -> str:
-            await runs.cancel_run(
+            assert await runs.cancel_run(
                 world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW
             )
+            async with world.sm() as s:
+                [left] = await workflow_runs.list_attempts(s, claimed.step.id)
+            assert left.status == "abandoned"
             return "ses_code"
 
         async def has_started(self, job: LongJob) -> bool:

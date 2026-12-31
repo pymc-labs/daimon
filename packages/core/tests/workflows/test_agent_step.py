@@ -28,7 +28,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
-from daimon.core._models import Account, Tenant, WorkflowAttempt, WorkflowLane
+from daimon.core._models import Account, Tenant, WorkflowAttempt, WorkflowLane, WorkflowStep
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
@@ -124,6 +124,8 @@ from daimon.core.workflows.step_errors import Restart
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing import ma_agent
+from daimon.testing.eventually import eventually
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import Scope
@@ -131,8 +133,8 @@ from mux.profiles import PROFILES
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from .test_fan_out import spend_caller, spent_caller
@@ -2131,6 +2133,88 @@ async def test_a_deciding_worker_that_lost_its_attempt_neither_saves_its_session
     assert [a.session_id for a in attempts] == [None, "ses_first"][not replaced :]
     [event] = briefs
     assert (event.data["attempt"], event.data["session"]) == (str(attempts[-1].id), "ses_first")
+
+
+async def _waiting_behind(sm: runs.Sessions, holder: int, count: int) -> None:
+    """Returns as soon as `count` connections wait, directly or in turn, on `holder`'s locks."""
+    waiting = text(
+        "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+
+    async def enough() -> bool:
+        async with sm() as probe:
+            blockers = {pid: set(by) for pid, by in await probe.execute(waiting)}
+        behind = {holder}
+        while more := {pid for pid, by in blockers.items() if by & behind} - behind:
+            behind |= more
+        return len(behind) > count
+
+    assert await eventually(enough), f"{count} connections never waited"
+
+
+@pytest.mark.parametrize(
+    ("first", "refused", "left"),
+    [
+        ("save", [], ("running", "ses_1")),
+        ("reclaim", ["Restart"], ("abandoned", None)),
+    ],
+)
+async def test_a_deciding_save_and_a_reclaim_take_turns(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    first: str,
+    refused: list[str],
+    left: tuple[str, str | None],
+) -> None:
+    """A lease can run out while its worker saves its session: neither may deadlock."""
+    world = await make_world(db_session, _DECIDES, "a")
+    world.sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    step_id = claimed.step.id
+    ready, save = asyncio.Event(), asyncio.Event()
+    errors: list[str] = []
+
+    async def saves(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        ready.set()
+        await save.wait()
+        try:
+            await lane.step.on_session("ses_1")
+        except Exception as error:
+            errors.append(type(error).__name__)
+            raise
+
+    lane = Lane(world, [saves], script_opens_session=True)
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    work = await _work(world, run, claimed)
+    later = NOW + timedelta(minutes=10)
+    # The row the first one needs is held until the other waits too.
+    held = (
+        select(WorkflowAttempt.id).where(WorkflowAttempt.step_id == step_id)
+        if first == "save"
+        else select(WorkflowStep.id).where(WorkflowStep.id == step_id)
+    )
+    async with hang_limit("the save and the reclaim"), asyncio.TaskGroup() as tasks:
+        tasks.create_task(executor(work))
+        await ready.wait()
+        async with world.sm.begin() as holder:
+            pid = await holder.scalar(select(func.pg_backend_pid()))
+            assert pid is not None
+            await holder.execute(held.with_for_update())
+            if first == "save":
+                save.set()
+                await _waiting_behind(world.sm, pid, 1)
+            tasks.create_task(runs.reclaim(world.sm, world.settings, step_id=step_id, now=later))
+            await _waiting_behind(world.sm, pid, 1 if first == "reclaim" else 2)
+            save.set()
+            await _waiting_behind(world.sm, pid, 2)
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, step_id)
+    assert errors == refused
+    assert [(a.status, a.session_id) for a in attempts] == [left]
+    assert (await world.steps(run.id))["a"].status == "ready"
 
 
 @pytest.mark.parametrize(
