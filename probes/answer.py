@@ -9,7 +9,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NoReturn
 
@@ -29,6 +29,30 @@ class _NoRedirect(urllib.request.HTTPErrorProcessor):
 def cannot_ask(why: str) -> NoReturn:
     print(json.dumps({"cannot_ask": why}))
     sys.exit(2)
+
+
+def clean_up(
+    made: Sequence[str], *, cancel: Callable[[str], object], delete: Callable[[str], int]
+) -> None:
+    """Cancel every run in `made`, then delete all of it, newest first, so that each run goes
+    before its environment. Every step is tried, whatever another one raises. Any failure
+    exits with 1 and names it, so that no matching answer hides what may be left behind."""
+    failed: list[str] = []
+    for path in made:
+        if "/interactions/" in path:
+            try:
+                cancel(path)  # A run that already ended may refuse: the delete decides.
+            except Exception as error:
+                failed.append(f"cancel {path} ({type(error).__name__})")
+    for path in reversed(made):
+        try:
+            status: object = delete(path)
+        except Exception as error:
+            status = type(error).__name__
+        if status not in {200, 204, 404}:
+            failed.append(f"delete {path} ({status})")
+    if failed:
+        sys.exit("Not cleaned up: " + ", ".join(failed))
 
 
 def key(name: str) -> str:

@@ -1,0 +1,65 @@
+{
+  "a run created with gemini-3.5-flash-lite": {
+    "create": 200,
+    "create reply": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-3.5-flash-lite",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "read": 200,
+    "read once ended": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-3.5-flash-lite",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "status": "completed"
+  },
+  "a run created with gemini-3.8-flash": {
+    "create": 200,
+    "create reply": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-3.8-flash",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "read": 200,
+    "read once ended": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-3.8-flash",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "status": "completed"
+  },
+  "a run created with gemini-4-neon": {
+    "create": 200,
+    "create reply": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-4-neon",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "read": 200,
+    "read once ended": {
+      "agent_config": {
+        "max_total_tokens": "20000",
+        "model": "gemini-4-neon",
+        "type": "antigravity"
+      },
+      "has a top-level model": false
+    },
+    "status": "completed"
+  }
+}
