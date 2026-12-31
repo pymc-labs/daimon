@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from secrets import randbits
 
 import httpx
 import structlog
 from anthropic import AsyncAnthropic
-from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
-    InterfaceError,
-    InternalClientError,
-    PostgresError,
-)
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
@@ -29,13 +23,13 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
+from daimon.core.process_owner import OwnerHeartbeat, hold_owner_key
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.worker_ownership import OWNER_REVIVAL_LIMIT_S
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
 from daimon.core.turn.outcomes import drain_outcomes
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
@@ -65,106 +59,25 @@ class TeamsRuntime:
     connections: CallDeps | None = None
     # This process's message admissions; `hold_owner_key` makes it read as alive.
     owner_key: int = field(default_factory=lambda: randbits(63))
-
-
-# How often the owner connection is checked; a relock retries from 1 s up to the cap.
-OWNER_WATCH_INTERVAL_S = 15.0
-_OWNER_RELOCK_MAX_DELAY_S = 120.0
-_OWNER_PROBE_TIMEOUT_S = 5.0
-# asyncpg failures can surface as raw socket errors, not SQLAlchemyError.
-_OWNER_FAILURES = (
-    SQLAlchemyError,
-    InterfaceError,
-    InternalClientError,
-    PostgresError,
-    OSError,
-    TimeoutError,
-)
-
-
-async def _discard(connection: AsyncConnection) -> None:
-    with suppress(*_OWNER_FAILURES):
-        async with asyncio.timeout(_OWNER_PROBE_TIMEOUT_S):
-            await connection.invalidate()
-            await connection.close()
-
-
-async def _lock_owner_key(engine: AsyncEngine, owner_key: int) -> AsyncConnection:
-    """A new connection holding `owner_key`; a dead one's backend still holding it times out."""
-    connection = await engine.connect()
-    try:
-        async with asyncio.timeout(_OWNER_PROBE_TIMEOUT_S):
-            await connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": owner_key})
-            await connection.commit()
-    except BaseException:
-        await _discard(connection)
-        raise
-    return connection
+    heartbeat: OwnerHeartbeat = field(default_factory=OwnerHeartbeat)
 
 
 @asynccontextmanager
-async def hold_owner_key(
-    engine: AsyncEngine, owner_key: int, *, watch_interval_s: float = OWNER_WATCH_INTERVAL_S
-) -> AsyncIterator[None]:
-    """Hold `owner_key` as a session advisory lock on its own connection, for life.
+async def build_runtime(
+    settings: Settings,
+    *,
+    make_engine: Callable[..., AsyncEngine] | None = None,
+    hold_key: Callable[..., AbstractAsyncContextManager[OwnerHeartbeat]] = hold_owner_key,
+) -> AsyncIterator[TeamsRuntime]:
+    """Build the Teams runtime: DB, MA client and turn deps.
 
-    Single process, so no heartbeat or fail-stop as Discord has: a watch checks
-    the connection and takes the key again on a new one when it drops. Until
-    then a later boot may reclaim this process's unhandled messages; the
-    `finish_teams_messages` fence still keeps any of them from running twice.
+    `make_engine` opens the database, by default `build_engine`; `hold_key` is `hold_owner_key`,
+    or that with other timings.
     """
-    connection: AsyncConnection | None = await _lock_owner_key(engine, owner_key)
-
-    async def watch() -> None:
-        nonlocal connection
-        delay = watch_interval_s
-        while True:
-            await asyncio.sleep(delay)
-            if connection is not None:
-                try:
-                    async with asyncio.timeout(_OWNER_PROBE_TIMEOUT_S):
-                        await connection.execute(text("SELECT 1"))
-                        await connection.commit()
-                    continue
-                except _OWNER_FAILURES as exc:
-                    log.warning("teams.owner_key.lost", error_type=type(exc).__name__)
-                    stale, connection, delay = connection, None, 1.0
-                    await _discard(stale)
-            try:
-                connection = await _lock_owner_key(engine, owner_key)
-            except _OWNER_FAILURES as exc:
-                delay = min(delay * 2, _OWNER_RELOCK_MAX_DELAY_S)
-                log.error(
-                    "teams.owner_key.relock_failed",
-                    error_type=type(exc).__name__,
-                    retry_delay_s=delay,
-                )
-                continue
-            log.info("teams.owner_key.relocked")
-            delay = watch_interval_s
-
-    watcher = asyncio.create_task(watch(), name="teams.owner-key-watch")
-    try:
-        yield
-    finally:
-        watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await watcher
-        if connection is not None:  # pyright: ignore[reportUnnecessaryComparison]  # the watch can drop it
-            with suppress(*_OWNER_FAILURES):
-                await connection.execute(
-                    text("SELECT pg_advisory_unlock(:key)"), {"key": owner_key}
-                )
-                await connection.commit()
-            await _discard(connection)
-
-
-@asynccontextmanager
-async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
-    """Build the Teams runtime: DB, MA client and turn deps."""
     if settings.teams is None:
         raise ValueError("Teams runtime requires configured Teams settings")
-    engine = build_engine(
+    make_engine = make_engine or build_engine
+    engine = make_engine(
         str(settings.database.url),
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
@@ -182,7 +95,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
     resolver_cache = new_resolver_cache()
     billing_config = load_billing_config()
     owner_key = randbits(63)
-    lock_engine = build_engine(
+    lock_engine = make_engine(
         str(settings.database.url),
         pool_size=1,
         max_overflow=3,
@@ -194,7 +107,14 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
         stack.push_async_callback(engine.dispose)
         stack.push_async_callback(lock_engine.dispose)
         async with (
-            hold_owner_key(lock_engine, owner_key),
+            hold_key(
+                lock_engine,
+                owner_key,
+                "teams",
+                "reader",  # no switch yet makes a Teams process write the message record
+                give_up_s=OWNER_REVIVAL_LIMIT_S,
+                silent_for_s=OWNER_REVIVAL_LIMIT_S,
+            ) as heartbeat,
             AsyncAnthropic(
                 api_key=settings.anthropic.resolved_api_key(),
                 base_url=str(settings.anthropic.base_url),
@@ -230,6 +150,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
                         settings=settings,
                     ),
                     owner_key=owner_key,
+                    heartbeat=heartbeat,
                 )
             finally:
                 await finish_cleanup(

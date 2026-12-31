@@ -1163,10 +1163,14 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     from contextlib import nullcontext
 
     from daimon.adapters.teams import runtime
+    from daimon.core.process_owner import OwnerHeartbeat
 
     settings = MagicMock()
     settings.crypto.keys = ()
-    monkeypatch.setattr(runtime, "hold_owner_key", lambda *_args: nullcontext())
-    await check_rule_shutdown(
-        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
-    )
+
+    def build():
+        return runtime.build_runtime(
+            settings, hold_key=lambda *_args, **_kwargs: nullcontext(OwnerHeartbeat())
+        )
+
+    await check_rule_shutdown(monkeypatch, runtime, build, mode=mode, engines=2)

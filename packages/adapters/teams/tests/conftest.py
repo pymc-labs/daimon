@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -19,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
+from cryptography.fernet import Fernet
 from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.http_service import TeamsHttpService, create_teams_http_service
 from daimon.adapters.teams.identity import TeamsInbound
@@ -41,7 +43,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.asgi import asgi_lifespan
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
@@ -51,6 +53,9 @@ from daimon.testing.db import db_schema as db_schema
 from daimon.testing.db import db_session as db_session
 from daimon.testing.db import db_session_factory as db_session_factory
 from daimon.testing.ma import make_agent_env_echo_handler
+from daimon.testing.teams_claims import (
+    teams_apps_register as teams_apps_register,
+)
 from jsonschema import Draft6Validator
 from jsonschema.exceptions import best_match
 from microsoft_teams.api import MessageActivityInput, SentActivity
@@ -734,6 +739,24 @@ def teams_api_fake() -> TeamsApiFake:
 def entra_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Allow unauthenticated ingress; the SDK reads this at `App` construction."""
     monkeypatch.setenv("DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS", "true")
+
+
+@pytest.fixture
+def teams_process_env(
+    monkeypatch: pytest.MonkeyPatch, entra_env: None, db_preflight: DatabasePreflight
+) -> None:
+    """The settings of a real Teams process, read from its environment."""
+    for name in [name for name in os.environ if name.startswith("DAIMON_")]:
+        monkeypatch.delenv(name)
+    for name, value in {
+        "DATABASE__URL": db_preflight.url,
+        "ANTHROPIC__API_KEY": "test-key",
+        "CRYPTO__KEYS": f'["{Fernet.generate_key().decode()}"]',
+        "TEAMS__CLIENT_ID": BOT_CLIENT_ID,
+        "TEAMS__CLIENT_SECRET": "test-secret",
+        "TEAMS__TENANT_ID": ENTRA_TENANT_ID,
+    }.items():
+        monkeypatch.setenv(f"DAIMON_{name}", value)
 
 
 @pytest.fixture

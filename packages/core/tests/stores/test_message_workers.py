@@ -49,26 +49,60 @@ async def _registered(session: AsyncSession) -> dict[int, tuple[Any, ...]]:
 
 async def test_a_process_registers_beats_and_stops(db_session: AsyncSession) -> None:
     assert not await owner_is_alive(db_session, KEY)
-    assert not await beat_worker(db_session, owner_key=KEY), "there is nothing to refresh yet"
+    assert not await beat_worker(db_session, owner_key=KEY, silent_for_s=140), (
+        "there is nothing to refresh yet"
+    )
     await register_worker(db_session, owner_key=KEY, platform="teams", mode="writer")
     assert await _registered(db_session) == {KEY: ("teams", "writer", False)}
     assert await owner_is_alive(db_session, KEY)
 
+    await _age(db_session, KEY, 139)
+    assert await beat_worker(db_session, owner_key=KEY, silent_for_s=140)
+    await _age(db_session, KEY, 141)
+    assert not await beat_worker(db_session, owner_key=KEY, silent_for_s=140), (
+        "too late to come back"
+    )
+    assert await owner_is_alive(db_session, KEY), "though others wait out the grace"
     await _age(db_session, KEY, 181)
     assert not await owner_is_alive(db_session, KEY)
-    assert await beat_worker(db_session, owner_key=KEY)
-    assert await owner_is_alive(db_session, KEY)
 
     await stop_worker(db_session, owner_key=KEY)
     assert not await owner_is_alive(db_session, KEY), "a clean stop needs no grace"
+    assert not await beat_worker(db_session, owner_key=KEY, silent_for_s=140), (
+        "a late beat revives nothing"
+    )
     assert await _registered(db_session) == {KEY: ("teams", "writer", True)}
 
 
-async def test_registering_a_key_again_changes_nothing(db_session: AsyncSession) -> None:
-    await register_worker(db_session, owner_key=KEY, platform="teams", mode="reader")
-    await stop_worker(db_session, owner_key=KEY)
-    await register_worker(db_session, owner_key=KEY, platform="slack", mode="writer")
-    assert await _registered(db_session) == {KEY: ("teams", "reader", True)}
+@pytest.mark.parametrize(("since_last_beat", "seen_alive"), [(179, True), (181, False)])
+async def test_a_beat_still_committing_leaves_others_the_margin(
+    db_clean: None, db_committing_engine: AsyncEngine, since_last_beat: int, seen_alive: bool
+) -> None:
+    """Until it commits, others judge the process by the beat before it. One sent just before
+    the 140 s limit has about 40 s to commit before they count the process as dead."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        await register_worker(session, owner_key=KEY, platform="teams", mode="reader")
+        await _age(session, KEY, since_last_beat)
+    async with sessions() as mine, sessions() as other:
+        # Sent in time, still open now: the limit it met then is one that it meets now.
+        assert await beat_worker(mine, owner_key=KEY, silent_for_s=200)
+        assert await owner_is_alive(other, KEY) is seen_alive
+        await mine.commit()
+        assert await owner_is_alive(other, KEY), "a late commit counts from its own beat"
+
+
+@pytest.mark.parametrize("registration", ["recent", "expired", "stopped"])
+async def test_a_key_registers_only_once(db_session: AsyncSession, registration: str) -> None:
+    assert await register_worker(db_session, owner_key=KEY, platform="teams", mode="reader")
+    if registration == "expired":
+        await _age(db_session, KEY, 181)
+    if registration == "stopped":
+        await stop_worker(db_session, owner_key=KEY)
+    assert not await register_worker(db_session, owner_key=KEY, platform="teams", mode="reader")
+    assert not await register_worker(db_session, owner_key=KEY, platform="slack", mode="writer")
+    assert await _registered(db_session) == {KEY: ("teams", "reader", registration == "stopped")}
+    assert await owner_is_alive(db_session, KEY) is (registration == "recent")
 
 
 async def test_the_database_refuses_an_unknown_mode(db_session: AsyncSession) -> None:
@@ -206,7 +240,8 @@ async def test_prune_sees_a_heartbeat_it_had_to_wait_for(
         await _age(session, KEY, 181)
     pruned = await run_behind(
         sessions,
-        hold=lambda session: beat_worker(session, owner_key=KEY),
+        # A beat sent just inside the grace, whose commit comes after it.
+        hold=lambda session: _age(session, KEY, 0),
         run=lambda session: prune_workers(session, platform="teams", rows=NO_MESSAGES),
     )
     assert pruned == 0

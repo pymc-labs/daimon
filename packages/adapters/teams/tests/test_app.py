@@ -313,9 +313,12 @@ async def test_a_personal_chat_burst_not_routed_is_settled_or_kept_for_the_next_
     ):
         await teams._orchestrate(one, TENANT)  # pyright: ignore[reportPrivateUsage]
     turn.assert_not_awaited()
-    settled, untouched = (hold, finish) if stopping else (finish, hold)
-    settled.assert_awaited_once_with([one, two])
-    untouched.assert_not_awaited()
+    if stopping:
+        hold.assert_awaited_once_with([one, two])
+        finish.assert_not_awaited()
+    else:  # Answered by the notice, so closed even by a process that is lost.
+        finish.assert_awaited_once_with([one, two], answered=True)
+        hold.assert_not_awaited()
 
 
 async def test_a_personal_chat_message_queued_behind_other_work_waits_for_the_pick(

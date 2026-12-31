@@ -578,8 +578,15 @@ class TeamsApp:
         # Built on first use: the classifier names the bot as the activity's recipient does.
         self._participation: TeamsParticipation | None = None
         self.draining = False
-        # Exactly-once admission across deliveries and restarts (`admissions`).
-        self._admissions = TeamsAdmissions(runtime.sessionmaker, self._tenant_id, runtime.owner_key)
+        # One admission for each message, across deliveries and restarts (`admissions`).
+        lost = runtime.heartbeat.lost.is_set
+        self._admissions = TeamsAdmissions(
+            runtime.sessionmaker,
+            self._tenant_id,
+            runtime.owner_key,
+            lost=lost,
+            stopping=lambda: self.draining or lost(),
+        )
         self._reclaimer: asyncio.Task[None] | None = None
         # A replayed message's (conversation, activity) -> set once it holds its
         # place in the thread queue, so the chat's next replay may follow.
@@ -726,9 +733,9 @@ class TeamsApp:
 
         At boot it runs inside the sweep, which turns wait for; a chat's replays
         keep their order, but a message sent since may still run before them.
-        A failed pass leaves the rows for the next one.
+        A failed pass leaves the rows for the next one, and a stopping process takes none.
         """
-        if await self._refused_now():
+        if self.draining or await self._refused_now():
             return
         try:
             reclaimed = await self._admissions.reclaim(now=datetime.now(UTC))
@@ -926,14 +933,17 @@ class TeamsApp:
         else:
             await self._handle(parsed)
 
-    async def _finish(self, items: list[TeamsInbound]) -> list[TeamsInbound]:
+    async def _finish(
+        self, items: list[TeamsInbound], *, answered: bool = False
+    ) -> list[TeamsInbound]:
         """The admission fence before a turn or an answer: the items this process may act on.
+        `answered`: a running reply has them already, or a notice spoke for them.
 
         On a database error none: they stay unhandled and silent, kept for the reclaim
         loop to run again.
         """
         try:
-            return await self._admissions.finish(items)
+            return await self._admissions.finish(items, answered=answered)
         except _DB_ERRORS as exc:
             log.error("teams.admission.finish_failed", exc_info=exc)
             self._unfenced.extend(items)
@@ -1220,10 +1230,12 @@ class TeamsApp:
 
     async def _handled(self, parsed: TeamsInbound) -> None:
         """Record an ask's answer as handled, so a restart's catch-up never runs it as a turn."""
-        with contextlib.suppress(*_DB_ERRORS):
-            await self._admissions.claim_receipt(
+        try:
+            await self._admissions.record_settled(
                 parsed.conversation_id, parsed.activity_id, now=datetime.now(UTC)
             )
+        except _DB_ERRORS as exc:
+            log.warning("teams.admission.receipt_unrecorded", error_type=type(exc).__name__)
 
     def _ignored_unprompted(self, parsed: TeamsInbound) -> bool:
         """An unaddressed thread reply with participation off asks nothing: drop it."""
@@ -1636,7 +1648,7 @@ class TeamsApp:
 
         async def steered(items: list[TeamsInbound]) -> None:
             taken.update(map(id, items))
-            await self._finish(items)
+            await self._finish(items, answered=True)
 
         try:
             routed = await route_personal_chat(
@@ -1650,7 +1662,7 @@ class TeamsApp:
             )
             if not routed:
                 if not burst.stopped:  # one notice speaks for the whole burst
-                    await self._finish(await self._dm_bursts.end(burst))
+                    await self._finish(await self._dm_bursts.end(burst), answered=True)
                 return
             seconds = await debounce_seconds(
                 self.runtime.sessionmaker, self.runtime.settings, tenant_id, "teams"
@@ -1765,7 +1777,7 @@ class TeamsApp:
         async def steered(items: list[TeamsInbound]) -> None:
             for item in items:
                 self._reactions.mark_waiting(item, on=False)
-            await self._finish(items)
+            await self._finish(items, answered=True)
 
         await self._thread_queue.drain(
             key,

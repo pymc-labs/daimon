@@ -1,22 +1,27 @@
 """``python -m daimon.adapters.teams``: settings gate, logging, Sentry, runtime, uvicorn.
 
 SIGINT/SIGTERM run the lifespan shutdown: a bounded turn drain, then the SDK app stops.
+So does losing the owner key, and the process then exits with 1.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import signal
 import sys
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from types import FrameType
 
 import structlog
 import uvicorn
 from daimon.adapters.teams.http_service import create_teams_http_service
-from daimon.adapters.teams.runtime import build_runtime
-from daimon.core.config import load_settings
+from daimon.adapters.teams.runtime import TeamsRuntime, build_runtime
+from daimon.core.config import Settings, load_settings
 from daimon.core.logging_setup import configure_logging
 from daimon.core.observability import init_sentry
+from daimon.core.process_owner import stop_on_owner_loss
 from daimon.core.runtime_health import log_runtime_started
 from daimon.core.turn.runtimes import preload_channel_runtimes
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
@@ -34,7 +39,9 @@ class _Server(uvicorn.Server):
         self.should_exit = True
 
 
-async def main() -> None:
+async def main(
+    *, build: Callable[[Settings], AbstractAsyncContextManager[TeamsRuntime]] = build_runtime
+) -> None:
     settings = load_settings()
     if settings.teams is None:
         log.info("teams adapter disabled", reason="no teams settings")
@@ -52,7 +59,7 @@ async def main() -> None:
         traces_sample_rate=settings.sentry.traces_sample_rate,
         integrations=[AsyncioIntegration()],
     )
-    async with build_runtime(settings) as runtime:
+    async with build(settings) as runtime:
         service = create_teams_http_service(settings=settings.teams, runtime=runtime)
         server = _Server(
             uvicorn.Config(
@@ -65,7 +72,22 @@ async def main() -> None:
         log_runtime_started("teams")  # Teams has no health heartbeat to log it
         await preload_channel_runtimes()
         log.info("starting_teams_adapter", port=settings.teams.port)
-        await server.serve()
+        lost = runtime.heartbeat.lost
+
+        def stop() -> None:
+            # Intake ends here: what arrives until the socket closes is held, not run.
+            service.turns.draining = True
+            server.should_exit = True
+
+        stopper = asyncio.create_task(stop_on_owner_loss(lost, stop), name="teams.owner-loss")
+        try:
+            await server.serve()
+        finally:
+            stopper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stopper
+    if lost.is_set():
+        sys.exit(1)
 
 
 def run() -> None:

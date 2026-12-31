@@ -10,6 +10,9 @@ from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.pytest_plugin import db_preflight as db_preflight
+from daimon.testing.teams_claims import (
+    teams_apps_register as teams_apps_register,
+)
 
 
 @pytest.fixture(autouse=True)
