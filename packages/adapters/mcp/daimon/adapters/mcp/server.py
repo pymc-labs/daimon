@@ -113,7 +113,7 @@ from daimon.adapters.mcp.tools.github_working_repo import register_github_workin
 from daimon.adapters.mcp.tools.helpers import register_helper_tools
 from daimon.adapters.mcp.tools.here import register_here_tools
 from daimon.adapters.mcp.tools.host_web_fetch import register_host_web_fetch_tool
-from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
+from daimon.adapters.mcp.tools.lead_intake import MAIL_TOOL_REPLIES, register_lead_intake_tools
 from daimon.adapters.mcp.tools.media import register_media_tools, register_upload_tool
 from daimon.adapters.mcp.tools.microsoft._access import MicrosoftGraph
 from daimon.adapters.mcp.tools.microsoft.register import register_microsoft_tools
@@ -565,7 +565,11 @@ def create_mcp_app(
     # kept a day: bound it. Nothing needs it past the request.
     state = MemoryStore(max_entries_per_collection=_MAX_STATE_ENTRIES)
     mcp = ContentFreeFastMCP(
-        name="daimon", auth=effective_auth, lifespan=audit_lifespan, session_state_store=state
+        name="daimon",
+        auth=effective_auth,
+        lifespan=audit_lifespan,
+        session_state_store=state,
+        fixed_replies=MAIL_TOOL_REPLIES,
     )
     mcp.add_middleware(identity_middleware)
     # Tool-dispatch error boundary: convert upstream anthropic.APIError into a
