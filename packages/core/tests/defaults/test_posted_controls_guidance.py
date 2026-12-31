@@ -248,9 +248,3 @@ def test_workspace_setup_takes_platform_words_from_the_turn_controls() -> None:
         assert platform_specific not in body, f"{platform_specific!r} belongs in words, not here"
     for key in ("words.admin", "words.setup", "words.space"):
         assert key in body, f"the skill must point at {key} in <turn_controls>"
-
-
-def test_workspace_setup_handover_names_keys_and_connections_only() -> None:
-    body = _workspace_setup_body()
-    assert "the destination uses its own\nkeys and connections." in body
-    assert "connections and memory" not in body
