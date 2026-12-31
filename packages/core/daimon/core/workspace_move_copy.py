@@ -934,7 +934,8 @@ async def retire_dropped_copies(
             gone = await _source_store_gone(source, row.old_id, listed)
             if gone is None:
                 raise WorkspaceMoveError(
-                    "The source memory store's state could not be proven. No copy was deleted."
+                    "The source memory store's state could not be proven. "
+                    "This copy was not deleted."
                 )
             if gone is False:
                 continue

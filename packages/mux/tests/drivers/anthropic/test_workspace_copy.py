@@ -179,7 +179,7 @@ async def test_retrieve_redirect_control_and_evidence_request() -> None:
 @pytest.mark.parametrize(
     ("status", "body", "state", "wrong_id", "store"),
     [
-        (404, {}, "absent", False, None),
+        (404, {}, "unknown", False, None),
         (
             200,
             {"type": "memory_store", "id": "memstore_1"},
@@ -267,3 +267,130 @@ async def test_delete_runtime_error_supplies_no_transmission_evidence() -> None:
     assert reached == ["sdk call"]
     assert attempt.confirmed is False
     assert attempt.transmission_confirmed is False
+
+
+_EMPTY_DATA: list[object] = []
+_EVIDENCE_STORE = {"id": "memstore_1", "type": "memory_store"}
+_EVIDENCE_STORE_TWO = {"id": "memstore_2", "type": "memory_store"}
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected", "requests"),
+    [
+        pytest.param(
+            [{"type": "error", "error": {"message": "unavailable"}, "data": _EMPTY_DATA}],
+            None,
+            [None],
+            id="error-envelope",
+        ),
+        ([{"data": _EMPTY_DATA, "has_more": "true"}], None, [None]),
+        ([{"data": _EMPTY_DATA, "has_more": True}], None, [None]),
+        ([{"data": _EMPTY_DATA, "has_more": False, "next_page": "c1"}], None, [None]),
+        ([{"data": _EMPTY_DATA}], (), [None]),
+        ([{"data": _EMPTY_DATA, "next_page": None}], (), [None]),
+        ([{"data": _EMPTY_DATA, "next_page": ""}], None, [None]),
+        ([{"data": _EMPTY_DATA, "has_more": False}], (), [None]),
+        (
+            [{"data": [_EVIDENCE_STORE], "next_page": "c1"}, {"data": [_EVIDENCE_STORE_TWO]}],
+            (
+                {"id": "memstore_1", "type": "memory_store"},
+                {"id": "memstore_2", "type": "memory_store"},
+            ),
+            [None, "c1"],
+        ),
+        ([{"data": [{**_EVIDENCE_STORE, "metadata": "invalid"}]}], None, [None]),
+        ([{"data": [{**_EVIDENCE_STORE, "archived_at": False}]}], None, [None]),
+        ([{"data": [{**_EVIDENCE_STORE, "archived_at": "yesterday"}]}], None, [None]),
+        (
+            [{"data": [{**_EVIDENCE_STORE, "new_field": 1}]}],
+            ({"id": "memstore_1", "type": "memory_store", "new_field": 1},),
+            [None],
+        ),
+    ],
+)
+async def test_memory_listing_requires_checked_page_and_store_shapes(
+    pages: list[object], expected: object, requests: list[str | None]
+) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("page")
+        seen.append(cursor)
+        return _reply(pages[0 if cursor is None else -1])
+
+    async with build_fake_anthropic(handler) as client:
+        assert (
+            await AnthropicWorkspaceCopy(client).list_memory_stores(MOVE, include_archived=True)
+            == expected
+        )
+    assert seen == requests
+
+
+_INVALID_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", "message": "x"}}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        pytest.param(
+            200, {**_EVIDENCE_STORE, "archived_at": False}, "unknown", id="false-archived"
+        ),
+        (200, {**_EVIDENCE_STORE, "archived_at": "2026-12-01"}, "unknown"),
+        (200, {**_EVIDENCE_STORE, "archived_at": "2026-12-01T10:00:00.123456Z"}, "found"),
+        (200, {**_EVIDENCE_STORE, "metadata": "invalid"}, "unknown"),
+        (200, {**_EVIDENCE_STORE, "error": {}}, "unknown"),
+        (200, {**_EVIDENCE_STORE, "archived_at": "2026-12-01T10:00:00Z"}, "found"),
+        (200, {**_EVIDENCE_STORE, "archived_at": None}, "found"),
+        (404, "<html>", "unknown"),
+        (404, _INVALID_REQUEST, "unknown"),
+        (400, _INVALID_REQUEST, "unknown"),
+        (
+            404,
+            {
+                "type": "error",
+                "error": {"type": "not_found_error", "message": "x"},
+                "request_id": "r",
+            },
+            "absent",
+        ),
+    ],
+)
+async def test_memory_read_requires_checked_store_or_not_found(
+    status: int, body: object, expected: str
+) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if body == "<html>":
+            return httpx.Response(status, text="<html>", headers={"Content-Type": "text/html"})
+        return _reply(body, status=status)
+
+    async with build_fake_anthropic(handler) as client:
+        result = await AnthropicWorkspaceCopy(client).read_memory_store(MOVE, "memstore_1")
+    assert result.state == expected
+
+
+_EXACT_DELETE = {"id": "memstore_1", "type": "memory_store_deleted"}
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "confirmed", "transmitted"),
+    [
+        pytest.param(202, _EXACT_DELETE, False, True, id="accepted"),
+        (206, _EXACT_DELETE, False, True),
+        (200, {**_EXACT_DELETE, "id": "memstore_2"}, False, True),
+        (200, {**_EXACT_DELETE, "error": {}}, False, True),
+        (200, _EXACT_DELETE, True, True),
+    ],
+)
+async def test_memory_delete_requires_exact_raw_confirmation(
+    status: int, body: object, confirmed: bool, transmitted: bool
+) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    async with build_fake_anthropic(lambda _: _reply(body, status=status)) as client:
+        result = await AnthropicWorkspaceCopy(client).delete_memory_store(MOVE, "memstore_1")
+    assert result.confirmed is confirmed
+    assert result.transmission_confirmed is transmitted

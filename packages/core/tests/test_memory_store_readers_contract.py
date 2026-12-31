@@ -242,7 +242,7 @@ def _evidence_bypasses(source: str, *, driver: bool) -> list[str]:
     routes = {
         "read_memory_store": "with_raw_response.retrieve",
         "list_memory_stores": "with_raw_response.list",
-        "delete_memory_store": "delete",
+        "delete_memory_store": "with_raw_response.delete",
         # These are writes used during copy, or file operations within a known store.
         "create_memory_store": "create",
         "update_memory_store": "update",
@@ -297,7 +297,8 @@ def test_workspace_driver_has_one_raw_read_and_one_mutation_route() -> None:
     source = (ROOT / _EVIDENCE_DRIVER).read_text()
     assert source.count("memory_stores.with_raw_response.retrieve") == 1
     assert source.count("memory_stores.with_raw_response.list") == 1
-    assert source.count("memory_stores.delete(") == 1
+    assert source.count("memory_stores.with_raw_response.delete(") == 1
+    assert source.count("memory_stores.delete(") == 0
     assert source.count("memory_stores.retrieve(") == 0
     assert source.count("memory_stores.list(") == 0
     assert source.count("self._evidence_client()") == 3
@@ -344,3 +345,20 @@ def test_memory_evidence_scan_rejects_an_alias_helper_and_other_caller() -> None
         "    return await workspace._port.memory_store(workspace._scope, store_id)",
         driver=False,
     ) == ["workspace._port.memory_store"]
+
+    assert _evidence_bypasses(
+        "async def delete_memory_store(self, store_id):\n"
+        "    stores = self._client.beta.memory_stores.with_raw_response\n"
+        "    return await stores.delete(store_id)",
+        driver=True,
+    ) == ["self._client.beta.memory_stores.with_raw_response"]
+    assert _evidence_bypasses(
+        "def delete_through_helper(client, store_id):\n"
+        "    return client.beta.memory_stores.with_raw_response.delete(store_id)",
+        driver=True,
+    ) == ["client.beta.memory_stores.with_raw_response.delete"]
+    assert _evidence_bypasses(
+        "async def delete_memory_store(self, store_id):\n"
+        "    return await self._client.beta.memory_stores.delete(store_id)",
+        driver=True,
+    ) == ["self._client.beta.memory_stores.delete"]

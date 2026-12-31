@@ -762,8 +762,7 @@ def make_fake_memory_store_handler(
         method = request.method
 
         if method == "GET" and path == "/v1/memory_stores":
-            # Synthetic listing and pagination shape for the existing workspace wrapper.
-            # This route has not been measured against a live provider account.
+            # Observed in the staging shape probe: the final page omits next_page.
             include_archived = request.url.params.get("include_archived") == "true"
             stores = [
                 store
@@ -773,8 +772,9 @@ def make_fake_memory_store_handler(
             page = int(request.url.params.get("page", "0"))
             limit = int(request.url.params.get("limit", "100"))
             segment = stores[page : page + limit]
-            next_page = str(page + limit) if page + limit < len(stores) else None
-            return httpx.Response(200, json={"data": segment, "next_page": next_page})
+            if page + limit < len(stores):
+                return httpx.Response(200, json={"data": segment, "next_page": str(page + limit)})
+            return list_response(segment)
 
         if method == "POST" and path == "/v1/memory_stores":
             body = json_body(request)

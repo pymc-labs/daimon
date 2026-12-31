@@ -40,6 +40,7 @@ from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
     make_fake_memory_store_handler,
+    not_found_response,
 )
 from pydantic import SecretStr
 from rich.console import Console
@@ -1467,7 +1468,7 @@ async def test_live_listing_keeps_pointer_when_delete_and_fetch_do_not_prove_abs
                 return httpx.Response(400 if reply == "rejected" else 503, json={"type": "error"})
             if request.method == "GET" and attempts:
                 contradiction.append(404)
-                return httpx.Response(404, json={"type": "error"})
+                return not_found_response("x")
         if (
             reply == "no_listing"
             and attempts
@@ -1563,7 +1564,7 @@ async def test_selected_unbound_listing_conflict_stays_visible(
 
     def missing(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.endswith("/" + store.id):
-            return httpx.Response(404, json={"type": "error"})
+            return not_found_response("x")
         return base(request)
 
     rt = _runtime(db_session_factory, state, missing)
@@ -1766,7 +1767,7 @@ async def test_bad_evidence_after_delete_keeps_the_pointer(
             fetches.append(request.method)
             if scenario.startswith("text_fetch"):
                 return httpx.Response(200, text="gateway trouble")
-            return httpx.Response(404, json={"type": "error"})
+            return not_found_response("x")
         if request.url.path == "/v1/memory_stores":
             cursor = request.url.params.get("page")
             pages.append(cursor)
@@ -1833,7 +1834,7 @@ async def test_redirected_absence_evidence_never_clears_purge_pointer(
         nonlocal sent
         requests.append((request.method, request.url.path))
         if request.url.path == "/away/missing":
-            return httpx.Response(404, json={"type": "error"})
+            return not_found_response("x")
         if request.url.path == "/away/empty":
             return httpx.Response(200, json={"data": []})
         if request.method == "DELETE":
@@ -2075,3 +2076,89 @@ async def test_mutation_wait_finishes_before_opening_ownership_session(
         )
     ).confirmed is True
     assert events == ["sleep", "session"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["error-envelope", "accepted"])
+async def test_purge_does_not_clear_pointer_on_unproven_evidence(
+    scenario: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    base = make_fake_memory_store_handler(state)
+    requests: list[str] = []
+
+    def unproven(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/memory_stores" and scenario == "error-envelope":
+            requests.append("list")
+            return httpx.Response(
+                200, json={"type": "error", "error": {"message": "unavailable"}, "data": []}
+            )
+        if request.method == "DELETE":
+            requests.append("delete")
+            assert request.url.path == f"/v1/memory_stores/{store_id}"
+            return httpx.Response(202, json={"id": store_id, "type": "memory_store_deleted"})
+        if requests and request.url.path == f"/v1/memory_stores/{store_id}":
+            requests.append("fetch")
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, unproven)
+    reports: list[dict[str, Any]] = []
+    if scenario == "error-envelope":
+        with pytest.raises(PurgeRefused, match="The provider listing failed"):
+            await apply(
+                rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append
+            )
+        assert requests == ["list"]
+    else:
+        with pytest.raises(PurgeRefused, match="Work remains"):
+            await apply(
+                rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append
+            )
+        assert requests == ["delete", "fetch", "fetch"]
+        assert reports[0]["run_activity"]["provider_failed"] == 1
+        assert reports[0]["run_activity"]["provider_confirmed"] == 0
+        assert reports[0]["for_person"][0]["reason"] == "provider delete did not remove the store"
+    assert await _pointer_exists(db_session_factory, store_id)
+    assert store_id in state.stores
+
+
+@pytest.mark.asyncio
+async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    owner = await make_tenant(db_session, workspace_id="purge-store-owner")
+    other = await make_tenant(db_session, workspace_id="purge-file-owner")
+    store_id = uuid.uuid4()
+    db_session.add(
+        SelfHostedMemoryStore(
+            id=store_id, tenant_id=owner.id, agent_id=uuid.uuid4(), scope="shared"
+        )
+    )
+    await db_session.flush()
+    db_session.add(
+        SelfHostedMemory(
+            id=uuid.uuid4(),
+            tenant_id=other.id,
+            store_id=store_id,
+            path="/PLANTED-PATH",
+            content="PLANTED-CONTENT",
+            content_sha256="0" * 64,
+        )
+    )
+    await db_session.commit()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    for selected, key, expected in (
+        (other.id, "file-owner", {"own_stores": 0, "own_files": 1, "misplaced_files": 1}),
+        (owner.id, "store-owner", {"own_stores": 1, "own_files": 1, "misplaced_files": 1}),
+    ):
+        path = tmp_path / f"{key}.json"
+        await inventory(rt, path, workspace_id=selected, all_workspaces=False)
+        with pytest.raises(PurgeRefused, match="^Verification failed: ") as failure:
+            await verify(rt, path, workspace_id=selected, all_workspaces=False)
+        result = json.loads(str(failure.value).removeprefix("Verification failed: "))
+        assert {field: result[field] for field in expected} == expected

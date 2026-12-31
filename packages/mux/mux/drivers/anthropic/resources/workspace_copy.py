@@ -10,6 +10,7 @@ supplied by the host's operator authorization.
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from json import JSONDecodeError
 from typing import Literal, Protocol, cast
 
@@ -114,6 +115,39 @@ class WorkspaceCopy(Protocol):
 
 def _json(item: BaseModel) -> Json:
     return cast(Json, item.model_dump(mode="json"))
+
+
+def _store_evidence(body: object) -> Json | None:
+    if not isinstance(body, dict):
+        return None
+    store = cast(Json, body)
+    store_id = store.get("id")
+    if (
+        "error" in store
+        or store.get("type") != "memory_store"
+        or not isinstance(store_id, str)
+        or not store_id
+    ):
+        return None
+    archived = store.get("archived_at")
+    if archived is not None:
+        if not isinstance(archived, str):
+            return None
+        try:
+            if datetime.fromisoformat(archived).tzinfo is None:
+                return None
+        except ValueError:
+            return None
+    metadata = store.get("metadata")
+    if metadata is not None and (
+        not isinstance(metadata, dict)
+        or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in cast(dict[object, object], metadata).items()
+        )
+    ):
+        return None
+    return store
 
 
 def _files(files: Files) -> list[tuple[str, bytes, None]]:
@@ -231,17 +265,27 @@ class AnthropicWorkspaceCopy:
             response = raw.http_response
             if response.status_code != 200 or response.history:
                 return MemoryStoreRead("unknown")
-            body: object = json.loads(response.content)
-            if isinstance(body, dict):
-                store = cast(Json, body)
-                found_id = store.get("id")
-                if store.get("type") == "memory_store" and isinstance(found_id, str) and found_id:
-                    if found_id == store_id:
-                        return MemoryStoreRead("found", store=store)
-                    return MemoryStoreRead("unknown", wrong_id=True)
+            store = _store_evidence(json.loads(response.content))
+            if store is not None:
+                if store["id"] == store_id:
+                    return MemoryStoreRead("found", store=store)
+                return MemoryStoreRead("unknown", wrong_id=True)
         except NotFoundError as error:
-            if not error.response.history:
-                return MemoryStoreRead("absent")
+            response = error.response
+            if response.status_code == 404 and not response.history:
+                try:
+                    body: object = json.loads(response.content)
+                except ValueError:
+                    return MemoryStoreRead("unknown")
+                if isinstance(body, dict):
+                    envelope = cast(Json, body)
+                    detail = envelope.get("error")
+                    if (
+                        envelope.get("type") == "error"
+                        and isinstance(detail, dict)
+                        and detail.get("type") == "not_found_error"
+                    ):
+                        return MemoryStoreRead("absent")
         except Exception:
             return MemoryStoreRead("unknown")
         return MemoryStoreRead("unknown")
@@ -268,25 +312,23 @@ class AnthropicWorkspaceCopy:
                 if not isinstance(body, dict):
                     return None
                 page = cast(Json, body)
+                if "error" in page or page.get("type") == "error":
+                    return None
                 data = page.get("data")
-                if type(data) is not list:
+                has_more = page.get("has_more")
+                if type(data) is not list or ("has_more" in page and type(has_more) is not bool):
                     return None
                 for item in data:
-                    if not isinstance(item, dict):
+                    store = _store_evidence(item)
+                    if store is None:
                         return None
-                    store_id = item.get("id")
-                    if (
-                        item.get("type") != "memory_store"
-                        or not isinstance(store_id, str)
-                        or not store_id
-                    ):
-                        return None
-                    stores.append(item)
+                    stores.append(store)
                 next_cursor = page.get("next_page")
                 if next_cursor is None:
-                    return None if page.get("has_more") is True else tuple(stores)
+                    return None if has_more is True else tuple(stores)
                 if (
-                    not isinstance(next_cursor, str)
+                    has_more is False
+                    or not isinstance(next_cursor, str)
                     or not next_cursor
                     or next_cursor != next_cursor.strip()
                     or next_cursor in seen
@@ -316,7 +358,7 @@ class AnthropicWorkspaceCopy:
         self._authorize(scope)
         try:
             client = self._evidence_client()
-            answer = await client.beta.memory_stores.delete(store_id)
+            raw = await client.beta.memory_stores.with_raw_response.delete(store_id)
         except JSONDecodeError:
             # The SDK received a response, but its body did not confirm an ID.
             return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=True)
@@ -336,10 +378,20 @@ class AnthropicWorkspaceCopy:
             )
         except Exception:
             return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=False)
+        response = raw.http_response
+        try:
+            body: object = json.loads(response.content)
+        except ValueError:
+            body = None
+        answer = cast(Json, body) if isinstance(body, dict) else None
         return MemoryStoreDeleteAttempt(
             confirmed=(
-                getattr(answer, "id", None) == store_id
-                and getattr(answer, "type", None) == "memory_store_deleted"
+                response.status_code == 200
+                and not response.history
+                and answer is not None
+                and "error" not in answer
+                and answer.get("id") == store_id
+                and answer.get("type") == "memory_store_deleted"
             ),
             transmission_confirmed=True,
         )

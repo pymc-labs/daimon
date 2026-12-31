@@ -25,7 +25,7 @@ from daimon.core._models import (
 )
 from daimon.core.stores.erasure_work import pending_ids_query
 from daimon.core.stores.session_settle_state import count_recorded_agent_chats
-from sqlalchemy import delete, func, literal, select
+from sqlalchemy import delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.selectable import ScalarSelect
 
@@ -328,10 +328,36 @@ async def memory_table_counts(
         if selected is not None:
             tenant_uuid = uuid.UUID(selected)
             store_query = store_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
-            memory_query = memory_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
+            memory_query = memory_query.where(
+                or_(
+                    SelfHostedMemoryStore.tenant_id == tenant_uuid,
+                    SelfHostedMemory.tenant_id == tenant_uuid,
+                )
+            )
         stores = await session.scalar(store_query)
         memories = await session.scalar(memory_query)
         return stores or 0, memories or 0
+
+
+async def misplaced_file_count(
+    sessions: async_sessionmaker[AsyncSession], selected: str | None
+) -> int:
+    query = (
+        select(func.count())
+        .select_from(SelfHostedMemory)
+        .join(SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id)
+        .where(SelfHostedMemory.tenant_id != SelfHostedMemoryStore.tenant_id)
+    )
+    if selected is not None:
+        tenant_uuid = uuid.UUID(selected)
+        query = query.where(
+            or_(
+                SelfHostedMemoryStore.tenant_id == tenant_uuid,
+                SelfHostedMemory.tenant_id == tenant_uuid,
+            )
+        )
+    async with sessions() as session:
+        return await session.scalar(query) or 0
 
 
 async def known_in_use_counts(sessions: async_sessionmaker[AsyncSession]) -> dict[str, int]:
