@@ -9,8 +9,7 @@ reads as lost and starts a new conversation.
 import asyncio
 import os
 from collections import Counter
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
@@ -104,6 +103,37 @@ def _retry_after(attempts: int) -> timedelta:
     return timedelta(hours=min(2 ** min(attempts, 5), 24))
 
 
+#: Every call the scan started, until it ends; one whose time ran out unwinds alone here.
+_LEFT: set[asyncio.Task[object]] = set()
+
+
+def _collect(task: asyncio.Task[object]) -> None:
+    _LEFT.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
+async def _within(call: Coroutine[object, object, object], seconds: float) -> None:
+    """Run `call` for at most `seconds`, then raise TimeoutError without waiting for it.
+
+    `asyncio.wait_for` waits for a cancelled call to unwind, so a client that stalls
+    while closing would hold the scan past every deadline. Here the call is cancelled
+    and left to finish alone. The caller's own cancellation cancels it too.
+    """
+    task = asyncio.create_task(call, name="provider.pending_delete_call")
+    # Collected whatever happens next: a call can fail in the same moment the scan is stopped.
+    _LEFT.add(task)
+    task.add_done_callback(_collect)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    finally:
+        if not task.done():
+            task.cancel()
+    if not done:
+        raise TimeoutError
+    task.result()
+
+
 async def _remove(
     transport: ScanTransport, row: pending_store.PendingDelete, *, deadline_s: float
 ) -> None:
@@ -116,8 +146,20 @@ async def _remove(
     if row.session_id is not None:
         # Best effort: it stops a run that is still generating. The delete decides the row,
         # so a cancel that does not answer gets a third of the row's time and no more.
-        with suppress(ProviderError, TimeoutError):
-            await asyncio.wait_for(transport.cancel(row.provider_id), timeout=deadline_s / 3)
+        try:
+            await _within(transport.cancel(row.provider_id), deadline_s / 3)
+        except ProviderError:
+            pass  # the usual answer for a run that already ended
+        except Exception as error:
+            # Boundary: whatever the cancel raises, the delete still gets its time.
+            log.warning(
+                "provider.cancel_unsettled",
+                tenant_id=str(row.owner[0]),
+                account_id=str(row.owner[1]),
+                project=row.owner[2],
+                provider_id=row.provider_id,
+                error_class=type(error).__name__,
+            )
     await transport.delete_interaction(row.provider_id)
 
 
@@ -188,9 +230,8 @@ async def retry_pending_deletes(
                 counts["pending_waiting"] += 1
                 continue
             try:
-                await asyncio.wait_for(
-                    _remove(transport, row, deadline_s=delete_deadline_s),
-                    timeout=delete_deadline_s,
+                await _within(
+                    _remove(transport, row, deadline_s=delete_deadline_s), delete_deadline_s
                 )
             except ProviderError as error:
                 if error.category == "not_found":

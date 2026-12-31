@@ -33,7 +33,7 @@ from daimon.core.ops_catalog import (
 )
 from daimon.core.release import current_release
 from daimon.core.stores.ops_events import OpsEventRecord, record_ops_events
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -246,22 +246,38 @@ async def record_ops_counts(
     groups and drops the rest."""
     for start in range(0, len(counted), _COUNT_BATCH):
         batch = counted[start : start + _COUNT_BATCH]
+        at = datetime.now(UTC)
+        rows: list[tuple[uuid.UUID, OpsEventRecord]] = []
+        for event, count in batch:
+            if event.tenant_id is None or count <= 0:
+                continue
+            try:
+                rows.append((event.tenant_id, replace(record_of(event, at=at), count=count)))
+            except Exception as exc:
+                # Boundary: one event that cannot be built loses only itself.
+                log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
+        if not rows:
+            continue
         try:
-            at = datetime.now(UTC)
-            rows = [
-                (event.tenant_id, replace(record_of(event, at=at), count=count))
-                for event, count in batch
-                if event.tenant_id is not None and count > 0
-            ]
             async with asyncio.timeout(_WRITE_TIMEOUT_S):
                 async with sm() as session, session.begin():
                     for tenant_id, row in rows:
-                        await record_ops_events(session, tenant_id=tenant_id, events=[row])
+                        try:
+                            async with session.begin_nested():
+                                await record_ops_events(session, tenant_id=tenant_id, events=[row])
+                        except IntegrityError:
+                            # A workspace removed since it was counted: only its own
+                            # event is lost, as when each group was written alone.
+                            log.warning(
+                                "ops.event_unrecorded",
+                                code=row.code,
+                                error_class="IntegrityError",
+                            )
         except Exception as exc:
             # Boundary: reporting must never break the path that called it.
             # Never log DB exception strings: SQL parameters can contain identifiers.
             log.warning(
-                "ops.event_unrecorded", code=batch[0][0].code, error_class=type(exc).__name__
+                "ops.event_unrecorded", code=rows[0][1].code, error_class=type(exc).__name__
             )
 
 

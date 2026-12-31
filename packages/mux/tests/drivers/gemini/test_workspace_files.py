@@ -575,3 +575,48 @@ async def test_seeing_an_environment_tells_a_held_one_from_one_this_key_cannot_r
     with pytest.raises(ProviderError) as missing:
         await fake.see_environment("other")
     assert missing.value.category == "not_found"
+
+
+@pytest.mark.parametrize("identity", ["", ".", ".."])
+async def test_an_id_that_is_not_one_path_segment_never_reaches_the_provider(identity: str) -> None:
+    asked: list[str] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json={"files": []})
+
+    fake = FakeTransport()
+    with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
+        async with client.aio:
+            real = SDKTransport(client)
+            for transport in (real, fake):
+                with pytest.raises(ValueError, match="^an environment id is required$"):
+                    await transport.see_environment(identity)
+                with pytest.raises(ValueError, match="^an environment id is required$"):
+                    await transport.delete_environment(identity)
+                with pytest.raises(ValueError, match="^an environment id is required$"):
+                    await transport.upload_archive(identity, "workspace", b"", overwrite=True)
+                with pytest.raises(ValueError, match="^an environment id is required$"):
+                    await transport.list_files(identity, "workspace")
+                with pytest.raises(ValueError, match="^an environment id is required$"):
+                    await transport.open_file(identity, "workspace/a.txt")
+                with pytest.raises(ValueError, match="^a stored run id is required$"):
+                    await transport.delete_interaction(identity)
+                with pytest.raises(ValueError, match="^a stored run id is required$"):
+                    await transport.cancel(identity)
+    assert asked == []
+    assert (fake.deleted_environments, fake.deleted_interactions) == ([], [])
+    assert (fake.uploads, fake.opened, fake.cancelled) == ([], [], [])
+
+
+async def test_a_run_id_is_one_path_segment_of_its_cancel() -> None:
+    asked: list[str] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.raw_path.decode())
+        return httpx.Response(200, json={"id": "a/b", "status": "cancelled"})
+
+    with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
+        async with client.aio:
+            await SDKTransport(client).cancel("a/b")
+    assert asked == ["/v1beta/interactions/a%2Fb/cancel"]

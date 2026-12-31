@@ -732,6 +732,16 @@ async def close_iterator(source: AsyncIterator[object]) -> None:
         await close()
 
 
+def path_segment(identity: str, what: str) -> str:
+    """`identity` as one path segment of a request.
+
+    Quoting leaves `.` and `..` as they are, and the client then resolves them to
+    another resource: `/environments/../files` is the project's file list."""
+    if not identity or identity in (".", ".."):
+        raise ValueError(f"{what} id is required")
+    return quote(identity, safe="")
+
+
 def relative_path(path: str) -> str:
     parsed = PurePosixPath(path)
     if not path or "\\" in path or "\x00" in path or parsed.is_absolute() or ".." in parsed.parts:
@@ -851,7 +861,7 @@ class SDKTransport:
         self, environment_id: str, path: str = "", *, upload: bool = False
     ) -> str:
         prefix = "/upload" if upload else ""
-        name = quote(environment_id, safe="")
+        name = path_segment(environment_id, "an environment")
         tail = f"/files/{quote(path)}" if path else ""
         return f"{prefix}/{self._raw.api_version}/environments/{name}{tail}"
 
@@ -1047,11 +1057,10 @@ class SDKTransport:
         )
 
     async def delete_interaction(self, interaction_id: str) -> None:
-        if not interaction_id or interaction_id in (".", ".."):
-            raise ValueError("a stored run id is required")
+        name = path_segment(interaction_id, "a stored run")
         await provider_call(
             self._raw.delete(
-                f"/{self._raw.api_version}/interactions/{quote(interaction_id, safe='')}",
+                f"/{self._raw.api_version}/interactions/{name}",
                 cast_to=httpx.Response,
                 options={"headers": {"Api-Revision": API_REVISION}},
             )
@@ -1135,7 +1144,8 @@ class SDKTransport:
     async def cancel(self, interaction_id: str) -> Object:
         response = await provider_call(
             self._interactions.with_raw_response.cancel(
-                id=interaction_id,
+                # The client puts the id into the path as it is given.
+                id=path_segment(interaction_id, "a stored run"),
                 extra_headers={"Api-Revision": API_REVISION},
             )
         )

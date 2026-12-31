@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import ops_events
+from daimon.core._models import OpsEvent as OpsEventModel
+from daimon.core._models import Tenant
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.ops_catalog import clean_note, clean_reason, fingerprint_of
 from daimon.core.ops_events import (
@@ -40,6 +42,7 @@ from daimon.core.turn.outcomes import TurnObservation, drain_outcomes
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from sqlalchemy import delete, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -403,6 +406,42 @@ async def test_counted_events_never_raise_and_name_what_was_lost() -> None:
     assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
         ("ops.event_unrecorded", "no.such.code", "KeyError"),
         ("ops.event_unrecorded", "turn.failed", "UnboundExecutionError"),
+    ]
+
+
+async def test_a_removed_workspace_loses_only_its_own_counted_event(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    removed = await make_tenant(db_session)
+    kept = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with sm() as session, session.begin():
+        await session.execute(delete(Tenant).where(Tenant.id == removed.id))
+
+    with capture_logs() as logs:
+        await record_ops_counts(
+            sm,
+            [
+                (_event(kept.id), 3),
+                (OpsEvent("no.such.code", kept.id), 5),  # pyright: ignore[reportArgumentType]
+                (_event(removed.id), 2),
+                (_event(kept.id, reason="auth"), 4),
+            ],
+        )
+
+    async with sm() as session:
+        written = (
+            await session.execute(
+                select(OpsEventModel.tenant_id, OpsEventModel.reason, OpsEventModel.count)
+                .where(OpsEventModel.tenant_id.in_([removed.id, kept.id]))
+                .order_by(OpsEventModel.count)
+            )
+        ).all()
+    assert [tuple(row) for row in written] == [(kept.id, "timeout", 3), (kept.id, "auth", 4)]
+    assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
+        ("ops.event_unrecorded", "no.such.code", "KeyError"),
+        ("ops.event_unrecorded", "turn.failed", "IntegrityError"),
     ]
 
 

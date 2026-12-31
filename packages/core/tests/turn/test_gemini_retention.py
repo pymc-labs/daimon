@@ -1,7 +1,9 @@
 """Retention of idle Gemini conversations: the decision table and one real sweep."""
 
 import asyncio
+import gc
 import json
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -29,6 +31,7 @@ from daimon.core.turn.gemini_retention import (
 )
 from daimon.core.turn.gemini_state import PostgresGeminiStorage
 from daimon.core.turn.runtime_defaults import template_rows
+from daimon.testing.hang_limit import hang_limit
 from mux.drivers.clients import key_digest
 from mux.errors import ContinuityLost, ProviderError, ProviderErrorCategory
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
@@ -848,6 +851,189 @@ async def test_a_cancel_that_does_not_answer_gives_way_to_the_delete(
     ) == {"pending_deleted": 1}
     assert fake.calls == [("cancel", "run-one"), ("delete_interaction", "run-one")]
     assert await _pending(sessions) == []
+
+
+class Stubborn(Ordered):
+    """A call that, once cancelled, stalls while closing its client until released."""
+
+    def __init__(self, stalled: str) -> None:
+        super().__init__()
+        self.stalled = stalled
+        self.release = asyncio.Event()
+        self.left: asyncio.Task[object] | None = None
+
+    async def _stall(self) -> None:
+        self.left = asyncio.current_task()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await self.release.wait()
+
+    async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+        if self.stalled != "cancel":
+            return await super().cancel(interaction_id)
+        self.calls.append(("cancel", interaction_id))
+        await self._stall()
+        raise AssertionError("unreachable")
+
+    async def delete_interaction(self, interaction_id: str) -> None:
+        if self.stalled != "delete":
+            return await super().delete_interaction(interaction_id)
+        self.calls.append(("delete_interaction", interaction_id))
+        await self._stall()
+
+    async def finish(self) -> None:
+        self.release.set()
+        assert self.left is not None
+        with suppress(asyncio.CancelledError):
+            await self.left
+
+
+@pytest.mark.parametrize(
+    ("stalled", "counts", "calls", "left"),
+    [
+        (
+            "cancel",
+            {"pending_deleted": 1},
+            [("cancel", "run-one"), ("delete_interaction", "run-one")],
+            [],
+        ),
+        (
+            "delete",
+            {"pending_waiting": 1},
+            [("cancel", "run-one"), ("delete_interaction", "run-one")],
+            ["run-one"],
+        ),
+    ],
+    ids=["cancel", "delete"],
+)
+async def test_a_call_that_stalls_while_closing_never_holds_the_scan(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    stalled: str,
+    counts: dict[str, int],
+    calls: list[tuple[str, str]],
+    left: list[str],
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one", session_id="s1")
+    fake = Stubborn(stalled)
+    fake.saved["run-one"] = {"id": "run-one"}
+
+    async with hang_limit("the scan to pass a call that does not unwind"):
+        # sleep-ok: the stalled call must run out of time; the scan gives it this and no more
+        found = await retry_pending_deletes(
+            sessions, now=NOW, transport_factory=lambda _: fake, delete_deadline_s=0.3
+        )
+    assert found == counts
+    assert fake.calls == calls
+    assert [row.provider_id for row in await _pending(sessions)] == left
+    await fake.finish()
+
+
+@pytest.mark.parametrize(
+    "raised", [ValueError("not JSON"), RuntimeError("closed")], ids=["undecodable", "closed"]
+)
+async def test_whatever_a_cancel_raises_the_delete_still_runs(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+    raised: Exception,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one", session_id="s1")
+
+    class Broken(Ordered):
+        async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+            self.calls.append(("cancel", interaction_id))
+            raise raised
+
+    fake = Broken()
+    fake.saved["run-one"] = {"id": "run-one"}
+
+    with capture_logs() as logs:
+        assert await retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake) == {
+            "pending_deleted": 1
+        }
+    assert fake.calls == [("cancel", "run-one"), ("delete_interaction", "run-one")]
+    assert [
+        (entry["provider_id"], entry["error_class"])
+        for entry in logs
+        if entry["event"] == "provider.cancel_unsettled"
+    ] == [("run-one", type(raised).__name__)]
+    assert await _pending(sessions) == []
+
+
+async def test_stopping_the_scan_stops_the_call_it_waits_for(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one", session_id="s1")
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Waiting(Ordered):
+        async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+            raise AssertionError("unreachable")
+
+    fake = Waiting()
+    scan = asyncio.create_task(
+        retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake)
+    )
+    async with hang_limit("the cancel to start and then to be stopped"):
+        await started.wait()
+        scan.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scan
+        await stopped.wait()
+    assert fake.calls == []
+    assert [row.provider_id for row in await _pending(sessions)] == ["run-one"]
+
+
+async def test_a_call_that_fails_as_the_scan_is_stopped_is_still_collected(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "run-one", session_id="s1")
+    started = asyncio.Event()
+    fail = asyncio.Event()
+
+    class Failing(Ordered):
+        async def cancel(self, interaction_id: str) -> dict[str, JsonValue]:
+            started.set()
+            await fail.wait()
+            raise RuntimeError("closed")
+
+    unretrieved: list[str] = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, context: unretrieved.append(str(context["message"])))
+    fake = Failing()
+    scan = asyncio.create_task(
+        retry_pending_deletes(sessions, now=NOW, transport_factory=lambda _: fake)
+    )
+    async with hang_limit("the cancel to start"):
+        await started.wait()
+    # Same moment: the call wakes and fails first, then the scan's own cancellation lands.
+    fail.set()
+    scan.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await scan
+    del scan
+    gc.collect()
+    await asyncio.sleep(0)
+    loop.set_exception_handler(None)
+    assert unretrieved == []
+    assert fake.calls == []
 
 
 async def test_a_due_environment_never_precedes_its_stored_runs(
