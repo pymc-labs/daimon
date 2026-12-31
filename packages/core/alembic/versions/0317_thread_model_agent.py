@@ -8,8 +8,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0316_thread_model_agent"
-down_revision = "0315_dm_memory_default"
+revision = "0317_thread_model_agent"
+down_revision = "0316_gemini_delete_session"
 branch_labels = None
 depends_on = None
 
