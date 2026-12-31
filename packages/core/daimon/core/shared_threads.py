@@ -118,8 +118,13 @@ async def count_recent_shared_threads(
             and await mux_state.config_origin(session, channel, binding.config_revision)
             == "channel"
         ):
-            answers = (
-                binding.native_refs.get("answers", binding.native_refs.get("agent")) == agent_id
+            from daimon.core.turn.binding_origin import binding_origin
+
+            source = await binding_origin(binding, tenant_id=tenant_id, session=session)
+            answers = (source is not None and source.agent == agent_id) or (
+                source is not None
+                and source.agent is None
+                and binding.native_refs.get("agent") == agent_id
             )
         if answers:
             keys.add((channel.platform, channel.channel_id, binding.thread.thread_id))

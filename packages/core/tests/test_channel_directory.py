@@ -37,6 +37,10 @@ NOW = datetime(2026, 5, 20, 12, tzinfo=UTC)
 MARKUP = Decimal(2)
 
 
+def test_space_source_is_named_in_the_channel_directory() -> None:
+    assert Sourced.of(("space-agent", "space")) == Sourced("space-agent", "space")
+
+
 async def _spend(
     session: AsyncSession, tenant_id: uuid.UUID, channel_id: str, usd: str, at: datetime
 ) -> None:

@@ -53,7 +53,7 @@ import anthropic as anthropic_pkg
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.anthropic_guard import anthropic_disabled, independent_wake_provider_context
+from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.authz import (
     Action,
     AgentReach,
@@ -63,7 +63,6 @@ from daimon.core.authz import (
     Subject,
     Surface,
     authorize,
-    build_agent_ref,
     build_subject,
 )
 from daimon.core.channel_backend import backend_refusal_causes
@@ -71,31 +70,24 @@ from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_req
 from daimon.core.continuity.handoff import (
     HandoffAllowed,
     HandoffRefused,
-    HandoffRefusedInSetupThread,
     decide_handoff,
 )
-from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.dm_access import DmAgent, DmGroups, lookup_dm_groups, permits_dm
 from daimon.core.errors import DaimonError
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.native_admins import AdminCaller, load_live_subject
-from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 from daimon.core.session_seal import session_facts
-from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
     load_access_policy,
     lock_access_policy,
 )
 from daimon.core.stores.accounts import key_share_lock_account
-from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.domain import ThreadAgentBindingRow
-from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.scoped_config_read import is_agent_reachable_in_tenant, resolve
 from daimon.core.stores.thread_agent_bindings import lock_binding, upsert_responder_binding
 from daimon.core.stores.thread_sessions import (
@@ -104,8 +96,6 @@ from daimon.core.stores.thread_sessions import (
     thread_session_accounts,
 )
 from daimon.core.stores.turn_origins import thread_requester_accounts
-from daimon.core.turn.agent_notices import HANDED_OVER_NOTICE
-from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -655,140 +645,5 @@ async def switch_thread_on_request(
     membership_resolver: MembershipResolver | None = None,
     dm_groups: DmGroups | None = None,
 ) -> SwitchOutcome:
-    """The hand-over button: switch this thread to `ma_agent_id` for the person who clicked.
-
-    The agent id comes from the button, so it is only a request: the agent is
-    retrieved by that exact id and must still be a live agent of this tenant,
-    and `hand_over_thread` decides it under the lock for the clicker, with
-    their live admin role (`caller.is_server_admin`). `channel` names the parent channel.
-    `dm_groups` is the platform's group lookup for a DM's grant check (`switch_dm_groups`).
-    """
-    try:
-        # Each agent is read where it lives: a Daimon record locally, a Managed Agents
-        # one on Anthropic, whichever provider this conversation ran on so far.
-        async with independent_wake_provider_context():
-            agent = await get_setup_agent(
-                anthropic, tenant_id=tenant_id, ma_agent_id=ma_agent_id, records=sessionmaker
-            )
-    except DaimonError:
-        return SwitchOutcome(
-            switched=False,
-            text="That agent is no longer available here. Nothing was changed.",
-        )
-    name = agent.metadata.get(MA_METADATA_KEY_NAME)
-    if not name:
-        # As `hand_off_task`: the cascade and the binding name agents by
-        # their configuration name, so an agent without one can't answer here.
-        return SwitchOutcome(
-            switched=False,
-            text="That agent has no configuration name, so nobody can reach it by name. "
-            "Nothing was changed.",
-        )
-    recorded: tuple[RecordedSession, ...] | None = None
-    groups = await switch_dm_groups(
-        sessionmaker,
-        tenant_id=tenant_id,
-        platform=platform,
-        thread_id=thread_id,
-        user_id=caller.platform_user_id,
-        groups=dm_groups,
-    )
-    try:
-        async with sessionmaker.begin() as session:
-            principal = (
-                None
-                if caller.platform_user_id is None
-                else await find_platform_principal(
-                    session,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    external_id=caller.platform_user_id,
-                )
-            )
-            await hand_over_thread(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                parent_channel_id=parent_channel_id,
-                thread_id=thread_id,
-                caller=HandoffCaller(
-                    account_id=principal.account_id if principal is not None else None,
-                    admin=caller,
-                    human_invocation=human_invocation("handoff", True),
-                ),
-                destination=HandoffDestination(
-                    ma_agent_id=agent.id,
-                    name=name,
-                    agent=build_agent_ref(agent.name, agent.metadata, name),
-                    is_daimon_managed=agent.metadata.get(MA_METADATA_KEY_MANAGED) == "true",
-                ),
-                # The locked binding also rejects repeated clicks.
-                current_responder_ma_agent_id=None,
-                default=default,
-                now=now,
-                recorded=recorded,
-                membership_resolver=membership_resolver,
-                dm_groups=groups,
-            )
-            # The person hears of it from the agent now answering, not from Daimon.
-            await record_agent_notices(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=agent.id,
-                texts=(HANDED_OVER_NOTICE,),
-            )
-    except ThreadHandoffRefused as refused:
-        if refused.refusal.authz_reason is not None:
-            await _audit_click(
-                sessionmaker,
-                tenant_id=tenant_id,
-                platform=platform,
-                caller=caller,
-                outcome="denied",
-                reason=f"authz:{refused.refusal.authz_reason}",
-            )
-        return SwitchOutcome(
-            switched=False, text=render_handoff_refused(refused.refusal, channel=channel)
-        )
-    except HandoffRefusedInSetupThread:
-        return SwitchOutcome(
-            switched=False,
-            text="This is a setup conversation, so it always answers as Daimon. "
-            "Nothing was changed.",
-        )
-    except AccessPolicyUnreadable as error:
-        return SwitchOutcome(switched=False, text=str(error))
-    if caller.is_server_admin:
-        # As `hand_off_task`'s trail: an admin's click may rest on admin standing.
-        await _audit_click(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            caller=caller,
-            outcome="allowed",
-            reason="completed",
-        )
-    return SwitchOutcome(switched=True, text=render_switched(name), destination_name=name)
-
-
-async def _audit_click(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    platform: str,
-    caller: AdminCaller,
-    outcome: PanelOutcome,
-    reason: str,
-) -> None:
-    if caller.platform_user_id is not None:
-        await record_panel_write(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            platform_user_id=caller.platform_user_id,
-            op="handoff",
-            outcome=outcome,
-            reason=reason,
-        )
+    """An existing hand-over button can no longer change who answers."""
+    return SwitchOutcome(switched=False, text="Daimon picks the agent now.")

@@ -32,7 +32,7 @@ from daimon.core.stores.lead_intake import RevisionReader
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
-from daimon.core.turn.admission import Admission, admit
+from daimon.core.turn.admission import Admission, StandingRequest, admit
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy import update
@@ -208,8 +208,12 @@ async def admit_chat(
     **fields: Any,  # noqa: ANN401 - forwards admit's keywords
 ) -> Admission:
     """`admit` a chat message from a host-organisation member in a Discord channel."""
+    roles = fields.pop("event_role_ids", None)
+    if roles is None and isinstance((standing := fields.get("standing")), StandingRequest):
+        roles = standing.event_role_ids
     return await admit(
         deps,
+        event_role_ids=roles,
         tenant_id=_tenant_id(tenant),
         platform=platform,
         external_user_id=external_user_id,

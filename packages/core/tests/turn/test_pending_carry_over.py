@@ -13,6 +13,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam
 from daimon.core.pending_carry_over_sweep import sweep_stale_pending_carry_overs
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
@@ -60,6 +61,7 @@ class _Prepared:
     reused: bool = True
     mapping_id: uuid.UUID | None = None
     snapshot: SessionSnapshot | None = None
+    space_binding: str | None = None
     _finalize: None = None
 
 
@@ -77,6 +79,8 @@ async def _turn(
     reused: bool = True,
     snapshot: SessionSnapshot | None = None,
     profile: str | None = None,
+    agent_id: str = "agt",
+    space_binding: str | None = None,
 ) -> ContinuityOutcome:
     """Run one turn; return the continuity the driver was handed."""
     handed: list[ContinuityOutcome] = []
@@ -128,7 +132,7 @@ async def _turn(
         admission=SimpleNamespace(
             observation=observation,
             account_id=account_id,
-            agent=SimpleNamespace(id="agt", name="daimon"),
+            agent=SimpleNamespace(id=agent_id, name="daimon"),
             backend_footer_profile=None,
             features=None,
             backend_revision=(
@@ -141,6 +145,7 @@ async def _turn(
         ma_session_id=session_id,
         reused=reused,
         snapshot=snapshot,
+        space_binding=space_binding,
     )
     deps = SimpleNamespace(
         sessionmaker=sessions,
@@ -362,7 +367,7 @@ async def test_a_second_replacement_before_the_first_send_keeps_the_conversation
 
 @pytest.mark.parametrize("profile", [None, "openai.persistent_workspace"])
 @pytest.mark.parametrize("reasons", [(), ("agent_identity",), ("budget_channel",)])
-async def test_a_space_change_discards_an_unsent_predecessors_framing(
+async def test_a_responder_change_discards_an_unsent_predecessors_framing(
     monkeypatch: pytest.MonkeyPatch,
     db_session_factory: async_sessionmaker[AsyncSession],
     profile: str | None,
@@ -384,15 +389,14 @@ async def test_a_space_change_discards_an_unsent_predecessors_framing(
     )
     assert await _kept(db_session_factory, tenant.id, "sess_a1") == REPLACED.user_prefix
 
-    into_b = ContinuityOutcome(
-        state="replaced", applied=reasons, predecessor_session_id="sess_a1", crossed_space=True
-    )
+    into_b = ContinuityOutcome(state="replaced", applied=reasons, predecessor_session_id="sess_a1")
     handed = await _turn(
         monkeypatch,
         db_session_factory,
         continuity=into_b,
         sends=False,
         session_id="sess_b",
+        agent_id="other-agent",
         profile=profile,
         **common,
     )
@@ -409,6 +413,152 @@ async def test_a_space_change_discards_an_unsent_predecessors_framing(
         **common,
     )
     assert retry == CONTINUED
+
+
+@pytest.mark.parametrize(
+    ("recorded_agent", "source_space", "now_space", "carries"),
+    [
+        (None, None, None, False),
+        ("other-agent", None, None, False),
+        ("agt", None, None, True),
+        ("agt", "north", None, True),
+        ("agt", "north", "south", False),
+    ],
+)
+async def test_pending_predecessor_uses_its_own_recorded_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    recorded_agent: str | None,
+    source_space: str | None,
+    now_space: str | None,
+    carries: bool,
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="predecessor",
+            account_id=None,
+            agent_id=recorded_agent,
+            space_binding=source_space,
+            user_prefix="PRIVATE FRAMING",
+            system_blocks=SYSTEM,
+        )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=None,
+        origin="routine",
+        continuity=ContinuityOutcome(state="replaced", predecessor_session_id="predecessor"),
+        sends=False,
+        space_binding=now_space,
+    )
+    assert ("PRIVATE FRAMING" in handed.user_prefix) is carries
+    assert bool(handed.system_blocks) is carries
+    # Refusing a predecessor's pending row does not change this turn's carry decision.
+    assert not handed.clean_start
+    assert await _kept(db_session_factory, tenant.id, "predecessor") is None
+
+
+async def test_rekeyed_responder_keeps_its_unsent_framing(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="predecessor",
+            account_id=None,
+            agent_id="before",
+            space_binding="north",
+            user_prefix="PRIVATE FRAMING",
+            system_blocks=SYSTEM,
+        )
+    async with db_session_factory.begin() as db:
+        await rekey_agent(db, tenant_id=tenant.id, old_id="before", new_id="after")
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=None,
+        origin="routine",
+        continuity=ContinuityOutcome(state="replaced", predecessor_session_id="predecessor"),
+        sends=False,
+        agent_id="after",
+        space_binding="north",
+    )
+    assert "PRIVATE FRAMING" in handed.user_prefix
+    assert handed.system_blocks == SYSTEM
+    assert not handed.clean_start
+    assert await _kept(db_session_factory, tenant.id, "predecessor") is None
+
+
+async def test_unstamped_predecessor_does_not_replace_this_turns_valid_carry(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="predecessor",
+            account_id=None,
+            agent_id=None,
+            space_binding=None,
+            user_prefix="OLD PRIVATE FRAMING",
+            system_blocks=SYSTEM,
+        )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=None,
+        origin="routine",
+        continuity=ContinuityOutcome(
+            state="replaced",
+            predecessor_session_id="predecessor",
+            user_prefix="VALID CARRY",
+            has_previous_session=True,
+        ),
+        sends=False,
+    )
+    assert "VALID CARRY" in handed.user_prefix
+    assert "OLD PRIVATE FRAMING" not in handed.user_prefix
+    assert handed.has_previous_session
+    assert not handed.clean_start
+
+
+async def test_a_sessions_own_unstamped_skill_notice_is_still_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="same-session",
+            account_id=None,
+            user_prefix="SKILLS NOTICE",
+            system_blocks=(),
+        )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=None,
+        origin="routine",
+        continuity=CONTINUED,
+        session_id="same-session",
+        sends=True,
+    )
+    assert handed.user_prefix == "SKILLS NOTICE"
+    assert not handed.clean_start
 
 
 async def test_a_kept_framing_goes_ahead_of_a_retrys_own_prefix(

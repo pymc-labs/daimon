@@ -108,7 +108,13 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     sealed_since,
 )
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import (
+    DmAnswerIdentity,
+    DmBurst,
+    DmBursts,
+    current_dm_answer_name,
+    debounce_seconds,
+)
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_reminder import reminder_due
 from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
@@ -578,6 +584,7 @@ class DirectMessageCog(commands.Cog):
                 channel_id=str(message.channel.id),
                 role=Role.ADMIN if subject.is_admin else Role.USER,
                 role_ids=subject.role_ids,
+                event_role_ids=subject.role_ids,
                 verified_membership=subject.verified_membership,
                 agent_name=name,
             )
@@ -1504,6 +1511,7 @@ class DirectMessageCog(commands.Cog):
                         channel_id=str(channel.id),
                         role=Role.ADMIN if subject.is_admin else Role.USER,
                         role_ids=subject.role_ids,
+                        event_role_ids=subject.role_ids,
                         verified_membership=subject.verified_membership,
                         agent_name=agent,
                         dm_no_source=True,
@@ -1793,6 +1801,7 @@ class DirectMessageCog(commands.Cog):
                 )
             admission = await admit(
                 runtime.turn_deps,
+                event_role_ids=tuple(member_role_ids(member)),
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=standing,
@@ -1899,11 +1908,23 @@ class DirectMessageCog(commands.Cog):
         if (burst := self._bursts.join(burst_key, message)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once, files and all (`daimon.core.turn.steering`).
-            await burst.offer(
-                str(message.author.id),
-                message,
-                partial(attached, message) if message.attachments else None,
-            )
+            if burst.answer_identity is not None:
+                identity = burst.answer_identity
+
+                async def answer_name() -> str | None:
+                    return await current_dm_answer_name(
+                        self.bot.runtime.sessionmaker,
+                        identity,
+                        user_id=str(message.author.id),
+                        default=self.bot.runtime.deployment_default,
+                    )
+
+                await burst.offer_for_answer(
+                    str(message.author.id),
+                    message,
+                    answer_name,
+                    partial(attached, message) if message.attachments else None,
+                )
             await burst.mark(message, self._react)
             return
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its
@@ -2594,6 +2615,21 @@ class DirectMessageCog(commands.Cog):
                 conversation,
                 tuple(group),
                 on_interrupted=None if burst is None else partial(burst.discard_started, group),
+                on_admitted=(
+                    None
+                    if burst is None
+                    else lambda name, conversation=conversation: setattr(
+                        burst,
+                        "answer_identity",
+                        DmAnswerIdentity(
+                            conversation.tenant_id,
+                            "discord",
+                            conversation.channel_id,
+                            conversation.scope_id,
+                            name,
+                        ),
+                    )
+                ),
             )
             move = self._moves.get(key)
             if answered or move is None or not move.ask_again:
@@ -2609,6 +2645,7 @@ class DirectMessageCog(commands.Cog):
         batch: tuple[discord.Message, ...],
         *,
         on_interrupted: Callable[[], None] | None = None,
+        on_admitted: Callable[[str], None] | None = None,
     ) -> bool:
         """Run one turn; False when it ended without an answer. Queued work that did not run
         raises instead."""
@@ -2753,6 +2790,14 @@ class DirectMessageCog(commands.Cog):
                             event_role_ids=subject.role_ids,
                             resolver=runtime.turn_deps.membership_resolver,
                         )
+
+                    def card_for(claimed: DirectMessageRow) -> DmTurnCard:
+                        return self._turn_card(message, claimed, cards, feedback)
+
+                    async def admitted_agent(name: str) -> None:
+                        if on_admitted is not None:
+                            on_admitted(name)
+
                     reply = await reply_to_dm_result(
                         runtime.turn_deps,
                         requester_org=standing,
@@ -2776,6 +2821,7 @@ class DirectMessageCog(commands.Cog):
                         role=role,
                         role_ids=subject.role_ids,
                         verified_membership=subject.verified_membership,
+                        on_agent=admitted_agent,
                         confirmation_for=lambda admission: discord_confirmation_hook(
                             message.channel,
                             runtime=runtime,
@@ -2786,7 +2832,7 @@ class DirectMessageCog(commands.Cog):
                         approval_host_for=lambda _claimed, channel=message.channel: (
                             self.bot.write_host(channel)
                         ),
-                        card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
+                        card_for=card_for,
                         platform_channel_id=str(message.channel.id),
                         continues=continues,
                     )

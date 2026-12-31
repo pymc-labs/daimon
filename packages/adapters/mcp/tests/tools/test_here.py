@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,6 +35,7 @@ def _auth(*, platform: str = "discord") -> AuthIdentity:
         platform=platform,
         external_id="123456",
         platform_user_id="123",
+        signed_in_person=True,
     )
 
 
@@ -46,6 +48,12 @@ def _runtime() -> MagicMock:
     runtime.session_factory.return_value.__aenter__ = AsyncMock(return_value=MagicMock())
     runtime.session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
     return runtime
+
+
+def test_answer_roles_do_not_invent_an_empty_check_or_include_everyone() -> None:
+    auth = _auth()
+    assert auth.answer_role_ids is None
+    assert replace(auth, verified_role_ids=("123456", "guest")).answer_role_ids == ("guest",)
 
 
 async def test_admin_channel_turn_gets_member_card_and_unknown_bot_visibility() -> None:
@@ -69,6 +77,8 @@ async def test_admin_channel_turn_gets_member_card_and_unknown_bot_visibility() 
     assert load.await_args.kwargs["is_admin"] is False
     assert load.await_args.kwargs["bot_can_view"] is None
     assert load.await_args.kwargs["category_id"] == "cat"
+    assert load.await_args.kwargs["requester_id"] == "123"
+    assert load.await_args.kwargs["event_role_ids"] is None
     assert "category_channels_bot_can_view" not in load.await_args.kwargs
     assert callable(load.await_args.kwargs["resolve_setter_display"])
 

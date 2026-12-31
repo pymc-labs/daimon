@@ -387,7 +387,7 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
     archives[before] = notes_archive()
     second = await prepare_selfhosted(replace(dm, space_binding="south") if moved else dm)
     after = (await thread.binding()).native_refs["session"]
-    assert after != before and second.continuity.crossed_space is moved
+    assert after != before and second.continuity.clean_start is moved
     if moved:
         assert after not in archives, "the files stay with the old Space"
         assert framing(second) == ""
@@ -406,7 +406,7 @@ async def test_a_model_change_in_a_room_that_changed_space_leaves_the_conversati
     second = await prepare_selfhosted(replace(thread.request, space_binding="south"))
     after = (await thread.binding()).native_refs
     assert after["session"] != before and after["space_binding"] == "south"
-    assert second.continuity.crossed_space and framing(second) == ""
+    assert second.continuity.clean_start and framing(second) == ""
     assert after["session"] not in archives, "the files stay with the old Space"
 
 

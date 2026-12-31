@@ -42,6 +42,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.binding_origin import binding_origin
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
@@ -59,6 +60,7 @@ from daimon.core.turn.prepare import (
     CONTINUED,
     PreparedTurn,
     ProviderPreparationRequest,
+    record_provider_answer_change,
 )
 from daimon.core.turn.provider_env import turn_env_file
 from daimon.core.turn.replace_binding import (
@@ -82,6 +84,7 @@ from daimon.core.turn.selfhosted_state import (
 )
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.usage_recording import record_provider_usage
+from daimon.core.who_answers import Origin
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
@@ -736,9 +739,16 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         {"spec": digest_body(spec), "model": runtime.model, ANSWERS_REF: current.agent.id}
     )
     binding = await store.get_binding(slot)
+    source = (
+        await binding_origin(
+            binding, tenant_id=request.tenant_id, sessions=request.deps.sessionmaker
+        )
+        if binding is not None
+        else None
+    )
     reused = binding is not None
     space_label = resolve_space_label(
-        binding.native_refs.get("space_binding") if binding is not None else None,
+        source.space if source is not None else None,
         request.space_binding,
     )
     request = replace(request, space_binding=space_label.value)
@@ -862,7 +872,10 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            crossed_space=space_label.changed,
+            now_origin=Origin(agent=current.agent.id, space=request.space_binding),
+            continuity_decision=request.continuity,
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
             create=successor,
             now=request.now(),
             model_id=runtime.model,
@@ -879,24 +892,31 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             ),
         )
 
+    now_origin = Origin(agent=current.agent.id, space=request.space_binding)
+    answer_notice = request.continuity.changed_agent(source, now_origin)
     decision = (
         None
         if binding is None
-        else binding_decision(
-            recorded_facts(binding, environment=True),
-            BindingFacts(
-                profile=PROFILE,
-                provider="selfhosted",
-                config_revision=revision.local,
-                agent=spec.agent.id,
-                environment=environment_id,
-                account_scope=runtime.account_scope_id,
-                model=runtime.model,
-                plan_digest=digest,
-                space_binding=request.space_binding,
+        else request.continuity.select_replacement(
+            binding_decision(
+                recorded_facts(binding, source=source, environment=True),
+                BindingFacts(
+                    profile=PROFILE,
+                    provider="selfhosted",
+                    config_revision=revision.local,
+                    agent=spec.agent.id,
+                    environment=environment_id,
+                    account_scope=runtime.account_scope_id,
+                    model=runtime.model,
+                    plan_digest=digest,
+                    space_binding=request.space_binding,
+                ),
+                reuse_existing=request.reuse_existing and request.transfer is None,
+                updatable=UPDATABLE_FIELDS,
             ),
-            reuse_existing=request.reuse_existing and request.transfer is None,
-            updatable=UPDATABLE_FIELDS,
+            binding,
+            source,
+            now_origin,
         )
     )
     mark("binding")
@@ -912,6 +932,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
+            answer_notice = carried.answer_changed
             request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
@@ -957,7 +978,13 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
     if reused and not space_label.changed:
         binding = await adopt_space_binding(
-            store, slot, binding, request.space_binding, now=request.now()
+            store,
+            slot,
+            binding,
+            request.space_binding,
+            now=request.now(),
+            sessions=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
         )
     runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
@@ -995,6 +1022,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         total_ms=elapsed_ms(started),
         stage_ms=stage_ms,
     )
+    if answer_notice:
+        await record_provider_answer_change(request)
     return PreparedTurn(
         admission=current,
         ma_session_id=ref.id,
@@ -1009,7 +1038,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         runtime=runtime,
         continuity=continuity,
         model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
-        space_binding=binding.native_refs.get("space_binding"),
+        space_binding=request.space_binding,
         _scope=scope if shared is not None else None,
     )
 

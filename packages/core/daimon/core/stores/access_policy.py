@@ -370,7 +370,7 @@ async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
     return await switch_on(session, tenant_id, "spaces")
 
 
-def _check_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
+def compiled_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
     """Compile the Spaces, raising `ValueError` when they fail validation.
     Imported here: `daimon.core.spaces` imports this store through the permissions."""
     if not policy.spaces and not policy.excluded_room_ids:
@@ -511,7 +511,7 @@ async def _stored_policy_of(
         return OPEN_ACCESS_POLICY
     try:
         policy = TenantAccessPolicy.model_validate(record.policy)
-        _check_spaces(policy)
+        compiled_spaces(policy)
     except (ValidationError, ValueError) as exc:
         raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
 
@@ -633,7 +633,7 @@ async def set_access_policy(
         raise ValueError(
             "Discord roles require a Discord tenant and cannot include @everyone (guild id)"
         )
-    spaces = _check_spaces(policy)
+    spaces = compiled_spaces(policy)
     payload = policy.model_dump(mode="json")
     # Compilation preserves order but can normalize Space names. Keep the payload's keys.
     for stored_space, spec in zip(payload.get("spaces", {}).values(), spaces.values(), strict=True):

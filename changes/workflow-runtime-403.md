@@ -1,0 +1,1 @@
+- **Consistent messages for refused writes.** A refused Toggl write reports the same HTTP 403 message as other services.

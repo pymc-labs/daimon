@@ -12,8 +12,12 @@ from typing import Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
-from daimon.adapters.discord.channel_agent import channel_agent_id
-from daimon.adapters.discord.checks import require_registered_guild, resolve_tenant_for_interaction
+from daimon.adapters.discord.channel_agent import channel_agent_selection
+from daimon.adapters.discord.checks import (
+    event_roles,
+    require_registered_guild,
+    resolve_tenant_for_interaction,
+)
 from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import acknowledge, pressed_in_dm, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -325,10 +329,29 @@ class ShareSecretCog(commands.Cog):
         tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
         cleaned = words.clean_label(label)
         agent_id = None
+        unknown_answer = False
         if tenant_id is not None:
-            agent_id = await channel_agent_id(runtime, tenant_id, str(interaction.channel_id))
+            channel = interaction.channel
+            channel_id = (
+                channel.parent_id if isinstance(channel, discord.Thread) else interaction.channel_id
+            )
+            if channel_id is not None:
+                roles = event_roles(interaction.user)
+                agent_id, answer_reason = await channel_agent_selection(
+                    runtime,
+                    tenant_id,
+                    str(channel_id),
+                    thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
+                    requester_id=str(interaction.user.id),
+                    role_ids=roles,
+                )
+                unknown_answer = answer_reason == "not_known"
         if tenant_id is None:
             refusal = words.OFF
+        elif unknown_answer:
+            from daimon.adapters.discord.bot import admission_refusal_message
+
+            refusal = admission_refusal_message("membership_unavailable", runtime.settings)
         elif recipient.bot:
             refusal = words.NOT_A_PERSON
         elif cleaned is None:

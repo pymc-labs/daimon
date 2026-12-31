@@ -57,6 +57,20 @@ GUILD_ID = 111
 CHANNEL_ID = 222
 
 
+def test_a_space_default_has_a_roster_hint() -> None:
+    assert (
+        roster_view_module._status_line(  # pyright: ignore[reportPrivateUsage]
+            roster_view_module.RosterRow(
+                agent=_agent("space-agent"),
+                status="server_default",
+                attribution=None,
+                default_tier="space",
+            )
+        )
+        == "Space setting"
+    )
+
+
 def _agent(name: str, *, tier: str | None = None, built_in: bool = False) -> RosterAgent:
     return RosterAgent(
         name=name,

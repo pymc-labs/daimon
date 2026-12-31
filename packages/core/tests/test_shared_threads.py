@@ -37,7 +37,7 @@ from daimon.core.config import McpSettings, load_turn_settings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import managed_agents
-from daimon.core.scope import ResolvedConfig
+from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.shared_threads import (
     SharedThread,
     count_recent_shared_threads,
@@ -55,7 +55,11 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.prepare import PreparedTurn, bind_session
+from daimon.core.turn.prepare import (  # pyright: ignore[reportPrivateUsage]
+    PreparedTurn,
+    _shared_thread,
+    bind_session,
+)
 from daimon.testing.builders import admit_chat, new_thread_session, plain_turn_deps
 from daimon.testing.factories import (
     make_account,
@@ -449,6 +453,99 @@ async def test_recent_shared_thread_count_reads_each_provider_store(
 
 
 # C01
+
+
+async def test_space_agent_uses_shared_slot_only_when_it_is_room_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    agent, env = await _app_agent(db_session, tenant)
+    revision = await set_channel_backend(
+        db_session, channel_ref(tenant.id, "discord", "chan-1"), _SHARED
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(db_session_factory, _Fake()),
+        deployment_default=DeploymentDefault(agent_name="daimon"),
+    )
+    admission = _admission(account.id, agent, env, revision)
+    same = replace(
+        admission,
+        config=admission.config.model_copy(
+            update={"agent_name_tier": "space", "answer_source": "space"}
+        ),
+    )
+    different = replace(
+        same,
+        config=same.config.model_copy(update={"agent_name": "agent-b"}),
+    )
+    assert (
+        await _shared_thread(
+            deps, same, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is not None
+    )
+    assert (
+        await _shared_thread(
+            deps, different, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is None
+    )
+    explicit = replace(
+        different,
+        config=different.config.model_copy(update={"answer_source": "explicit"}),
+    )
+    assert (
+        await _shared_thread(
+            deps, explicit, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize("outside_first", [False, True])
+async def test_two_agents_in_one_shared_thread_keep_separate_sessions(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    outside_first: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    inside = await make_account(db_session, tenant=tenant)
+    outside = await make_account(db_session, tenant=tenant)
+    room_agent, env = await _app_agent(db_session, tenant)
+    other_agent = ma_agent(id="ag_2", name="agent-b", tenant_id=tenant.id)
+    revision = await set_channel_backend(
+        db_session, channel_ref(tenant.id, "discord", "chan-1"), _SHARED
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(db_session_factory, _Fake()),
+        deployment_default=DeploymentDefault(agent_name="daimon"),
+    )
+    room_turn = _admission(inside.id, room_agent, env, revision)
+    outside_turn = replace(
+        _admission(outside.id, other_agent, env, revision),
+        config=ResolvedConfig(
+            agent_name="agent-b",
+            agent_name_tier="space",
+            answer_source="space",
+            environment_name="default",
+        ),
+    )
+    turns = (
+        [(outside_turn, "outside"), (room_turn, "inside")]
+        if outside_first
+        else [(room_turn, "inside"), (outside_turn, "outside")]
+    )
+    prepared = {name: await _bind(deps, tenant, admission, user=name) for admission, name in turns}
+    assert prepared["inside"].ma_session_id != prepared["outside"].ma_session_id
+    assert prepared["inside"].session_account_id == (
+        inside.id if outside_first else shared_owner(_slot(tenant))
+    )
+    assert prepared["outside"].session_account_id == outside.id
+    assert prepared["inside"].admission.agent.id == room_agent.id
+    assert prepared["outside"].admission.agent.id == other_agent.id
 
 
 async def test_c01_two_callers_share_one_workspace_with_their_own_attribution(

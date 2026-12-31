@@ -27,8 +27,10 @@ from daimon.core.model_presets import model_choice_id
 from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ConfigTier, DeploymentDefault, ScopeContext
 from daimon.core.stores import scoped_config_read
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
+from daimon.core.who_answers import Person
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -134,6 +136,9 @@ async def load_roster(
     default: DeploymentDefault,
     viewer: RuleViewer | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    requester_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
+    person: Person | None = None,
 ) -> Roster:
     """Build the tenant's roster, marking whichever agent answers for the caller.
 
@@ -151,6 +156,19 @@ async def load_roster(
     answering_name: str | None = None
     answering_tier: ConfigTier | None = None
     if channel_id is not None:
+        if person is None and requester_id is not None:
+            from daimon.core.stores.answering import resolve_asking_person
+
+            person = (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=requester_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
         config = await scoped_config_read.resolve(
             session,
             context=ScopeContext(
@@ -158,6 +176,7 @@ async def load_roster(
                 channel_id=channel_id,
                 platform=platform,
                 thread_id=thread_id,
+                **requester_fields(person),
             ),
             default=default,
         )

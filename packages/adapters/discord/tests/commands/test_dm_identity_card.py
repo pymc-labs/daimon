@@ -31,6 +31,7 @@ from daimon.testing.db import statements
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from discord.ui.view import ViewStore
+from sqlalchemy import text as sql_text
 
 from .test_cold_direct_messages import (
     COMMAND,
@@ -365,6 +366,54 @@ class _Running:
         self._real_dm.provider.on_stream = None  # only the first reply waits
         self.started.set()
         await self.finish.wait()
+
+
+@pytest.mark.parametrize("next_name", ["DAIMON", "changed"], ids=["same-case", "renamed"])
+async def test_real_private_ingress_compares_the_admitted_answer_name(real_dm, next_name):
+    """The real DM turn records its name before a steer-capable reply takes another message."""
+    await _talking(real_dm)
+    await _wait_for_more(real_dm, "0.01")
+    running = _Running(real_dm)
+    one, two = _typed("first question", 101), _typed("second detail", 102)
+    marked = asyncio.Event()
+    two.add_reaction.side_effect = lambda _mark: marked.set()
+    async with hang_limit("the running DM reply"), asyncio.TaskGroup() as tasks:
+        tasks.create_task(real_dm.cog.on_message(one))
+        await running.started.wait()
+        burst = real_dm.cog._bursts._open[(999, 555)]
+        assert burst.answer_identity is not None
+        assert burst.answer_identity.agent_name == "daimon", "real admission recorded its name"
+        reply = burst.reply
+        assert reply is not None
+        reply.open(reply.session, AsyncMock(return_value="processed"), AsyncMock())
+
+        async def name_binding(name: str) -> None:
+            identity = burst.answer_identity
+            assert identity is not None
+            async with real_dm.factory.begin() as session:
+                result = await session.execute(
+                    sql_text(
+                        "UPDATE thread_agent_bindings SET responder_name = :name "
+                        "WHERE tenant_id = :tenant AND platform = 'discord' "
+                        "AND parent_channel_id = :channel AND thread_id = :scope"
+                    ),
+                    {
+                        "name": name,
+                        "tenant": identity.tenant_id,
+                        "channel": identity.channel_id,
+                        "scope": identity.scope_id,
+                    },
+                )
+                assert result.rowcount == 1
+
+        await name_binding(next_name)
+        try:
+            tasks.create_task(real_dm.cog.on_message(two))
+            await marked.wait()
+            assert (str(two.id) in reply._offers) is (next_name == "DAIMON")
+        finally:
+            await name_binding("daimon")
+            running.finish.set()
 
 
 @pytest.mark.parametrize("steered", [False, True])

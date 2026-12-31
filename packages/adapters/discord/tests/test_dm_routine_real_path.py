@@ -497,6 +497,7 @@ class Harness:
                 channel_id=ROUTE,
                 role=Role.USER,
                 role_ids=(),
+                event_role_ids=(),
                 verified_membership=True,
             )
             await start_cold_dm(

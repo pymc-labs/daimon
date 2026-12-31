@@ -3305,6 +3305,8 @@ class ThreadModelSetting(Base):
     updated_at: Mapped[TsNow]
     # The model's provider; null is a Claude model chosen before providers could be (0197).
     provider: Mapped[str | None]
+    # The agent for whom the explicit choice was made; old rows have no owner.
+    agent_id: Mapped[uuid.UUID | None]
     # The chosen effort; null keeps the agent's own (0209).
     effort: Mapped[str | None]
 
@@ -7737,6 +7739,8 @@ class PendingCarryOver(Base):
     account_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("accounts.id", ondelete="CASCADE", name="fk_pending_carry_overs_accounts")
     )
+    agent_id: Mapped[str | None]
+    space_binding: Mapped[str | None]
     user_prefix: Mapped[str]
     system_blocks: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")

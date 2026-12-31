@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,16 +39,19 @@ from daimon.adapters.cli.commands.spaces import (
 from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core import spaces
-from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import Settings
-from daimon.core.scope import ChannelScopeRef
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
 from daimon.core.spaces import CARRIED_KEYS, WORKSPACE, Audience, Call, spaces_of
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
     PolicyBase,
+    compiled_spaces,
+    load_access_policy,
     load_access_policy_and_revision,
     set_access_policy,
 )
@@ -61,14 +65,27 @@ from daimon.core.stores.discord_raw_facts import (
     StoredRawFacts,
     replace_raw_facts,
 )
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import Pin, named_space_id
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
-from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from daimon.core.turn_hold import RequesterOrg
+from daimon.core.who_answers import Answers, Person, Setup, who_answers
+from daimon.core.who_answers import Place as AnswerPlace
+from daimon.testing.builders import admit_chat, plain_turn_deps
+from daimon.testing.factories import (
+    make_account,
+    make_ledger_entry,
+    make_tenant,
+    make_tenant_config,
+    make_tenant_github_repo,
+)
+from daimon.testing.ma_models import ma_agent, ma_environment
 from hypothesis import given
 from hypothesis import strategies as st
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -213,6 +230,7 @@ def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[R
             yield SimpleNamespace(
                 sessionmaker=w.sessions,
                 deployment_default=SimpleNamespace(agent_name=DEFAULT_AGENT),
+                anthropic=None,
             )
 
         monkeypatch.setattr(spaces_cmd, "build_runtime", runtime)
@@ -1162,20 +1180,15 @@ async def test_space_preview_ignores_a_kept_non_agent_channel_config(
 
 
 @pytest.mark.parametrize("agent", ["former-agent", None])
-async def test_space_agent_is_stored_but_does_not_choose_who_answers(
+async def test_staged_space_agent_is_stored_without_changing_answers(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, agent: str | None
 ) -> None:
     w = await _world(schema_sessionmaker)
     path = _file(tmp_path, FILE.replace("  south:\n", f"  south:\n    agent: {agent or 'null'}\n"))
-    notice = (
-        f'The Space "south" names the agent "{agent}". '
-        "That key chooses nothing: the room's agent pin decides who answers."
-    )
     report, code = await _checked(w, path)
     assert code == 0, report
     result = await _apply(w, path, _base(report), stage_only=True)
-    assert (notice in report) is (agent is not None)
-    assert (notice in result) is (agent is not None)
+    assert "Nothing changes for any room or person until the spaces switch is On" in result
     assert (await _stored_spaces(w))["south"]["agent"] == agent
     assert _proposal(await _check(w, path)) == _proposal(report)
 
@@ -1184,6 +1197,169 @@ async def test_space_agent_is_stored_but_does_not_choose_who_answers(
     else:
         edited = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: other\n"))
         assert "its agent former-agent becomes other" in await _check(w, edited)
+
+
+async def test_space_agent_check_refuses_an_unknown_name_and_shows_role_effects(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    from daimon.core.stores.discord_raw_facts import read_raw_facts
+
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path, FILE.replace("  south:\n", "  south:\n    agent: agent-a\n"))
+    await _switch(w, "on")
+    raw = await read_raw_facts(w.sessions, tenant_id=w.tenant)
+    agent = ma_agent(tenant_id=w.tenant, name="agent-a")
+    async with w.sessions() as session:
+        unknown = await spaces_cmd._plan(  # pyright: ignore[reportPrivateUsage]
+            session, w.tenant, spaces_cmd._read(path), raw, datetime.now(UTC), frozenset()
+        )
+        known = await spaces_cmd._plan(  # pyright: ignore[reportPrivateUsage]
+            session,
+            w.tenant,
+            spaces_cmd._read(path),
+            raw,
+            datetime.now(UTC),
+            frozenset({"agent-a"}),
+            [agent],
+        )
+    assert any("does not exist" in problem for problem in unknown.problems)
+    assert not any("does not exist" in problem for problem in known.problems)
+    assert any("agent-a" in line and "roles" in line for line in known.agent_notices)
+    assert any(
+        "key names: none" in line and "repositories: 0" in line for line in known.agent_notices
+    )
+
+
+async def test_two_spaces_can_store_the_same_answering_agent(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(
+        tmp_path,
+        FILE.replace("  north:\n", "  north:\n    agent: agent-a\n").replace(
+            "  south:\n", "  south:\n    agent: agent-a\n"
+        ),
+    )
+    report, code = await _checked(w, path)
+    assert code == 0, report
+    await _apply(w, path, _base(report), stage_only=True)
+    stored = await _stored_spaces(w)
+    assert stored["north"]["agent"] == stored["south"]["agent"] == "agent-a"
+
+
+@pytest.mark.parametrize(
+    ("north_name", "south_name"), [("Support", "support"), ("support", "Support")]
+)
+async def test_apply_stores_one_catalog_spelling_for_two_space_spellings(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    north_name: str,
+    south_name: str,
+) -> None:
+    w = await _world(
+        schema_sessionmaker, rooms={OPEN_ROOM: StoredRoom(RoomFacts(contained=False, narrow=False))}
+    )
+    path = _file(
+        tmp_path,
+        FILE.replace("  north:\n", f"  north:\n    agent: {north_name}\n").replace(
+            "  south:\n", f"  south:\n    agent: {south_name}\n"
+        ),
+    )
+    router = MARouter()
+    catalog_agent = ma_agent(id="ag_support", tenant_id=w.tenant, name="support")
+    router.add_agent_list(catalog_agent)
+    router.add_agent(catalog_agent)
+    environment = ma_environment(id="env_1", name="default", tenant_id=w.tenant)
+    router.add_environment_list(environment)
+    router.add_environment(environment)
+    async with build_fake_anthropic(router.dispatch) as client:
+        checked = StringIO()
+        code = await spaces_check(
+            sessions=w.sessions,
+            console=Console(file=checked, width=400),
+            selector=w.selector,
+            path=path,
+            anthropic=client,
+        )
+        assert code == 0, checked.getvalue()
+        await spaces_apply(
+            sessions=w.sessions,
+            console=Console(file=StringIO(), width=400),
+            selector=w.selector,
+            path=path,
+            base=_base(checked.getvalue()),
+            stage_only=True,
+            why=None,
+            approved_by=None,
+            os_user="operator",
+            anthropic=client,
+        )
+        async with w.sessions() as session:
+            policy = await load_access_policy(session, tenant_id=w.tenant)
+            answer = who_answers(
+                AnswerPlace("room", "discord", OPEN_ROOM),
+                Person(False, frozenset({NORTH_ROLE, SOUTH_ROLE})),
+                Setup(spaces=tuple(compiled_spaces(policy).values())),
+            )
+        assert isinstance(answer, Answers)
+        found = await find_agent_by_daimon_tag(client, tenant_id=w.tenant, name=answer.agent_name)
+        assert found is not None and found.id == catalog_agent.id
+        async with w.sessions.begin() as session:
+            tenant = await get_tenant(session, w.tenant)
+            assert tenant is not None
+            await make_tenant_config(
+                session, tenant=tenant, agent_name="room-agent", environment_name="default"
+            )
+            await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+            for key in ("spaces", "audience_hold"):
+                await set_feature_value(
+                    session,
+                    tenant_id=w.tenant,
+                    target=FeatureTarget("workspace"),
+                    key=key,
+                    value="on",
+                    set_by=None,
+                    surface="cli",
+                )
+        admitted = await admit_chat(
+            plain_turn_deps(
+                client,
+                w.sessions,
+                deployment_default=DeploymentDefault(
+                    agent_name="room-agent", environment_name="default"
+                ),
+                defaults_root=tmp_path,
+            ),
+            w.tenant,
+            platform="discord",
+            external_user_id=ALICE,
+            channel_id=OPEN_ROOM,
+            event_role_ids=(NORTH_ROLE, SOUTH_ROLE),
+            requester_org=RequesterOrg.OUTSIDER,
+            role=Role.USER,
+            now=datetime.now(UTC),
+        )
+        assert admitted.agent.id == catalog_agent.id
+    stored = await _stored_spaces(w)
+    assert stored["north"]["agent"] == stored["south"]["agent"] == "support"
+
+
+def test_case_only_space_agent_edit_uses_exact_authorization_rule_key() -> None:
+    before = {"outside": spaces.SpaceSpec("outside", guest_roles=("456",), agent="Support")}
+    after = {"outside": spaces.SpaceSpec("outside", guest_roles=("456",), agent="support")}
+    policy = TenantAccessPolicy(agent_rules={"SUPPORT": AgentRule(runs_in=("room",))})
+
+    effects = spaces_cmd._agent_effects(before, after, policy)  # pyright: ignore[reportPrivateUsage]
+
+    assert not any("will let" in line for line in effects)
+    assert not any("only in" in line or "does not admit" in line for line in effects)
+    both = TenantAccessPolicy(
+        agent_rules={
+            "Support": AgentRule(runs_in=("room",)),
+            "support": AgentRule(runs_in=None),
+        }
+    )
+    assert not spaces_cmd._agent_effects(before, after, both)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_check_shows_why_a_workspace_must_be_prepared_again(

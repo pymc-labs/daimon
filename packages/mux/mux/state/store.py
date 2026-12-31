@@ -105,7 +105,7 @@ def released_successor(
             **{
                 k: v
                 for k, v in current.native_refs.items()
-                if k in ("session", "account_scope", "space_binding")
+                if k in ("session", "account_scope", "space_binding", "answers")
             },
         }
         if SESSION_REF in current.native_refs

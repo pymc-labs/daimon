@@ -1,11 +1,12 @@
 """A message sent while a reply runs is answered once: taken by that reply, or by the next."""
 
 import asyncio
+import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core.dm_debounce import DmBurst
+from daimon.core.dm_debounce import DmAnswerIdentity, DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.turn import steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
@@ -226,6 +227,139 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
     assert ran == [[("ann", "m0")], [("bob", "m2")]]
 
 
+def test_a_thread_steers_only_to_the_running_agents_reply() -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add("thread")
+    assert not held.has_responder("thread")
+    assert not held.same_responder("thread", "agent-a")
+    held.set_responder("thread", "agent-a")
+    assert held.has_responder("thread")
+    assert held.same_responder("thread", "agent-a")
+    assert not held.same_responder("thread", "agent-b")
+    held.start_turn("thread")
+    assert not held.has_responder("thread")
+    assert not held.same_responder("thread", "agent-a")
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [
+        ("agent-a", "agent-b", False),
+        ("old-name", "new-name", False),
+        ("Support", "ＳＵＰＰＯＲＴ", True),
+    ],
+    ids=["different", "renamed", "same-normalized-name"],
+)
+async def test_running_reply_steers_only_for_the_same_normalized_name(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, running_name)
+    harness = Harness("processed")
+    reply = held._replies[platform]  # pyright: ignore[reportPrivateUsage]
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", harness, harness.end)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await held.offer_for_answer(platform, "ann", "next", "m1", answer=answer) is steered
+    assert bool(harness.posts) is steered
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [("agent-a", "agent-b", False), ("Support", "ＳＵＰＰＯＲＴ", True)],
+)
+async def test_private_reply_uses_the_same_normalized_name_rule(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = DmAnswerIdentity(
+        uuid.UUID(int=1), platform, "dm-channel", "dm-thread", running_name
+    )
+    harness = Harness("processed")
+    burst.reply = running(harness)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await burst.offer_for_answer("ann", "m1", answer) is steered
+    assert bool(harness.posts) is steered
+
+
+async def test_private_reply_without_a_recorded_answer_waits_for_the_next_turn() -> None:
+    burst = DmBurst("m0", str, str)
+    harness = Harness("processed")
+    burst.reply = running(harness)
+
+    async def answer() -> str:
+        return "agent-a"
+
+    assert not await burst.offer_for_answer("ann", "m1", answer)
+    assert harness.posts == []
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_thread_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    first = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    first_reply = steering.bind("ann", "s")
+    assert first_reply is not None
+    first_reply.open("s", first, first.end)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(
+        held.offer_for_answer(platform, "ann", "next", "m2", answer=answer)
+    )
+    await entered.wait()
+    held.discard(platform)
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    second = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    second_reply = steering.bind("ann", "s")
+    assert second_reply is not None
+    second_reply.open("s", second, second.end)
+    release.set()
+    assert not await offered
+    assert first.posts == second.posts == []
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_dm_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = DmAnswerIdentity(
+        uuid.UUID(int=1), platform, "dm-channel", "dm-thread", "agent-a"
+    )
+    burst.reply = running(Harness("processed"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(burst.offer_for_answer("ann", "m1", answer))
+    await entered.wait()
+    next_reply = Harness("processed")
+    burst.reply = running(next_reply)
+    release.set()
+    assert not await offered
+    assert next_reply.posts == []
+
+
 async def test_a_dm_burst_drops_what_its_reply_took():
     burst: DmBurst[str] = DmBurst("m0", lambda m: "text " + m, lambda m: m)
     harness = Harness("queued", "processed", ENDED)
@@ -240,13 +374,18 @@ async def test_a_dm_burst_drops_what_its_reply_took():
         assert reply is not None
         reply.open("s", harness, harness.end)
         if len(answered) == 1:
+            burst.answer_identity = DmAnswerIdentity(
+                uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+            )
+            burst.add("changed")
+            assert not await burst.offer("ann", "changed", answer_name="agent-b")
             for item in ("m1", "m2"):
                 burst.add(item)
-                assert await burst.offer("ann", item)
+                assert await burst.offer("ann", item, answer_name="agent-a")
         await steering.settle(reply)
 
     await asyncio.wait_for(burst.answer(0.01, mark, answer), 5)
-    assert answered == [["m0"], ["m1"]], "m2 was taken, m1 left the turn"
+    assert answered == [["m0"], ["changed", "m1"]], "a different answer waits for the next turn"
 
 
 async def test_a_stopped_dm_reply_is_asked_again_with_what_it_took_and_nothing_twice():
@@ -264,9 +403,12 @@ async def test_a_stopped_dm_reply_is_asked_again_with_what_it_took_and_nothing_t
         reply = steering.bind("ann", "s")
         assert reply is not None
         reply.open("s", harness, harness.end)
+        burst.answer_identity = DmAnswerIdentity(
+            uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+        )
         for item in ("taken", "left"):
             burst.add(item)
-            await burst.offer("ann", item)
+            await burst.offer("ann", item, answer_name="agent-a")
         await steering.settle(reply)
         await burst.ask_again(group)
         assert steering.bind("ann", "s2") is burst.reply, "the next reply can be steered too"
@@ -290,8 +432,11 @@ async def test_an_interrupted_dm_burst_keeps_only_messages_still_waiting() -> No
         reply = steering.bind("ann", "s")
         assert reply is not None
         reply.open("s", harness, harness.end)
+        burst.answer_identity = DmAnswerIdentity(
+            uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+        )
         burst.add("processed")
-        assert await burst.offer("ann", "processed")
+        assert await burst.offer("ann", "processed", answer_name="agent-a")
         burst.add("waiting")
         await steering.settle(reply)
         burst.discard_started(group)

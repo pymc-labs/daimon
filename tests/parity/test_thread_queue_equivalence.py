@@ -93,6 +93,7 @@ class Replay:
                 "_answer_burst",
                 "_burst_mark",
                 "_load",
+                "_remember_message",
             ],
         }[platform]
         if platform == "discord":

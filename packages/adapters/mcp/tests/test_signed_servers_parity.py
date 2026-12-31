@@ -623,7 +623,8 @@ async def _admitted(case: Case) -> Admission:
         relay_unscoped=servers.unscoped_names,
     )
     return await admit(
-        deps, origin="chat", tenant_id=tenant_id, requester_org=RequesterOrg.HOST,
+        deps, event_role_ids=None,
+              origin="chat", tenant_id=tenant_id, requester_org=RequesterOrg.HOST,
         platform="discord", external_user_id="user-1", channel_id=ROOM, thread_id="thread-1",
         role=Role.USER, now=dt.datetime.now(dt.UTC),
     )  # fmt: skip

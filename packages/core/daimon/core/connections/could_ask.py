@@ -50,7 +50,7 @@ from daimon.core.permissions import (
     channel_permissions,
     run_refusal,
 )
-from daimon.core.scope import DeploymentDefault, pick_agent
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import turn_outcomes, workspace_members
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import list_platform_user_ids
@@ -313,11 +313,25 @@ async def _still_answering(
     """The rooms where the agent, by any of its names, is the one that answers today."""
     workspace, channels = await list_propagations_for_tenant(session, tenant_id=tenant.id)
     rows = {row.channel_id: row for row in channels}
-    return [
-        room
-        for room in rooms
-        if pick_agent(rows.get(room.channel), workspace, default)[0] in {n for n in names if n}
-    ]
+    from daimon.core.stores.answering import answering
+    from daimon.core.who_answers import Answers, Place
+
+    wanted = {name for name in names if name}
+    found: list[_Room] = []
+    for room in rooms:
+        channel = rows.get(room.channel)
+        answer = await answering(
+            session,
+            tenant_id=tenant.id,
+            place=Place("room", tenant.platform, room.channel),
+            person=None,
+            channel=channel,
+            workspace=workspace,
+            deployment_agent=default.agent_name,
+        )
+        if isinstance(answer, Answers) and answer.agent_name in wanted:
+            found.append(room)
+    return found
 
 
 async def _with_outsiders(

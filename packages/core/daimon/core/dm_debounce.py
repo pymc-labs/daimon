@@ -15,11 +15,14 @@ import contextlib
 import math
 import uuid
 from collections.abc import Awaitable, Callable, Hashable, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from time import monotonic
 
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.pending_skill_adds import is_affirmative
 from daimon.core.turn import steering
 
@@ -36,6 +39,36 @@ RECHECK_S = 2.0
 
 type React[T] = Callable[[T, bool], Awaitable[None]]
 """Add (True) or remove (False) the mark that says a message is held."""
+
+
+@dataclass(frozen=True)
+class DmAnswerIdentity:
+    tenant_id: uuid.UUID
+    platform: str
+    channel_id: str
+    scope_id: str
+    agent_name: str
+
+
+async def current_dm_answer_name(
+    sessions: Sessions,
+    identity: DmAnswerIdentity,
+    *,
+    user_id: str,
+    default: DeploymentDefault,
+) -> str | None:
+    """Steer against the conversation's routed channel, not the platform DM id."""
+    from daimon.core.stores.answering import current_answer_name
+
+    return await current_answer_name(
+        sessions,
+        tenant_id=identity.tenant_id,
+        platform=identity.platform,
+        channel_id=identity.channel_id,
+        thread_id=identity.scope_id,
+        user_id=user_id,
+        default=default,
+    )
 
 
 class BurstPhase(Enum):
@@ -80,6 +113,7 @@ class DmBurst[T]:
         self.unanswered: list[T] = [first]
         self._phase = BurstPhase.WAITING
         self.reply: steering.Reply | None = None
+        self.answer_identity: DmAnswerIdentity | None = None
         self._text_of = text_of
         self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
@@ -230,6 +264,7 @@ class DmBurst[T]:
                 if self.closed:
                     return
                 self.reply = steering.begin() if self._key_of is not None else None
+                self.answer_identity = None
                 await answer_group(group)
                 # The answer just completed. Record it before an end can leave it
                 # among the messages a caller will report as unsent.
@@ -260,14 +295,51 @@ class DmBurst[T]:
         group += [item for item in rest if id(item) in taken]
         self.unanswered = [*group, *(item for item in rest if id(item) not in taken)]
         self.reply = steering.begin()
+        self.answer_identity = None
 
-    async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
+    async def offer(
+        self,
+        person: str,
+        item: T,
+        load: steering.Load | None = None,
+        *,
+        answer_name: str | None = None,
+    ) -> bool:
         """Steer a joined message, and the files `load` reads, into the running reply; call
         right after `join`, with no await between. True shows it was taken."""
+
+        async def known_answer() -> str | None:
+            return answer_name
+
+        return await self.offer_for_answer(person, item, known_answer, load)
+
+    async def offer_for_answer(
+        self,
+        person: str,
+        item: T,
+        answer: Callable[[], Awaitable[str | None]],
+        load: steering.Load | None = None,
+    ) -> bool:
+        """Keep a joined message with the reply captured before the answer lookup."""
         if self.closed or self._key_of is None:
             return False
-        return await steering.offer(
-            self.reply, person, self._text_of(item), self._key_of(item), load
+        reply = self.reply
+        identity = self.answer_identity
+        return await steering.offer_for_answer(
+            reply,
+            current=lambda: self.reply is reply,
+            answer=answer,
+            matches=lambda name: (
+                identity is not None
+                and (
+                    name is not None
+                    and normalize_agent_name(identity.agent_name) == normalize_agent_name(name)
+                )
+            ),
+            person=person,
+            text=self._text_of(item),
+            key=self._key_of(item),
+            load=load,
         )
 
     def discard_started(self, group: list[T]) -> None:

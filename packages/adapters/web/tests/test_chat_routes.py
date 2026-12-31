@@ -15,10 +15,11 @@ from daimon.adapters.web import caller as caller_module
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
-from daimon.core.stores import file_uploads
+from daimon.core.stores import file_uploads, tenants
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebMessageBlocks
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
+from daimon.testing.factories import make_tenant_config
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, build_turn_router
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
@@ -108,6 +109,36 @@ async def test_a_chat_from_new_to_answered(
     assert [s["title"] for s in listed] == ["How did spend change?"]
     assert gone.status_code == 404, "nothing running"
     assert sse_frames(missed.text) == frames[-1:], "a reader who missed the end gets it"
+
+
+async def test_a_picked_agent_chat_answers_with_a_different_workspace_default(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    ws = await funded_workspace(db_session_factory)
+    async with db_session_factory.begin() as db:
+        tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        await make_tenant_config(db, tenant=tenant, agent_name="another-agent")
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    token = await signed_in(db_session_factory, ws.person)
+
+    with one_session():
+        async with await _client(web_client, db_session_factory, ws, turns) as client:
+            _sign(client, token)
+            agents = (await client.get("/api/chat/agents")).json()
+            assert AGENT_ID in {agent["id"] for agent in agents}
+            opened = await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})
+            assert opened.status_code == 200, opened.text
+            sid = opened.json()["id"]
+            reply = await client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": "hello", "attachments": []},
+            )
+            await turns.drain(10)
+
+    assert sse_frames(reply.text)[-1][1]["message"]["content"] == AGENT_TEXT
 
 
 async def test_a_running_turn_is_resumed_from_the_last_event_seen(

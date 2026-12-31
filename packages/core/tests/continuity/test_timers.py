@@ -16,7 +16,12 @@ import httpx
 import pytest
 from daimon.core.channel_backend import set_channel_backend
 from daimon.core.continuity import timers as timers_module
-from daimon.core.continuity.continuation import ContinuationRequest, decide_continuation
+from daimon.core.continuity.continuation import (
+    ContinuationRequest,
+    HumanMessage,
+    RecentMessages,
+    decide_continuation,
+)
 from daimon.core.continuity.messages import render_timer_seed
 from daimon.core.continuity.timers import (
     MAX_PENDING_TIMERS,
@@ -108,6 +113,7 @@ async def _pick_in(
         thread_id=conversation,
         model="m",
         provider=backend,
+        agent_id=agent_id,
     )
     await put_thread_consent(
         session,
@@ -370,7 +376,9 @@ async def test_a_fired_timer_dispatches_its_note_even_after_newer_messages(
         anthropic,
         request=request,
         now=fire_at,
-        latest_user_message_at=fire_at - timedelta(minutes=5),
+        recent_messages=RecentMessages(
+            (HumanMessage(row.requester_external_user_id, fire_at - timedelta(minutes=5)),)
+        ),
         active_turn=False,
     )
 

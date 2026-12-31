@@ -1,0 +1,210 @@
+# path|owner|name|call ordinal|kind|person keyword|reason
+packages/adapters/cli/daimon/adapters/cli/commands/agents.py|agents_backend_change|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/cli/daimon/adapters/cli/commands/config.py|_config_get_entry|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/cli/daimon/adapters/cli/commands/config.py|_config_get_entry|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|_get_or_create|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|_get_or_create|resolve|2|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|_record_name|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|_rename_record|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|initialize|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|initialize|resolve|2|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/selfhosted.py|selfhosted_init_command|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/commands/who_answers.py|inspect_answer|answering|1|person|person|the asking person determines the routed answer or access
+packages/adapters/cli/daimon/adapters/cli/sessions_bootstrap.py|configured_names|ScopeContext|1|other||this call does not choose a person-facing room answer
+packages/adapters/cli/daimon/adapters/cli/sessions_bootstrap.py|configured_names|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py|load_home|load_roster|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/github_home.py|load_home|load_rule_viewer|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/hydrate.py|load_details_for|links_at|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/hydrate.py|load_details_for|load_agent_details|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/hydrate.py|load_roster_state|load_roster|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/hydrate.py|load_roster_state|load_rule_viewer|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/hydrate.py|panel_viewer|load_rule_viewer|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/agent_setup/new_agent.py|NewAgentModal.on_submit|load_roster|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/discord/daimon/adapters/discord/billing_panel/panel.py|web_spend_url|links_at|1|owed||A member-facing link must use the viewer answer before rollout
+packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._maybe_participate|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._message_agent|channel_agent_id|1|person|requester_id|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._participation_fire|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/bot.py|DaimonBot._queue_behind_inflight_turn|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_id|channel_agent_selection|1|person|requester_id|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_selection|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/channel_agent.py|channel_agent_selection|resolve_config|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/dm_debounce.py|current_dm_answer_name|current_answer_name|1|person|user_id|the conversation's stored channel and asking person determine steering
+packages/adapters/discord/daimon/adapters/discord/commands/here.py|HereCog.here|load_here_card|1|person|requester_id|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/commands/memory.py|_resolve_agent|ScopeContext|1|other||forget-mine locates the invoker's own store and shows no stored notes
+packages/adapters/discord/daimon/adapters/discord/commands/memory.py|_resolve_agent|resolve_config|1|other||forget-mine locates the invoker's own store and shows no stored notes
+packages/adapters/discord/daimon/adapters/discord/commands/model.py|_pick_of|thread_pick_for|1|person|event_role_ids|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/commands/routines.py|RoutinesCog.routines|links_at|1|owed||A member-facing link must use the viewer answer before rollout
+packages/adapters/discord/daimon/adapters/discord/commands/share_secret.py|ShareSecretCog.share_secret|channel_agent_selection|1|person|requester_id|the asking person determines the routed answer or access
+packages/adapters/discord/daimon/adapters/discord/lead_access.py|discord_lead_reads|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/thread_participation.py|ThreadParticipant.resolve|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|web_at|links_at|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/discord/daimon/adapters/discord/workflow_asks.py|_asked_in|resolve|1|other||membership check for answering a workflow question in a direct message; it does not choose an agent
+packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|record_connectors|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/_rule_view.py|_load_view|load_location_responders|1|owed||A non-admin setup viewer must use the member answer before rollout
+packages/adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py|_resolve_environment_name|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py|_resolve_environment_name|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_capture_backend_source|ScopeContext|1|owed||This member-facing place view must be settled before rollout
+packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py|_with_answering_note|is_agent_reachable_in_tenant|1|owed||This member-facing place view must be settled before rollout
+packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py|register_hub_artifact_tools|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/helpers.py|askable_agents|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/helpers.py|askable_agents|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/here.py|_where_am_i_impl|load_here_card|1|person|requester_id|the asking person determines the routed answer or access
+packages/adapters/mcp/daimon/adapters/mcp/tools/hub.py|_agents_by_tenant|ScopeContext|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/hub.py|_agents_by_tenant|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/lead_intake.py|register_lead_intake_tools|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/lead_intake.py|service|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/long_jobs.py|register_long_job_tools|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/long_jobs.py|register_long_job_tools|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/propagation.py|_explain_agent_resolution_impl|answering|1|person|person|the asking person determines the routed answer or access
+packages/adapters/mcp/daimon/adapters/mcp/tools/propagation.py|_explain_agent_resolution_impl|merge|1|other||this call does not choose a person-facing room answer
+packages/adapters/mcp/daimon/adapters/mcp/tools/routines.py|_channel_agent_name|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/routines.py|_channel_agent_name|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/mcp/daimon/adapters/mcp/tools/self_edit.py|_require_member_may_remove|is_agent_shared_for_key_changes|1|owed||This member-facing place view must be settled before rollout
+packages/adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py|HeadlessLaneTurn.targets|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/scheduler/daimon/adapters/scheduler/workflows/lane_turn.py|HeadlessLaneTurn.targets|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_answering_map|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_details|load_agent_details|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_roster|load_roster|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/agent_setup/read.py|load_panel_roster|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/agent_setup/submit.py|run_new_agent_submission|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/app.py|SlackApp._orchestrate|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
+packages/adapters/slack/daimon/adapters/slack/github_connect.py|handle_github_command|load_roster|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/slack/daimon/adapters/slack/here.py|handle_here_command|load_here_card|1|other||this call does not choose a person-facing room answer
+packages/adapters/slack/daimon/adapters/slack/web_button.py|web_links_at|links_at|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._orchestrate|current_answer_name|1|person|user_id|the asking person determines the routed answer or access
+packages/adapters/teams/daimon/adapters/teams/app.py|TeamsApp._orchestrate|current_answer_name|2|person|user_id|the asking person determines the routed answer or access
+packages/adapters/teams/daimon/adapters/teams/card_actions.py|web_links|links_at|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/here.py|_load|load_here_card|1|other||this call does not choose a person-facing room answer
+packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.judge|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/participation.py|TeamsParticipation.observe|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._answering_map|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._details|load_agent_details|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._roster|load_roster|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._roster|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/setup_panel.py|SetupPanel._without_hidden_places|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/thread_reader.py|ThreadReader._attach|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/teams/daimon/adapters/teams/thread_reader.py|ThreadReader.read_media|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|1|other||this call does not choose a person-facing room answer
+packages/adapters/web/daimon/adapters/web/static.py|_file_inside|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/admin_authority.py|_attest|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/agent_convert.py|convert_agent_to_anthropic|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/agent_lifecycle.py|archive_agent_and_cleanup|_forget_archived_agent|1|owed||archiving an agent that a Space names is refused or settled before rollout
+packages/core/daimon/core/agent_details.py|load_agent_details|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/agent_details.py|load_agent_details|load_rule_viewer|1|person|person|the asking person determines the routed answer or access
+packages/core/daimon/core/agent_details.py|load_agent_details|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/agent_fork.py|_copy_owned_agent|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/anthropic_guard.py|guard_selfhosted_channel|answering_agent|1|person|caller_id|the asking person determines the routed answer or access
+packages/core/daimon/core/channel_audience.py|_is_internal|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/channel_backend.py|answering_agent|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/channel_backend.py|answering_agent|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/channel_environments.py|authorize_environment_pick|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_environments.py|authorize_environment_pick|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_environments.py|limited_readers_network_warning|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_environments.py|limited_readers_network_warning|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_environments.py|load_panel_hidden_environment_names|load_rule_viewer|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_overview.py|load_channel_overview|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_overview.py|load_channel_overview|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_rules.py|_channel_agent|answering|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_skills.py|add_skill_to_channel|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/channel_skills.py|add_skill_to_channel|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/connections/could_ask.py|_still_answering|answering|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/defaults/owned.py|builtin_record_name|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/defaults/owned.py|reconcile_owned_environment|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/defaults/owned.py|resolve_owned_agent|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/defaults/owned.py|resolve_owned_agent|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/dm_access.py|decide_dm|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/dm_access.py|roles_by_membership|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/dm_explain.py|_discord_member|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/evals/bundle.py|DirSource.__init__|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/evals/bundle.py|DirSource.read|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/evals/world/services/git.py|GitService.forget|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/evals/world/services/git.py|GitService.path|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/evals/world/services/git.py|GitService.path|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/fire/run.py|fire_turn|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/fire/run.py|fire_turn|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/github_person_answers.py|ensure|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/here_card.py|load_here_card|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/here_card.py|load_here_card|links_at|1|person|place|the asking person determines the routed answer or access
+packages/core/daimon/core/here_card.py|load_here_card|load_agent_details|1|person|person|the asking person determines the routed answer or access
+packages/core/daimon/core/here_card.py|load_here_card|load_roster|1|person|person|the asking person determines the routed answer or access
+packages/core/daimon/core/here_card.py|load_here_card|load_rule_viewer|1|person|person|the asking person determines the routed answer or access
+packages/core/daimon/core/here_card.py|load_here_card|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/lead_intake_workflow.py|workflow_intake|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/ma_resolver.py|named_record|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/membership_subject.py|resolve_subject_authority|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/memory_view.py|resolve_channel_agent|ScopeContext|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/memory_view.py|resolve_channel_agent|resolve_config|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/participation_gates.py|ParticipationGates.should_respond|answering_agent|1|person|caller_id|the asking person determines the routed answer or access
+packages/core/daimon/core/personal_access.py|calculate_personal_evidence|ScopeContext|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/personal_access.py|calculate_personal_evidence|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/posted_controls/lifecycle.py|PostedConfirmations.claim|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/posted_controls/lifecycle.py|PostedConfirmations.claim_admin|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/posted_controls/lifecycle.py|settle_admin_confirmation|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/posted_controls/lifecycle.py|settle_confirmation|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/purge.py|_purge_account_transaction|merge|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/purge.py|_purge_account_transaction|merge|2|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/reports/publish.py|publish_report|ScopeContext|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/reports/publish.py|publish_report|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/roster.py|load_roster|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/roster.py|load_roster|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/routine_delivery.py|routine_links|links_at|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/routine_sandbox.py|current_agent_pin|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/routine_sandbox.py|current_agent_pin|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/routine_sandbox.py|pin_at|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/routine_sandbox.py|pin_at|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/rule_views.py|is_thread_turn_refused|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/rule_views.py|is_thread_turn_refused|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/rule_views.py|load_location_responders|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/rule_views.py|load_location_responders|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/rule_views.py|load_rule_viewer|load_location_responders|1|person|person|the asking person determines the routed answer or access
+packages/core/daimon/core/scope.py|merge|pick_agent|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/self_knowledge.py|Library._pages|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/self_knowledge.py|Library._source_path|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/self_knowledge.py|Library.search_source|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/self_knowledge.py|_inside|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/self_knowledge.py|_inside|resolve|2|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/skills/add.py|_read_repo_skill|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/skills/add.py|_read_repo_skill|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/skills/add.py|_read_repo_skill|resolve|3|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/skills/pipeline.py|fetched_skills|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/stores/answering.py|current_answer_name|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/stores/answering.py|current_answer_name|resolve|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/stores/github_connect.py|requester_linked_github_user_id|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/stores/scoped_config_read.py|is_agent_reachable_in_tenant|is_agent_reachable|1|owed||Space agent reachability needs its own change before rollout
+packages/core/daimon/core/stores/scoped_config_read.py|is_agent_shared_for_key_changes|is_agent_reachable|1|owed||Shared key-change reachability needs its own change before rollout
+packages/core/daimon/core/stores/scoped_config_read.py|resolve|answering|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/stores/scoped_config_read.py|resolve|merge|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/tenant_summary.py|build_channel_summaries|merge|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/tenant_summary.py|load_tenant_summary|merge|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/thread_handoff.py|hand_over_thread|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/thread_handoff.py|hand_over_thread|is_agent_reachable_in_tenant|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/thread_handoff.py|hand_over_thread|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/thread_model_flow.py|build_thread_pick|thread_pick_for|1|person|platform_user_id|the asking person determines the routed answer or access
+packages/core/daimon/core/thread_model_switch.py|thread_pick_for|load_roster|1|person|requester_id|the asking person determines the routed answer or access
+packages/core/daimon/core/turn/admission.py|_admit_gates|ScopeContext|1|person|**requester_fields|the asking person determines the routed answer or access
+packages/core/daimon/core/turn/admission.py|_admit_gates|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/turn/admission.py|_admit_gates|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/turn/admission.py|_admit_gates|resolve_config|1|person|context|the asking person determines the routed answer or access
+packages/core/daimon/core/turn/admission.py|_capture_backend_source|resolve_config|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/admission.py|_helper_reach|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/admission.py|_helper_reach|resolve_config|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/admission.py|capture_agent_source|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/gemini_deployment.py|GeminiPlan._configuration_authorization|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/gemini_deployment.py|GeminiPlan._configuration_authorization|resolve|2|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/prepare.py|_shared_thread|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/prepare.py|_shared_thread|resolve_config|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/selfhosted_host.py|_pin_planned_agent|resolve|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/turn/thread_queue.py|claim_dispatch|merge|1|place||this reads the place for setup, an operator, or a system task
+packages/core/daimon/core/web_links.py|_assigned_agent|ScopeContext|1|owed||A member-facing link must use the viewer answer before rollout
+packages/core/daimon/core/web_links.py|_assigned_agent|resolve|1|owed||A member-facing link must use the viewer answer before rollout
+packages/core/daimon/core/workflows/delivery.py|_ask|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/delivery.py|queue_deliver|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|_advance_items|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|_fan_out|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|_resolve|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|decide_unknown|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|decide_unknown|resolve|2|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/runs.py|resume|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/service.py|_reachable|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/workflows/waits.py|approvers_of|resolve|1|other||this call does not choose a person-facing room answer

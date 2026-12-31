@@ -39,6 +39,7 @@ from daimon.core.stores import (
     ops_events,
     routines,
     thread_sessions,
+    web_workspace_settings,
 )
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_rekey import (
@@ -49,7 +50,18 @@ from daimon.core.stores.agent_rekey import (
     rekey_agent,
 )
 from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.thread_models import (
+    delete_consents_for_agent,
+    get_thread_model_agent,
+    set_thread_model,
+)
+from daimon.core.thread_models import apply_thread_model
+from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.continuity_decision import ContinuityDecision
+from daimon.core.turn.persistence import BindingSuperseded, TurnPersistence
+from daimon.core.who_answers import Origin
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -59,7 +71,11 @@ from daimon.testing.factories import (
     make_thread_session,
 )
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ChannelRef, Scope, ThreadRef
+from mux.contracts.resources import ProviderBinding
 from mux.errors import ProviderError
+from mux.state.lease import Slot
+from mux.state.store import previous_refs, released_successor
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
@@ -124,6 +140,72 @@ def test_every_agent_id_column_is_moved_or_kept_on_purpose() -> None:
     assert columns - REKEYED - KEPT.keys() == set(), "new agent-id columns need a decision"
     assert (REKEYED | KEPT.keys()) - columns == set(), "listed columns must exist"
     assert all(KEPT.values()), "every kept column says why"
+
+
+async def test_conversion_moves_live_and_released_binding_responders(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+    store = PostgresStateStore(db_session_factory)
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="room")
+    slots: list[Slot] = []
+    for thread_id in ("live", "released"):
+        thread = ThreadRef(channel=channel, thread_id=thread_id)
+        slot = Slot(thread=thread, account_id="account")
+        slots.append(slot)
+        binding = ProviderBinding(
+            id=f"binding-{thread_id}",
+            thread=thread,
+            provider="openai",
+            profile="openai.persistent_workspace",
+            native_refs={"session": f"session-{thread_id}", "answers": "agent-old"},
+            generation=1,
+            config_revision=1,
+            legacy_account_id="account",
+        )
+        await store.put_binding(binding, expected_generation=0)
+        if thread_id == "released":
+            await store.put_binding(
+                released_successor(binding), expected_generation=binding.generation
+            )
+
+    waiting_on = await store.get_binding(slots[0])
+    assert waiting_on is not None
+    async with db_session_factory.begin() as session:
+        moved = await rekey_agent(
+            session, tenant_id=tenant.id, old_id="agent-old", new_id="agent-new"
+        )
+    assert moved == 2
+    live = await store.get_binding(slots[0])
+    released = await store.get_binding(slots[1], include_released=True)
+    assert live is not None and live.native_refs["answers"] == "agent-new"
+    assert released is not None and released.native_refs["previous.answers"] == "agent-new"
+    decision = ContinuityDecision("space", True)
+    assert decision.permits(
+        live,
+        await binding_origin(live),
+        Origin("agent-new", None),
+    ), "a converted agent may continue its live binding"
+    prior = released.model_copy(update={"native_refs": previous_refs(released)})
+    assert decision.permits(
+        prior,
+        await binding_origin(prior),
+        Origin("agent-new", None),
+    ), "a converted agent may adopt its released binding"
+    waiter = TurnPersistence(
+        store,
+        waiting_on,
+        Scope(
+            tenant_id=str(tenant.id),
+            account_id="account",
+            principal_id="daimon",
+            authorization_id="test",
+        ),
+        operation_key="waiting-turn",
+    )
+    with pytest.raises(BindingSuperseded):
+        await waiter._check_binding(queued=True)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_person_access_epoch_follows_the_rekeyed_agent(db_session: AsyncSession) -> None:
@@ -371,6 +453,85 @@ async def test_a_move_when_the_old_agent_had_thread_consents_then_drops_them(
         left = set(await session.scalars(select(ThreadModelConsent.agent_id)))
     other = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_other")
     assert left == {other}, "the old agent's consents go; another agent's stay"
+
+
+async def test_a_deleted_agents_model_pick_keeps_its_owner_and_does_not_notify_another(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_old")
+    key = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "thread"}
+    await set_thread_model(db_session, **key, model="gpt-6-luna", provider="openai", agent_id=old)
+    await delete_consents_for_agent(db_session, agent_id=old)
+    assert await get_thread_model_agent(db_session, **key) == old
+    other = await apply_thread_model(
+        db_session,
+        agent=ma_agent(id="agent_other", name="other", model="claude-sonnet-5-5"),
+        tenant_id=tenant.id,
+        platform="discord",
+        conversation_id="thread",
+        anthropic_backend=True,
+    )
+    assert not other.fell_back and other.model_override is None
+
+
+async def test_a_converted_agents_model_pick_moves_with_its_id(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_old")
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_new")
+    key = {"tenant_id": tenant.id, "platform": "discord", "thread_id": "thread"}
+    await set_thread_model(db_session, **key, model="claude-haiku-5-5", agent_id=old)
+    await rekey_agent(db_session, tenant_id=tenant.id, old_id="agent_old", new_id="agent_new")
+    await delete_consents_for_agent(db_session, agent_id=old)
+    assert await get_thread_model_agent(db_session, **key) == new
+    applied = await apply_thread_model(
+        db_session,
+        agent=ma_agent(id="agent_new", name="new", model="claude-sonnet-5-5"),
+        tenant_id=tenant.id,
+        platform="discord",
+        conversation_id="thread",
+        anthropic_backend=True,
+    )
+    assert applied.model_override == "claude-haiku-5-5" and not applied.fell_back
+
+
+async def test_conversion_moves_the_web_default_to_the_new_agent_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    fake = _FakeMA()
+    fake.seed("agent_ma1", "analyst", tenant.id)
+    record = await convert_agent_to_daimon(
+        fake.client(), db_session_factory, tenant_id=tenant.id, name="analyst", subject=_ADMIN
+    )
+    async with db_session_factory.begin() as session:
+        await web_workspace_settings.save_settings(
+            session, tenant_id=tenant.id, default_agent=record.agent.id, now=datetime.now(UTC)
+        )
+    # A previous conversion attempt already created the destination at the provider.
+    fake.state.agents["agent_converted"] = ma_agent(
+        id="agent_converted",
+        name="analyst",
+        tenant_id=tenant.id,
+        metadata={MA_METADATA_KEY_CONVERTED_FROM: record.agent.id},
+    ).model_dump(mode="json")
+
+    converted = await convert_agent_to_anthropic(
+        fake.client(),
+        db_session_factory,
+        tenant_id=tenant.id,
+        name="analyst",
+        subject=_ADMIN,
+        public_url=None,
+    )
+
+    assert converted.agent.id == "agent_converted"
+    async with db_session_factory() as session:
+        chosen = await web_workspace_settings.get_settings(session, tenant_id=tenant.id)
+    assert chosen.default_agent == "agent_converted"
 
 
 async def test_round_trip_keeps_name_owner_threads_routines_and_rules(

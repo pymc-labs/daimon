@@ -1,5 +1,6 @@
 """Explicit host Flash policy; no client creation, retry or implicit selection."""
 
+import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -14,14 +15,17 @@ from mux.contracts.ids import ModelRef
 from mux.contracts.resources import Agent
 from mux.drivers.gemini.mcp_auth import model_request
 from mux.drivers.gemini.transport import (
+    DispatchCheck,
+    DispatchCompletion,
     EnvironmentListing,
     EnvironmentTransport,
     Object,
     Transport,
     object_value,
+    settling_dispatch,
     string,
 )
-from mux.errors import ProviderError, UnsupportedCapability
+from mux.errors import ContainmentRefused, ProviderError, UnsupportedCapability
 from mux.profiles.gemini import OPT_IN_MODELS
 
 log = logging.getLogger(__name__)
@@ -39,8 +43,7 @@ class FlashAttempt:
     outcome: Literal["accepted", "refused", "unknown"]
     http_status: int | None = None
     interaction_id: str | None = None
-    # False only when the create provably never reached Google (its connection
-    # failed): nothing was sent, so its hold is freed at once.
+    # False when dispatch was refused locally or the connection never opened.
     sent: bool = True
     # The wait Google named for a rate limit, in seconds.
     retry_after_s: float | None = None
@@ -114,7 +117,17 @@ class FlashTransport:
     def model_for_interaction(self, interaction: str) -> ModelRef | None:
         return self._models.get(interaction)
 
+    @property
+    def dispatch_check(self) -> DispatchCheck | None:
+        return getattr(self.source, "dispatch_check", None)
+
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
+        with settling_dispatch() as completion:
+            return await self._create(request, completion)
+
+    async def _create(
+        self, request: Mapping[str, JsonValue], completion: DispatchCompletion
+    ) -> Object:
         request = deepcopy(dict(request))
         capped = model_request(dict(request))
         original = {} if capped else object_value(request["agent_config"])
@@ -147,29 +160,43 @@ class FlashTransport:
                 )
             # A retained native definition cannot be replaced by the inline fallback chain.
             models = (self._native_agent.spec.model.id,)
+        overloaded: ProviderError | None = None
         for index, name in enumerate(models):
             model = ModelRef(provider="gemini", id=name)
+            attempt = index + 1
             bounded = dict(request)
             if capped:
                 bounded["model"] = name
             else:
                 bounded["agent_config"] = {**original, "model": name}
+            held = False
             try:
-                # A 503 here skips this model, unsent, like Google's own.
-                await self.accounting.before_attempt(model=model, attempt=index + 1)
-                return await self._dispatch(bounded, model, index + 1)
+                await self.accounting.before_attempt(model=model, attempt=attempt)
+                held = True
+                return await self._dispatch(bounded, model, attempt, completion)
+            except ContainmentRefused:
+                if overloaded is None:
+                    raise
+                log.warning("gemini_fallback_dispatch_refused attempt=%s", attempt)
+                raise overloaded from None
             except ProviderError as error:
                 # Only a 503 moves down the chain; a rejected request is the answer.
                 if error.category != "overloaded" or error.native_code != "503":
                     raise
                 if index + 1 == len(models):
                     raise
+                if held:
+                    overloaded = error
         raise ProviderError("upstream", retryable=False, native_code="flash_chain_exhausted")
 
     async def _dispatch(
-        self, request: Mapping[str, JsonValue], model: ModelRef, attempt: int
+        self,
+        request: Mapping[str, JsonValue],
+        model: ModelRef,
+        attempt: int,
+        completion: DispatchCompletion,
     ) -> Object:
-        """One create against its reserved hold, always followed by exactly one receipt.
+        """Publish one receipt for each reserved hold.
 
         However the create ends, the receipt is published: a timeout, a cancel or a
         malformed reply after the send stays `unknown` (Google may have accepted it),
@@ -181,12 +208,16 @@ class FlashTransport:
             reply = await self.source.create(request)
             # No fallback on malformed/lost acceptance or persistence failure.
             interaction = string(reply["id"])
-            string(reply["status"])
+            if not completion.identity_only:
+                string(reply["status"])
             self._models[interaction] = model
             receipt = FlashAttempt(
                 model=model, attempt=attempt, outcome="accepted", interaction_id=interaction
             )
             return reply
+        except ContainmentRefused:
+            receipt = FlashAttempt(model=model, attempt=attempt, outcome="refused", sent=False)
+            raise
         except ProviderError as error:
             refused = error.category == "overloaded" and error.native_code == "503"
             rejected = definite_rejection(error)
@@ -205,14 +236,24 @@ class FlashTransport:
             # context-local, and a shielded task would clear only its own copy. A
             # create cancelled once still completes this await.
             unwinding = sys.exc_info()[1]
+            # Not `unwinding`, which also sees an exception the caller is handling.
+            accepted = completion.accepted and receipt.outcome == "accepted"
             try:
                 await self.accounting.after_attempt(receipt=receipt)
-            except Exception:
-                # A failed receipt never replaces a cancel or timeout in flight (the
-                # hold stays for the TTL); beside a provider error, or on success,
-                # it still stops the chain.
-                if unwinding is None or isinstance(unwinding, ProviderError):
+            except asyncio.CancelledError as error:
+                if not accepted:
                     raise
+                # As during the create: the driver saves the id, then the cancel goes on.
+                completion.error = error
+            except Exception as error:
+                # A failed receipt never replaces a cancel or timeout in flight (the
+                # hold stays for the TTL). Preserve a deferred acceptance error
+                # so the driver still receives the id and can save it.
+                if completion.error is None:
+                    if accepted:
+                        completion.error = error
+                    elif unwinding is None or isinstance(unwinding, ProviderError):
+                        raise
                 log.warning(
                     "gemini_attempt_receipt_failed attempt=%s outcome=%s",
                     attempt,

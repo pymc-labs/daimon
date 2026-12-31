@@ -121,6 +121,12 @@ class NativeWire:
         self.function_name = "weather"
         self.repeat_calls = 0
         self.results: list[list[dict[str, object]]] = []
+        # The ids it gives, when a test names them.
+        self.run_ids: tuple[str, ...] = ()
+        self.environment_id = "workspace"
+
+    def run_id(self, number: int) -> str:
+        return self.run_ids[number - 1] if self.run_ids else f"offline-interaction-{number}"
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -135,13 +141,11 @@ class NativeWire:
                     "parameters": {"type": "object", "properties": {}},
                 }
             ]
-            identity = f"offline-interaction-{len(self.saved) + 1}"
+            identity = self.run_id(len(self.saved) + 1)
             if body["input"] and body["input"][0].get("type") == "function_result":
                 # The host answered the call: the run continues as a new interaction
                 # chained to the one that asked.
-                assert (
-                    body.get("previous_interaction_id") == f"offline-interaction-{len(self.saved)}"
-                )
+                assert body.get("previous_interaction_id") == self.run_id(len(self.saved))
                 self.results.append(body["input"])
                 again = len(self.results) <= self.repeat_calls
                 raw = interaction(
@@ -156,6 +160,7 @@ class NativeWire:
                             "arguments": {},
                         }
                     ]
+                raw["environment_id"] = self.environment_id
                 self.saved[identity] = raw
                 return httpx.Response(200, json=raw)
             assert body["input"] == [{"type": "text", "text": "offline question"}]
@@ -175,6 +180,7 @@ class NativeWire:
                         "arguments": {},
                     }
                 ]
+            raw["environment_id"] = self.environment_id
             self.saved[identity] = raw
             return httpx.Response(200, json=raw)
         if request.method == "POST" and request.url.path.endswith("/cancel"):

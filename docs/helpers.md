@@ -1,7 +1,7 @@
 # Helpers and handoffs
 
-How agents work together: an agent asks helpers inside one turn, a program asks an
-agent from outside chat, and a person hands a thread to another agent. Every path
+How agents work together: an agent asks helpers inside one turn, and a program asks an
+agent from outside chat. Every path
 keeps the requester's rules, budget and approvals. For the single-agent picture, start
 with [How Daimon works](how-daimon-works.md).
 
@@ -66,18 +66,11 @@ refused, and `unattended_time_limit` bounds the run.
 A key acts as the person who made it, with that person's budget and rules. See
 [Permissions](permissions.md#use-coding-keys).
 
-## Handoffs
+## Who answers in a thread
 
-A person can move a thread to another agent without opening a new thread. They ask
-the agent, which calls `hand_off_task`, or press **Switch to agent** when a channel's
-agent changes. The new agent answers at once when the person's own message asked for
-it, and otherwise at the next message.
-
-The destination must be allowed in that channel, and channel admins hand threads only to
-agents of theirs. The conversation and files carry over while the agent stays on its
-provider. After a provider move, the new agent gets a summary instead. The new agent
-answers everyone in the thread from then on. See
-[Architecture](architecture.md#same-thread-handoff).
+Daimon chooses the agent for each person's request from their role and the room.
+Asking to switch a thread does not move its conversation. When a different agent
+answers, that agent starts its own conversation in the thread.
 
 ## Turn origins
 

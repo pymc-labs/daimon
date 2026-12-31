@@ -34,9 +34,11 @@ from daimon.core.defaults.rename_agents import (
 )
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.spaces import SpaceSpec, spaces_of
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.who_answers import Answers, Person, Place, Setup, who_answers
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef
@@ -792,6 +794,17 @@ async def test_rename_user_agent_when_plain_rename_then_moves_name_only(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     await _tenant_with_routines(db_session, _OWN)
+    row = await db_session.get(TenantAccessPolicyRecord, _TENANT)
+    assert row is not None
+    row.policy = {
+        **row.policy,
+        "spaces": {
+            "outside": SpaceSpec(
+                "outside", guest_roles=("710000000000000001",), agent=_OWN
+            ).to_json()
+        },
+    }
+    await db_session.commit()
     state = FakeMAState()
     _seed(state, _own_agent())
 
@@ -800,6 +813,19 @@ async def test_rename_user_agent_when_plain_rename_then_moves_name_only(
     assert _live(state)["helper"]["id"] == "ag_internal"
     names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
     assert names == ["helper"]
+    stored = await db_session.scalar(
+        select(TenantAccessPolicyRecord.policy)
+        .where(TenantAccessPolicyRecord.tenant_id == _TENANT)
+        .execution_options(populate_existing=True)
+    )
+    assert stored is not None
+    answer = who_answers(
+        Place("room", "discord", "room"),
+        Person(False, frozenset({"710000000000000001"})),
+        Setup(spaces=tuple(spaces_of(stored).values())),
+    )
+    assert isinstance(answer, Answers)
+    assert _live(state)[answer.agent_name]["id"] == "ag_internal"
 
 
 async def test_rename_user_agent_when_update_lands_but_errors_then_undo_still_restores_it(

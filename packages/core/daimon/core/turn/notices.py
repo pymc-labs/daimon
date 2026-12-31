@@ -279,6 +279,19 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
     "membership_unavailable": _Copy(
         "I couldn't check your access just now.", "Try again in a minute."
     ),
+    "several_agents": _Copy(
+        "Daimon can't tell which agent should answer you here.",
+        "Ask an admin of this server to check your roles.",
+    ),
+    "not_their_space": _Copy(
+        "Daimon isn't available to you here.", "Ask an admin of this server for access."
+    ),
+    "no_private_agent": _Copy(
+        "Daimon isn't available to you here.", "Ask an admin of this server for access."
+    ),
+    "outside_private_place": _Copy(
+        "Daimon isn't available to you here.", "Ask an admin of this server for access."
+    ),
     "runs_elsewhere": _COPY[TerminationReason.ADMISSION_AGENT_PINNED_ELSEWHERE],
     "own_agents_only": _COPY[TerminationReason.ADMISSION_CHANNEL_ISOLATED],
     "writers_none": _COPY[TerminationReason.ADMISSION_CHANNEL_PROTECTED],

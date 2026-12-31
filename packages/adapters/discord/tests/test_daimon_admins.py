@@ -178,6 +178,7 @@ async def test_explicit_action_admits_delegate_without_promoting_account(
             platform="discord",
             thread_id="thread",
             model="claude-sonnet-4-6",
+            agent_id=tenant.id,
         )
         assert (
             await get_thread_model(

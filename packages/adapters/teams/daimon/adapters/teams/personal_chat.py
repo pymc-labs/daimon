@@ -50,7 +50,11 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.dm_access import set_pick
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.identity import find_platform_principal
-from daimon.core.stores.thread_agent_bindings import get_binding, upsert_responder_binding
+from daimon.core.stores.thread_agent_bindings import (
+    answers_here,
+    get_binding,
+    upsert_responder_binding,
+)
 from microsoft_teams.api import (
     AdaptiveCardInvokeActivity,
     AdaptiveCardInvokeResponse,
@@ -172,9 +176,10 @@ async def _binding(
     runtime: TeamsRuntime, *, tenant_id: uuid.UUID, chat: str
 ) -> ThreadAgentBindingRow | None:
     async with runtime.sessionmaker() as session:
-        return await get_binding(
+        binding = await get_binding(
             session, tenant_id=tenant_id, platform="teams", parent_channel_id=chat, thread_id=chat
         )
+        return binding if answers_here(binding, chat) else None
 
 
 async def route_personal_chat(
