@@ -351,8 +351,12 @@ async def test_no_configured_agent_and_no_spaces_spends_nothing(
     turns = _stub_turn(bot)
 
     await bot.on_message(_thread_message(_make_thread(), content="what do you think?"))
-    await _fire_pending_batch(bot, tenant_id)
+    with structlog.testing.capture_logs() as logs:
+        await _fire_pending_batch(bot, tenant_id)
 
+    skipped = [e.get("reason") for e in logs if e["event"] == "thread_participation.skipped"]
+    assert skipped == ["agent_refused"], "the missing agent is what stopped it"
+    assert [e for e in logs if e["event"] == "thread_participation.decision_failed"] == []
     async with db_session_factory() as session:
         ledger_rows = await count_auto_responses_since(
             session,
