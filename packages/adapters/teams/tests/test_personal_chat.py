@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from time import time
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ import anthropic
 import httpx
 import pytest
 from daimon.adapters.teams import personal_chat
+from daimon.adapters.teams.admissions import admission_channel
+from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.card_actions import Actor
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.personal_chat import (
@@ -29,14 +32,21 @@ from daimon.core.dm_debounce import PICK_EXPIRED, BurstPhase, DmBurst, DmBursts
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
+from daimon.core.stores.teams_message_admissions import list_unhandled_teams_messages
 from daimon.core.stores.thread_agent_bindings import get_binding
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from microsoft_teams.api import MessageActivityInput
+from sqlalchemy import event as sql_event
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
     AAD_OBJECT_ID,
     CONVERSATION_ID,
     ENTRA_TENANT_ID,
+    FakeSender,
+    bot_token,
     build_teams_runtime,
     make_inbound,
 )
@@ -44,6 +54,11 @@ from .conftest import (
 pytestmark = pytest.mark.usefixtures("provisioned_tenant")
 TENANT = derive_tenant_uuid(platform="teams", workspace_id=ENTRA_TENANT_ID)
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+@pytest.fixture
+def routed_personal_chat() -> None:
+    """Keep the app's personal-chat routing enabled in this file."""
 
 
 @pytest.fixture
@@ -263,39 +278,28 @@ async def _pick(
     pick_id: str = "",
     bursts: DmBursts[str, TeamsInbound] | None = None,
     until: int = 9_999_999_999,
+    sender: FakeSender | None = None,
 ) -> Any:
     async def actor(*_: object, **__: object) -> Actor:
         return Actor(AAD_OBJECT_ID, TENANT, False, CONVERSATION_ID)
 
     monkeypatch.setattr(personal_chat, "card_actor", actor)
 
-    def finish(
-        chat: str,
-        pick_id: str,
-        burst: DmBurst[TeamsInbound] | None,
-        outcome: dm_debounce.PickOutcome,
-    ) -> bool:
-        card = (chat, pick_id)
-        if bursts is None:
-            return True
-        if not bursts.claim_card(card, burst, outcome):
-            return False
-        if burst is not None:
-            if outcome is dm_debounce.PickOutcome.SELECTED:
-                burst.wake()
-            else:
-                bursts.refuse(burst)
-        return True
-
+    app = object.__new__(TeamsApp)
+    app._dm_bursts = bursts if bursts is not None else DmBursts(lambda item: item.text)
     picker = TeamsDmPick(
-        runtime,
-        held=lambda chat, pick_id: bursts.card_burst((chat, pick_id)) if bursts else None,
-        finish=finish,
-        ended=lambda chat, pick_id: bursts.card_ended((chat, pick_id)) if bursts else False,
+        runtime, held=app.held_dm_pick, begin=app.begin_dm_pick, finish=app.finish_dm_pick
     )
-    return await picker._on_action(  # pyright: ignore[reportPrivateUsage]
-        _click(agent, until, pick_id)
-    )
+    ctx = _click(agent, until, pick_id)
+    if sender is not None:
+
+        async def send(activity: MessageActivityInput):
+            return await sender.send(
+                CONVERSATION_ID, activity, service_url=ctx.activity.service_url
+            )
+
+        ctx.send = send
+    return await picker._on_action(ctx)  # pyright: ignore[reportPrivateUsage]
 
 
 async def _held(
@@ -339,7 +343,7 @@ async def test_dm_pick_when_allowed_then_pins_and_answers_every_held_message(
         runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts if here else None
     )
     if here:
-        assert burst._wake.is_set(), "this process's click wakes the held burst"  # pyright: ignore[reportPrivateUsage]
+        assert burst.pick_outcome is dm_debounce.PickOutcome.SELECTED
     answered, posted = await asyncio.wait_for(routing, 5)
 
     assert answered and len(posted) == 1, "the held burst answers once picked"
@@ -365,7 +369,7 @@ async def test_dm_pick_when_not_made_in_time_then_told_and_a_late_click_refused(
     reply = await _pick(
         runtime, monkeypatch, "alpha", pick_id=_pick_id(posted_card), until=int(time()) - 1
     )
-    assert reply.value == "", "a late click leaves the expiry notice in place"
+    assert PICK_EXPIRED.split("\n", 1)[0] in str(reply.value)
     assert await _bound(db_session_factory) is None, "nothing pinned"
 
 
@@ -416,7 +420,7 @@ async def test_dm_pick_when_a_lock_names_another_agent_then_refused_and_the_hold
     late_reply = await _pick(
         runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts
     )
-    assert late_reply.value == ""
+    assert late_reply.value == "Sorry, something went wrong. Please try again."
     assert not newer.refused and not newer.closed, "an old card cannot refuse a newer request"
 
 
@@ -460,3 +464,219 @@ async def test_second_card_click_cannot_refuse_an_answer_being_posted(
     release.set()
     await draining
     assert burst.unanswered == [], "the posted group is recorded once"
+
+
+@pytest.mark.usefixtures("routed")
+@pytest.mark.parametrize(
+    ("first", "second", "shown"),
+    [("alpha", "beta", "You chose alpha."), ("beta", "alpha", "You chose beta.")],
+)
+async def test_only_the_first_teams_click_writes_its_binding(
+    db_session_factory, monkeypatch, first, second, shown
+):
+    _agents(monkeypatch, "alpha", "beta")
+    runtime = build_teams_runtime(db_session_factory)
+    routing, burst, bursts, _, posted = await _held(
+        db_session_factory, runtime, make_inbound("hello")
+    )
+    card = _pick_id(posted)
+    writing = asyncio.Event()
+    engine = db_session_factory.kw["bind"].sync_engine
+
+    def before_write(_conn, _cursor, statement, _params, _context, _many):
+        if "INSERT INTO thread_agent_bindings" in statement:
+            writing.set()
+
+    with stopped_clock() as clock:
+        async with asyncio.TaskGroup() as tasks:
+            sql_event.listen(engine, "before_cursor_execute", before_write)
+            try:
+                async with db_session_factory.begin() as blocker:
+                    await blocker.execute(text("LOCK TABLE thread_agent_bindings IN SHARE MODE"))
+                    first_click = tasks.create_task(
+                        _pick(runtime, monkeypatch, first, pick_id=card, bursts=bursts)
+                    )
+                    await clock.finish(writing.wait())
+                    assert burst.picking and not routing.done()
+                    other = await clock.finish(
+                        _pick(runtime, monkeypatch, second, pick_id=card, bursts=bursts)
+                    )
+                    assert other.value == "Sorry, something went wrong. Please try again."
+            finally:
+                sql_event.remove(engine, "before_cursor_execute", before_write)
+            response = await clock.finish(first_click)
+            assert shown in str(response.value)
+            assert (await clock.finish(routing))[0] is True
+    assert await _bound(db_session_factory) == first
+
+
+@pytest.mark.usefixtures("routed")
+async def test_teams_refusal_during_drain_finishes_the_real_admission(
+    db_session_factory, monkeypatch
+):
+    expected = "You can't have a private conversation with this agent here."
+    _agents(monkeypatch, "alpha", "beta")
+    runtime = build_teams_runtime(db_session_factory)
+    offered, reading = asyncio.Event(), asyncio.Event()
+
+    class Sender(FakeSender):
+        async def send(self, conversation_id, activity, *, service_url):
+            result = await super().send(conversation_id, activity, service_url=service_url)
+            offered.set()
+            return result
+
+    sender = Sender()
+    app = TeamsApp(runtime=runtime, sender=sender, commands={}, bot_token=bot_token)
+    inbound = make_inbound("held message")
+    assert await app._admissions.claim(inbound, now=datetime.now(UTC))
+
+    def before_read(_conn, _cursor, statement, _params, _context, _many):
+        if "FROM dm_rules" in statement:
+            reading.set()
+
+    engine = db_session_factory.kw["bind"].sync_engine
+    async with hang_limit("Teams refusal finishes held admission"), asyncio.TaskGroup() as tasks:
+        holder = tasks.create_task(app._answer_burst(CONVERSATION_ID, TENANT, [inbound]))
+        await offered.wait()
+        card = _pick_id(sender.activities)
+        async with db_session_factory() as session, session.begin():
+            await dm_store.add_rule(
+                session,
+                tenant_id=TENANT,
+                subject="everyone",
+                subject_id=None,
+                agent_name="alpha",
+                locked=True,
+                set_by=None,
+                now=_NOW,
+                position=0,
+            )
+        sql_event.listen(engine, "before_cursor_execute", before_read)
+        try:
+            async with db_session_factory.begin() as blocker:
+                await blocker.execute(text("LOCK TABLE dm_rules IN ACCESS EXCLUSIVE MODE"))
+                click = tasks.create_task(
+                    _pick(runtime, monkeypatch, "beta", pick_id=card, bursts=app._dm_bursts)
+                )
+                await reading.wait()
+                assert app.held_dm_pick(CONVERSATION_ID, card).picking
+                app._dm_bursts.stop()
+        finally:
+            sql_event.remove(engine, "before_cursor_execute", before_read)
+        response = await click
+        assert expected in str(response.value)
+        await holder
+    assert not app._pending
+    async with db_session_factory() as session:
+        assert (
+            await list_unhandled_teams_messages(
+                session,
+                tenant_id=TENANT,
+                channel_id=admission_channel(inbound.conversation_id),
+                message_ids=[inbound.activity_id],
+                owner_key=app._admissions.owner_key,
+            )
+            == set()
+        )
+    reclaimed = await app._admissions.reclaim(now=datetime.now(UTC))
+    assert reclaimed.replay == [] and reclaimed.stale == []
+    assert len(sender.activities) == 1
+
+
+@pytest.mark.usefixtures("routed")
+async def test_late_teams_click_retires_still_held_picker_once(db_session_factory, monkeypatch):
+    expected = "This choice expired."
+    _agents(monkeypatch, "alpha", "beta")
+    runtime = build_teams_runtime(db_session_factory)
+    routing, burst, bursts, _, posted = await _held(
+        db_session_factory, runtime, make_inbound("held")
+    )
+    response = await _pick(
+        runtime, monkeypatch, "alpha", pick_id=_pick_id(posted), bursts=bursts, until=0
+    )
+    async with hang_limit("late press releases the held messages"):
+        answered, posted = await routing
+    assert expected in str(response.value)
+    assert answered is False and len(posted) == 1
+    assert burst.pick_outcome is dm_debounce.PickOutcome.EXPIRED
+    assert await _bound(db_session_factory) is None
+
+
+@pytest.mark.usefixtures("routed")
+@pytest.mark.parametrize(
+    ("holder_wakes_first", "cancelled"),
+    [(False, False), (True, False), (True, True)],
+    ids=["click-first", "holder-wakes-first", "cancelled-invoke"],
+)
+async def test_teams_claim_stays_owned_after_the_binding_commits(
+    db_session_factory,
+    monkeypatch,
+    holder_wakes_first,
+    cancelled,
+):
+    expected = "You chose beta."
+    _agents(monkeypatch, "alpha", "beta")
+    committed, release = asyncio.Event(), asyncio.Event()
+    writer = None
+    sender = FakeSender(fail_on={0})
+    engine = db_session_factory.kw["bind"]
+
+    def before_insert(_conn, _cursor, statement, _params, _context, _many):
+        nonlocal writer
+        if "INSERT INTO thread_agent_bindings" in statement:
+            writer = asyncio.current_task()
+
+    class HoldAfterCommit(AsyncSession):
+        async def __aexit__(self, *exc):
+            await super().__aexit__(*exc)
+            if asyncio.current_task() is writer:
+                committed.set()
+                await release.wait()
+
+    runtime = replace(
+        build_teams_runtime(db_session_factory),
+        sessionmaker=async_sessionmaker(engine, class_=HoldAfterCommit, expire_on_commit=False),
+    )
+    routing, burst, bursts, _, posted = await _held(
+        db_session_factory, runtime, make_inbound("held")
+    )
+    sql_event.listen(engine.sync_engine, "before_cursor_execute", before_insert)
+    try:
+        with stopped_clock() as clock:
+            async with asyncio.TaskGroup() as tasks:
+                click = tasks.create_task(
+                    _pick(
+                        runtime,
+                        monkeypatch,
+                        "beta",
+                        pick_id=_pick_id(posted),
+                        bursts=bursts,
+                        sender=sender,
+                    )
+                )
+                try:
+                    await clock.finish(committed.wait())
+                    assert await _bound(db_session_factory) == "beta"
+                    if holder_wakes_first:
+                        burst.wake()
+                        await clock.advance(dm_debounce.RECHECK_S)
+                    assert burst.picking and not routing.done()
+                    if cancelled:
+                        click.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await clock.finish(click)
+                finally:
+                    release.set()
+                if not cancelled:
+                    response = await clock.finish(click)
+                    assert expected in str(response.value)
+                    assert sender.activities == []
+                assert (await clock.finish(routing))[0] is True
+                if cancelled:
+                    edit, post = sender.activities
+                    assert edit.id == "1700000000000"
+                    assert post.id is None
+                    assert expected in str(edit.attachments)
+                    assert expected in str(post.attachments)
+    finally:
+        sql_event.remove(engine.sync_engine, "before_cursor_execute", before_insert)

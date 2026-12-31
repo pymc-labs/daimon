@@ -1614,30 +1614,29 @@ class TeamsApp:
             )
             await burst.answer(seconds, mark, answer, steered)
         finally:
+            await burst.wait_for_pick()
             left = await self._dm_bursts.end(burst)
-            if left := [item for item in left if id(item) not in taken]:
+            if left and burst.refused:
+                await self._finish(left)
+            elif left := [item for item in left if id(item) not in taken]:
                 self._pending.setdefault(key, []).extend(left)
 
     def held_dm_pick(self, chat: str, pick_id: str) -> DmBurst[TeamsInbound] | None:
         """Return only the burst that posted this pick card on this process."""
         return self._dm_bursts.card_burst((chat, pick_id))
 
-    def dm_pick_ended(self, chat: str, pick_id: str) -> bool:
-        return self._dm_bursts.card_ended((chat, pick_id))
+    def begin_dm_pick(self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound] | None) -> bool:
+        return self._dm_bursts.begin_card_pick((chat, pick_id), burst)
 
     def finish_dm_pick(
         self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound] | None, outcome: PickOutcome
-    ) -> bool:
-        """Claim this card before returning a replacement to the Teams client."""
+    ) -> None:
+        """Publish the outcome before the holder can return or requeue the messages."""
         card = (chat, pick_id)
-        if not self._dm_bursts.claim_card(card, burst, outcome):
-            return False
-        if burst is not None:
-            if outcome is PickOutcome.SELECTED:
-                burst.wake()
-            else:
-                self._dm_bursts.refuse(burst)
-        return True
+        claimed = self._dm_bursts.claim_card(card, burst, outcome, clicked=True)
+        if claimed and burst is not None and outcome is not PickOutcome.SELECTED:
+            self._dm_bursts.refuse(burst)
+        self._dm_bursts.complete_card_pick(card, burst)
 
     def _burst_mark(self, tenant_id: uuid.UUID) -> BurstMark[TeamsInbound]:
         """A burst's 👀, only where admission would let the message start a turn."""

@@ -18,6 +18,7 @@ import pytest
 from aioresponses import CallbackResult
 from daimon.adapters.slack import direct_messages as dm_module
 from daimon.adapters.slack.runtime import new_dm_bursts
+from daimon.core import output_delivery
 from daimon.core.config import TurnSettings
 from daimon.core.direct_messages import (
     COLD_DM_START_LOST,
@@ -54,7 +55,7 @@ from mux.testing.drivers.anthropic.ma import (
     sse_response,
 )
 from sqlalchemy import event as sqla_event
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 from yarl import URL
 
@@ -667,7 +668,6 @@ async def test_losing_card_click_cannot_end_an_answer_being_posted(real_slack_dm
     burst = world.runtime.dm_bursts.open(KEY, event("first", "1.1"))
     card = (*KEY, CHAT_OK_PAYLOAD["ts"])
     world.runtime.dm_bursts.remember_card(card, burst)
-    world.provider.pause_next_listing = True
     posting, release_post = asyncio.Event(), asyncio.Event()
 
     async def react(_item, _on):
@@ -679,15 +679,11 @@ async def test_losing_card_click_cannot_end_an_answer_being_posted(real_slack_dm
 
     with capture_logs() as logs:
         async with hang_limit("Slack card cannot stop posted answer"):
-            clicking = asyncio.create_task(
-                dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
-            )
-            await world.provider.listing_entered.wait()
             draining = asyncio.create_task(burst.answer(0, react, answer))
             await posting.wait()
-            await competing_start(world, other_workspace=True)
-            world.provider.release_listing.set()
-            await clicking
+            winner = await competing_start(world, other_workspace=True)
+            await dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
+            assert (await active(world)).scope_id == winner.scope_id
             assert burst.phase is BurstPhase.ANSWERING and not burst.refused
             release_post.set()
             await draining
@@ -698,13 +694,15 @@ async def test_losing_card_click_cannot_end_an_answer_being_posted(real_slack_dm
 @pytest.mark.parametrize(
     ("ending", "edit_fails", "expected"),
     [
-        ("expiry", False, "This choice expired.\n\nSend a new message to choose again."),
-        ("expiry", True, "This choice expired.\n\nSend a new message to choose again."),
-        ("drain", False, "Your message wasn't sent. Please send it again."),
-        ("drain", True, "Your message wasn't sent. Please send it again."),
+        ("expiry", False, "You chose daimon."),
+        ("expiry", True, "You chose daimon."),
+        ("drain", False, "You chose daimon."),
+        ("drain", True, "You chose daimon."),
     ],
 )
-async def test_picker_ending_stays_when_start_finishes(real_slack_dm, ending, edit_fails, expected):
+async def test_picker_ending_stays_when_start_finishes(
+    real_slack_dm, monkeypatch, ending, edit_fails, expected
+):
     world = real_slack_dm
     await allow_picker(world)
     marked = asyncio.Event()
@@ -716,7 +714,7 @@ async def test_picker_ending_stays_when_start_finishes(real_slack_dm, ending, ed
         return CallbackResult(payload=CHAT_OK_PAYLOAD)
 
     async def post(_url: URL, **kwargs: Any):
-        if not kwargs["json"].get("blocks"):
+        if not kwargs["json"].get("blocks") and shown_text(kwargs["json"]) != "private answer":
             delivered.append(shown_text(kwargs["json"]))
         return CallbackResult(payload=CHAT_OK_PAYLOAD)
 
@@ -729,6 +727,7 @@ async def test_picker_ending_stays_when_start_finishes(real_slack_dm, ending, ed
         return CallbackResult(payload=CHAT_OK_PAYLOAD)
 
     respond_with(world.fake, slack_stand_in._REACTIONS_ADD_PATTERN, mark)
+    respond_with(world.fake, re.compile(r"https://slack\.com/api/reactions\.remove.*"), mark)
     respond_with(world.fake, "chat.postMessage", post)
     respond_with(world.fake, "chat.update", update)
     with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
@@ -752,16 +751,18 @@ async def test_picker_ending_stays_when_start_finishes(real_slack_dm, ending, ed
                 assert burst.stopped
             else:
                 await clock.advance(dm_module.PICK_SECONDS)
-            await clock.finish(holding)
-            assert burst.closed
-            world.provider.release_listing.set()
-            await clock.finish(action)
+            assert not holding.done() and burst.picking
+            with monkeypatch.context() as sweep:
+                sweep.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))
+                world.provider.release_listing.set()
+                await clock.finish(action)
+                await clock.finish(holding)
             conversation = await active(world)
             assert conversation is not None
-            assert conversation.claimed_at is None and not conversation.recent_message_ids
+            assert set(conversation.recent_message_ids) == {"1.1", "1.2"}
             if ending == "expiry":
                 await dm_module.handle_dm_agent_pick(world.runtime, pick("0"))
-    assert not world.provider.submissions
+    assert len(world.provider.submissions) == 1
     assert attempted == [expected]
     assert delivered == [expected]
 
@@ -834,3 +835,124 @@ async def test_every_picker_ending_wins_once_against_every_other_ending(
             product(outcomes, outcomes, (False, True))
         ):
             await check_pair(first, second, edit_fails, f"20.{index}")
+
+
+async def test_slack_picker_notice_survives_cancelled_reaction_cleanup(real_slack_dm):
+    expected = "Your message wasn't answered. Send it again."
+    world = real_slack_dm
+    burst = world.runtime.dm_bursts.open(KEY, event("held", "1.1"))
+    card = (*KEY, CHAT_OK_PAYLOAD["ts"])
+    world.runtime.dm_bursts.remember_card(card, burst)
+    cleaning, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def react(_item, on):
+        if not on:
+            cleaning.set()
+            await release.wait()
+            completed.set()
+
+    await burst.mark(burst.unanswered[0], react)
+    async with hang_limit("Slack picker cleanup survives its caller"):
+        caller = asyncio.create_task(
+            dm_module._finish_picker(
+                world.runtime, world.client, card, burst, PickOutcome.LOST, expected
+            )
+        )
+        await cleaning.wait()
+        try:
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            assert [shown_text(call) for call in sent(world.fake, "chat.update")] == [expected]
+            assert not burst.unanswered
+        finally:
+            release.set()
+        await completed.wait()
+
+
+@pytest.mark.parametrize("lookup_first", [False, True], ids=["click-first", "stale-read-first"])
+async def test_slack_picker_accepts_the_claim_despite_a_stale_route_read(
+    real_slack_dm,
+    monkeypatch,
+    lookup_first,
+):
+    expected_confirmation = "You chose daimon."
+    expected_answer = ["private answer"]
+    world = real_slack_dm
+    await allow_picker(world)
+    offered, marked, read, release = (asyncio.Event() for _ in range(4))
+    paused = False
+    pause_next_exit = False
+    holder = None
+    engine = world.factory.kw["bind"]
+
+    async def post(_url, **kwargs):
+        if kwargs["json"].get("blocks"):
+            offered.set()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    async def react(_url, **_kwargs):
+        marked.set()
+        if not lookup_first:
+            await release.wait()
+        return CallbackResult(payload=CHAT_OK_PAYLOAD)
+
+    def after_read(_conn, _cursor, statement, _params, _context, _many):
+        nonlocal pause_next_exit
+        if (
+            lookup_first
+            and not paused
+            and offered.is_set()
+            and asyncio.current_task() is holder
+            and "direct_message_conversations" in statement
+        ):
+            pause_next_exit = True
+
+    class HoldAfterRouteRead(AsyncSession):
+        async def __aexit__(self, *exc):
+            nonlocal paused, pause_next_exit
+            await super().__aexit__(*exc)
+            if pause_next_exit and asyncio.current_task() is holder:
+                pause_next_exit = False
+                paused = True
+                read.set()
+                await release.wait()
+
+    world.runtime.sessionmaker = async_sessionmaker(
+        engine, class_=HoldAfterRouteRead, expire_on_commit=False
+    )
+    respond_with(world.fake, "chat.postMessage", post)
+    respond_with(world.fake, slack_stand_in._REACTIONS_ADD_PATTERN, react)
+    respond_with(world.fake, re.compile(r"https://slack\.com/api/reactions\.remove.*"), react)
+    sqla_event.listen(engine.sync_engine, "after_cursor_execute", after_read)
+    try:
+        with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+            async with asyncio.TaskGroup() as tasks:
+                holder = tasks.create_task(
+                    dm_module.handle_direct_message(
+                        world.runtime, event("held", "1.1"), team_id=TEAM
+                    )
+                )
+                try:
+                    await clock.finish((read if lookup_first else marked).wait())
+                    assert await active(world) is None
+                    await clock.finish(
+                        dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
+                    )
+                    assert [shown_text(call) for call in sent(world.fake, "chat.update")] == [
+                        expected_confirmation
+                    ]
+                    assert not holder.done()
+                    assert not world.provider.submissions
+                    if lookup_first:
+                        await clock.advance(dm_module.PICK_SECONDS)
+                finally:
+                    release.set()
+                with monkeypatch.context() as sweep:
+                    sweep.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))
+                    await clock.finish(holder)
+    finally:
+        sqla_event.remove(engine.sync_engine, "after_cursor_execute", after_read)
+    assert answers(world) == expected_answer
+    assert len(world.provider.submissions) == 1
+    assert visible(world, "Your message wasn't sent. Please send it again.") == []

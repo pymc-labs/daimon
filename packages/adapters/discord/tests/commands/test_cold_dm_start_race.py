@@ -6,15 +6,18 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import aiohttp
 import discord
 import pytest
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.cold_dm_views import AgentPicker
 from daimon.core.direct_messages import start_dm
 from daimon.core.discord_card import component_text
+from daimon.core.dm_debounce import PickOutcome
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.testing.builders import admit_chat
@@ -439,15 +442,6 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
             await entered.wait()
             winner = await _move_from_other_workspace(real_dm)
             release.set()
-            await cleaning.wait()
-            assert real_dm.cog._pending.get(key) is not pending
-            assert real_dm.cog._bursts._open.get(pending) is not old_burst
-            during_cleanup = _typed("resend during cleanup", 104)
-            await real_dm.cog.on_message(during_cleanup)
-            assert [sent_text(call) for call in during_cleanup.channel.send.await_args_list] == [
-                module._REFUSED_NOTICE
-            ]
-            release_cleanup.set()
             await notice_entered.wait()
             assert_lost_barrier(
                 old_burst=old_burst,
@@ -479,6 +473,15 @@ async def test_picker_releases_before_lost_card_edit(real_dm, monkeypatch):
                 expected_retry=module._REFUSED_NOTICE,
             )
             release_notice.set()
+            await cleaning.wait()
+            assert real_dm.cog._pending.get(key) is not pending
+            assert real_dm.cog._bursts._open.get(pending) is not old_burst
+            during_cleanup = _typed("resend during cleanup", 104)
+            await real_dm.cog.on_message(during_cleanup)
+            assert [sent_text(call) for call in during_cleanup.channel.send.await_args_list] == [
+                module._REFUSED_NOTICE
+            ]
+            release_cleanup.set()
             await picked
             await waiting
     assert (await active(real_dm)).scope_id == winner.scope_id
@@ -607,18 +610,25 @@ async def test_lost_switch_releases_burst_before_its_card_edit(real_dm, dropped)
 
 
 @pytest.mark.parametrize("fallback_fails", [False, True], ids=["fallback-posts", "post-also-fails"])
-async def test_lost_picker_edit_failure_uses_one_fallback_notice(real_dm, fallback_fails):
+@pytest.mark.parametrize("edit_failure", ["http", "connection", "timeout"])
+async def test_lost_picker_edit_failure_uses_one_fallback_notice(
+    real_dm, fallback_fails, edit_failure
+):
     first = _typed("first question", 101)
     key = (999, 555)
     burst = real_dm.cog._bursts.open(key, first)
     pending = module._PendingSelection(first, 9999999999, burst=burst)
     real_dm.cog._bursts.rekey(key, pending, burst)
     pending.picker = SimpleNamespace(
-        message=first.channel.get_partial_message(888), stop=lambda: None
+        message=first.channel.get_partial_message(888), stop=lambda: None, write_lock=asyncio.Lock()
     )
     real_dm.cog._pending[key] = pending
     refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "gone")
-    first.channel.screen.refuse = refused
+    first.channel.screen.refuse = {
+        "http": refused,
+        "connection": aiohttp.ClientConnectionError("offline"),
+        "timeout": TimeoutError("edit timed out"),
+    }[edit_failure]
     if fallback_fails:
         first.channel.send.side_effect = refused
     with capture_logs() as logs:
@@ -628,7 +638,10 @@ async def test_lost_picker_edit_failure_uses_one_fallback_notice(real_dm, fallba
     assert burst.closed and burst.refused
     assert first.channel.send.await_count == 1  # attempted fallback, without escaping
     if not fallback_fails:
-        assert sent_text(first.channel.send.await_args) == module._DROPPED_NOTICE
+        assert (
+            sent_text(first.channel.send.await_args)
+            == "Your message wasn't answered. Send it again."
+        )
     assert (
         sum(
             row.get("event") == "discord.dm.dropped" and row.get("reason") == "pick_failed"
@@ -670,9 +683,9 @@ async def test_lost_switch_card_edit_failure_posts_one_fallback_notice(real_dm):
             True,
             "No agent chosen, so your message wasn't answered. Send it again to choose.",
         ),
-        ("expiry", "success", False, "Your message wasn't answered. Send it again."),
+        ("expiry", "success", False, "You're talking to **maya** in **Server 700000101**"),
         ("expiry", "loss", True, "Your message wasn't answered. Send it again."),
-        ("drain", "success", False, "Your message wasn't answered. Send it again."),
+        ("drain", "success", False, "You're talking to **maya** in **Server 700000101**"),
     ],
 )
 async def test_picker_has_one_visible_ending(
@@ -717,9 +730,8 @@ async def test_picker_has_one_visible_ending(
             else:
                 await clock.advance(1 if start else module.SELECTION_SECONDS)
                 assert clock.now() >= pending.expires_at
-            await clock.finish(waiting)
-            assert burst.closed and not burst.unanswered
             if picked is not None:
+                assert not waiting.done() and burst.picking
                 winner = await _move_from_other_workspace(real_dm) if start == "loss" else None
                 release.set()
                 await clock.finish(picked)
@@ -727,13 +739,193 @@ async def test_picker_has_one_visible_ending(
                 assert conversation is not None
                 if winner is None:
                     assert conversation.scope_id == pending.started_scope_id
-                    assert conversation.claimed_at is None and not conversation.recent_message_ids
                 else:
                     assert conversation.scope_id == winner.scope_id
                     assert pending.started_scope_id is None
+            await clock.finish(waiting)
+            assert not burst.unanswered
 
-    assert not real_dm.provider.submissions
-    assert first.channel.screen.said() + [
-        sent_text(call) for call in first.channel.send.await_args_list[1:]
-    ] == [expected]
+    assert len(real_dm.provider.submissions) == (1 if start == "success" else 0)
+    edits = first.channel.screen.said()
+    posts = [sent_text(call) for call in first.channel.send.await_args_list[1:]]
+    if start == "success":
+        assert edits[0] == expected
+        assert edits.count(expected) == 1
+        assert "Your message wasn't answered. Send it again." not in edits + posts
+        assert answers(first) == ["private answer"]
+    else:
+        assert edits + posts == [expected]
     second.channel.send.assert_not_awaited()
+
+
+async def test_picker_notice_survives_cancelled_reaction_cleanup(real_dm):
+    expected = "Your message wasn't answered. Send it again."
+    first = _typed("held question", 101)
+    burst = real_dm.cog._bursts.open((999, 555), first)
+    pending = module._PendingSelection(first, 9_999_999_999, burst)
+    pending.picker = SimpleNamespace(
+        message=first.channel.get_partial_message(888), stop=lambda: None, write_lock=asyncio.Lock()
+    )
+    entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def react(_item, on):
+        if not on:
+            entered.set()
+            await release.wait()
+            completed.set()
+
+    await burst.mark(first, react)
+    async with hang_limit("retained picker cleanup"):
+        caller = asyncio.create_task(
+            real_dm.cog._settle(pending, SimpleNamespace(name="maya", server="Server"))
+        )
+        await entered.wait()
+        try:
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            assert first.channel.screen.said() == [expected]
+            assert not burst.unanswered
+        finally:
+            release.set()
+        await completed.wait()
+
+
+async def test_a_replaced_selection_reports_held_messages_as_unsent(real_dm):
+    expected = "Your message wasn't answered. Send it again."
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+    first, second = _typed("held question", 101), _typed("held followup", 102)
+    marked, editing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first.add_reaction.side_effect = lambda _: marked.set()
+    put = first.channel.screen.put
+
+    async def edit(message_id, view):
+        editing.set()
+        await release.wait()
+        return await put(message_id, view)
+
+    first.channel.screen.put = edit
+    async with hang_limit("replace the chosen conversation"), asyncio.TaskGroup() as tasks:
+        holder = tasks.create_task(real_dm.cog.on_message(first))
+        await marked.wait()
+        await real_dm.cog.on_message(second)
+        click = tasks.create_task(
+            answer_question(selector(first), real_dm.tenants[0], agent="maya")
+        )
+        try:
+            await editing.wait()
+            selected = await active(real_dm)
+            moved = await _move_from_other_workspace(real_dm, disable=False)
+            assert moved.scope_id != selected.scope_id
+        finally:
+            release.set()
+        await click
+        await holder
+    assert not real_dm.provider.submissions
+    assert [sent_text(call) for call in first.channel.send.await_args_list[1:]] == [expected]
+
+
+async def test_every_discord_picker_ending_wins_once(real_dm):
+    outcomes = {
+        PickOutcome.SELECTED: "You're talking to **maya**.",
+        PickOutcome.EXPIRED: "No agent chosen, so your message wasn't answered. Send it again to choose.",
+        PickOutcome.REFUSED: "You can't have a private conversation with this agent here.",
+        PickOutcome.LOST: "Your message wasn't answered. Send it again.",
+        PickOutcome.INTERRUPTED: "Your message wasn't sent. Please send it again.",
+    }
+
+    async def case(first, second, fail_edit):
+        msg = _typed("held question", 101)
+        burst = real_dm.cog._bursts.open((999, 555), msg)
+        pending = module._PendingSelection(msg, 9_999_999_999, burst)
+        entered, release = asyncio.Event(), asyncio.Event()
+        put = msg.channel.screen.put
+
+        async def edit(message_id, view):
+            entered.set()
+            await release.wait()
+            if fail_edit:
+                raise TimeoutError("edit failed")
+            return await put(message_id, view)
+
+        msg.channel.screen.put = edit
+        pending.picker = SimpleNamespace(
+            message=msg.channel.get_partial_message(888),
+            stop=lambda: None,
+            write_lock=asyncio.Lock(),
+        )
+        async with hang_limit("Discord picker ending"):
+            delivery = asyncio.create_task(
+                real_dm.cog._finish_picker(pending, first, module.notice_card(outcomes[first]))
+            )
+            try:
+                await entered.wait()
+                assert burst.pick_outcome is first
+                assert burst.closed is (first is not PickOutcome.SELECTED)
+                await real_dm.cog._finish_picker(
+                    pending, second, module.notice_card(outcomes[second])
+                )
+            finally:
+                release.set()
+            await delivery
+        assert msg.channel.screen.said() + [
+            sent_text(call) for call in msg.channel.send.await_args_list
+        ] == [outcomes[first]]
+        await real_dm.cog._bursts.end(burst)
+
+    for first, second, fail_edit in product(outcomes, outcomes, (False, True)):
+        await case(first, second, fail_edit)
+
+
+@pytest.mark.parametrize("progress_first", [True, False], ids=["progress-first", "terminal-first"])
+async def test_picker_refresh_and_ending_share_the_same_message(real_dm, progress_first):
+    ending = "No agent chosen, so your message wasn't answered. Send it again to choose."
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+    msg = _typed("held question", 101)
+    held, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    msg.add_reaction.side_effect = lambda _: held.set()
+    refreshing = asyncio.Event()
+    put = msg.channel.screen.put
+
+    async def delayed(message_id, view):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await put(message_id, view)
+
+    msg.channel.screen.put = delayed
+    click = interaction()
+
+    async def interaction_edit(*, view, **_):
+        return await delayed(888, view)
+
+    click.response.edit_message.side_effect = interaction_edit
+
+    async def refresh(view):
+        refreshing.set()
+        servers = next(
+            i for i in view.walk_children() if getattr(i, "custom_id", None) == "dmp:server"
+        )
+        servers._values = ["all"]
+        await servers.callback(click)
+
+    async with hang_limit("one picker message writer"), asyncio.TaskGroup() as tasks:
+        holder = tasks.create_task(real_dm.cog.on_message(msg))
+        await held.wait()
+        view = selector(msg)
+        if progress_first:
+            tasks.create_task(refresh(view))
+            await entered.wait()
+            await real_dm.cog.on_drain()
+        else:
+            await real_dm.cog.on_drain()
+            await entered.wait()
+            tasks.create_task(refresh(view))
+        await refreshing.wait()
+        release.set()
+        await holder
+    assert msg.channel.screen.said()[-1] == ending
+    if not progress_first:
+        click.response.edit_message.assert_not_awaited()

@@ -419,7 +419,9 @@ async def test_cold_dm_when_nobody_picks_then_the_choice_expires_and_a_late_clic
     assert [c for c in client.chat_postMessage.await_args_list if "blocks" not in c.kwargs] == []
     await dm_module.handle_dm_agent_pick(runtime, _pick("ada", str(int(block["block_id"]) - 1)))
     assert start.await_count == 0 and reply.await_count == 0, "a late click starts nothing"
-    client.chat_update.assert_awaited_once()
+    assert client.chat_update.await_args.kwargs == {
+        "channel": "D_COLD", "ts": "9.9", **notice_update_fields(PICK_EXPIRED),
+    }  # fmt: skip
     client.chat_postMessage.assert_awaited_once()
 
 

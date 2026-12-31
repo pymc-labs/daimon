@@ -108,7 +108,7 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     sealed_since,
 )
-from daimon.core.dm_debounce import DmBurst, DmBursts, PickOutcome, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, PickOutcome, debounce_seconds, retain_pick
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_reminder import reminder_due
 from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
@@ -758,18 +758,25 @@ class DirectMessageCog(commands.Cog):
             ):
                 await interaction.response.defer()  # the question says how it ended
                 return
-            # Keep the consumed question visible to arriving messages until it settles.
+            if not burst.begin_pick():
+                await interaction.response.defer()
+                return
             pending.consumed = True
-            try:
-                await interaction.response.edit_message(
-                    view=notice_card(f"Asking {named(row.name, row.server)}…")
-                )
-                async with self._lock(key):
-                    await start_pick(row)
-            except Exception as exc:  # the message was held for this pick: always say how it went
-                log.warning("discord.dm.pick_failed", error_type=type(exc).__name__)
-            finally:
-                await self._settle(pending, row)
+
+            async def complete() -> None:
+                try:
+                    await interaction.response.defer()
+                    async with self._lock(key):
+                        await start_pick(row)
+                except Exception as exc:
+                    log.warning("discord.dm.pick_failed", error_type=type(exc).__name__)
+                finally:
+                    try:
+                        await self._settle(pending, row, clicked=True)
+                    finally:
+                        burst.complete_pick()
+
+            await retain_pick(complete())
 
         picker = AgentPicker(
             rows,
@@ -788,45 +795,63 @@ class DirectMessageCog(commands.Cog):
         picker.message = message.channel.get_partial_message(sent.id)
         return pending
 
-    async def _settle(self, pending: _PendingSelection, row: AgentRow) -> None:
+    async def _settle(
+        self, pending: _PendingSelection, row: AgentRow, *, clicked: bool = False
+    ) -> None:
         """Settle a click after its start has finished."""
         if pending.started_scope_id is not None:
             name, server = pending.started_identity or (row.name, row.server)
-            await self._finish_picker(pending, PickOutcome.SELECTED, identity_card(name, server))
+            await self._finish_picker(
+                pending, PickOutcome.SELECTED, identity_card(name, server), clicked=clicked
+            )
         else:
             await self._finish_picker(
                 pending,
                 PickOutcome.REFUSED if pending.refusal else PickOutcome.LOST,
                 notice_card(pending.drop_notice),
+                clicked=clicked,
             )
 
     async def _finish_picker(
-        self, pending: _PendingSelection, outcome: PickOutcome, view: discord.ui.LayoutView
+        self,
+        pending: _PendingSelection,
+        outcome: PickOutcome,
+        view: discord.ui.LayoutView,
+        *,
+        clicked: bool = False,
     ) -> None:
         burst = pending.burst
-        if not burst.claim_pick(outcome):
+        if not burst.claim_pick(outcome, clicked=clicked):
             return
         picker = pending.picker
         if picker is not None:
             picker.settled = True
         self._drop(pending)
-        # Release held messages before cleanup or delivery can admit a resend.
-        if outcome is PickOutcome.EXPIRED and not pending.consumed:
-            await self._bursts.end(burst)
-        elif outcome is not PickOutcome.SELECTED:
-            if (detached := self._bursts.detach(burst)) is not None:
-                await detached.close()
-            await self._tell_dropped(
-                pending.message, reason="pick_failed", tenant_id=None, notice=None
-            )
-        if (
-            picker is not None
-            and picker.message is not None
-            and await self._show(picker.message, view)
-        ):
-            return
-        with contextlib.suppress(discord.HTTPException):
-            await self._post(pending.message, view)
+        detached = self._bursts.detach(burst) if outcome is not PickOutcome.SELECTED else None
+
+        if detached is not None:
+            detached.release()
+
+        async def deliver() -> None:
+            try:
+                if outcome not in (PickOutcome.SELECTED, PickOutcome.EXPIRED):
+                    await self._tell_dropped(
+                        pending.message, reason="pick_failed", tenant_id=None, notice=None
+                    )
+                if picker is not None and picker.message is not None:
+                    async with picker.write_lock:
+                        if await self._show(picker.message, view):
+                            return
+                with contextlib.suppress(discord.HTTPException, aiohttp.ClientError, OSError):
+                    await self._post(pending.message, view)
+            finally:
+                if detached is not None:
+                    await detached.close()
+
+        if clicked:
+            await deliver()
+        else:
+            await retain_pick(deliver())
 
     def _drop(self, pending: _PendingSelection) -> None:
         key = (pending.message.author.id, pending.message.channel.id)
@@ -849,7 +874,7 @@ class DirectMessageCog(commands.Cog):
         As the bot: a press's own way to edit its message ends after 15 minutes."""
         try:
             await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException as exc:
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
             log.warning("discord.dm.card_failed", error_type=type(exc).__name__)
             return False
         return True
@@ -1994,20 +2019,42 @@ class DirectMessageCog(commands.Cog):
                         burst=burst,
                     )
                     return
-                await self._bursts.end(burst)
+                if pending is None:
+                    await self._bursts.end(burst)
             finally:
-                # A cancelled or stopped hold has the same delivery path as a click or expiry.
-                if pending is not None and pending.burst.pick_outcome is None:
-                    await self._finish_picker(
-                        pending, PickOutcome.INTERRUPTED, notice_card(pending.drop_notice)
-                    )
-                left = await self._bursts.end(burst)
-                if left and (pending is None or pending.burst.pick_outcome is PickOutcome.SELECTED):
+                if pending is not None:
+                    await pending.burst.wait_for_pick()
+                    if pending.burst.pick_outcome is None:
+                        await self._finish_picker(
+                            pending,
+                            PickOutcome.INTERRUPTED if pending.consumed else PickOutcome.EXPIRED,
+                            notice_card(
+                                pending.drop_notice if pending.consumed else _UNANSWERED_NOTICE
+                            ),
+                        )
+                if pending is not None and pending.burst.pick_outcome is PickOutcome.SELECTED:
+                    await self._release_unsent_pick(message, burst)
+                elif pending is None and (left := await self._bursts.end(burst)):
                     await self._tell_dropped(
                         left[0],
                         reason="burst_interrupted",
                         tenant_id=found.tenant_id if found is not None else None,
                     )
+
+    async def _release_unsent_pick(
+        self, message: discord.Message, burst: DmBurst[discord.Message]
+    ) -> None:
+        self._bursts.detach(burst)
+        left = burst.release()
+
+        async def deliver() -> None:
+            try:
+                if left:
+                    await self._tell_dropped(message, reason="burst_interrupted", tenant_id=None)
+            finally:
+                await burst.close()
+
+        await retain_pick(deliver())
 
     async def _open(
         self, message: discord.Message, burst: DmBurst[discord.Message]

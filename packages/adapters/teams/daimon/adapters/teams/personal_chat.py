@@ -11,6 +11,8 @@ Each turn rechecks the pinned agent's grant with the cached team rosters
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -31,6 +33,7 @@ from daimon.adapters.teams.card_actions import (
     toast,
 )
 from daimon.adapters.teams.identity import DENIED, TeamsInbound
+from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.adapters.teams.team_owners import team_group_lookup
 from daimon.core.authz import build_subject
@@ -49,6 +52,7 @@ from daimon.core.dm_debounce import (
     DmBursts,
     PickOutcome,
     React,
+    retain_pick,
 )
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError
@@ -242,7 +246,7 @@ async def route_personal_chat(
         outcome = PickOutcome.INTERRUPTED if burst.stopped else PickOutcome.EXPIRED
         if bursts.claim_card(card, burst, outcome) and outcome is PickOutcome.EXPIRED:
             burst.end()
-            await post(notice_card(PICK_EXPIRED))
+            await retain_pick(post(notice_card(PICK_EXPIRED)))
         return False
     finally:
         bursts.forget_card(card, burst)
@@ -260,13 +264,13 @@ class TeamsDmPick:
         runtime: TeamsRuntime,
         *,
         held: Callable[[str, str], DmBurst[TeamsInbound] | None],
-        finish: Callable[[str, str, DmBurst[TeamsInbound] | None, PickOutcome], bool],
-        ended: Callable[[str, str], bool],
+        begin: Callable[[str, str, DmBurst[TeamsInbound] | None], bool],
+        finish: Callable[[str, str, DmBurst[TeamsInbound] | None, PickOutcome], None],
     ) -> None:
         self._runtime = runtime
         self._held = held
+        self._begin = begin
         self._finish = finish
-        self._ended = ended
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -282,25 +286,56 @@ class TeamsDmPick:
             return toast(DENIED)
         fields = submitted_fields(activity.value.action.data)
         name, until = str(fields.get("agent") or ""), str(fields.get("until") or "")
-        pick_id = str(fields.get("pick_id") or "")
+        pick_id = str(fields.get("pick_id") or activity.reply_to_id or activity.id)
         if activity.conversation.conversation_type != "personal" or not name:
             return toast(FAILED)
         chat = activity.conversation.id.split(";", 1)[0]
-        if pick_id and self._ended(chat, pick_id):
-            return toast("")
         burst = self._held(chat, pick_id)
         if not until.isdigit() or int(until) < time():
-            if burst is None:
-                return toast("")
-            return self._ending(chat, pick_id, burst, PickOutcome.EXPIRED, PICK_EXPIRED)
-        if burst is not None and burst.pick_outcome is not None:
-            return toast("")
-        outcome, text = await guarded(
-            self._start_pick(chat, actor.tenant_id, actor.user_id, name),
-            (PickOutcome.INTERRUPTED, FAILED),
-            "teams.dm.pick_failed",
-        )
-        return self._ending(chat, pick_id, burst, outcome, text)
+            if burst is not None:
+                if burst.picking:
+                    return toast(FAILED)
+                if self._begin(chat, pick_id, burst):
+                    self._finish(chat, pick_id, burst, PickOutcome.EXPIRED)
+            return replace_card(notice_adaptive_card(PICK_EXPIRED))
+        if not self._begin(chat, pick_id, burst):
+            return toast(FAILED)
+
+        async def complete() -> tuple[PickOutcome, str]:
+            return await guarded(
+                self._start_pick(chat, actor.tenant_id, actor.user_id, name),
+                (PickOutcome.REFUSED, FAILED),
+                "teams.dm.pick_failed",
+                errors=(Exception,),
+            )
+
+        result = retain_pick(complete())
+        try:
+            outcome, text = await asyncio.shield(result)
+        except asyncio.CancelledError:
+            # The invoke can no longer return a card. Let its claimant use the
+            # same conversation's bot transport, including the fallback post.
+            async def deliver() -> None:
+                outcome, text = await result
+                card = notice_adaptive_card(text, error=outcome is not PickOutcome.SELECTED)
+                try:
+                    if activity.reply_to_id:
+                        try:
+                            await ctx.send(
+                                MessageActivityInput(id=activity.reply_to_id).add_card(card)
+                            )
+                            return
+                        except TEAMS_SEND_ERRORS:
+                            pass
+                    with contextlib.suppress(*TEAMS_SEND_ERRORS):
+                        await ctx.send(MessageActivityInput().add_card(card))
+                finally:
+                    self._finish(chat, pick_id, burst, outcome)
+
+            retain_pick(deliver())
+            raise
+        self._finish(chat, pick_id, burst, outcome)
+        return replace_card(notice_adaptive_card(text, error=outcome is not PickOutcome.SELECTED))
 
     async def _start_pick(
         self, chat: str, tenant_id: uuid.UUID, user_id: str, name: str
@@ -321,15 +356,3 @@ class TeamsDmPick:
         )
         log.info("teams.dm.picked", agent=name)
         return PickOutcome.SELECTED, f"You chose {name}."
-
-    def _ending(
-        self,
-        chat: str,
-        pick_id: str,
-        burst: DmBurst[TeamsInbound] | None,
-        outcome: PickOutcome,
-        text: str,
-    ) -> AdaptiveCardInvokeResponse:
-        if pick_id and not self._finish(chat, pick_id, burst, outcome):
-            return toast("")
-        return replace_card(notice_adaptive_card(text, error=outcome is not PickOutcome.SELECTED))

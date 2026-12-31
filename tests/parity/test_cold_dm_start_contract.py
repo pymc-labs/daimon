@@ -41,33 +41,38 @@ CONVERSATION_READERS = {
 BURST_SETTLEMENTS = Counter(
     {
         f"{DISCORD}:DirectMessageCog.on_message:self._bursts.end(burst)": 2,
-        f"{DISCORD}:DirectMessageCog._finish_picker:burst.claim_pick(outcome)": 1,
-        f"{DISCORD}:DirectMessageCog._finish_picker:self._bursts.end(burst)": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker:burst.claim_pick(outcome, clicked=clicked)": 1,
         f"{DISCORD}:DirectMessageCog._finish_picker:self._bursts.detach(burst)": 1,
-        f"{DISCORD}:DirectMessageCog._finish_picker:detached.close()": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker:detached.release()": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker.deliver:detached.close()": 1,
+        f"{DISCORD}:DirectMessageCog._release_unsent_pick:self._bursts.detach(burst)": 1,
+        f"{DISCORD}:DirectMessageCog._release_unsent_pick:burst.release()": 1,
+        f"{DISCORD}:DirectMessageCog._release_unsent_pick.deliver:burst.close()": 1,
         f"{DISCORD}:DirectMessageCog._settle_lost_start:self._bursts.detach(burst)": 1,
         f"{DISCORD}:DirectMessageCog._settle_lost_start:detached.close()": 1,
         f"{SLACK}:handle_direct_message:bursts.end(burst)": 2,
         f"{SLACK}:_answer_burst:runtime.dm_bursts.end(burst)": 2,
         f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach(burst)": 1,
         f"{SLACK}:_tell_lost_cold_start:detached.close()": 1,
-        f"{SLACK}:_finish_picker:bursts.claim_card(card, burst, outcome)": 1,
-        f"{SLACK}:_finish_picker:bursts.end(burst)": 1,
+        f"{SLACK}:_finish_picker:bursts.claim_card(card, burst, outcome, clicked=clicked)": 1,
+        f"{SLACK}:_finish_picker.deliver:bursts.end(burst)": 1,
         f"{SLACK}:_finish_picker:bursts.detach(burst)": 1,
-        f"{SLACK}:_finish_picker:detached.close()": 1,
+        f"{SLACK}:_finish_picker:burst.release()": 1,
         f"{TEAMS}:TeamsApp._answer_burst:self._dm_bursts.end(burst)": 2,
-        f"{TEAMS}:TeamsApp.finish_dm_pick:self._dm_bursts.claim_card(card, burst, outcome)": 1,
+        f"{TEAMS}:TeamsApp.finish_dm_pick:self._dm_bursts.claim_card(card, burst, outcome, clicked=True)": 1,
         f"{TEAMS}:TeamsApp.finish_dm_pick:self._dm_bursts.refuse(burst)": 1,
         f"{TEAMS_PICK}:route_personal_chat:bursts.claim_card(card, burst, outcome)": 1,
         f"{TEAMS_PICK}:route_personal_chat:burst.end()": 1,
         f"{DEBOUNCE}:DmBursts.claim_card:burst.claim_pick(outcome)": 1,
+        f"{DEBOUNCE}:DmBursts.claim_card:burst.claim_pick(outcome, clicked=True)": 1,
         f"{DEBOUNCE}:DmBursts.end:burst.close()": 1,
         f"{DEBOUNCE}:DmBursts.refuse:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBursts.detach:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBursts.detach:burst.end()": 1,
         f"{DEBOUNCE}:DmBursts.detach_card:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBurst.refuse:self.end()": 1,
-        f"{DEBOUNCE}:DmBurst.close:self.end()": 1,
+        f"{DEBOUNCE}:DmBurst.close:self.release()": 1,
+        f"{DEBOUNCE}:DmBurst.release:self.end()": 1,
         f"{DEBOUNCE}:DmBurst._take:self.end()": 1,
     }
 )
@@ -77,11 +82,15 @@ BURST_SETTLEMENTS = Counter(
 SETTLEMENT_ORIGINS = {
     f"{DISCORD}:DirectMessageCog.on_message": ("burst = self._bursts.open(burst_key, message)",),
     f"{DISCORD}:DirectMessageCog._finish_picker": ("burst = pending.burst",),
+    f"{DISCORD}:DirectMessageCog._finish_picker.deliver": ("detached.close()",),
+    f"{DISCORD}:DirectMessageCog._release_unsent_pick": ("burst: DmBurst",),
+    f"{DISCORD}:DirectMessageCog._release_unsent_pick.deliver": ("burst.close()",),
     f"{DISCORD}:DirectMessageCog._settle_lost_start": ("self._bursts.detach(burst)",),
     f"{SLACK}:handle_direct_message": ("burst = bursts.open(key, event)",),
     f"{SLACK}:_answer_burst": ("burst: DmBurst",),
     f"{SLACK}:_tell_lost_cold_start": ("runtime.dm_bursts.detach(burst)",),
-    f"{SLACK}:_finish_picker": ("bursts.claim_card(card, burst, outcome)",),
+    f"{SLACK}:_finish_picker": ("bursts.claim_card(card, burst, outcome, clicked=clicked)",),
+    f"{SLACK}:_finish_picker.deliver": ("bursts.end(burst)",),
     f"{TEAMS}:TeamsApp._answer_burst": ("burst = self._dm_bursts.open(key, held[0])",),
     f"{TEAMS}:TeamsApp.finish_dm_pick": ("card = (chat, pick_id)",),
     f"{TEAMS_PICK}:route_personal_chat": ("card = (chat, pick_id)",),
@@ -100,6 +109,7 @@ BURST_FORWARDING = Counter(
         _flow("DirectMessageCog._discover", "DirectMessageCog._offer", "burst"): 1,
         _flow("DirectMessageCog._make_move", "DirectMessageCog._settle_lost_start", "burst"): 1,
         _flow("DirectMessageCog.on_message", "DirectMessageCog._open", "burst"): 1,
+        _flow("DirectMessageCog.on_message", "DirectMessageCog._release_unsent_pick", "burst"): 1,
         _flow("DirectMessageCog.on_message.answer", "DirectMessageCog._answer", "burst"): 1,
         _flow("DirectMessageCog.on_message", "DirectMessageCog._settle_lost_start", "burst"): 1,
         _flow("DirectMessageCog._open", "DirectMessageCog._discover", "burst"): 1,
@@ -111,8 +121,8 @@ BURST_FORWARDING = Counter(
         _flow("_answer_burst", "_pick", "burst", SLACK): 1,
         _flow("_answer_burst", "_tell_lost_cold_start", "burst", SLACK): 1,
         _flow("_pick", "_finish_picker", "burst", SLACK): 3,
-        _flow("handle_dm_agent_pick", "_finish_picker", "held", SLACK): 5,
-        _flow("TeamsDmPick._on_action", "TeamsDmPick._ending", "burst", TEAMS_PICK): 2,
+        _flow("handle_dm_agent_pick", "_finish_picker", "held", SLACK): 1,
+        _flow("handle_dm_agent_pick.complete", "_finish_picker", "held", SLACK): 1,
         f"{TEAMS}:TeamsApp._answer_burst->{TEAMS_PICK}:route_personal_chat:burst": 1,
     }
 )
@@ -128,7 +138,7 @@ BURST_BINDINGS = {
         "burst = self._bursts.open(burst_key, message)",
     },
     f"{SLACK}:handle_direct_message": {"burst = bursts.open(key, event)"},
-    f"{SLACK}:handle_dm_agent_pick": {"held = runtime.dm_bursts.card_burst(card)"},
+    f"{SLACK}:handle_dm_agent_pick": {"held = bursts.card_burst(card)"},
     f"{TEAMS}:TeamsApp._answer_burst": {"burst = self._dm_bursts.open(key, held[0])"},
 }
 
@@ -145,7 +155,7 @@ CALLER_ENDS = {
     f"{DISCORD}:DirectMessageCog.start_private_answer": "no waiting messages; presser sees busy and its outcome is logged",
     f"{SLACK}:_start_cold": "passes loss onward; waiting messages released, person told once, loss logged at the end",
     f"{SLACK}:_answer_burst": "releases waiting messages, tells once, logs",
-    f"{SLACK}:handle_dm_agent_pick": "releases waiting messages, tells once, logs",
+    f"{SLACK}:_start_dm_pick": "passes loss to the claimed picker ending",
 }
 
 
@@ -223,6 +233,18 @@ def _analyze(sources: Mapping[str, str]) -> tuple[dict[str, ast.AST], list[Call]
             def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
                 self.aliases[-1].update(_import_names(node, self.path))
 
+            def visit_Assign(self, node: ast.Assign) -> None:
+                self.generic_visit(node)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        scope = f"{self.path}:{'.'.join(self.scope)}"
+                        if isinstance(node.value, (ast.Name, ast.Attribute)):
+                            self.aliases[-1][target.id] = _resolve(
+                                node.value, scope, self.aliases[-1], module_paths
+                            )
+                        else:
+                            self.aliases[-1].pop(target.id, None)
+
             def generic_visit(self, node: ast.AST) -> None:
                 self.parents.append(node)
                 super().generic_visit(node)
@@ -288,6 +310,8 @@ def _resolve(
         name = func.id
         imported = aliases.get(name)
         if imported:
+            if ":" in imported:
+                return imported
             mod, _, member = imported.rpartition(".")
             if mod in modules:
                 return f"{modules[mod]}:{member}"
@@ -396,9 +420,21 @@ def _end_for(key: str, funcs: Mapping[str, ast.AST], calls: list[Call], wrappers
         # The nested choose() settles this pick through the picker ending.
         prefix = key.rsplit(".", 1)[0]
         if any(
-            call.owner == f"{prefix}.choose" and call.target.endswith("._settle") for call in calls
+            call.owner == f"{prefix}.choose.complete" and call.target.endswith("._settle")
+            for call in calls
         ):
             return "passes lost to the picker settlement; releases, tells once, logs"
+    if key == f"{SLACK}:_start_dm_pick":
+        assert (
+            "if started is None:\n        return (PickOutcome.LOST, COLD_DM_START_LOST)"
+            in ast.unparse(node)
+        )
+        assert any(
+            call.owner == f"{SLACK}:handle_dm_agent_pick.complete"
+            and call.target == f"{SLACK}:_finish_picker"
+            for call in calls
+        )
+        return "passes loss to the claimed picker ending"
     if key.endswith("._restart") and any(target.endswith("._suppress") for target in targets):
         return "no waiting messages; the restart card tells and the loss is logged"
     if key.endswith(".start_private_answer") and any(
@@ -483,7 +519,7 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
             "refuse_and_end",
             "claim_card",
         }
-        direct = object_call and func.attr in {"end", "close", "refuse", "claim_pick"}
+        direct = object_call and func.attr in {"end", "close", "release", "refuse", "claim_pick"}
         if not (settling or direct):
             continue
         if settling:
@@ -584,7 +620,7 @@ def _assert_burst_flow(funcs: Mapping[str, ast.AST], calls: list[Call]) -> None:
     if f"{DISCORD}:DirectMessageCog._offer" in funcs:
         offer = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._offer"])
         assert "_PendingSelection(message, monotonic() + SELECTION_SECONDS, burst=burst)" in offer
-        assert "self._settle(pending, row)" in offer
+        assert "self._settle(pending, row, clicked=True)" in offer
 
 
 def test_every_burst_settlement_holds_its_own_object() -> None:
@@ -616,7 +652,7 @@ def test_every_burst_settlement_holds_its_own_object() -> None:
     assert "self._finish_picker(pending," in discord_settle
     teams_pick = ast.unparse(funcs[f"{TEAMS_PICK}:TeamsDmPick._on_action"])
     assert "burst = self._held(chat, pick_id)" in teams_pick
-    assert "self._ending(chat, pick_id, burst," in teams_pick
+    assert "self._finish(chat, pick_id, burst, outcome)" in teams_pick
     teams_getter = ast.unparse(funcs[f"{TEAMS}:TeamsApp.held_dm_pick"])
     assert "self._dm_bursts.card_burst((chat, pick_id))" in teams_getter
     teams_offer = ast.unparse(funcs[f"{TEAMS_PICK}:route_personal_chat"])
@@ -629,15 +665,15 @@ def test_every_burst_settlement_holds_its_own_object() -> None:
 def _assert_slack_card_origin(handler: ast.AST) -> None:
     code = ast.unparse(handler)
     assert "card = (team_id, channel_id, user_id, message_ts)" in code
-    assert "held = runtime.dm_bursts.card_burst(card)" in code
+    assert "held = bursts.card_burst(card)" in code
     assert "_finish_picker(runtime, client, card, held," in code
 
 
 def test_a_by_person_slack_pick_lookup_fails_the_source_scan() -> None:
     source = (ROOT / SLACK).read_text(encoding="utf-8")
     mutated = source.replace(
-        "held = runtime.dm_bursts.card_burst(card)",
-        "held = runtime.dm_bursts._open.get((team_id, channel_id, user_id))",
+        "held = bursts.card_burst(card)",
+        "held = bursts._open.get((team_id, channel_id, user_id))",
     )
     assert mutated != source
     funcs, _, _ = _analyze({SLACK: mutated})
@@ -758,7 +794,6 @@ def test_lost_paths_only_use_the_shared_settlers() -> None:
         (f"{DISCORD}:DirectMessageCog.on_message", "lost_start is not None", "_settle_lost_start"),
         (f"{DISCORD}:DirectMessageCog._make_move", "lost or failed", "_settle_lost_start"),
         (f"{SLACK}:_answer_burst", "conversation is None", "_tell_lost_cold_start"),
-        (f"{SLACK}:handle_dm_agent_pick", "started is None", "_finish_picker"),
     ):
         branches = [
             item
@@ -853,3 +888,72 @@ def test_discarded_import_forms_fail(body: str) -> None:
     }
     with pytest.raises(AssertionError, match="lost start result discarded"):
         _check_sources(source, {})
+
+
+_PICK_WRITERS = {
+    f"{DISCORD}:DirectMessageCog._offer.start_pick": f"{DISCORD}:DirectMessageCog._offer.choose.complete",
+    f"{SLACK}:_start_dm_pick": f"{SLACK}:handle_dm_agent_pick.complete",
+    f"{TEAMS_PICK}:TeamsDmPick._start_pick": f"{TEAMS_PICK}:TeamsDmPick._on_action.complete",
+}
+_PICK_RESERVATIONS = {
+    f"{DISCORD}:DirectMessageCog._offer.choose": "burst.begin_pick()",
+    f"{SLACK}:handle_dm_agent_pick": "bursts.begin_card_pick(card, held)",
+    f"{TEAMS_PICK}:TeamsDmPick._on_action": "self._begin(chat, pick_id, burst)",
+}
+
+
+def _assert_picker_writers(funcs: Mapping[str, ast.AST], calls: list[Call]) -> None:
+    for writer, allowed in _PICK_WRITERS.items():
+        assert [call.owner for call in calls if call.target == writer] == [allowed], writer
+    assert {call.owner for call in calls if call.target == f"{TEAMS_PICK}:_pin"} == {
+        f"{TEAMS_PICK}:route_personal_chat",
+        f"{TEAMS_PICK}:TeamsDmPick._start_pick",
+    }
+    for handler, reserve in _PICK_RESERVATIONS.items():
+        statements = _local_nodes(funcs[handler])
+        retained = [
+            node
+            for node in statements
+            if isinstance(node, ast.Call) and ast.unparse(node) == "retain_pick(complete())"
+        ]
+        guards = [
+            node
+            for node in statements
+            if isinstance(node, ast.If) and ast.unparse(node.test) == f"not {reserve}"
+        ]
+        assert len(guards) == len(retained) == 1, handler
+        assert isinstance(guards[0].body[-1], ast.Return), handler
+        assert guards[0].lineno < retained[0].lineno, handler
+
+
+def test_only_the_reserved_click_can_call_each_picker_writer() -> None:
+    funcs, calls, _ = _inventory()
+    _assert_picker_writers(funcs, calls)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        """async def another_handler(runtime, client, card):
+    write = _start_dm_pick
+    await write(runtime, client, card, "daimon")
+""",
+        """async def helper(runtime, client, card):
+    await _start_dm_pick(runtime, client, card, "daimon")
+async def another_handler(runtime, client, card):
+    await helper(runtime, client, card)
+""",
+        """async def another_handler(runtime, client, card):
+    await _start_dm_pick(runtime, client, card, "daimon")
+""",
+    ],
+    ids=["aliased-writer", "helper", "another-caller"],
+)
+def test_picker_writer_scan_rejects_an_unreserved_call(extra: str) -> None:
+    sources = {
+        path: (ROOT / path).read_text(encoding="utf-8") for path in (DISCORD, SLACK, TEAMS_PICK)
+    }
+    sources[SLACK] += "\n" + extra
+    funcs, calls, _ = _analyze(sources)
+    with pytest.raises(AssertionError, match="_start_dm_pick"):
+        _assert_picker_writers(funcs, calls)
