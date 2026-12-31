@@ -15,7 +15,8 @@ class Edge:
 
     Observed (`probes/manual/gemini_background_agent.py`): both creates answer 200 with
     an `id`, and a cancel answers 200, after which the run reads `cancelled`.
-    Synthetic: every id, the 503 body, and whatever a test puts in `responses`, `reads`
+    Synthetic: every id, an error status and its body (`responses` takes a status, an
+    object, or the raw bytes of a 200), and whatever a test puts in `responses`, `reads`
     and `environment` (a self-hosted environment's `environment_key` has no probe).
     """
 
@@ -25,7 +26,7 @@ class Edge:
         self.uploads: list[bytes] = []
         self.cancels: list[str] = []
         self.environment: Object = {"id": "e1"}
-        self.responses: deque[Object | int] = deque()
+        self.responses: deque[Object | int | bytes] = deque()
         self.reads: dict[str, Object] = {}
         self.fail_connection = False
         self.answered = asyncio.Event()
@@ -55,7 +56,9 @@ class Edge:
                 return httpx.Response(
                     reply, json={"error": {"code": reply, "message": "Unavailable"}}
                 )
-            self.reads[str(reply["id"])] = reply
+            if isinstance(reply, bytes):
+                return httpx.Response(200, content=reply)
+            self.reads[str(reply.get("id"))] = reply
             return httpx.Response(200, json=reply)
         if request.method == "POST" and path.endswith("/cancel"):
             id_ = path.split("/")[-2]

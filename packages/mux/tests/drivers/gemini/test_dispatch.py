@@ -2,9 +2,11 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
+from itertools import product
 from typing import Any, Literal
 
 import httpx
@@ -17,6 +19,7 @@ from mux.contracts.receipts import OperationStatus
 from mux.contracts.resources import (
     Agent,
     AgentSpec,
+    EnvironmentSpec,
     MCPConnection,
     SessionSpec,
     SkillUpload,
@@ -28,6 +31,7 @@ from mux.drivers.gemini.mcp_auth import RedactedCredential
 from mux.drivers.gemini.storage import ALL, Keys, Records
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
+    EnvironmentListing,
     Object,
     SDKTransport,
     Transport,
@@ -71,7 +75,8 @@ class Check:
         self.made_entered = asyncio.Event()
         self.made_release: asyncio.Event | None = None
         self.requests: list[tuple[DispatchFacts, bytes]] = []
-        self.environments: list[tuple[DispatchFacts, bytes]] = []
+        # A self-hosted environment is made for no session, so without facts.
+        self.environments: list[tuple[DispatchFacts | None, bytes]] = []
         self.uploads: list[tuple[DispatchFacts, str, str, bytes]] = []
 
     async def session(self, session_id: str) -> None:
@@ -103,7 +108,7 @@ class Check:
             raise ContainmentRefused(self.facts().session_id, "interaction")
 
     async def environment(self, config: Mapping[str, JsonValue]) -> None:
-        self.environments.append((self.facts(), wire_bytes(config)))
+        self.environments.append((dispatch_facts.get(), wire_bytes(config)))
         if self.refuse == "environment":
             raise ContainmentRefused(self.facts().session_id, "environment")
 
@@ -114,9 +119,10 @@ class Check:
 
 
 # A first turn's reply also names the environment the interaction made for itself.
+# Everything the provider made is reported before the interaction is judged.
 MADE = [
-    ("interaction", "i1", "002566d0de0c598e"),
     ("environment", "e1", "002566d0de0c598e"),
+    ("interaction", "i1", "002566d0de0c598e"),
 ]
 
 
@@ -287,29 +293,114 @@ async def test_made_finishes_when_cancelled_after_the_edge_returns(
         assert record.current == "i1"
 
 
-async def test_skill_preparation_uses_facts_from_before_archive_read(harness: Harness) -> None:
+@pytest.mark.parametrize("change", ["turn", "environment"])
+async def test_skill_preparation_uses_facts_from_after_archive_read(
+    harness: Harness, change: Literal["turn", "environment"]
+) -> None:
     edge, check, _, storage, _ = harness
 
     class FilesChangingSession(Files):
         async def __call__(self, scope: Scope, skill: SkillRef) -> SkillUpload:
             async with storage.transaction() as records:
                 (record,) = records.sessions.values()
-                record.current = "changed-after-lock"
+                if change == "turn":
+                    record.current = "i9"
+                else:
+                    record.environment_id = "e9"
             return await super().__call__(scope, skill)
 
     ma = driver(harness, files=FilesChangingSession(LARGE))
     (pin,) = await pins(ma, LARGE)
     spec = session_spec(await agent_for(ma)).model_copy(update={"skills": (pin,)})
-    check.refuse = "environment"
+    check.refuse = "environment" if change == "turn" else "upload"
     with pytest.raises(ContainmentRefused):
         await ma.sessions.create(SCOPE, spec, key="session")
     async with storage.read() as records:
-        (record,) = records.sessions.values()
-    assert record.current == "changed-after-lock"
-    assert [facts for facts, _ in check.environments] == [
-        DispatchFacts(record.session.ref.id, None, None)
+        (session_id,) = records.sessions
+    # Another create made the environment meanwhile: nothing is posted for this one.
+    assert [facts for facts, _ in check.environments] == (
+        [DispatchFacts(session_id, None, "i9")] if change == "turn" else []
+    )
+    assert [(facts, id_) for facts, id_, _, _ in check.uploads] == (
+        [] if change == "turn" else [(DispatchFacts(session_id, "e9", None, pin), "e9")]
+    )
+    assert edge.environments == edge.uploads == []
+
+
+class InterruptedStorage(MemoryStorage):
+    """Lets `interrupt` finish just before the first lock asked for once `due` says so."""
+
+    due: Callable[[], bool] | None = None
+    interrupt: Callable[[], Awaitable[object]]
+
+    @asynccontextmanager
+    async def transaction(
+        self, keys: Keys = ALL, *, after_dispatch: bool = False
+    ) -> AsyncIterator[Records]:
+        if self.due is not None and self.due():
+            self.due = None
+            await self.interrupt()
+        async with super().transaction(keys, after_dispatch=after_dispatch) as records:
+            yield records
+
+    def saved_environment(self) -> bool:
+        return any(r.environment_id is not None for r in self._records.sessions.values())
+
+
+async def test_a_private_file_upload_sees_the_turn_that_ran_before_it(harness: Harness) -> None:
+    edge, check, sdk, _, state = harness
+    storage = InterruptedStorage()
+    ma = GeminiManagedAgents(sdk, storage=storage, state_store=state, account_scope_id="project")
+    spec = session_spec(await agent_for(ma), allowed={})
+    session = await ma.sessions.create(SCOPE, spec, key="session")
+    edge.responses.append(native())
+    storage.interrupt = lambda: ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    storage.due = iter([False, True]).__next__  # between `place_file`'s two transactions
+    assert await ma.sessions.place_file(SCOPE, session.ref, "private/local", b"private bytes")
+    assert storage.due is None
+    assert [(facts, id_) for facts, id_, _, _ in check.uploads] == [
+        (DispatchFacts(session.ref.id, "e1", "i1"), "e1")
     ]
-    assert edge.environments == []
+    assert len(edge.posts) == len(edge.uploads) == 1
+
+
+@pytest.mark.parametrize("change", ["turn", "environment"])
+async def test_a_skill_upload_sees_the_session_as_it_is_now(
+    harness: Harness, change: Literal["turn", "environment"]
+) -> None:
+    edge, check, sdk, _, state = harness
+    storage = InterruptedStorage()
+    ma = GeminiManagedAgents(
+        sdk,
+        storage=storage,
+        state_store=state,
+        account_scope_id="project",
+        skill_files=Files(LARGE),
+    )
+    (pin,) = await pins(ma, LARGE)
+    spec = session_spec(await agent_for(ma)).model_copy(update={"skills": (pin,)})
+
+    async def interrupt() -> None:
+        async with storage.transaction() as records:
+            (record,) = records.sessions.values()
+            if change == "turn":
+                record.current = "i9"
+            else:
+                record.environment_id = "e9"
+
+    storage.interrupt, storage.due = interrupt, storage.saved_environment
+    check.refuse = "upload"
+    with pytest.raises(ContainmentRefused):
+        await ma.sessions.create(SCOPE, spec, key="session")
+    async with storage.read() as records:
+        (session_id,) = records.sessions
+    assert [(facts, id_) for facts, id_, _, _ in check.uploads] == [
+        (DispatchFacts(session_id, "e1", "i9", pin), "e1")
+        if change == "turn"
+        else (DispatchFacts(session_id, "e9", None, pin), "e9")
+    ]
+    assert len(edge.environments) == 1
+    assert edge.uploads == []
 
 
 async def test_made_runs_when_cancelled_after_acceptance_before_sdk_returns(
@@ -514,7 +605,7 @@ async def test_standalone_made_refusal_reaches_caller_after_accepted_receipt(
             await FlashTransport(sdk, accounting).create(direct_request())
     finally:
         dispatch_facts.reset(token)
-    assert refused.value.resource_id == "i1"
+    assert refused.value.resource_id == "e1"
     assert len(edge.posts) == 1
     assert check.objects == MADE
     assert [(r.outcome, r.interaction_id, r.sent) for r in accounting.receipts] == [
@@ -715,20 +806,38 @@ async def test_a_retry_waiting_on_a_defective_acceptance_is_never_overwritten(
     assert len(edge.posts) == 1
 
 
-async def test_an_unknown_model_after_the_id_never_loses_the_acceptance(harness: Harness) -> None:
-    edge, _, sdk, storage, state = harness
+@pytest.mark.parametrize("raises", [False, True])
+async def test_a_failing_model_lookup_never_loses_the_acceptance(
+    harness: Harness, raises: bool
+) -> None:
+    edge, check, sdk, storage, state = harness
+    asked: list[str] = []
+
+    def lookup(interaction: str) -> ModelRef | None:
+        asked.append(interaction)
+        if raises:
+            raise LookupError("model store is down")
+        return None
+
     ma = GeminiManagedAgents(
         sdk,
         storage=storage,
         state_store=state,
         account_scope_id="project",
-        model_for_interaction=lambda _: None,
+        model_for_interaction=lookup,
     )
     session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
     edge.responses.append(native())
-    with pytest.raises(ProviderError) as error:
+    with pytest.raises(LookupError if raises else ProviderError) as error:
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
-    assert error.value.native_code == "unknown_selected_model"
+    assert str(error.value) == (
+        "model store is down" if raises else "provider error: upstream (unknown_selected_model)"
+    )
+    assert asked == ["i1"]
+    assert check.objects == MADE
+    assert len(edge.posts) == 1
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None and operation.operation.status == "accepted"
     async with storage.read() as records:
         record = records.sessions[session.ref.id]
     assert (record.current, record.unknown_delivery) == ("i1", False)
@@ -996,7 +1105,7 @@ async def test_an_unsafe_id_is_never_recorded_by_a_read(
     assert (snapshot.state, snapshot.active_root_turn) == ("idle", None)
     async with storage.read() as records:
         assert records.sessions[session.ref.id].environment_id == "e1"
-    assert check.objects == MADE[:1]
+    assert check.objects == MADE[1:]
 
 
 @pytest.mark.parametrize("checked", [True, False])
@@ -1174,8 +1283,14 @@ async def test_an_id_holding_a_secret_is_refused_and_never_reported(
     assert check.objects == []
 
 
-async def test_an_unsafe_interaction_id_leaves_the_delivery_unknown(harness: Harness) -> None:
+@pytest.mark.parametrize("refuse", [False, True])
+async def test_an_unsafe_interaction_id_leaves_the_delivery_unknown(
+    harness: Harness, refuse: bool
+) -> None:
     edge, check, sdk, storage, state = harness
+    if refuse:
+        # A refusal to note the environment is not a refusal of the create.
+        check.refuse = "made"
     accounting = Accounting()
     ma = driver(harness, transport=FlashTransport(sdk, accounting))
     session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
@@ -1192,7 +1307,8 @@ async def test_an_unsafe_interaction_id_leaves_the_delivery_unknown(harness: Har
     assert [(r.outcome, r.interaction_id, r.sent) for r in accounting.receipts] == [
         ("unknown", None, True)
     ]
-    assert check.objects == []
+    # The environment it made is known, so the host can clean it up.
+    assert check.objects == MADE[:1]
     assert len(edge.posts) == 1
 
 
@@ -1251,9 +1367,10 @@ async def test_without_a_check_creates_are_unchanged() -> None:
         ({"type": "remote", "sources": []}, True),
         (None, True),
         ("e1", False),
+        ({"type": "remote", "environment_id": "e1", "network": {"allowlist": []}}, False),
         ("e2", True),
     ],
-    ids=["inline", "absent", "same", "different"],
+    ids=["inline", "absent", "same", "same-storage-object", "different"],
 )
 @pytest.mark.parametrize("refuse", [False, True])
 async def test_an_environment_the_interaction_made_is_reported(
@@ -1268,10 +1385,10 @@ async def test_an_environment_the_interaction_made_is_reported(
         check.refuse = "made"
     with dispatching(DispatchFacts("session", None, None)) as completion:
         await sdk.create(request)
-    assert check.objects == (MADE if reported else MADE[:1])
+    assert check.objects == (MADE if reported else MADE[1:])
     if refuse:
         assert isinstance(completion.error, ContainmentRefused)
-        assert completion.error.resource_id == "i1"
+        assert completion.error.resource_id == ("e1" if reported else "i1")
 
 
 async def test_an_unsafe_inline_environment_id_keeps_the_acceptance(harness: Harness) -> None:
@@ -1282,13 +1399,383 @@ async def test_an_unsafe_inline_environment_id_keeps_the_acceptance(harness: Har
     with pytest.raises(ProviderError) as error:
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
     assert error.value.native_code == "unsafe_identity"
-    assert check.objects == MADE[:1]
+    assert check.objects == MADE[1:]
     operation = await state.get_operation(SCOPE, "send")
     assert operation is not None and operation.operation.status == "accepted"
     async with storage.read() as records:
         record = records.sessions[session.ref.id]
     assert (record.current, record.environment_id, record.unknown_delivery) == ("i1", None, False)
     assert record.session.state == "running"
+
+
+async def test_an_empty_environment_id_is_a_defect_and_not_another_environment(
+    harness: Harness,
+) -> None:
+    edge, check, _, storage, state = harness
+    ma = driver(harness)
+    spec = session_spec(await agent_for(ma), allowed={})
+    session = await ma.sessions.create(SCOPE, spec, key="session")
+    edge.responses.append(native(status="in_progress", environment_id=""))
+    with pytest.raises(ProviderError) as error:
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert (error.value.category, error.value.native_code) == ("upstream", "malformed_interaction")
+    assert json.loads(edge.posts[0])["environment"] == "e1"
+    assert check.objects == MADE  # `e1` when the session was prepared, then the interaction
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None and operation.operation.status == "accepted"
+    # A read that repeats the defect says the same, and the run stays cancellable.
+    with pytest.raises(ProviderError) as read:
+        await ma.events.reconcile(SCOPE, session.ref)
+    assert read.value.native_code == "malformed_interaction"
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert (record.current, record.environment_id, record.unknown_delivery) == ("i1", "e1", False)
+    assert record.session.state == "running"
+    receipt = await ma.events.cancel(SCOPE, session.ref, turn_id="i1", key="cancel")
+    assert (receipt.status, edge.cancels) == ("requested", ["i1"])
+    edge.reads["i1"] = native(status="cancelled")
+    assert (await ma.events.reconcile(SCOPE, session.ref)).state == "idle"
+    assert len(edge.posts) == 1
+
+
+class Requesting:
+    """The transport under test, with the request's environment in one of its four shapes."""
+
+    def __init__(self, sdk: SDKTransport, environment: JsonValue) -> None:
+        self.sdk, self.environment = sdk, environment
+        self.dispatch_check = sdk.dispatch_check
+
+    async def create(self, request: Mapping[str, JsonValue]) -> Object:
+        body = {k: v for k, v in request.items() if k != "environment"}
+        if self.environment is not None:
+            body["environment"] = self.environment
+        return await self.sdk.create(body)
+
+    async def get(self, interaction_id: str) -> Object:
+        return await self.sdk.get(interaction_id)
+
+    async def cancel(self, interaction_id: str) -> Object:
+        return await self.sdk.cancel(interaction_id)
+
+    async def open_stream(
+        self, interaction_id: str, *, after: str | None = None
+    ) -> AsyncIterator[Object]:
+        return await self.sdk.open_stream(interaction_id, after=after)
+
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        return await self.sdk.list_files(environment_id, path)
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self.sdk.open_file(environment_id, path)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    raised: str | None
+    operation: str
+    current: str | None
+    unknown_delivery: bool
+    state: str
+
+
+OBSERVED = Outcome(None, "accepted", "i1", False, "idle")
+SAVED_MALFORMED = Outcome(
+    "provider error: upstream (malformed_interaction)", "accepted", "i1", False, "running"
+)
+SAVED_UNSAFE = Outcome(
+    "provider error: upstream (unsafe_identity)", "accepted", "i1", False, "running"
+)
+REPLACED = Outcome("Gemini silently changed the reused environment.", "sent", None, True, "idle")
+UNKNOWN = Outcome(None, "outcome_unknown", None, True, "idle")
+
+ABSENT = object()
+INTERACTIONS: dict[str, Any] = {
+    "safe": "i1",
+    "secret": "id-dispatch-fixture-key",
+    "missing": ABSENT,
+    "empty": "",
+    "number": 7,
+}
+ENVIRONMENTS: dict[str, Any] = {
+    "missing": ABSENT,
+    "null": None,
+    "empty": "",
+    "same": "e1",
+    "other": "e2",
+    "secret": "env-dispatch-fixture-key",
+    "number": 7,
+}
+REQUESTED: dict[str, JsonValue] = {
+    "none": None,
+    "string": "e1",
+    "storage": {"type": "remote", "environment_id": "e1", "network": {"allowlist": []}},
+    "inline": {"type": "remote", "sources": []},
+}
+I1 = ("interaction", "i1", "002566d0de0c598e")
+E2 = ("environment", "e2", "002566d0de0c598e")
+ANY = tuple(REQUESTED)
+NAMED, INLINE = ("string", "storage"), ("none", "inline")
+NOT_OTHER = ("missing", "null", "empty", "same", "secret", "number")
+NO_SAFE_ID = ("secret", "missing", "empty", "number")
+#: interaction ids, reply environments, request environments
+#: -> `made`, outcome, the environment the record keeps
+IDENTITIES: list[
+    tuple[
+        tuple[str, ...],
+        tuple[str, ...],
+        tuple[str, ...],
+        list[tuple[str, str, str]],
+        Outcome,
+        str | None,
+    ]
+] = [
+    (("safe",), ("missing", "null", "same"), NAMED, [I1], OBSERVED, "e1"),
+    (("safe",), ("missing", "null"), INLINE, [I1], OBSERVED, None),
+    (("safe",), ("empty", "number"), NAMED, [I1], SAVED_MALFORMED, "e1"),
+    (("safe",), ("empty", "number"), INLINE, [I1], SAVED_MALFORMED, None),
+    (("safe",), ("secret",), NAMED, [I1], SAVED_UNSAFE, "e1"),
+    (("safe",), ("secret",), INLINE, [I1], SAVED_UNSAFE, None),
+    (("safe",), ("other",), INLINE, [E2, I1], OBSERVED, "e2"),
+    (("safe",), ("other",), NAMED, [E2, I1], REPLACED, None),
+    (NO_SAFE_ID, NOT_OTHER, ANY, [], UNKNOWN, None),
+    (NO_SAFE_ID, ("other",), ANY, [E2], UNKNOWN, None),
+]
+CELLS = [
+    pytest.param(*cell, made, outcome, kept, id="-".join(cell))
+    for interactions, environments, requests, made, outcome, kept in IDENTITIES
+    for cell in product(interactions, environments, requests)
+    # A request that names no environment has none for the reply to repeat.
+    if not (cell[1] == "same" and cell[2] in INLINE)
+]
+
+
+def test_every_reply_identity_has_one_expected_outcome() -> None:
+    assert len({cell.id for cell in CELLS}) == len(CELLS) == 130
+
+
+@pytest.mark.parametrize(
+    ("interaction", "environment", "requested", "made", "outcome", "kept"), CELLS
+)
+async def test_reply_identities(
+    harness: Harness,
+    interaction: str,
+    environment: str,
+    requested: str,
+    made: list[tuple[str, str, str]],
+    outcome: Outcome,
+    kept: str | None,
+) -> None:
+    edge, check, sdk, storage, state = harness
+    ma = driver(harness, transport=Requesting(sdk, REQUESTED[requested]))
+    session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    reply = {
+        **native(),
+        "id": INTERACTIONS[interaction],
+        "environment_id": ENVIRONMENTS[environment],
+    }
+    edge.responses.append({k: v for k, v in reply.items() if v is not ABSENT})
+    raised = None
+    try:
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    except ContinuityLost as error:
+        (raised,) = error.evidence
+    except ProviderError as error:
+        raised = str(error)
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert check.objects == made
+    assert (
+        Outcome(
+            raised,
+            operation.operation.status,
+            record.current,
+            record.unknown_delivery,
+            record.session.state,
+        )
+        == outcome
+    )
+    assert record.environment_id == kept
+    assert len(edge.posts) == 1
+
+
+def without_id(**id_: JsonValue) -> Object:
+    """The undecodable reply with no usable id; it still names an environment."""
+    return {**{k: v for k, v in undecodable().items() if k != "id"}, **id_}
+
+
+@pytest.mark.parametrize("flash", [False, True])
+@pytest.mark.parametrize(
+    ("body", "made"),
+    [
+        (without_id(), MADE[:1]),
+        (without_id(id=""), MADE[:1]),
+        (without_id(id=7), MADE[:1]),
+        ({"error": {"code": 403, "message": "Refused", "status": "PERMISSION_DENIED"}}, []),
+        (b"[]", []),
+        (b"<html>", []),
+        (b"", []),
+        (b"[" * 200_000, []),
+    ],
+    ids=["missing", "empty", "number", "error-body", "list", "not-json", "no-body", "too-deep"],
+)
+async def test_a_reply_without_a_usable_id_is_never_a_refusal(
+    harness: Harness, body: Object | bytes, made: list[tuple[str, str, str]], flash: bool
+) -> None:
+    edge, check, _, storage, state = harness
+    accounting = Accounting()
+    edge.responses.append(body)
+    async with protected(edge, check) as sdk:
+        ma = driver(harness, transport=FlashTransport(sdk, accounting) if flash else sdk)
+        session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+        receipt = await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+        with pytest.raises(UnsupportedCapability) as blocked:
+            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="second")
+    assert (receipt.status, receipt.input_ids) == ("outcome_unknown", ())
+    assert blocked.value.missing == ("unreconciled_delivery",)
+    assert check.objects == made
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None and operation.operation.status == "outcome_unknown"
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert (record.current, record.unknown_delivery) == (None, True)
+    assert [(r.outcome, r.sent, r.http_status) for r in accounting.receipts] == (
+        [("unknown", True, None)] if flash else []
+    )
+    assert len(edge.posts) == 1
+
+
+@pytest.mark.parametrize("flash", [False, True])
+@pytest.mark.parametrize(
+    ("status", "native"), [(400, "http_400"), (401, "http_401"), (403, "http_403")]
+)
+async def test_an_error_status_is_still_a_refusal_that_made_nothing(
+    harness: Harness, status: int, native: str, flash: bool
+) -> None:
+    edge, check, _, _, _ = harness
+    accounting = Accounting()
+    edge.responses.append(status)
+    async with protected(edge, check) as sdk:
+        ma = driver(harness, transport=FlashTransport(sdk, accounting) if flash else sdk)
+        session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+        with pytest.raises(ProviderError) as error:
+            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert error.value.native_error_code == native
+    assert check.objects == []
+    await assert_failed(harness, "send", session.ref.id)
+    assert [(r.outcome, r.sent, r.http_status) for r in accounting.receipts] == (
+        [("refused", True, status)] if flash else []
+    )
+    assert len(edge.posts) == 1
+
+
+async def test_a_file_placed_during_the_create_keeps_its_environment(harness: Harness) -> None:
+    edge, check, sdk, _, state = harness
+    storage = InterruptedStorage()
+    ma = GeminiManagedAgents(sdk, storage=storage, state_store=state, account_scope_id="project")
+    session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    edge.responses.append(native(environment_id="e2"))
+    storage.interrupt = lambda: ma.sessions.place_file(
+        SCOPE, session.ref, "private/local", b"private bytes"
+    )
+    storage.due = lambda: bool(edge.posts)  # the reply is in; the send asks for the lock to save
+    with pytest.raises(ContinuityLost) as lost:
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert lost.value.evidence == ("Gemini silently changed the reused environment.",)
+    assert "environment_id" not in json.loads(edge.posts[0])["environment"]
+    assert check.objects == [
+        ("environment", "e2", "002566d0de0c598e"),
+        ("interaction", "i1", "002566d0de0c598e"),
+        ("environment", "e1", "002566d0de0c598e"),
+    ]
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None and operation.operation.status == "sent"
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert (record.current, record.environment_id, record.unknown_delivery) == (None, "e1", True)
+    assert list(record.placed) == ["private/local"]
+    assert len(edge.posts) == len(edge.uploads) == 1
+
+
+async def self_hosted_session(ma: GeminiManagedAgents, edge: Edge) -> ResourceRef:
+    """A session whose first request names `e1`, which its record does not hold yet."""
+    edge.environment = {"id": "e1", "environment_key": "worker-fixture-key"}
+    environment = await ma.environments.create(
+        SCOPE,
+        EnvironmentSpec(name="sandbox", execution="self_hosted", purpose="eval"),
+        key="environment",
+    )
+    spec = session_spec(await agent_for(ma)).model_copy(update={"environment": environment.ref})
+    return (await ma.sessions.create(SCOPE, spec, key="session")).ref
+
+
+@pytest.mark.parametrize("read", ["e2", "e1"])
+@pytest.mark.parametrize("reply", ["undecodable", "no-environment"])
+async def test_a_first_acceptance_keeps_the_environment_its_request_named(
+    harness: Harness, reply: Literal["undecodable", "no-environment"], read: str
+) -> None:
+    edge, check, _, storage, state = harness
+    async with protected(edge, check) as sdk:
+        ma = driver(harness, transport=sdk)
+        session = await self_hosted_session(ma, edge)
+        if reply == "undecodable":
+            edge.responses.append({**undecodable(status="in_progress"), "environment_id": "e2"})
+            with pytest.raises(ProviderError) as error:
+                await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert error.value.native_code == "gcs_transform_echo"
+            assert check.objects == [MADE[0], E2, I1]
+        else:
+            edge.responses.append(native(status="in_progress", environment_id=None))
+            await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert check.objects == MADE
+        assert json.loads(edge.posts[0])["environment"] == "e1"
+        operation = await state.get_operation(SCOPE, "send")
+        assert operation is not None and operation.operation.status == "accepted"
+        async with storage.read() as records:
+            record = records.sessions[session.id]
+        assert (record.current, record.environment_id) == ("i1", "e1")
+        assert (record.session.state, record.unknown_delivery) == ("running", False)
+        edge.reads["i1"] = native(environment_id=read)
+        if read == "e2":
+            with pytest.raises(ContinuityLost) as lost:
+                await ma.events.reconcile(SCOPE, session)
+            assert lost.value.evidence == ("Gemini replaced the reused workspace.",)
+        else:
+            assert (await ma.events.reconcile(SCOPE, session)).state == "idle"
+    async with storage.read() as records:
+        assert records.sessions[session.id].environment_id == "e1"
+
+
+@pytest.mark.parametrize("read", ["e2", "e1"])
+async def test_a_recovered_acceptance_is_compared_with_the_environment_it_named(
+    harness: Harness, read: str
+) -> None:
+    edge, _, sdk, storage, _ = harness
+    state = HeldStateStore()
+    ma = GeminiManagedAgents(sdk, storage=storage, state_store=state, account_scope_id="project")
+    session = await self_hosted_session(ma, edge)
+    edge.responses.append(native())
+    sending = asyncio.create_task(ma.events.send(SCOPE, session, (MESSAGE,), key="send"))
+    accepted = asyncio.create_task(state.accepted.wait())
+    await asyncio.wait((sending, accepted), return_when=asyncio.FIRST_COMPLETED)
+    assert accepted.done()
+    sending.cancel()  # after the operation is accepted, before the session is saved
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    edge.reads["i1"] = native(environment_id=read)
+    if read == "e2":
+        with pytest.raises(ContinuityLost) as lost:
+            await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
+        assert lost.value.evidence == ("Gemini replaced the reused workspace.",)
+    else:
+        assert (await ma.events.send(SCOPE, session, (MESSAGE,), key="send")).status == "queued"
+    async with storage.read() as records:
+        record = records.sessions[session.id]
+    assert (record.current, record.environment_id) == (
+        (None, None) if read == "e2" else ("i1", "e1")
+    )
+    assert len(edge.posts) == 1
 
 
 async def test_a_changed_environment_is_reported_before_continuity_is_lost(
@@ -1305,8 +1792,8 @@ async def test_a_changed_environment_is_reported_before_continuity_is_lost(
     assert json.loads(edge.posts[0])["environment"] == "e1"
     assert check.objects == [
         ("environment", "e1", "002566d0de0c598e"),
-        ("interaction", "i1", "002566d0de0c598e"),
         ("environment", "e2", "002566d0de0c598e"),
+        ("interaction", "i1", "002566d0de0c598e"),
     ]
     operation = await state.get_operation(SCOPE, "send")
     assert operation is not None and operation.operation.status == "sent"

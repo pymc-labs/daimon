@@ -1069,6 +1069,17 @@ class GeminiSessions(Base):
         records.creations[(*owner(scope), key)] = scope.principal_id, digest, id_
         return id_
 
+    async def _facts_now(
+        self, scope: Scope, ref: ResourceRef, seen: DispatchFacts
+    ) -> DispatchFacts | None:
+        """`seen` read again under the lock, for a check, after a wait that let another
+        create or turn in. None: the session has moved to another environment."""
+        if getattr(self._transport, "dispatch_check", None) is None:
+            return seen
+        async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
+            fresh = _dispatch_facts(self._record(records, scope, ref), seen.pin)
+        return fresh if fresh.environment_id == seen.environment_id else None
+
     async def _prepare(self, scope: Scope, ref: ResourceRef) -> Session:
         """Make the environment and upload each large skill into it before any turn.
 
@@ -1137,6 +1148,11 @@ class GeminiSessions(Base):
                 await self._discard(environments, stale)
                 continue
             if environment_id is None:
+                if pending:
+                    current = await self._facts_now(scope, ref, facts)
+                    if current is None:
+                        continue  # another create made it while the files were read
+                    facts = current
                 try:
                     with dispatching(facts) as completion:
                         made = await environments.create_environment(config)
@@ -1182,7 +1198,9 @@ class GeminiSessions(Base):
                 failed: list[str] | None = [
                     p.id
                     for p in pending
-                    if not await self._upload(upload_facts[p.id], archives[p.id], manifests[p.id])
+                    if not await self._upload(
+                        scope, ref, upload_facts[p.id], archives[p.id], manifests[p.id]
+                    )
                 ]
             except ProviderError as error:
                 if error.category != "not_found":
@@ -1280,6 +1298,8 @@ class GeminiSessions(Base):
 
     async def _upload(
         self,
+        scope: Scope,
+        ref: ResourceRef,
         facts: DispatchFacts,
         archive: bytes | None,
         uploaded: UploadedBundle,
@@ -1295,7 +1315,10 @@ class GeminiSessions(Base):
             try:
                 # The environment was made for this session, so a conflict is only ever
                 # an earlier try of ours: replace it.
-                with dispatching(facts):
+                current = await self._facts_now(scope, ref, facts)
+                if current is None:
+                    raise ProviderError("not_found", retryable=False)
+                with dispatching(current):
                     await self._transport.upload_archive(
                         environment_id, path, archive, overwrite=True
                     )
@@ -1377,6 +1400,7 @@ class GeminiSessions(Base):
                 if record.environment_id != environment_id:
                     return False
                 record.placed.setdefault(path, "")
+                facts = _dispatch_facts(record)
         with dispatching(facts):
             await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
@@ -1500,26 +1524,30 @@ class GeminiEvents(Base):
         self._state_store = state_store
         self._model_for_interaction = model_for_interaction
 
+    def _selected_model(self, record: SessionRecord, interaction: str) -> ModelRef | None:
+        """Ask the host which model ran; None when it was given no lookup."""
+        if self._model_for_interaction is None:
+            return None
+        selected = record.interaction_models.get(interaction) or self._model_for_interaction(
+            interaction
+        )
+        if selected is None or selected.provider != "gemini":
+            raise ProviderError("upstream", retryable=False, native_code="unknown_selected_model")
+        return selected
+
     def _accept(
         self,
         record: SessionRecord,
         raw: Object,
         root: str,
         events: Sequence[InputEvent],
+        selected: ModelRef | None,
         *,
         observe: bool = True,
     ) -> None:
         interaction = string(raw["id"])
-        if self._model_for_interaction is not None:
-            selected = record.interaction_models.get(interaction) or self._model_for_interaction(
-                interaction
-            )
-            if selected is not None and selected.provider == "gemini":
-                record.interaction_models[interaction] = selected
-            elif observe:
-                raise ProviderError(
-                    "upstream", retryable=False, native_code="unknown_selected_model"
-                )
+        if selected is not None:
+            record.interaction_models[interaction] = selected
         record.current, record.root = interaction, root
         record.interactions[interaction] = root
         for index, input_ in enumerate(events):
@@ -1669,8 +1697,17 @@ class GeminiEvents(Base):
                             gcs_secrets=self._gcs_secrets,
                             contained=contained,
                         )
+                        named = record.request.get("environment")
+                        if (
+                            getattr(self._transport, "dispatch_check", None) is not None
+                            and record.environment_id is None
+                            and isinstance(named, str)
+                        ):
+                            # The save that would have kept it was lost with the acceptance.
+                            record.environment_id = named
                         raw = await self._get(record, receipt.input_ids[0])
-                        self._accept(record, raw, receipt.turn_id, events)
+                        selected = self._selected_model(record, receipt.input_ids[0])
+                        self._accept(record, raw, receipt.turn_id, events, selected)
                         record.unknown_delivery = False
                         record.sends[key] = scope.principal_id, digest, receipt
                         return receipt
@@ -1819,10 +1856,15 @@ class GeminiEvents(Base):
             interaction = string(raw["id"])
             if not is_result:
                 root = interaction
-            if record.environment_id is not None and raw.get("environment_id") not in (
-                None,
-                record.environment_id,
-            ):
+            if completion.identities is not None:
+                # Another call can have saved an environment while the create was out.
+                replaced = observe and completion.identities.replaces(record.environment_id)
+            else:
+                replaced = record.environment_id is not None and raw.get("environment_id") not in (
+                    None,
+                    record.environment_id,
+                )
+            if replaced:
                 raise ContinuityLost(
                     record.session.binding.id, ("Gemini silently changed the reused environment.",)
                 )
@@ -1842,18 +1884,29 @@ class GeminiEvents(Base):
             dispatched = getattr(self._transport, "mount_echo_digests", None)
             if dispatched is not None and (sent := dispatched(interaction)):
                 record.mount_echo_digests[interaction] = sorted(sent)
+            # A checked run was accepted and reported: whatever fails from here on, keep its
+            # id, then surface the defect. The host's lookup is asked once.
+            selected: ModelRef | None = None
+            try:
+                selected = self._selected_model(record, interaction)
+            except Exception as error:
+                if not completion.accepted:
+                    raise
+                completion.defer(error)
+                observe = False
             # A checked reply is observed on a copy: a defect found halfway leaves nothing behind.
             accepted = copy.deepcopy(record) if completion.accepted and observe else record
             try:
-                self._accept(accepted, raw, root, events, observe=observe)
+                self._accept(accepted, raw, root, events, selected, observe=observe)
             except Exception as error:
                 if not completion.accepted or not observe:
                     raise
-                # A checked run was accepted and reported: keep its id, then surface the defect.
-                if completion.error is None:
-                    completion.error = error
+                completion.defer(error)
                 accepted = record
-                self._accept(accepted, raw, root, events, observe=False)
+                self._accept(accepted, raw, root, events, selected, observe=False)
+            if completion.identities is not None and accepted.environment_id is None:
+                # The reply left it open, so the next read is compared with what was asked for.
+                accepted.environment_id = completion.identities.requested_environment
             accepted.unknown_delivery = False
             accepted.sends[key] = scope.principal_id, digest, receipt
             if accepted is not record:

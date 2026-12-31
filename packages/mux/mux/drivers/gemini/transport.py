@@ -90,14 +90,70 @@ class DispatchFacts:
 dispatch_facts: ContextVar[DispatchFacts | None] = ContextVar("dispatch_facts", default=None)
 
 
+def _unsafe_identity() -> ProviderError:
+    return ProviderError("upstream", retryable=False, native_code=UNSAFE_IDENTITY)
+
+
+def _malformed_interaction() -> ProviderError:
+    return ProviderError("upstream", retryable=False, native_code="malformed_interaction")
+
+
+def _given(identity: JsonValue) -> str | None:
+    return identity if isinstance(identity, str) and identity else None
+
+
+@dataclass(frozen=True)
+class ReplyIdentities:
+    """What one checked reply named, read once, beside the environment its request named.
+
+    An id is None when the reply gave none, or none that may be recorded.
+    """
+
+    interaction: str | None
+    environment: str | None
+    requested_environment: str | None
+    unsafe_interaction: bool
+    unsafe_environment: bool
+    malformed_environment: bool
+    """Present, but empty or not a string: a defect, never another environment."""
+
+    @property
+    def new_environment(self) -> str | None:
+        """The environment the reply named and the request did not."""
+        return self.environment if self.environment != self.requested_environment else None
+
+    def replaces(self, recorded: str | None) -> bool:
+        """Whether the reply named another environment than the request or the record."""
+        return self.environment is not None and any(
+            expected not in (None, self.environment)
+            for expected in (self.requested_environment, recorded)
+        )
+
+    def require_sound_environment(self) -> None:
+        if self.unsafe_environment:
+            raise _unsafe_identity()
+        if self.malformed_environment:
+            raise _malformed_interaction()
+
+
 @dataclass
 class DispatchCompletion:
     """Keep a post-acceptance failure until the driver records the provider id."""
 
     error: Exception | asyncio.CancelledError | None = None
-    accepted: bool = False
-    """A checked create returned a safe interaction id and reported it."""
+    identities: ReplyIdentities | None = None
+    """Set by a checked interaction create only."""
     identity_only: bool = False
+
+    @property
+    def accepted(self) -> bool:
+        """A checked create returned a safe interaction id and reported it."""
+        return self.identities is not None and self.identities.interaction is not None
+
+    def defer(self, error: Exception | asyncio.CancelledError) -> None:
+        """Keep the first error."""
+        if self.error is None:
+            self.error = error
 
     def finish(self) -> None:
         if self.error is not None:
@@ -850,14 +906,6 @@ def _listed_size(entry: Object) -> int | None:
     return int(size)
 
 
-def _reply_fields(response: httpx.Response) -> Object:
-    """A reply's own fields, or none: the normal decoder reports a malformed reply."""
-    try:
-        return object_value(cast(JsonValue, response.json()))
-    except ValueError:
-        return {}
-
-
 class SDKTransport:
     """Caller supplies a no-retry SDK client; no keys or raw SDK values leave this boundary.
 
@@ -916,21 +964,42 @@ class SDKTransport:
         try:
             result = create.result()
         except Exception:
-            completion.finish()  # A cancelled caller must not attempt a fallback.
+            if isinstance(completion.error, asyncio.CancelledError):
+                completion.finish()  # A cancelled caller must not attempt a fallback.
+            # A refused `made` is not a refused create: the provider may be running it.
             raise
         if driver_completion is None:
             completion.finish()
         return result
 
-    def _reportable(self, identity: JsonValue, response: httpx.Response) -> str | None:
-        """The id a reply gave, None when it gave none; one holding a secret is refused."""
-        if not isinstance(identity, str) or not identity:
-            return None
+    def _holds_secret(self, identity: str, response: httpx.Response) -> bool:
         api_key = response.request.headers.get("x-goog-api-key")
         secrets = {*self._storage_tokens, *self._mcp_tokens, *([api_key] if api_key else [])}
-        if any(secret in identity for secret in secrets):
-            raise ProviderError("upstream", retryable=False, native_code=UNSAFE_IDENTITY)
-        return identity
+        return any(secret in identity for secret in secrets)
+
+    def _identities(
+        self, response: httpx.Response, request: Mapping[str, JsonValue]
+    ) -> ReplyIdentities:
+        """Read a reply's ids. This never raises: an unreadable body names nothing."""
+        try:
+            reply = object_value(cast(JsonValue, response.json()))
+        except (ValueError, RecursionError):
+            reply = {}
+        interaction, environment = _given(reply.get("id")), _given(reply.get("environment_id"))
+        unsafe_interaction = interaction is not None and self._holds_secret(interaction, response)
+        unsafe_environment = environment is not None and self._holds_secret(environment, response)
+        requested = request.get("environment")
+        if isinstance(requested, dict):
+            # Authenticated storage names a reused environment inside an object.
+            requested = requested.get("environment_id")
+        return ReplyIdentities(
+            interaction=None if unsafe_interaction else interaction,
+            environment=None if unsafe_environment else environment,
+            requested_environment=_given(requested),
+            unsafe_interaction=unsafe_interaction,
+            unsafe_environment=unsafe_environment,
+            malformed_environment=environment is None and reply.get("environment_id") is not None,
+        )
 
     async def _made(
         self,
@@ -949,8 +1018,7 @@ class SDKTransport:
                 raise ValueError("checked dispatch requires an API key")
             await check.made(kind, identity, key_digest(key))
         except (Exception, asyncio.CancelledError) as error:
-            if completion.error is None:
-                completion.error = error
+            completion.defer(error)
 
     def mount_echo_digests(self, interaction_id: str) -> frozenset[str]:
         """Digests of the mount headers this transport sent for `interaction_id`."""
@@ -1023,8 +1091,10 @@ class SDKTransport:
             try:
                 answer = object_value(cast(JsonValue, response.json()))
                 if self.dispatch_check is not None:
-                    identity = self._reportable(answer.get("id"), response)
+                    identity = _given(answer.get("id"))
                     if identity is not None:
+                        if self._holds_secret(identity, response):
+                            raise _unsafe_identity()
                         await self._made("environment", identity, response)
                 return read(answer)
             except (KeyError, ValueError, TypeError):
@@ -1264,34 +1334,34 @@ class SDKTransport:
 
             created: Object | None = None
             if self.dispatch_check is not None:
-                # Learn the id before interpreting any other response fields.
                 http_response = response.http_response
-                answer = _reply_fields(http_response)
-                accepted_id = self._reportable(answer.get("id"), http_response)
-                if accepted_id is not None:
-                    acceptance = _dispatch_completion.get()
-                    assert acceptance is not None, "checked create owns a completion"
-                    await self._made("interaction", accepted_id, http_response)
-                    acceptance.accepted = True
-                    try:
-                        environment = self._reportable(answer.get("environment_id"), http_response)
-                        if environment is not None and environment != bounded.get("environment"):
-                            await self._made("environment", environment, http_response)
-                        if acceptance.error is None:
-                            reply = await decoded()
-                            if not isinstance(status := reply.get("status"), str) or not status:
-                                raise ProviderError(
-                                    "upstream", retryable=False, native_code="malformed_interaction"
-                                )
-                            created = reply
-                    except Exception as error:
-                        if acceptance.error is None:
-                            acceptance.error = error
-                    if created is None:
-                        # The accepted id is enough to account and journal the send.
-                        acceptance.identity_only = True
-                        created = {"id": accepted_id}
-            if created is None:
+                completion = _dispatch_completion.get()
+                assert completion is not None, "checked creates own an acceptance completion"
+                identities = self._identities(http_response, bounded)
+                completion.identities = identities
+                # Report everything the provider made before anything below can raise.
+                if (environment := identities.new_environment) is not None:
+                    await self._made("environment", environment, http_response)
+                if identities.unsafe_interaction:
+                    raise _unsafe_identity()
+                if (interaction := identities.interaction) is None:
+                    # Before decoding: whatever else the body says, a run may have started.
+                    raise _malformed_interaction()
+                await self._made("interaction", interaction, http_response)
+                try:
+                    identities.require_sound_environment()
+                    if completion.error is None:
+                        reply = await decoded()
+                        if not isinstance(status := reply.get("status"), str) or not status:
+                            raise _malformed_interaction()
+                        created = reply
+                except Exception as error:
+                    completion.defer(error)
+                if created is None:
+                    # The accepted id is enough to account and journal the send.
+                    completion.identity_only = True
+                    created = {"id": interaction}
+            else:
                 created = await decoded()
             identity = created.get("id")
             if token is not None and isinstance(identity, str) and identity:
@@ -1314,10 +1384,11 @@ class SDKTransport:
             )
         )
         if self.dispatch_check is not None:
-            # The driver records both ids, so neither may hold a secret.
-            answer = _reply_fields(response.http_response)
-            self._reportable(answer.get("id"), response.http_response)
-            self._reportable(answer.get("environment_id"), response.http_response)
+            # The driver records both ids, and compares the environment.
+            identities = self._identities(response.http_response, {})
+            if identities.unsafe_interaction:
+                raise _unsafe_identity()
+            identities.require_sound_environment()
         if self._protects(interaction_id):
             return self._protected_interaction(response.http_response, interaction_id)
         parsed = await response.parse()
