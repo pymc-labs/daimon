@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -64,6 +65,7 @@ def new_entry(
     body: str,
     kind: str,
     scope: str,
+    reviewed_repositories: Collection[str],
 ) -> MemoryEntry:
     name = slugify(title)
     if not name:
@@ -72,7 +74,9 @@ def new_entry(
         raise ValueError("Use kind='reference' or 'directive'.")
     if scope not in ("repo", "user") or (scope == "user" and kind != "directive"):
         raise ValueError("Use scope='repo', or scope='user' for directives only.")
-    if kind == "reference" and repo_name.casefold() == "pymc-labs/daimon-memory":
+    if kind == "reference" and repo_name.casefold() in {
+        name.casefold() for name in reviewed_repositories
+    }:
         raise ValueError(
             "This repository keeps reviewed facts in Git; save references through a PR."
         )
