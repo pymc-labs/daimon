@@ -57,8 +57,9 @@ def outside(steps: Sequence[Mapping[str, JsonValue]], tools: frozenset[str]) -> 
         if not isinstance(kind, str) or kind not in PROVIDER_STEP_SURFACE.step_types:
             step_types.add(_identifier(kind))
         name = step.get("name")
-        if (name is not None or kind in _CALL_STEP_TYPES) and (
-            not isinstance(name, str) or name not in allowed_tools
+        is_call = isinstance(kind, str) and kind in _CALL_STEP_TYPES
+        if (name is not None or is_call) and (
+            not isinstance(name, str) or not name or name not in allowed_tools
         ):
             tool_names.add(_identifier(name))
     return Outside(tuple(sorted(step_types)), tuple(sorted(tool_names)))

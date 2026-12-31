@@ -209,6 +209,16 @@ def test_outside_step_surface(
     assert outside(steps, frozenset({"granted_tool"})) == expected
 
 
+@pytest.mark.parametrize("kind", [["bad"], {"bad": 1}], ids=["list", "mapping"])
+def test_a_step_kind_that_is_not_text_is_reported_not_raised(kind: JsonValue) -> None:
+    assert outside([{"type": kind}], frozenset()) == Outside(("other",), ())
+
+
+@pytest.mark.parametrize("kind", ["function_call", "mcp_server_tool_call"])
+def test_an_empty_tool_name_is_reported_even_when_granted(kind: str) -> None:
+    assert outside([{"type": kind, "name": ""}], frozenset({""})) == Outside((), ("other",))
+
+
 def test_the_callers_own_input_is_a_known_step() -> None:
     assert outside([{"type": "user_input"}], frozenset()) == Outside((), ())
 
