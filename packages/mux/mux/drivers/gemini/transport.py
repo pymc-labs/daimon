@@ -88,7 +88,6 @@ class DispatchCompletion:
     """Keep a post-acceptance failure until the driver records the provider id."""
 
     error: Exception | asyncio.CancelledError | None = None
-    before_post: Callable[[], Awaitable[None]] | None = None
     identity_only: bool = False
 
     def finish(self) -> None:
@@ -1208,11 +1207,6 @@ class SDKTransport:
                 body = {"input": [], "background": True, "store": True, "agent": selector}
             bounded = {**body, **bounded}
             await self.dispatch_check.request(bounded)
-
-        completion = _dispatch_completion.get()
-        if completion is not None and completion.before_post is not None:
-            reserve, completion.before_post = completion.before_post, None
-            await reserve()
 
         async def create() -> Object:
             if capped:

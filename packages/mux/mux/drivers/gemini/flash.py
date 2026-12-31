@@ -65,18 +65,6 @@ class FlashAccounting(Protocol):
     async def after_attempt(self, *, receipt: FlashAttempt) -> None: ...
 
 
-@dataclass
-class _AttemptReservation:
-    accounting: FlashAccounting
-    model: ModelRef
-    attempt: int
-    held: bool = False
-
-    async def reserve(self) -> None:
-        await self.accounting.before_attempt(model=self.model, attempt=self.attempt)
-        self.held = True
-
-
 _DEFINITE = ("invalid_request", "auth", "permission", "not_found")
 
 
@@ -180,15 +168,11 @@ class FlashTransport:
                 bounded["model"] = name
             else:
                 bounded["agent_config"] = {**original, "model": name}
-            reservation = _AttemptReservation(self.accounting, model, attempt)
+            held = False
             try:
-                if overloaded is not None and self.dispatch_check is not None:
-                    # A refused fallback has no attempt to account for. Reserve
-                    # only after the SDK checks its final, refreshed request.
-                    completion.before_post = reservation.reserve
-                else:
-                    await reservation.reserve()
-                return await self._dispatch(bounded, reservation, completion)
+                await self.accounting.before_attempt(model=model, attempt=attempt)
+                held = True
+                return await self._dispatch(bounded, model, attempt, completion)
             except ContainmentRefused:
                 if overloaded is None:
                     raise
@@ -200,16 +184,15 @@ class FlashTransport:
                     raise
                 if index + 1 == len(models):
                     raise
-                if reservation.held:
+                if held:
                     overloaded = error
-            finally:
-                completion.before_post = None
         raise ProviderError("upstream", retryable=False, native_code="flash_chain_exhausted")
 
     async def _dispatch(
         self,
         request: Mapping[str, JsonValue],
-        reservation: _AttemptReservation,
+        model: ModelRef,
+        attempt: int,
         completion: DispatchCompletion,
     ) -> Object:
         """Publish one receipt for each reserved hold.
@@ -219,7 +202,6 @@ class FlashTransport:
         so the hold is never left without an outcome and the next attempt in this
         context is never refused for a missing receipt.
         """
-        model, attempt = reservation.model, reservation.attempt
         receipt = FlashAttempt(model=model, attempt=attempt, outcome="unknown")
         try:
             reply = await self.source.create(request)
@@ -254,8 +236,7 @@ class FlashTransport:
             # create cancelled once still completes this await.
             unwinding = sys.exc_info()[1]
             try:
-                if reservation.held:
-                    await self.accounting.after_attempt(receipt=receipt)
+                await self.accounting.after_attempt(receipt=receipt)
             except Exception:
                 # A failed receipt never replaces a cancel or timeout in flight (the
                 # hold stays for the TTL). Preserve a deferred acceptance error

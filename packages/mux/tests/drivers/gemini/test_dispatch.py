@@ -469,9 +469,13 @@ async def test_fallback_is_checked_with_its_rewritten_model(
         assert receipt.status == "outcome_unknown"
         assert len(edge.posts) == 1
         assert [(r.attempt, r.outcome, r.sent, r.http_status) for r in accounting.receipts] == [
-            (1, "refused", True, 503)
+            (1, "refused", True, 503),
+            (2, "refused", False, None),
         ]
-        assert [model.id for model in accounting.held] == ["gemini-3.8-flash"]
+        assert [model.id for model in accounting.held] == [
+            "gemini-3.8-flash",
+            "gemini-flash-latest",
+        ]
         assert "gemini_fallback_dispatch_refused attempt=2" in caplog.text
     else:
         edge.responses.append(native())
@@ -508,8 +512,10 @@ async def test_refused_fallback_returns_the_provider_503(harness: Harness) -> No
     )
     assert len(edge.posts) == 1
     assert [(r.attempt, r.outcome, r.sent, r.http_status) for r in accounting.receipts] == [
-        (1, "refused", True, 503)
+        (1, "refused", True, 503),
+        (2, "refused", False, None),
     ]
+    assert [model.id for model in accounting.held] == ["gemini-3.8-flash", "gemini-flash-latest"]
 
 
 def direct_request() -> Object:
