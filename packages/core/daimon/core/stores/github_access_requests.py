@@ -83,7 +83,6 @@ class AccessRequest(BaseModel):
     required_ability: Literal["read", "write"]
     waits_for: Literal["person"] | None
     approved_by_account_id: uuid.UUID | None
-    approval_was_by_admin: bool | None = None
     requested_work: str | None
     status: RequestStatus
     created_at: datetime

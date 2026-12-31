@@ -4086,8 +4086,6 @@ class GitHubAccessRequest(Base):
     required_ability: Mapped[str] = mapped_column(server_default="read")
     waits_for: Mapped[str | None]
     approved_by_account_id: Mapped[AccountSetNull]
-    # Personal-access wake wording uses approval-time authority. NULL keeps legacy wording.
-    approval_was_by_admin: Mapped[bool | None]
     requested_work: Mapped[str | None]
     status: Mapped[str] = mapped_column(server_default="open")
     created_at: Mapped[TsNow]

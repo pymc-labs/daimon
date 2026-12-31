@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from daimon.core.notice_facts import fact_lines
-from daimon.core.stores.github_access_requests import AccessRequest, is_person_wait
+from daimon.core.stores.github_access_requests import AccessRequest
 
 
 @dataclass(frozen=True)
@@ -51,15 +51,9 @@ def dm_admin_step_card(request: AccessRequest, *, own_access: bool) -> RequestCa
 
 
 def continuation_card_text(request: AccessRequest) -> str:
-    """Describe a recorded approval or saved outcome, never the current switch."""
-    if is_person_wait(request):
-        return f"✓ {request.agent_name} is continuing."
-    if request.approval_was_by_admin is True:
-        return f"✓ An admin added this repo. {request.agent_name} is continuing."
-    if request.approval_was_by_admin is False:
-        return f"✓ This repo was added. {request.agent_name} is continuing."
+    """Describe the approval recorded on the saved request."""
     if request.approved_by_account_id is not None:
-        return f"✓ GitHub access is ready. {request.agent_name} is continuing."
+        return f"✓ An admin added this repo. {request.agent_name} is continuing."
     return f"✓ {request.agent_name} is continuing."
 
 

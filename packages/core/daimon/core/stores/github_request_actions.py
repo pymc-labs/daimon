@@ -164,9 +164,6 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
         mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
         request.approved_by_account_id = by
         if mode_on:
-            request.approval_was_by_admin = await _is_stored_admin(
-                session, tenant_id=tenant_id, account_id=by
-            )
             await ready_and_continue(session, tenant_id=request.tenant_id, request_id=request.id)
         else:
             await _go_on_with_grant(session, request)
@@ -174,9 +171,10 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     return count
 
 
-async def _is_stored_admin(
+async def _lock_approval_admin(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
 ) -> bool:
+    """Verify and hold approval authority after the approval's other locks."""
     return bool(
         await session.scalar(
             select(Account.id)
@@ -257,7 +255,7 @@ async def approve_connected_request(
     ):
         return False
     require_admin_wait(request)
-    if not await _is_stored_admin(session, tenant_id=tenant_id, account_id=account_id):
+    if not await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id):
         raise ValueError("Only an admin can approve this request.")
     for repo in selected:
         assert repo is not None
@@ -281,7 +279,6 @@ async def approve_connected_request(
     )
     request.approved_by_account_id = account_id
     if await github_person_mode(session, tenant_id, request.agent_id) == "on":
-        request.approval_was_by_admin = True
         await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
     else:
         await _go_on_with_grant(session, request)
@@ -328,7 +325,7 @@ async def approve_connection_request(
         or request.expires_at <= datetime.now(UTC)
     ):
         return False
-    if not await _is_stored_admin(session, tenant_id=tenant_id, account_id=account_id):
+    if not await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id):
         raise ValueError("Only an admin can connect repos.")
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
@@ -383,7 +380,6 @@ async def finish_confirmed_requests(
         # A different confirmed ability or a still-missing repo needs a new decision.
         row.status = "open"
         row.approved_by_account_id = None
-        row.approval_was_by_admin = None
         try:
             async with session.begin_nested():
                 if await approve_connected_request(
