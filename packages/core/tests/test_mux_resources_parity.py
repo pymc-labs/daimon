@@ -24,8 +24,9 @@ from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 
 
 class ResourceTransport:
-    def __init__(self):
+    def __init__(self, *, untagged_agent=False):
         self.requests = []
+        self.untagged_agent = untagged_agent
 
     def __call__(self, request):
         body = json.loads(request.content) if request.content else None
@@ -43,7 +44,7 @@ class ResourceTransport:
             record = ma_agent(
                 id="agent1",
                 name="example",
-                metadata={"daimon_tenant": "tenant"},
+                metadata={} if self.untagged_agent else {"daimon_tenant": "tenant"},
                 created_at=datetime(2026, 1, 1, tzinfo=UTC),
             ).model_dump(mode="json")
         else:
@@ -327,13 +328,14 @@ async def test_an_agent_version_read_sends_the_sdk_request():
     "resource", ["retrieve_agent", "archive_agent", "archive_environment", "update_environment"]
 )
 async def test_remaining_defaults_requests_match(resource):
-    old = ResourceTransport()
-    new = ResourceTransport()
+    old = ResourceTransport(untagged_agent=resource == "archive_agent")
+    new = ResourceTransport(untagged_agent=resource == "archive_agent")
     async with fake_client(old) as before, fake_client(new) as after:
         if resource == "retrieve_agent":
             await before.beta.agents.retrieve("agent1")
             await retrieve_agent(after, "agent1", scope=platform_scope("test request fidelity"))
         elif resource == "archive_agent":
+            await before.beta.agents.retrieve("agent1")
             await before.beta.agents.archive("agent1")
             await archive_agent(after, "agent1", scope=platform_scope("test request fidelity"))
         elif resource == "archive_environment":

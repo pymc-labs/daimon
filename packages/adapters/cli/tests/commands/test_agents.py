@@ -77,6 +77,7 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.db import agent_name_lock_attempts
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
@@ -657,6 +658,7 @@ async def test_agents_create_with_another_provider_sets_its_backend(
 async def test_cli_agent_creation_failures(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
     failure: str,
@@ -680,7 +682,7 @@ async def test_cli_agent_creation_failures(
         return httpx.Response(200, json=made)
 
     def archive(_req: httpx.Request, _match: object) -> httpx.Response:
-        assert locked, "the provider archive ran outside the shared name lock"
+        assert archive_names == [name], "the archive did not acquire the new name"
         if failure == "archive":
             return httpx.Response(400, json={"error": {"message": "archive refused"}})
         return httpx.Response(200, json=live.pop("ag_new"))
@@ -728,7 +730,10 @@ async def test_cli_agent_creation_failures(
     }[failure]
     event.listen(engine.sync_engine, "checkout", checkout)
     try:
-        with pytest.raises(expected, match=message):
+        with (
+            agent_name_lock_attempts(db_nullpool_engine) as archive_names,
+            pytest.raises(expected, match=message),
+        ):
             if command == "create":
                 await agents_create(rt=rt, console=console, path=spec_path)
             else:

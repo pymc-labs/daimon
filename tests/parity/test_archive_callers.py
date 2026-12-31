@@ -80,7 +80,9 @@ _ARCHIVE_NAMES = (
 )
 
 
-def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
+def _archive_calls(
+    source: str, *, supplied_policy: list[int] | None = None
+) -> dict[tuple[str, str], list[int]]:
     found: dict[tuple[str, str], list[int]] = {}
     tree = ast.parse(source)
     admin_imports = {
@@ -160,6 +162,27 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
 
         def visit_Call(self, node: ast.Call) -> None:
             name = self._name(node.func)
+            partial = name == "partial" and bool(node.args)
+            target = self._name(node.args[0]) if partial else name
+            if target == "archive_agent" and supplied_policy is not None:
+                options = {
+                    "scope",
+                    "deleting_tenant",
+                    "wait_for_names",
+                    "created_name",
+                    "reference_name",
+                    "validate",
+                    "key",
+                    "dry_run",
+                    "around",
+                    "discard_native",
+                }
+                if (
+                    len(node.args) > 2 + int(partial)
+                    or any(keyword.arg not in options for keyword in node.keywords)
+                    or any(isinstance(arg, ast.Starred) for arg in node.args)
+                ):
+                    supplied_policy.append(node.lineno)
             if name in _ARCHIVE_NAMES:
                 flag = any(kw.arg in ("deleting_tenant", None) for kw in node.keywords)
                 self._record(
@@ -235,6 +258,11 @@ def test_only_the_shared_archive_boundary_calls_the_provider() -> None:
         if not any(token in source for token in ("archive", "SelfHostedAgents")):
             continue
         assert not _archive_import_aliases(source), path
+        supplied_policy: list[int] = []
+        archive_calls = _archive_calls(source, supplied_policy=supplied_policy)
+        assert not supplied_policy, (
+            f"archive callers supply their own policy source in {path}:{supplied_policy}"
+        )
         bypasses.update(_unexpected_provider_writes(source, path=path.relative_to(ROOT).as_posix()))
         callers.update(
             (
@@ -244,7 +272,7 @@ def test_only_the_shared_archive_boundary_calls_the_provider() -> None:
                 owner,
                 action,
             )
-            for owner, action in _archive_calls(source)
+            for owner, action in archive_calls
             if _archive_reference(action) == "archive_agent"
         )
     assert bypasses == set()
@@ -271,6 +299,17 @@ def test_archive_scan_rejects_an_alias_a_helper_and_another_caller() -> None:
     assert _archive_calls(
         "def helper(): return partial(mux.archive_agent, client, id, deleting_tenant=True)"
     ) == {("helper", "tenant-removal:partial:archive_agent"): [1]}
+    assert _archive_import_aliases(
+        "from daimon.core.mux_compat import archive_agent as retire"
+    ) == {"retire"}
+    for source in (
+        "def helper(): return partial(mux.archive_agent, client, id, session=tx)",
+        "async def other(): await archive_agent(client, id, scope=scope, records=store)",
+        "async def other(): await archive_agent(client, id, scope=scope, **policy_source)",
+    ):
+        supplied_policy: list[int] = []
+        _archive_calls(source, supplied_policy=supplied_policy)
+        assert supplied_policy == [1]
 
 
 # Every product caller of the two guarded archive functions has an outward
@@ -461,16 +500,40 @@ def test_archive_checks_policy_at_the_provider_boundary() -> None:
         for node in ast.parse(source).body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "archive_agent"
     )
-    locked = next(
+    owned = next(
         node
-        for node in archive.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "locked"
+        for node in ast.walk(archive)
+        if isinstance(node, ast.AsyncWith)
+        and any(ast.unparse(item.context_expr) == "archive_database()" for item in node.items)
     )
-    effects = [
-        ast.unparse(node.value.func)
-        for statement in locked.body
-        if isinstance(statement, ast.Expr)
-        and isinstance((node := statement.value), ast.Await)
-        and isinstance(node.value, ast.Call)
+    assert any(ast.unparse(item.context_expr) == "factory.begin()" for item in owned.items)
+
+    def awaits(node: ast.AST) -> list[tuple[int, str]]:
+        return sorted(
+            (call.lineno, ast.unparse(call.value.func))
+            for call in ast.walk(node)
+            if isinstance(call, ast.Await) and isinstance(call.value, ast.Call)
+        )
+
+    check = next(
+        node
+        for node in owned.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "check"
+    )
+    assert [name for _, name in awaits(check)] == [
+        "find",
+        "validate",
+        "require_agent_unclaimed_by_spaces",
     ]
-    assert effects == ["lock_agent_names", "require_agent_unclaimed_by_spaces", "commit"]
+    assert [name for _, name in awaits(owned)] == [
+        "find",
+        "lock_agent_names",
+        "lock_policy_writes_exclusive_retrying",
+        "find",
+        "validate",
+        "require_agent_unclaimed_by_spaces",
+        "check",
+        "commit",
+        "check",
+        "commit",
+    ]

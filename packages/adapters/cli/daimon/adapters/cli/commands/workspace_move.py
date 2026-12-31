@@ -270,7 +270,6 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
             copies=known,
             record=record,
             progress=lambda line: _say(console, line),
-            sessions=rt.sessionmaker,
         )
     console.print(f"Copy finished in {time.monotonic() - started:.0f}s.")
     for label, bucket in (

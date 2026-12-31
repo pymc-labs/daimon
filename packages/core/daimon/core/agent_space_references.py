@@ -19,7 +19,6 @@ from daimon.core.errors import AgentNeededBySpace
 from daimon.core.stores.access_policy import (
     compiled_spaces,
     load_access_policy,
-    lock_policy_writes_exclusive_retrying,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,11 +51,8 @@ async def require_agent_unclaimed_by_spaces(
     tenant_id: uuid.UUID,
     agent: BetaManagedAgentsAgent | None,
     created_name: str | None = None,
-    preview: bool = False,
 ) -> None:
-    """Check policy after acquiring the policy fence, while the name locks are held."""
-    if not preview:
-        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
+    """Read the policy while the archive holds the name and policy locks."""
     policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
     if agent is None:
         # The provider has not listed the created id yet, so we cannot exclude

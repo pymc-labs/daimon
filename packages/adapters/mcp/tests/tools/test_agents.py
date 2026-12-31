@@ -57,6 +57,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.db import (
+    agent_name_lock_attempts,
     archive_policy_condition,
     build_test_engine,
     isolated_test_schema,
@@ -1081,7 +1082,11 @@ async def test_fork_agent_impl_creates_ma_agent_from_source_spec(
     assert queued == [(tenant_id, "myfork")], "the copy's face renders when it is created"
 
 
-def _fork_router(tenant_id: uuid.UUID, created: list[dict[str, Any]]) -> MARouter:
+def _fork_router(
+    tenant_id: uuid.UUID,
+    created: list[dict[str, Any]],
+    refused_archives: list[str] | None = None,
+) -> MARouter:
     """Two agents to copy: the one answering this turn (ag_src) and another (ag_other).
 
     A created copy is listed and read back with exactly what was asked (its metadata
@@ -1150,6 +1155,9 @@ def _fork_router(tenant_id: uuid.UUID, created: list[dict[str, Any]]) -> MARoute
     router.add("POST", r"/v1/agents/([^/]+)", on_update)
 
     def on_archive(req: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        if refused_archives is not None:
+            refused_archives.append(m.group(1))
+            return httpx.Response(400, json={"error": {"message": "archive refused"}})
         created.append({"archived": m.group(1)})
         return httpx.Response(200, json=agents[m.group(1)].model_dump(mode="json"))
 
@@ -1195,11 +1203,11 @@ async def test_a_member_copies_the_agent_answering_their_turn_and_owns_the_copy(
     assert owner == auth.account_id, "the member who made the copy owns it"
 
 
-async def _member_copy(db_session_factory, monkeypatch, **auth_changes):
+async def _member_copy(db_session_factory, monkeypatch, *, refused_archives=None, **auth_changes):
     monkeypatch.setattr(agent_fork, "queue_agent_face", lambda *a, **k: None)
     tenant_id, auth = await _member(db_session_factory, **auth_changes)
     created: list[dict[str, Any]] = []
-    client = build_fake_anthropic(_fork_router(tenant_id, created).dispatch)
+    client = build_fake_anthropic(_fork_router(tenant_id, created, refused_archives).dispatch)
     runtime = _runtime(client, session_factory=db_session_factory)
     return tenant_id, auth, created, runtime
 
@@ -1432,10 +1440,16 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
 async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    db_nullpool_engine: AsyncEngine,
     failure_at: str,
     archive_fails: bool,
 ) -> None:
-    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+    refused_archives: list[str] = []
+    _, auth, created, runtime = await _member_copy(
+        db_session_factory,
+        monkeypatch,
+        refused_archives=refused_archives if archive_fails else None,
+    )
     error = RuntimeError(f"{failure_at} failed")
     if failure_at == "owner":
         monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
@@ -1456,11 +1470,11 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
 
     monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_name_lock)
 
-    archive = AsyncMock(side_effect=OSError("archive refused"))
-    if archive_fails:
-        monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     expected_error = ToolError if archive_fails else RuntimeError
-    with pytest.raises(expected_error) as failed:
+    with (
+        agent_name_lock_attempts(db_nullpool_engine) as archive_names,
+        pytest.raises(expected_error) as failed,
+    ):
         await _fork_agent_impl(
             runtime,
             auth,
@@ -1474,13 +1488,13 @@ async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
     if archive_fails:
         assert "Ask an admin to archive src-2." in str(failed.value)
         assert "Nothing was created" not in str(failed.value)
-        archive.assert_awaited_once()
-        assert archive.await_args.args[1] == "ag_new1"
+        assert refused_archives == ["ag_new1"]
         assert not created[1:]
     else:
         assert failed.value is error
         assert created[1:] == [{"archived": "ag_new1"}]
-    assert locked_names == ["src", "src-2"]
+    assert locked_names == ["src"]
+    assert archive_names == ["src-2"]
 
 
 async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(

@@ -18,7 +18,10 @@ from daimon.core._models import Base, TenantAccessPolicyRecord
 from daimon.core.access_policy import SPACE_POLICY_KEY
 from daimon.core.agent_names import normalize_agent_name, same_configured_agent
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
-from daimon.core.stores.access_policy import record_policy_revision
+from daimon.core.stores.access_policy import (
+    lock_policy_writes_exclusive_retrying,
+    record_policy_revision,
+)
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.workflow_agent_rename import (
     count_workflow_agents,
@@ -295,6 +298,7 @@ async def rename_policy_keys(
     Called once the agent holds `new`, so an agent still named `old` keeps its
     rules and never takes another agent's. Returns the policy keys that moved.
     """
+    await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
     policy = await session.scalar(
         select(TenantAccessPolicyRecord.policy)
         .where(TenantAccessPolicyRecord.tenant_id == tenant_id)

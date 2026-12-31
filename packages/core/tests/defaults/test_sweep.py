@@ -10,6 +10,7 @@ from anthropic.types.beta import (
     SkillDeleteResponse,
     SkillListResponse,
 )
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.defaults.ma_index import _SKILLS_PAGE_LIMIT  # pyright: ignore[reportPrivateUsage]
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
@@ -24,10 +25,15 @@ from daimon.core.defaults.sweep import (
     sweep_removed_skills,
 )
 from daimon.core.errors import DefaultsError, SkillsListTruncatedError
+from daimon.core.spaces import SpaceSpec
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession
+
+pytestmark = pytest.mark.usefixtures("db_clean")
 
 _sweep_removed_skills = partial(sweep_removed_skills, dry_run=False, channel_skill_ids=())
 
@@ -102,12 +108,53 @@ async def test_sweep_archives_removed_agents() -> None:
         client, present_names={"kept"}, tenant_id=TENANT_ID, dry_run=False
     )
     assert [o.name for o in outcomes] == ["gone"]
-    assert outcomes[0].action is Action.DEFERRED
-    assert archived == [], "the agent is kept"
-    assert outcomes[0].error == (
-        "Kept gone. the access settings here can't be read, "
-        "so Daimon can't reply; ask an admin to fix them"
+    assert outcomes[0].action is Action.ARCHIVED
+    assert archived == ["ag_1"], "agents.archive must have been called with ag_1"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_sweep_keeps_an_agent_named_by_a_saved_space(
+    db_session: AsyncSession, dry_run: bool
+) -> None:
+    await make_tenant(db_session, id=TENANT_ID)
+    await set_access_policy(
+        db_session,
+        tenant_id=TENANT_ID,
+        policy=TenantAccessPolicy.model_validate(
+            {
+                "spaces": {
+                    "clients": SpaceSpec(
+                        "clients", guest_roles=("710000000000000001",), agent="Gone"
+                    ).to_json()
+                }
+            }
+        ),
     )
+    await db_session.commit()
+    router = MARouter()
+    router.add(
+        "GET", r"/v1/agents", lambda _r, _m: list_response([_tagged_agent(id_="ag_1", name="gone")])
+    )
+    archived: list[str] = []
+
+    def archive(_request: httpx.Request, _match: object) -> httpx.Response:
+        archived.append("ag_1")
+        return httpx.Response(200, json=_tagged_agent(id_="ag_1", name="gone"))
+
+    router.add("POST", r"/v1/agents/ag_1/archive", archive)
+    outcomes = await sweep_removed_agents(
+        build_fake_anthropic_http(router.dispatch),
+        present_names=set(),
+        tenant_id=TENANT_ID,
+        dry_run=dry_run,
+    )
+
+    assert archived == []
+    assert [o.anthropic_id for o in outcomes] == ["ag_1"]
+    assert [o.action for o in outcomes] == [Action.DEFERRED]
+    assert [o.error for o in outcomes] == [
+        "Kept gone. gone answers for clients. Give those Spaces another agent first."
+    ]
 
 
 async def test_sweep_preserves_user_fork_agents() -> None:
@@ -572,11 +619,7 @@ async def test_sweep_dry_run_agents() -> None:
         client, present_names=set(), tenant_id=TENANT_ID, dry_run=True
     )
     assert [o.name for o in outcomes] == ["gone"]
-    assert outcomes[0].action is Action.DEFERRED
-    assert outcomes[0].error == (
-        "Kept gone. the access settings here can't be read, "
-        "so Daimon can't reply; ask an admin to fix them"
-    )
+    assert outcomes[0].action is Action.ARCHIVED
 
 
 async def test_sweep_noop_when_all_present(db_session: AsyncSession) -> None:

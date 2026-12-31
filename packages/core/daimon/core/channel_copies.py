@@ -11,7 +11,8 @@ with it. The channel keeps its rule, so nothing answers there after.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
@@ -23,13 +24,11 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_names import normalize_agent_name, same_configured_agent
 from daimon.core.agent_ownership import (
-    agent_name_lock,
     agent_records_in_transaction,
     archive_names_are_locked,
     own_agent_names,
 )
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.agent_space_references import archive_routing_names
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Action, AgentRef, Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
@@ -45,7 +44,6 @@ from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigR
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
-    lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
 from daimon.core.stores.mcp_tokens import revoke_agent_tokens
@@ -188,19 +186,12 @@ async def archive_channel_copy(
         name=name,
         expected_ma_agent_id=expected_ma_agent_id,
     )
+
     names = own_agent_names(name, agent)
-    async with agent_name_lock(
-        sessionmaker,
-        tenant_id=tenant_id,
-        name=name,
-        aliases=(*names, *archive_routing_names(agent)),
-    ) as session:
-        records = await agent_records_in_transaction(session)
-        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
-        live = next((other for other in active if other.id == agent.id), None)
-        if live is None or not archive_names_are_locked(live, names):
+
+    async def validate(session: AsyncSession, live: BetaManagedAgentsAgent) -> None:
+        if not archive_names_are_locked(live, names):
             raise ChannelCopyArchiveRefused("changed")
-        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
         decision = authorize(
@@ -226,19 +217,12 @@ async def archive_channel_copy(
         )
         if refusal is not None:
             raise refusal
-        try:
-            await archive_agent(
-                client,
-                live.id,
-                scope=owned_scope(tenant_id, None),
-                records=records,
-                session=session,
-                agent=live,
-            )
-        except AgentNeededBySpace as exc:
-            raise ChannelCopyArchiveRefused("space_agent", message=str(exc)) from exc
-        except AgentArchiveChanged as exc:
-            raise ChannelCopyArchiveRefused("changed") from exc
+
+    @asynccontextmanager
+    async def cleanup(session: AsyncSession, live: BetaManagedAgentsAgent) -> AsyncIterator[None]:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        records = await agent_records_in_transaction(session)
+        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         used = {
             alias
             for other in active
@@ -246,6 +230,7 @@ async def archive_channel_copy(
             for alias in own_agent_names("", other)
         }
         remaining = tuple(alias for alias in names if alias not in used)
+        yield
         await revoke_agent_tokens(
             session,
             tenant_id=tenant_id,
@@ -263,6 +248,20 @@ async def archive_channel_copy(
                 agent_name=each,
                 keep_avatar=normalize_agent_name(each) in used_avatars,
             )
+
+    try:
+        await archive_agent(
+            client,
+            agent.id,
+            scope=owned_scope(tenant_id, None),
+            reference_name=name,
+            validate=validate,
+            around=cleanup,
+        )
+    except AgentNeededBySpace as exc:
+        raise ChannelCopyArchiveRefused("space_agent", message=str(exc)) from exc
+    except AgentArchiveChanged as exc:
+        raise ChannelCopyArchiveRefused("changed") from exc
     try:
         await archive_memory_store_for_agent(
             client,

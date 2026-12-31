@@ -1574,9 +1574,9 @@ async def test_defaults_archive_preview_respects_a_saved_space(
         assert request.method == "GET"
         return list_response([agent.model_dump(mode="json")])
 
-    async with build_fake_anthropic(respond) as client, w.sessions() as session:
+    async with build_fake_anthropic(respond) as client:
         preview = await sweep_removed_agents(
-            client, present_names=set(), tenant_id=w.tenant, dry_run=True, session=session
+            client, present_names=set(), tenant_id=w.tenant, dry_run=True
         )
     assert [(item.action.value, item.error) for item in preview] == [
         (

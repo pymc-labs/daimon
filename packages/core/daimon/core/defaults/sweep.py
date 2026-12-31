@@ -58,7 +58,6 @@ async def sweep_removed_agents(
     present_names: set[str],
     tenant_id: uuid.UUID,
     dry_run: bool,
-    session: AsyncSession | None = None,
 ) -> list[ResourceOutcome]:
     all_agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     outcomes: list[ResourceOutcome] = []
@@ -70,24 +69,13 @@ async def sweep_removed_agents(
             # The renamed seeded agent is spared: see `LEGACY_BUILTIN_AGENT_NAME`.
             continue
         try:
-            if dry_run:
-                # The archive guard reads ownership metadata from defaults.
-                from daimon.core.agent_space_references import require_agent_unclaimed_by_spaces
-
-                if session is None:
-                    raise AccessPolicyUnreadable(tenant_id=tenant_id)
-                await require_agent_unclaimed_by_spaces(
-                    session, tenant_id=tenant_id, agent=ag, preview=True
-                )
-            else:
-                await archive_agent(
-                    client,
-                    ag.id,
-                    scope=resource_scope(tenant_id=str(tenant_id)),
-                    session=session,
-                    agent=ag,
-                    wait_for_names=False,
-                )
+            await archive_agent(
+                client,
+                ag.id,
+                scope=resource_scope(tenant_id=str(tenant_id)),
+                dry_run=dry_run,
+                wait_for_names=False,
+            )
         except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:
             outcomes.append(
                 ResourceOutcome(

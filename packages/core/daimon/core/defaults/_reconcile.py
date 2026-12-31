@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from contextlib import AsyncExitStack
 from pathlib import Path
 
 import structlog
@@ -82,8 +81,6 @@ async def _run_sweep(
 ) -> None:
     try:
         kwargs: dict[str, object] = {}
-        if kind == "agent":
-            kwargs["session"] = session
         if kind == "skill":
             if channel_skill_ids is None:
                 # Without the channel rules the sweep could delete a skill one
@@ -426,7 +423,6 @@ async def _reconcile_core(
                     skills_view=skills_view if dry_run else None,
                     sessions=session_factory,
                     agents=agents,
-                    archive_session=skill_session,
                 ),
                 kind="agent",
                 name=spec.name,
@@ -456,20 +452,15 @@ async def _reconcile_core(
             for name in skill_names_present
         }
         if not skip_agents:
-            async with AsyncExitStack() as stack:
-                archive_session = skill_session or await stack.enter_async_context(
-                    session_factory()
-                )
-                await _run_sweep(
-                    report,
-                    sweep_removed_agents,
-                    "agent",
-                    client,
-                    present_agents,
-                    tenant_id,
-                    dry_run,
-                    session=archive_session,
-                )
+            await _run_sweep(
+                report,
+                sweep_removed_agents,
+                "agent",
+                client,
+                present_agents,
+                tenant_id,
+                dry_run,
+            )
         await _run_sweep(
             report,
             sweep_removed_environments,

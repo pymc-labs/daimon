@@ -60,7 +60,6 @@ from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
 
@@ -81,7 +80,6 @@ async def reconcile_agent(
     settings: Settings | None,
     agents: list[BetaManagedAgentsAgent] | None = None,
     on_provider_create: Callable[[str], None] | None = None,
-    archive_session: AsyncSession | None = None,
 ) -> ResourceOutcome:
     """Reconcile a single agent against MA.
 
@@ -244,9 +242,6 @@ async def reconcile_agent(
                     client,
                     dup.id,
                     scope=resource_scope(tenant_id=str(tenant_id)),
-                    records=sessions,
-                    session=archive_session,
-                    agent=dup,
                     wait_for_names=False,
                 )
             except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:

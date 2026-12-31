@@ -80,6 +80,7 @@ import pytest_asyncio
 from cryptography.fernet import Fernet
 from daimon.core import platform_names
 from daimon.core._models import SUPPORT_REVISION_SEQ, Base
+from daimon.core.db import use_archive_database
 from daimon.core.features.snapshot import CACHE as FEATURE_CACHE
 from daimon.testing.watch_fixtures import install_poll_ports
 from sqlalchemy import event, text
@@ -122,6 +123,26 @@ def statements(engine: AsyncEngine) -> Iterator[list[str]]:
     event.listen(engine.sync_engine, "before_cursor_execute", record)
     try:
         yield seen
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+
+
+@contextmanager
+def agent_name_lock_attempts(engine: AsyncEngine) -> Iterator[list[str]]:
+    """Observe the actual name passed to PostgreSQL by a writer."""
+    names: list[str] = []
+
+    def record(
+        _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], *_: object
+    ) -> None:
+        if "advisory_xact_lock" in statement:
+            for value in parameters:
+                if isinstance(value, str) and value.startswith("agent_name:"):
+                    names.append(value.split(":", 2)[2])
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        yield names
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", record)
 
@@ -1036,6 +1057,7 @@ platform_names.defer_writes()
 async def db_clean(
     db_preflight: DatabasePreflight,
     db_engine: AsyncEngine,
+    db_nullpool_engine: AsyncEngine,
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> AsyncIterator[None]:
@@ -1063,7 +1085,8 @@ async def db_clean(
     # Production reads only committed rows through its own pool, so it never sees this.
     FEATURE_CACHE.clear()
     try:
-        yield
+        with use_archive_database(db_nullpool_engine):
+            yield
     finally:
         await _drain_background_tasks()
         _last_db_test = item.nodeid

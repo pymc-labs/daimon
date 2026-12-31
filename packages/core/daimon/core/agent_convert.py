@@ -12,20 +12,16 @@ from __future__ import annotations
 
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsURLMCPServerParams
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_ownership import agent_name_lock, lock_agent_names
-from daimon.core.agent_record_facts import agent_facts
+from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.agent_space_references import (
-    archive_routing_names,
-    require_agent_unclaimed_by_spaces,
-)
 from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
@@ -120,7 +116,7 @@ async def convert_agent_to_daimon(
         raise UserFacingError("Only an admin can convert an agent.")
     require_anthropic_key(anthropic)
     target = await keyless_model(sessionmaker, tenant_id, provider)
-    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name) as locked:
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name):
         tagged = await find_agents_by_daimon_tag(
             anthropic, tenant_id=tenant_id, name=name, records=sessionmaker
         )
@@ -130,14 +126,17 @@ async def convert_agent_to_daimon(
             if tagged:
                 raise UserFacingError(f"{name} already runs on Daimon.")
             raise UserFacingError(f"No agent named {name}.")
-        await lock_agent_names(locked, tenant_id=tenant_id, names=archive_routing_names(source))
-        await require_agent_unclaimed_by_spaces(locked, tenant_id=tenant_id, agent=source)
+    scope = resource_scope(tenant_id=str(tenant_id))
+
+    @asynccontextmanager
+    async def move(
+        _session: AsyncSession, source: BetaManagedAgentsAgent
+    ) -> AsyncIterator[ConvertedAgent]:
         _refuse_a_reader(name, source.metadata)
         await _refuse_held_to_hosts(
             sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id
         )
         await _refuse_open_work(sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id)
-        scope = resource_scope(tenant_id=str(tenant_id))
         projected = source_agent_record(source, scope)
         if projected is None:
             raise UserFacingError(f"{name} can't be converted.")
@@ -182,7 +181,11 @@ async def convert_agent_to_daimon(
             agent_name=name,
             settings=settings,
         )
-        await archive_agent(anthropic, source.id, scope=scope, session=locked, agent=source)
+        yield ConvertedAgent(created, dropped, copied, kept, memory)
+
+    converted = await archive_agent(anthropic, source.id, scope=scope, around=move)
+    assert converted is not None, "the archive returns the conversion result"
+    created = converted.agent
     queue_agent_face(
         sessionmaker,
         tenant_id=tenant_id,
@@ -197,7 +200,7 @@ async def convert_agent_to_daimon(
         agent_id=created.id,
         provider=target.provider,
     )
-    return ConvertedAgent(created, dropped, copied, kept, memory)
+    return converted
 
 
 async def convert_agent_to_anthropic(
@@ -221,16 +224,20 @@ async def convert_agent_to_anthropic(
         raise UserFacingError("Only an admin can convert an agent.")
     require_anthropic_key(anthropic)
     scope = resource_scope(tenant_id=str(tenant_id))
-    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name) as locked:
+    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name):
         try:
             record = await SelfHostedAgents(sessionmaker).resolve(scope, name)
         except ProviderError as exc:
             if exc.category != "not_found":
                 raise
             raise UserFacingError(f"No Daimon agent named {name}.") from exc
-        source = agent_facts(record, tenant_id=str(tenant_id))
-        await lock_agent_names(locked, tenant_id=tenant_id, names=archive_routing_names(source))
-        await require_agent_unclaimed_by_spaces(locked, tenant_id=tenant_id, agent=source)
+    source_id = record.ref.id
+
+    @asynccontextmanager
+    async def move(
+        _session: AsyncSession, source: BetaManagedAgentsAgent
+    ) -> AsyncIterator[ConvertedAgent]:
+        record = await SelfHostedAgents(sessionmaker).resolve(scope, source.id)
         _refuse_a_reader(name, record.spec.metadata or {})
         await _refuse_held_to_hosts(
             sessionmaker, tenant_id=tenant_id, name=name, agent_id=record.ref.id
@@ -269,14 +276,17 @@ async def convert_agent_to_anthropic(
             agent_name=name,
             settings=settings,
         )
-        await archive_agent(
-            anthropic,
-            record.ref.id,
-            scope=owned_scope(tenant_id, None),
-            session=locked,
-            agent=source,
-            key=f"convert:{record.ref.id}",
-        )
+        yield ConvertedAgent(created, dropped, copied, memory=memory)
+
+    converted = await archive_agent(
+        anthropic,
+        source_id,
+        scope=owned_scope(tenant_id, None),
+        key=f"convert:{source_id}",
+        around=move,
+    )
+    assert converted is not None, "the archive returns the conversion result"
+    created = converted.agent
     queue_agent_face(
         sessionmaker,
         tenant_id=tenant_id,
@@ -287,11 +297,11 @@ async def convert_agent_to_anthropic(
     _log.info(
         "agent.converted",
         name=name,
-        source_id=record.ref.id,
+        source_id=source_id,
         agent_id=created.id,
         provider=DEFAULT_BACKEND,
     )
-    return ConvertedAgent(created, dropped, copied, memory=memory)
+    return converted
 
 
 async def _copy_skills_to_record(

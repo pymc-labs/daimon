@@ -15,6 +15,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
 
@@ -599,42 +600,51 @@ async def update_agent_ignored(
     )
 
 
-async def archive_agent(
+async def archive_agent[T](
     client: AsyncAnthropic | None,
     agent_id: str,
     *,
     scope: Scope,
-    records: async_sessionmaker[AsyncSession] | None = None,
-    session: AsyncSession | None = None,
-    agent: BetaManagedAgentsAgent | None = None,
     deleting_tenant: bool = False,
     wait_for_names: bool = True,
     created_name: str | None = None,
+    reference_name: str | None = None,
     key: str | None = None,
+    dry_run: bool = False,
+    validate: Callable[[AsyncSession, BetaManagedAgentsAgent], Awaitable[None]] | None = None,
+    around: Callable[[AsyncSession, BetaManagedAgentsAgent], AbstractAsyncContextManager[T]]
+    | None = None,
     discard_native: Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[None]]
     | None = None,
-) -> None:
-    """The provider archive boundary. The last policy read and archive hold the same locks.
-
-    An outer transaction may keep its locks for reference cleanup. A cleanup with
-    no such transaction takes its own. The snapshot only tells us what to lock.
-    """
-    from daimon.core.agent_ownership import agent_records_in_transaction, lock_agent_names
+) -> T | None:
+    """Own the archive locks; commit retirement before returning to the caller."""
+    from daimon.core.agent_ownership import lock_agent_names
     from daimon.core.agent_space_references import (
         archive_routing_names,
         require_agent_unclaimed_by_spaces,
     )
+    from daimon.core.db import archive_database
     from daimon.core.defaults.ma_index import list_agents_by_tenant
     from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
     from daimon.core.errors import AgentArchiveChanged, UserFacingError
-    from daimon.core.stores.access_policy import AccessPolicyUnreadable
+    from daimon.core.stores.access_policy import (
+        AccessPolicyUnreadable,
+        lock_policy_writes_exclusive_retrying,
+    )
+    from mux.errors import ProviderError
+    from pydantic import ValidationError
+
+    local = agent_id.startswith(DAIMON_ID_PREFIXES)
 
     async def commit(factory: async_sessionmaker[AsyncSession] | None) -> None:
         if discard_native is not None:
             await discard_native(factory, agent_id)
             return
         backend = managed_agents(
-            client, records=factory, scope=scope, resources=frozenset({("agent", agent_id)})
+            None if local else client,
+            records=factory,
+            scope=scope,
+            resources=frozenset({("agent", agent_id)}),
         )
         await legacy_call(
             backend.agents.archive(
@@ -651,62 +661,83 @@ async def archive_agent(
             raise UserFacingError(
                 "You need permission to remove the whole team to archive this agent."
             )
-        await commit(records)
-        return
+        await commit(None)
+        return None
+
+    platform_agent = None
+    if scope.is_platform:
+        platform_agent = await retrieve_agent(client, agent_id, scope=scope, records=None)
+        tenant = platform_agent.metadata.get(MA_METADATA_KEY_TENANT)
+        if tenant is None:
+            if not dry_run:
+                await commit(None)
+            return None
+        tenant_id = UUID(tenant)
+    else:
+        tenant_id = UUID(scope.tenant_id)
 
     async def find(
-        factory: async_sessionmaker[AsyncSession] | None, tenant_id: UUID
+        factory: async_sessionmaker[AsyncSession],
     ) -> BetaManagedAgentsAgent | None:
+        if local:
+            try:
+                found = await retrieve_agent(None, agent_id, scope=scope, records=factory)
+            except ProviderError as exc:
+                if exc.category == "not_found":
+                    return None
+                raise
+            return found if found.archived_at is None else None
         return next(
             (
                 item
-                for item in await list_agents_by_tenant(
-                    client, tenant_id=tenant_id, records=factory
-                )
+                for item in await list_agents_by_tenant(client, tenant_id=tenant_id, records=None)
                 if item.id == agent_id
             ),
             None,
         )
 
-    if scope.is_platform:
-        # A fresh model probe is unstamped. Re-read workspace copies by ID so an
-        # operator's platform scope cannot hide their tenant policy.
-        snapshot = agent or await retrieve_agent(client, agent_id, scope=scope, records=records)
-        tenant = snapshot.metadata.get(MA_METADATA_KEY_TENANT)
-        if tenant is None:
-            await commit(records)
-            return
-        tenant_id = UUID(tenant)
-    else:
-        tenant_id = UUID(scope.tenant_id)
-        snapshot = agent or await find(records, tenant_id)
-        if snapshot is None and created_name is None:
-            return
+    try:
+        async with archive_database() as factory, factory.begin() as tx:
+            snapshot = platform_agent or await find(factory)
+            if snapshot is None and created_name is None:
+                if around is not None:
+                    raise AgentArchiveChanged()
+                return None
+            # A just-created id might not be in the provider's listing yet.
+            names = (
+                archive_routing_names(snapshot) if snapshot is not None else (created_name or "",)
+            )
+            locked_names = names if reference_name is None else (*names, reference_name)
+            await lock_agent_names(tx, tenant_id=tenant_id, names=locked_names, wait=wait_for_names)
+            await lock_policy_writes_exclusive_retrying(tx, tenant_id=tenant_id)
 
-    async def locked(tx: AsyncSession) -> None:
-        factory = await agent_records_in_transaction(tx)
-        # A create can return an id before the provider's listing sees it.
-        names = archive_routing_names(snapshot) if snapshot is not None else (created_name or "",)
-        await lock_agent_names(tx, tenant_id=tenant_id, names=names, wait=wait_for_names)
-        live = await find(factory, tenant_id)
-        if live is None and created_name is None:
-            if session is not None:
-                raise AgentArchiveChanged()
-            return
-        if live is not None and not set(archive_routing_names(live)).issubset(names):
-            raise AgentArchiveChanged()
-        await require_agent_unclaimed_by_spaces(
-            tx, tenant_id=tenant_id, agent=live, created_name=created_name
-        )
-        await commit(factory)
+            async def check() -> BetaManagedAgentsAgent | None:
+                live = await find(factory)
+                if live is None and created_name is None:
+                    raise AgentArchiveChanged()
+                if live is not None and not set(archive_routing_names(live)).issubset(names):
+                    raise AgentArchiveChanged()
+                if live is not None and validate is not None:
+                    await validate(tx, live)
+                await require_agent_unclaimed_by_spaces(
+                    tx, tenant_id=tenant_id, agent=live, created_name=created_name
+                )
+                return live
 
-    if session is not None:
-        await locked(session)
-    elif records is not None:
-        async with records.begin() as tx:
-            await locked(tx)
-    else:
-        raise AccessPolicyUnreadable(tenant_id=tenant_id)
+            live = await check()
+            if dry_run:
+                return None
+            if around is None or live is None:
+                await commit(factory)
+                return None
+            async with around(tx, live) as result:
+                await check()
+                # For a local agent, this is a separate commit. The policy and
+                # name locks stay held, even if returning its receipt fails.
+                await commit(factory)
+            return result
+    except ValidationError as exc:
+        raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
 
 
 async def archive_environment(

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from anthropic import APIStatusError
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_editing, agent_lifecycle, agent_ownership
 from daimon.core._models import ThreadModelConsent
@@ -57,6 +58,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_archive_agent_handler,
     make_fake_memory_store_handler,
 )
+from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
@@ -145,12 +147,18 @@ async def _archive_with_fake_provider(
     tenant_id: uuid.UUID,
     name: str,
     agent: BetaManagedAgentsAgent,
+    active: list[BetaManagedAgentsAgent] | None = None,
 ) -> None:
     archive = make_archive_agent_handler(name=agent.name)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/agents":
-            return list_response([agent.model_dump(mode="json")])
+            return list_response(
+                [
+                    item.model_dump(mode="json")
+                    for item in (active if active is not None else [agent])
+                ]
+            )
         return archive(request)
 
     async with build_fake_anthropic(respond) as client:
@@ -487,7 +495,6 @@ async def test_agent_rule_refuses_when_its_agent_is_archived_while_waiting(
 async def test_archive_cleanup_waits_for_name_reuse(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
     requested_name: str,
     reused_name: str,
 ) -> None:
@@ -513,10 +520,6 @@ async def test_archive_cleanup_waits_for_name_reuse(
     )
     active: list[BetaManagedAgentsAgent] = [archived]
 
-    async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
-        return list(active)
-
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
     rules = {
         name: AgentRule(runs_in=("c1",))
         for name in (requested_name, "provider-name", "config-name")
@@ -544,7 +547,7 @@ async def test_archive_cleanup_waits_for_name_reuse(
     ):
         cleanup = tasks.create_task(
             _archive_with_fake_provider(
-                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived, active=active
             )
         )
         await _wait_for_name_lock(sessions, tenant.id, reused_name, cleanup)
@@ -589,12 +592,21 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
-    listing = AsyncMock(side_effect=[RuntimeError("agent list unavailable"), [agent]])
-    archive = AsyncMock()
+    archive = make_archive_agent_handler(name=agent.name)
+    archived: list[str] = []
+    listing_available = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            if not listing_available:
+                return httpx.Response(400, json={"error": {"message": "agent list unavailable"}})
+            return list_response([agent.model_dump(mode="json")])
+        if request.method == "POST" and request.url.path.endswith("/archive"):
+            archived.append(agent.id)
+        return archive(request)
+
+    client = build_fake_anthropic(respond)
     memory = AsyncMock()
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", listing)
-    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
 
     async def try_archive() -> None:
@@ -607,17 +619,18 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
             scope=resource_scope(tenant_id=str(tenant.id)),
         )
 
-    with pytest.raises(RuntimeError, match="agent list unavailable"):
+    with pytest.raises(APIStatusError, match="agent list unavailable"):
         await try_archive()
 
-    archive.assert_not_awaited()
+    assert archived == []
     memory.assert_not_awaited()
     async with sessions() as session:
         assert await get_scope(session, scope=scope) is not None
         assert "doomed" in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
 
+    listing_available = True
     await try_archive()
-    archive.assert_awaited_once()
+    assert archived == ["ag_doomed"]
     memory.assert_awaited_once()
     async with sessions() as session:
         assert await get_scope(session, scope=scope) is None
@@ -745,9 +758,15 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
     release_cleanup = asyncio.Event()
     creator_done = asyncio.Event()
 
-    async def archive(*_args: object, **_kwargs: object) -> None:
-        archive_started.set()
-        await release_archive.wait()
+    provider_archive = make_archive_agent_handler(name=agent.name)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents":
+            return list_response([agent.model_dump(mode="json")])
+        if request.method == "POST" and request.url.path.endswith("/archive"):
+            archive_started.set()
+            await release_archive.wait()
+        return provider_archive(request)
 
     clear_references = agent_lifecycle._clear_references  # pyright: ignore[reportPrivateUsage]
 
@@ -777,11 +796,11 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
             await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name="doomed")
         creator_done.set()
 
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", AsyncMock(return_value=[agent]))
-    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "_clear_references", cleanup)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
-    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    client = build_async_anthropic(
+        transport=httpx.MockTransport(respond), api_key="test", max_retries=0
+    )
     try:
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
             tasks.create_task(
@@ -813,7 +832,6 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
 async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
     renamed: bool,
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -822,17 +840,12 @@ async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
     old = ma_agent(id="ag_target", name="old", tenant_id=tenant.id)
     moved = ma_agent(id=old.id, name="new", tenant_id=tenant.id)
     active = [old]
-    archive = AsyncMock()
-
-    async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
-        return list(active)
-
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
-    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
 
     async def refuse_stale_archive() -> None:
         with pytest.raises(DaimonError, match="changed.*try again"):
-            await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="old", agent=old)
+            await _archive_with_fake_provider(
+                sessions, tenant_id=tenant.id, name="old", agent=old, active=active
+            )
 
     async with (
         asyncio.timeout(4),
@@ -842,7 +855,6 @@ async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
         archiver = tasks.create_task(refuse_stale_archive())
         await _wait_for_name_lock(sessions, tenant.id, "old", archiver)
         active[:] = [moved] if renamed else []
-    archive.assert_not_awaited()
 
 
 async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(

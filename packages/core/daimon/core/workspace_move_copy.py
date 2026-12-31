@@ -69,7 +69,6 @@ from mux.drivers.anthropic import (
     WorkspaceCopy,
 )
 from pydantic import BaseModel, JsonValue
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Agent fields a copy carries. Everything else is set by the API.
 AGENT_FIELDS = ("name", "description", "model", "system", "tools", "mcp_servers", "skills")
@@ -235,10 +234,8 @@ class Workspace:
         updated = await legacy_call(self._port.update_agent(self._scope, agent_id, payload))
         return _provider(BetaManagedAgentsAgent, updated)
 
-    async def retire_agent(
-        self, agent_id: str, records: async_sessionmaker[AsyncSession] | None
-    ) -> None:
-        await archive_agent(self._client, agent_id, scope=self._scope, records=records)
+    async def retire_agent(self, agent_id: str) -> None:
+        await archive_agent(self._client, agent_id, scope=self._scope)
 
     async def environments(self, *, include_archived: bool = False) -> list[BetaEnvironment]:
         listed = await _all(self._port.environments(self._scope, include_archived=include_archived))
@@ -811,7 +808,6 @@ async def retire_dropped_copies(
     copies: Iterable[WorkspaceMoveMapRow],
     record: RecordCopy,
     report: CopyReport,
-    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     """Retire copies whose source was archived or deleted since they were made.
 
@@ -827,7 +823,7 @@ async def retire_dropped_copies(
         if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
         if row.kind == "agent":
-            await target.retire_agent(row.new_id, sessions)
+            await target.retire_agent(row.new_id)
             retired = "archived"
         elif row.kind == "environment":
             await target.archive_environment(row.new_id)
@@ -848,7 +844,6 @@ async def copy_deployment(
     copies: Iterable[WorkspaceMoveMapRow],
     record: RecordCopy,
     progress: Progress,
-    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> tuple[SourceInventory, CopyReport]:
     """Copy or bring up to date everything this deployment owns in the source."""
     known = list(copies)
@@ -931,7 +926,5 @@ async def copy_deployment(
         progress=progress,
     )
     progress(f"memory stores checked: {len(inventory.memory_stores)}")
-    await retire_dropped_copies(
-        target, inventory, copies=known, record=remember, report=report, sessions=sessions
-    )
+    await retire_dropped_copies(target, inventory, copies=known, record=remember, report=report)
     return inventory, report

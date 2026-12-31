@@ -52,6 +52,7 @@ async def test_check_model_accepted_returns_none_when_create_succeeds() -> None:
         return Response(200, json=_AGENT_RESPONSE)
 
     router.add("POST", r"/v1/agents$", on_create)
+    router.add("GET", r"/v1/agents/agent_probe$", on_create)
     router.add("POST", r"/v1/agents/agent_probe/archive", on_archive)
 
     client = build_fake_anthropic(router.dispatch)
@@ -128,6 +129,11 @@ async def test_check_models_accepted_aggregates_mixed_results() -> None:
         return Response(200, json=_AGENT_RESPONSE)
 
     router.add("POST", r"/v1/agents$", on_create)
+    router.add(
+        "GET",
+        r"/v1/agents/(agent_probe_\d+)$",
+        lambda _request, match: httpx.Response(200, json={**_AGENT_RESPONSE, "id": match.group(1)}),
+    )
     router.add("POST", r"/v1/agents/[^/]+/archive", on_archive)
 
     client = build_fake_anthropic(router.dispatch)
@@ -148,6 +154,11 @@ async def test_check_models_accepted_when_options_differ_then_probes_each_as_aut
         return httpx.Response(200, json=_AGENT_RESPONSE)
 
     router.add("POST", r"/v1/agents$", on_create)
+    router.add(
+        "GET",
+        r"/v1/agents/agent_probe$",
+        lambda _request, _match: httpx.Response(200, json=_AGENT_RESPONSE),
+    )
     router.add(
         "POST",
         r"/v1/agents/agent_probe/archive",

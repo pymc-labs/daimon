@@ -170,8 +170,8 @@ class _Item:
     tools: list[JsonObject] = field(default_factory=list[JsonObject])
     pod: PodHandle | None = None
     #: Clean-up after the pod stops: the fork, a per-item environment.
-    cleanup: list[Callable[[], Awaitable[None]]] = field(
-        default_factory=list[Callable[[], Awaitable[None]]]
+    cleanup: list[Callable[[], Awaitable[object]]] = field(
+        default_factory=list[Callable[[], Awaitable[object]]]
     )
     #: The item's own turn runtime, or its factory (`runtimes.RuntimeFactory`); None: the
     #: deployment's.
@@ -477,8 +477,7 @@ class EvalTurns:
             }, scope=scope, records=deps.sessionmaker)  # fmt: skip
             item = _Item(tenant_id, request.tenant_id, case, request.surface, name, agent.id,
                          request.world_token, True, tools)  # fmt: skip
-            item.cleanup.append(partial(archive_agent, deps.anthropic, agent.id, scope=scope,
-                                        records=deps.sessionmaker))  # fmt: skip
+            item.cleanup.append(partial(archive_agent, deps.anthropic, agent.id, scope=scope))
             self._items[request.item_id] = item
             executor = {**self.pods.executor_config,
                         "ANTHROPIC_ENVIRONMENT_ID": self.pods.environment_id}  # fmt: skip
@@ -525,8 +524,7 @@ class EvalTurns:
             name=name, metadata=metadata), scope=scope, records=deps.sessionmaker)  # fmt: skip
         item = _Item(tenant_id, request.tenant_id, request.case, request.surface, name, fork.id,
                      request.world_token, False, tools)  # fmt: skip
-        item.cleanup.append(partial(archive_agent, deps.anthropic, fork.id, scope=scope,
-                                    records=deps.sessionmaker))  # fmt: skip
+        item.cleanup.append(partial(archive_agent, deps.anthropic, fork.id, scope=scope))
         self._items[request.item_id] = item
         channel = channel_ref(tenant_id, request.case.surface.platform, name)
         async with deps.sessionmaker.begin() as session:

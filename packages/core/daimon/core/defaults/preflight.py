@@ -54,7 +54,7 @@ async def check_model_accepted(client: AsyncAnthropic, model: ModelSelection) ->
         if err.status_code == 400 and "is not supported" in str(err):
             return f"MA rejected model {model!r}: {str(err)[:200]}"
         raise
-    await archive_agent(client, agent.id, scope=platform_scope("defaults.preflight"), agent=agent)
+    await archive_agent(client, agent.id, scope=platform_scope("defaults.preflight"))
     return None
 
 

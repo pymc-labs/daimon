@@ -8,8 +8,9 @@ threads the `async_sessionmaker` into stores as an explicit parameter.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import Final, Literal, TypedDict
 
 import structlog
@@ -22,8 +23,46 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool
 
 DatabaseRole = Literal["app", "advisory_lock", "migrate"]
+
+_archive_engine: ContextVar[AsyncEngine | None] = ContextVar("archive_engine", default=None)
+
+
+@contextmanager
+def use_archive_database(engine: AsyncEngine) -> Iterator[None]:
+    """Bind the database of an isolated application runtime."""
+    token = _archive_engine.set(engine)
+    try:
+        yield
+    finally:
+        _archive_engine.reset(token)
+
+
+@asynccontextmanager
+async def archive_database() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Open archive transactions independently of the caller's transaction."""
+    bound = _archive_engine.get()
+    if bound is not None:
+        yield async_sessionmaker(bound, expire_on_commit=False)
+        return
+    from daimon.core.config import load_settings
+
+    database = load_settings().database
+    engine = create_async_engine(
+        str(database.url),
+        poolclass=NullPool,
+        hide_parameters=True,
+        **database_connection_options(role="app", apply_role_timeouts=database.apply_role_timeouts),
+    )
+    if database.apply_role_timeouts:
+        engine.update_execution_options(**{_APP_TIMEOUT_POLICY: True})
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
 
 _KEEPALIVES = {
     "tcp_keepalives_idle": "30",
