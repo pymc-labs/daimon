@@ -1,0 +1,1 @@
+- **GitHub tokens follow the conversation’s access.** When personal GitHub access is on, Daimon checks existing conversation tokens against the conversation’s own account and renews tokens that still grant access the account has lost.

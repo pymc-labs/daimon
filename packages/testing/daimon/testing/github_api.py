@@ -1,7 +1,8 @@
 """Observed GitHub App responses for personal repository access tests.
 
 Permission shapes, weak ETags, listing fields and rate headers were observed in
-read-only calls, including a 403 outside an installation. Retry-after is documented.
+read-only calls, including a 403 outside an installation. Retry-after, the scoped mint request
+shape and its 422 response are documented. Token values are synthetic.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ class GitHubUsers:
     seen: list[tuple[str, str, str | None]] = field(
         default_factory=list[tuple[str, str, str | None]]
     )
+    mints: list[tuple[int, tuple[int, ...], dict[str, str]]] = field(
+        default_factory=list[tuple[int, tuple[int, ...], dict[str, str]]]
+    )
+    refused_mints: dict[int, int] = field(default_factory=dict[int, int])
     in_flight: int = 0
     most_in_flight: int = 0
     release: asyncio.Event | None = None
@@ -54,10 +59,28 @@ class GitHubUsers:
         if self.retry_after is not None:
             return httpx.Response(429, headers={**self._headers(), "retry-after": self.retry_after})
         parts = path.strip("/").split("/")
-        if request.method == "POST" and len(parts) == 4 and parts[:2] == ["app", "installations"]:
-            assert json.loads(request.content) == {"permissions": {"metadata": "read"}}
-            self.remaining -= 1
-            return httpx.Response(201, json={"token": f"token-{parts[2]}"}, headers=self._headers())
+        if (
+            request.method == "POST"
+            and len(parts) == 4
+            and parts[:2] == ["app", "installations"]
+            and parts[3] == "access_tokens"
+        ):
+            installation_id = int(parts[2])
+            body = json.loads(request.content)
+            if body == {"permissions": {"metadata": "read"}}:
+                self.remaining -= 1
+                return httpx.Response(
+                    201, json={"token": f"token-{parts[2]}"}, headers=self._headers()
+                )
+            assert "repository_ids" in body and "permissions" in body
+            if installation_id in self.refused_mints:
+                return httpx.Response(self.refused_mints[installation_id], headers=self._headers())
+            self.mints.append((installation_id, tuple(body["repository_ids"]), body["permissions"]))
+            return httpx.Response(
+                201,
+                json={"token": f"token-{installation_id}-{len(self.mints)}"},
+                headers=self._headers(),
+            )
         if request.method == "DELETE" and parts == ["installation", "token"]:
             return httpx.Response(204, headers=self._headers())
         if request.method == "GET" and len(parts) == 2 and parts[0] == "users":
@@ -82,7 +105,7 @@ class GitHubUsers:
         token = request.headers.get("authorization", "")
         if not token.startswith("Bearer token-"):
             return httpx.Response(401, headers=self._headers())
-        installation_id = int(token.removeprefix("Bearer token-"))
+        installation_id = int(token.removeprefix("Bearer token-").split("-")[0])
         repositories = self.installations.get(installation_id, {})
         if len(parts) == 2 and parts[0] == "user":
             number = int(parts[1])

@@ -81,6 +81,7 @@ from daimon.core.stores.github_issued_tokens import (
     mark_session_tokens_superseded,
     restore_session_tokens,
     select_stale_tokens,
+    session_asker,
     set_session_id,
     store_token,
 )
@@ -1497,13 +1498,16 @@ async def _rotate_live_app_tokens_unlocked(
                 session, ma_session_id=session_id
             )
 
+    async with sessionmaker() as session:
+        asker = await session_asker(session, session_id)
+
     async with httpx.AsyncClient() as client:
         grant_view = await effective_app_grant_view(
             sessionmaker,
             tenant_id=tenant_id,
             agent_id=agent_id,
             fernet=fernet,
-            asker=asker_or_unknown(account_id, AskerNotKnown.TOKEN_ROTATION),
+            asker=asker,
         )
         old_access: AppSessionAccess | None = None
         if active_turn or installation_ids:

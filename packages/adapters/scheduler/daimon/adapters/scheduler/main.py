@@ -150,6 +150,7 @@ from daimon.core.stores.github_issued_tokens import (
     select_due_superseded_tokens,
     select_stale_tokens,
     session_token_needs_rotation,
+    tokens_wider,
     touch_running_mcp_app_session,
 )
 from daimon.core.stores.github_router_sessions import close_for_ma_session
@@ -1331,13 +1332,7 @@ async def _refresh_github_app_sessions(
                     )
                     _app_refresh_failures.pop(session_id, None)
                     continue
-                level = {"none": 0, "read": 1, "write": 2}
-                narrowed = any(
-                    level.get(desired_permissions.get(repo_id, {}).get(key, "none"), 0)
-                    < level.get(value, 0)
-                    for repo_id, current in item.permissions_by_repo.items()
-                    for key, value in current.items()
-                )
+                narrowed = tokens_wider(item.permissions_by_repo, desired_permissions)
                 async with sm() as session:
                     changed_token = await session_token_needs_rotation(
                         session, session_id=session_id
@@ -1481,13 +1476,7 @@ async def _refresh_github_app_sessions(
                 if desired_urls != current.repo_urls and not active_turn:
                     await _retire_mcp_app_session(anthropic_client, sm, current, fernet=fernet)
                     continue
-                level = {"none": 0, "read": 1, "write": 2}
-                narrowed = any(
-                    level.get(desired_permissions.get(repo_id, {}).get(key, "none"), 0)
-                    < level.get(value, 0)
-                    for repo_id, permissions in current.permissions_by_repo.items()
-                    for key, value in permissions.items()
-                )
+                narrowed = tokens_wider(current.permissions_by_repo, desired_permissions)
                 async with sm() as session:
                     changed_token = await session_token_needs_rotation(
                         session, session_id=current.session_id

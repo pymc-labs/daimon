@@ -1,0 +1,1110 @@
+"""Session token renewal follows the person recorded on the session."""
+
+# pyright: reportPrivateUsage=false
+
+from __future__ import annotations
+
+import ast
+import re
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta, tzinfo
+from typing import Any
+
+import httpx
+import pytest
+from anthropic import BadRequestError
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.adapters.scheduler import main as scheduler
+from daimon.core._models import (
+    Account,
+    AgentGitHubGrant,
+    GitHubAccountAccess,
+    GitHubAppSessionVault,
+    GitHubIssuedToken,
+    GitHubRepoFacts,
+    GitHubRouterSession,
+    ProviderBindingSlot,
+    SecurityAuditEvent,
+    TenantGitHubRepo,
+    ThreadSession,
+)
+from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.github_app_auth import READ_PERMISSIONS, WRITE_PERMISSIONS
+from daimon.core.github_app_session import rotate_live_app_tokens
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.sessions import create_session
+from daimon.core.shared_threads import shared_owner, shared_slot
+from daimon.core.stores import (
+    external_ids,
+    github_app_installations,
+    github_issued_tokens,
+    github_router_sessions,
+)
+from daimon.core.stores.domain import AccountRow, FeatureTarget, TenantRow
+from daimon.core.stores.external_ids import ExternalId
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access import NoPerson, request_repositories
+from daimon.core.stores.github_issued_tokens import (
+    IssuedToken,
+    session_asker,
+    session_installations_needing_rotation,
+    session_token_needs_rotation,
+    tokens_too_wide,
+    tokens_wider,
+)
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.turn.prepare import PreparedTurn
+from daimon.testing.builders import plain_turn_deps
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.github_api import GitHubUsers
+from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.sim.vaults import Vaults
+from mux.testing.drivers.anthropic.ma import NotHandled
+from pydantic import PostgresDsn, SecretStr
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .test_github_grant_reader_contract import ROOT, _modules
+from .test_session_preparation import _AGENT_ID, _admission, _live_row, _prepare, _Transport
+
+I1, I2, I3 = 771, 772, 773
+R1, R2, R3, R9 = 101, 102, 201, 301
+_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+APP = GithubAppSettings(
+    app_id="1001",
+    private_key=SecretStr(
+        _KEY.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode()
+    ),
+)
+
+
+class World:
+    tenant: TenantRow
+    account: AccountRow
+    agent_id: uuid.UUID
+
+    def __init__(
+        self, sm: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self.sm = sm
+        self.github = GitHubUsers(logins={}, installations={}, permissions={})
+        self.vaults = Vaults()
+        self.fernet = build_multifernet((Fernet.generate_key().decode(),))
+        self.fail_vault_write: Callable[[int], bool] = lambda _n: False
+        self.vault_writes = 0
+        self.transport = _Transport()
+        self.transport.extra_handlers.append(self._vaults)
+
+        async def edge(_self: Any, request: httpx.Request) -> httpx.Response:
+            return await httpx.MockTransport(self.github._answer).handle_async_request(request)
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", edge)
+        self.deps = plain_turn_deps(
+            self.transport.client(),
+            sm,
+            membership_resolver=FixtureMembershipResolver("user-1"),
+            fernet=self.fernet,
+            agent_github_app=APP,
+        )
+
+    def _vaults(self, request: httpx.Request) -> httpx.Response:
+        for method, path, handler in self.vaults.routes():
+            match = re.fullmatch(path, request.url.path)
+            if method == request.method and match:
+                if method == "POST" and "/credentials" in path:
+                    self.vault_writes += 1
+                    if self.fail_vault_write(self.vault_writes):
+                        error = {"type": "invalid_request_error", "message": "vault write refused"}
+                        return httpx.Response(400, json={"type": "error", "error": error})
+                return handler(request, match)
+        raise NotHandled
+
+    async def seed(self, grants: list[tuple[int, int, str]], *, working: int | None = None) -> None:
+        async with self.sm.begin() as db:
+            self.tenant = await make_tenant(db)
+            self.account = await make_account(db, tenant=self.tenant)
+            self.agent_id = derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=_AGENT_ID)
+            for installation, repo, _ in grants:
+                self.connect(db, installation, repo)
+            await db.flush()
+            for installation in sorted({i for i, _, _ in grants}):
+                await self.installation(db, installation)
+            for _, repo, access in grants:
+                self.grant(db, repo, access, working=repo == working)
+
+    async def installation(self, db: AsyncSession, installation: int) -> None:
+        await github_app_installations.upsert_github_app(
+            db,
+            installation_id=installation,
+            account_id=installation,
+            account_login=f"owner{installation}",
+            account_type="Organization",
+            repository_selection="selected",
+            suspended_at=None,
+        )
+
+    def connect(self, db: AsyncSession, installation: int, repo: int) -> None:
+        db.add(
+            TenantGitHubRepo(
+                tenant_id=self.tenant.id,
+                repo_id=repo,
+                owner_id=installation,
+                installation_id=installation,
+                repo_full_name=f"owner{installation}/repo{repo}",
+                max_access="write",
+                authorized_by_github_user_id=2,
+                status="active",
+                version=1,
+            )
+        )
+
+    def grant(self, db: AsyncSession, repo: int, access: str, *, working: bool = False) -> None:
+        db.add(
+            AgentGitHubGrant(
+                tenant_id=self.tenant.id,
+                agent_id=self.agent_id,
+                repo_id=repo,
+                baseline_access=access,
+                ceiling_access=access,
+                mount_path=None,
+                is_working_repo=working,
+                granted_by_account_id=None,
+            )
+        )
+
+    async def turn(self) -> PreparedTurn:
+        got = await _prepare(
+            self.deps,
+            _admission(account=self.account),
+            tenant=self.tenant,
+            account=self.account,
+            now=datetime.now(UTC),
+        )
+        assert isinstance(got, PreparedTurn), got
+        return got
+
+    async def snapshot(self) -> SessionSnapshot:
+        row = await _live_row(self.sm, tenant=self.tenant, account=self.account)
+        assert row is not None and row.effective_config is not None
+        return row.effective_config
+
+    async def rows(self, session_id: str) -> list[IssuedToken]:
+        async with self.sm() as db:
+            return [
+                IssuedToken.model_validate(row)
+                for row in await db.scalars(
+                    select(GitHubIssuedToken)
+                    .where(GitHubIssuedToken.session_id == session_id)
+                    .order_by(GitHubIssuedToken.created_at)
+                )
+            ]
+
+    async def current(self, session_id: str) -> list[IssuedToken]:
+        return [
+            row
+            for row in await self.rows(session_id)
+            if row.status == "delivered" and row.superseded_at is None
+        ]
+
+    async def due(self, session_id: str) -> tuple[tuple[int, ...], bool]:
+        async with self.sm() as db:
+            return (
+                await session_installations_needing_rotation(db, session_id=session_id),
+                await session_token_needs_rotation(db, session_id=session_id),
+            )
+
+    async def rotate(
+        self,
+        session_id: str,
+        *,
+        active_turn: bool = False,
+        installation_ids: tuple[int, ...] = (),
+        account_id: uuid.UUID | None = None,
+        mcp: bool = False,
+    ) -> None:
+        if mcp:
+            async with self.sm() as db:
+                vault = await db.get(GitHubAppSessionVault, session_id)
+                assert vault is not None
+                vault_id, resource_ids = vault.vault_id, vault.repo_resource_ids or {}
+        else:
+            snapshot = await self.snapshot()
+            vault_id, resource_ids = snapshot.vault_id, snapshot.repo_resource_ids
+        assert vault_id is not None
+        await rotate_live_app_tokens(
+            self.deps.anthropic,
+            self.sm,
+            session_id=session_id,
+            tenant_id=self.tenant.id,
+            agent_id=self.agent_id,
+            account_id=account_id or self.account.id,
+            vault_id=vault_id,
+            resource_ids=resource_ids,
+            config=APP,
+            fernet=self.fernet,
+            active_turn=active_turn,
+            installation_ids=installation_ids,
+        )
+
+    def secrets(self, *, vault_id: str | None = None) -> dict[str, str]:
+        return {
+            c["auth"]["secret_name"]: c["auth"]["secret_value"]
+            for c in self.vaults.credentials.values()
+            if c["auth"]["type"] == "environment_variable"
+            and (vault_id is None or c["vault_id"] == vault_id)
+        }
+
+    async def switch(self, value: str) -> None:
+        async with self.sm.begin() as db:
+            await set_feature_value(
+                db,
+                tenant_id=self.tenant.id,
+                target=FeatureTarget("workspace"),
+                key="github_user_access",
+                value=value,
+                set_by=None,
+                surface="cli",
+            )
+
+
+@pytest.fixture
+def world(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> World:
+    return World(committing_sessionmaker, monkeypatch)
+
+
+def seed_answer(db: AsyncSession, world: World, repo: int, level: str, now: datetime) -> None:
+    db.add(
+        GitHubAccountAccess(
+            tenant_id=world.tenant.id,
+            account_id=world.account.id,
+            repo_id=repo,
+            github_user_id=9001,
+            level=level,
+            checked_at=now,
+            fresh_until=now + timedelta(minutes=60),
+        )
+    )
+    db.add(
+        GitHubRepoFacts(
+            tenant_id=world.tenant.id,
+            repo_id=repo,
+            visibility="private",
+            checked_at=now,
+            fresh_until=now + timedelta(minutes=60),
+        )
+    )
+
+
+async def set_level(world: World, repo: int, level: str) -> None:
+    async with world.sm.begin() as db:
+        await db.execute(delete(GitHubAccountAccess).where(GitHubAccountAccess.repo_id == repo))
+        await db.execute(delete(GitHubRepoFacts).where(GitHubRepoFacts.repo_id == repo))
+        seed_answer(db, world, repo, level, datetime.now(UTC))
+
+
+async def link_person(world: World) -> None:
+    async with world.sm.begin() as db:
+        await external_ids.link(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=world.account.id,
+            tie=ExternalId("github", "9001", "imported", label="account-one"),
+        )
+
+
+async def mcp_session(world: World) -> str:
+    """The real creation path of an MCP agent chat: `app_session_unmapped`, no thread row."""
+    admission = _admission(account=world.account)
+    created = await create_session(
+        world.deps.anthropic,
+        agent=admission.agent,
+        environment=admission.environment,
+        account_id=world.account.id,
+        tenant_id=world.tenant.id,
+        agent_uuid=world.agent_id,
+        session_factory=world.sm,
+        fernet=world.fernet,
+        agent_github_app=APP,
+        app_session_unmapped=True,
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+    async with world.sm() as db:
+        vault = await db.get(GitHubAppSessionVault, created.id)
+        assert vault is not None and vault.is_mcp and vault.account_id == world.account.id
+        assert await db.scalar(select(func.count()).select_from(ThreadSession)) == 0
+    return created.id
+
+
+async def scheduler_pass(world: World) -> list[tuple[int, tuple[int, ...], dict[str, str]]]:
+    """One pass, access check due; returns the mints it made."""
+    start = len(world.github.mints)
+    await scheduler._refresh_github_app_sessions(
+        world.deps.anthropic,
+        world.sm,
+        settings=Settings.model_validate(
+            {
+                "database": DatabaseSettings(
+                    url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")
+                ),
+                "github_app": APP,
+            }
+        ),
+        fernet=world.fernet,
+    )
+    assert scheduler._app_refresh_failures == {}, "no swallowed error"
+    assert scheduler._last_app_access_checks, "the session was checked, not skipped"
+    return world.github.mints[start:]
+
+
+async def test_unscoped_session_detects_narrowing_and_renews_on_turn_start(world: World) -> None:
+    await world.seed([(I1, R2, "write")])
+    await link_person(world)
+    await set_level(world, R2, "write")
+    await world.switch("on")
+    session_id = (await world.turn()).ma_session_id
+    assert (await world.snapshot()).token_scopes == ()
+    await set_level(world, R2, "read")
+
+    assert await world.due(session_id) == ((I1,), True)
+    assert (await world.turn()).ma_session_id == session_id
+    assert [
+        (row.repo_ids, row.permissions["contents"]) for row in await world.current(session_id)
+    ] == [([R2], "read")]
+    assert await world.due(session_id) == ((), False)
+
+
+ONE = [(I1, R1, "write"), (I1, R2, "write")]
+TWO = [*ONE, (I2, R3, "write")]
+
+
+async def seed_person(
+    world: World,
+    grants: list[tuple[int, int, str]],
+    *,
+    levels: dict[int, str] | None = None,
+    working: int | None = None,
+    mode: str = "on",
+) -> None:
+    await world.seed(grants, working=working)
+    await link_person(world)
+    answers = {R2: "write"} if levels is None else levels
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        for _, repo_id, _ in grants:
+            seed_answer(db, world, repo_id, answers.get(repo_id, "none"), now)
+    await world.switch(mode)
+
+
+def inventory(rows: list[IssuedToken]) -> list[tuple[int, int | None, tuple[int, ...], str]]:
+    return sorted(
+        (row.installation_id, row.chunk, tuple(sorted(row.repo_ids)), row.permissions["contents"])
+        for row in rows
+    )
+
+
+@pytest.mark.parametrize(
+    ("grants", "levels", "new_level", "expected"),
+    [
+        (ONE, {R2: "write"}, "none", []),
+        (TWO, {R2: "write", R3: "write"}, "read", [(I2, None, (R3,), "write")]),
+    ],
+    ids=["private-repository-lost", "multi-installation-read-dropped"],
+)
+async def test_rotation_contracts_to_the_persons_reach(
+    world: World, grants: Any, levels: Any, new_level: str, expected: Any
+) -> None:
+    await seed_person(world, grants, levels=levels)
+    session_id = (await world.turn()).ma_session_id
+    await set_level(world, R2, new_level)
+    assert await world.due(session_id) == ((I1,), True)
+
+    await world.rotate(session_id, installation_ids=(I1,))
+
+    assert inventory(await world.current(session_id)) == expected
+    assert (await world.due(session_id))[0] == ()
+
+
+@pytest.mark.parametrize(
+    ("grants", "levels", "gained_repo", "credentials"),
+    [
+        (ONE, {R2: "read"}, R2, {"GH_TOKEN"}),
+        (TWO, {R2: "write"}, R3, {"GH_TOKEN"}),
+        (ONE, {R1: "read", R2: "write"}, R1, {"GH_TOKEN", "GH_TOKEN_I771_0", "GH_TOKEN_I771_1"}),
+    ],
+    ids=["higher-level", "second-installation", "existing-read-group"],
+)
+async def test_gained_access_alone_does_not_trigger_rotation(
+    world: World, grants: Any, levels: Any, gained_repo: int, credentials: set[str]
+) -> None:
+    await seed_person(world, grants, levels=levels)
+    session_id = (await world.turn()).ma_session_id
+    world.github.mints.clear()
+    before = world.secrets()
+
+    await set_level(world, gained_repo, "write")
+
+    assert await world.due(session_id) == ((), False)
+    assert {key for key in before if key.startswith("GH_TOKEN")} == credentials
+    assert world.secrets() == before
+    assert world.github.mints == []
+
+
+@pytest.mark.parametrize("minutes", [40, 61])
+async def test_previously_refused_unheld_repo_does_not_trigger_rotation(
+    world: World, minutes: int
+) -> None:
+    await seed_person(world, ONE)
+    session_id = (await world.turn()).ma_session_id
+    snapshot = await world.snapshot()
+    unavailable_since = datetime.now(UTC) - timedelta(minutes=minutes)
+    snapshot = snapshot.model_copy(
+        update={"unavailable_repos": (("https://github.com/owner771/repo101", unavailable_since),)}
+    )
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(ThreadSession)
+            .where(ThreadSession.ma_session_id == session_id)
+            .values(effective_config=snapshot.model_dump(mode="json"))
+        )
+    await set_level(world, R1, "read")
+    await set_level(world, R1, "write")
+
+    [current] = await world.current(session_id)
+    assert current.repo_ids == [R2] and current.expires_at > datetime.now(UTC)
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_unheld_over_budget_installation_does_not_trigger_rotation(world: World) -> None:
+    grants = [(number, number, "write") for number in range(1, 14)]
+    await seed_person(world, grants, levels=dict.fromkeys(range(1, 14), "write"), working=1)
+    session_id = (await world.turn()).ma_session_id
+    assert {row.installation_id for row in await world.current(session_id)} == set(range(1, 13))
+    assert await world.due(session_id) == ((), False)
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize(
+    ("grants", "status", "expected"),
+    [
+        (TWO, "delivered", ((), False)),
+        (TWO, "stored", ((I1,), True)),
+        (ONE, "delivered", ((), False)),
+    ],
+    ids=["scoped-healthy", "scoped-undelivered", "unscoped-healthy"],
+)
+async def test_unsettled_reach_only_checks_token_status(
+    world: World, grants: Any, status: str, expected: Any
+) -> None:
+    await seed_person(world, grants, levels={R2: "write", R3: "write"})
+    session_id = (await world.turn()).ma_session_id
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GitHubAccountAccess)
+            .where(GitHubAccountAccess.repo_id == R2)
+            .values(fresh_until=datetime.now(UTC) - timedelta(minutes=1))
+        )
+        await db.execute(
+            update(GitHubIssuedToken)
+            .where(
+                GitHubIssuedToken.session_id == session_id, GitHubIssuedToken.installation_id == I1
+            )
+            .values(status=status)
+        )
+
+    assert await world.due(session_id) == expected
+
+
+async def test_mcp_session_renews_a_lower_level(world: World) -> None:
+    await seed_person(world, ONE)
+    session_id = await mcp_session(world)
+    await set_level(world, R2, "read")
+    assert await world.due(session_id) == ((I1,), True)
+
+    await world.rotate(session_id, mcp=True)
+
+    assert inventory(await world.current(session_id)) == [(I1, None, (R2,), "read")]
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize("mcp", [False, True], ids=["recorded-scopes", "mcp"])
+async def test_surviving_installation_keeps_its_numbered_token(world: World, mcp: bool) -> None:
+    await seed_person(world, TWO, levels={R2: "write", R3: "write"})
+    world.github.refused_mints[I2] = 422
+    session_id = await mcp_session(world) if mcp else (await world.turn()).ma_session_id
+    assert inventory(await world.current(session_id)) == [(I1, 0, (R2,), "write")]
+    assert {key for key in world.secrets() if key.startswith("GH_TOKEN")} == {"GH_TOKEN_I771_0"}
+    assert await world.due(session_id) == ((), False)
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_renewal_uses_session_person_and_audits_caller(world: World) -> None:
+    await seed_person(world, ONE)
+    session_id = (await world.turn()).ma_session_id
+    other = await another_writer(world)
+    world.github.mints.clear()
+
+    await world.rotate(session_id, account_id=other.id)
+
+    assert world.github.mints == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+    assert inventory(await world.current(session_id)) == [(I1, None, (R2,), "write")]
+    async with world.sm() as db:
+        accounts = await db.scalars(
+            select(SecurityAuditEvent.account_id)
+            .where(SecurityAuditEvent.operation == "github_token_mint")
+            .order_by(SecurityAuditEvent.occurred_at)
+        )
+        assert list(accounts) == [world.account.id, other.id]
+
+
+@pytest.fixture
+def fresh_scheduler() -> Iterator[None]:
+    states = (
+        scheduler._last_app_access_checks,
+        scheduler._app_refresh_failures,
+        scheduler._app_refresh_retired,
+        scheduler._mcp_running_since,
+    )
+    for state in states:
+        state.clear()
+    yield
+    for state in states:
+        state.clear()
+
+
+@pytest.mark.parametrize("route", ["turn", "scheduler"])
+@pytest.mark.parametrize("extra", [0, 500], ids=["one-chunk", "two-chunks"])
+async def test_missing_delivered_scope_is_restored(
+    world: World, fresh_scheduler: None, route: str, extra: int
+) -> None:
+    extra_repos = range(1000, 1000 + extra)
+    await seed_person(
+        world,
+        [(I1, R2, "write"), (I2, R3, "write"), *((I1, repo, "write") for repo in extra_repos)],
+        levels=dict.fromkeys((R2, R3, *extra_repos), "write"),
+    )
+    session_id = (await world.turn()).ma_session_id
+    snapshot = await world.snapshot()
+    assert len(snapshot.token_scopes) == (3 if extra else 2)
+    async with world.sm.begin() as db:
+        token_id = await db.scalar(
+            select(GitHubIssuedToken.token_id)
+            .where(
+                GitHubIssuedToken.session_id == session_id, GitHubIssuedToken.installation_id == I1
+            )
+            .order_by(GitHubIssuedToken.created_at)
+        )
+        assert token_id is not None
+        await github_issued_tokens.mark_revoked(db, token_id=token_id)
+    assert await world.due(session_id) == ((I1,), True)
+    if route == "turn":
+        assert (await world.turn()).ma_session_id == session_id
+    else:
+        await scheduler_pass(world)
+
+    current = await world.current(session_id)
+    assert {row.installation_id for row in current} == {I1, I2}
+    assert sorted(len(row.repo_ids) for row in current) == ([1, 1, 500] if extra else [1, 1])
+    assert await world.due(session_id) == ((), False)
+
+
+async def another_writer(world: World) -> AccountRow:
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        other = await make_account(db, tenant=world.tenant)
+        await db.execute(update(Account).where(Account.id == other.id).values(role="admin"))
+        await external_ids.link(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=other.id,
+            tie=ExternalId("github", "9002", "imported", label="account-two"),
+        )
+        for repo_id in (R1, R2, R3):
+            db.add(
+                GitHubAccountAccess(
+                    tenant_id=world.tenant.id,
+                    account_id=other.id,
+                    repo_id=repo_id,
+                    github_user_id=9002,
+                    level="write",
+                    checked_at=now,
+                    fresh_until=now + timedelta(minutes=60),
+                )
+            )
+    return other
+
+
+async def shared_account(world: World, db: AsyncSession) -> uuid.UUID:
+    slot = shared_slot(world.tenant.id, "discord", "shared-room", "shared-thread")
+    owner = shared_owner(slot)
+    db.add(
+        ProviderBindingSlot(
+            binding_id=str(owner),
+            generation=1,
+            tenant_id=world.tenant.id,
+            platform="discord",
+            channel_id="shared-room",
+            thread_id="shared-thread",
+            account_id=None,
+        )
+    )
+    return owner
+
+
+@pytest.mark.parametrize("with_vault", [False, True])
+@pytest.mark.parametrize("owner", ["person", "shared", "null", "conflict", "same", "dead"])
+async def test_live_thread_is_authoritative(world: World, owner: str, with_vault: bool) -> None:
+    await world.seed([(I1, R2, "write")])
+    async with world.sm.begin() as db:
+        other = await make_account(db, tenant=world.tenant)
+        shared = await shared_account(world, db) if owner == "shared" else None
+        account_id = {"null": None, "shared": shared}.get(owner, world.account.id)
+        db.add(
+            ThreadSession(
+                tenant_id=world.tenant.id,
+                platform="discord",
+                thread_id="thread-one",
+                account_id=account_id,
+                ma_session_id="session-one",
+                status="dead" if owner == "dead" else "live",
+            )
+        )
+        if owner in {"conflict", "same"}:
+            db.add(
+                ThreadSession(
+                    tenant_id=world.tenant.id,
+                    platform="discord",
+                    thread_id="thread-two",
+                    account_id=other.id if owner == "conflict" else world.account.id,
+                    ma_session_id="session-one",
+                )
+            )
+        if with_vault:
+            db.add(
+                GitHubAppSessionVault(
+                    tenant_id=world.tenant.id,
+                    session_id="session-one",
+                    vault_id="vault-one",
+                    is_unmapped=True,
+                    is_mcp=True,
+                    account_id=other.id,
+                )
+            )
+    expected = {
+        "person": world.account.id,
+        "shared": NoPerson.SHARED_CONVERSATION,
+        "null": NoPerson.NO_ACCOUNT,
+        "conflict": NoPerson.NO_ACCOUNT,
+        "same": world.account.id,
+        "dead": other.id if with_vault else NoPerson.NO_ACCOUNT,
+    }
+    async with world.sm() as db:
+        assert await session_asker(db, "session-one") == expected[owner]
+
+
+@pytest.mark.parametrize(
+    "source", ["mcp-vault", "router", "newer-router", "closed-stamp", "open-stamp", "none"]
+)
+async def test_session_person_without_live_thread(world: World, source: str) -> None:
+    await seed_person(world, ONE)
+    if source == "mcp-vault":
+        session_id = await mcp_session(world)
+        async with world.sm() as db:
+            assert await session_asker(db, session_id) == world.account.id
+        return
+
+    session_id = "session-without-thread"
+    expected_account = world.account.id
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        if source != "none":
+            bound_id = None if source.endswith("-stamp") else session_id
+            older, _ = await github_router_sessions.create(
+                db,
+                tenant_id=world.tenant.id,
+                agent_id=world.agent_id,
+                account_id=world.account.id,
+                expires_at=now + timedelta(hours=1),
+                ma_session_id=bound_id,
+            )
+            if source == "newer-router":
+                other = await make_account(db, tenant=world.tenant)
+                expected_account = other.id
+                await db.execute(
+                    update(GitHubRouterSession)
+                    .where(GitHubRouterSession.id == older.id)
+                    .values(created_at=now - timedelta(minutes=5))
+                )
+                await github_router_sessions.create(
+                    db,
+                    tenant_id=world.tenant.id,
+                    agent_id=world.agent_id,
+                    account_id=other.id,
+                    expires_at=now + timedelta(hours=1),
+                    ma_session_id=session_id,
+                )
+            if source.endswith("-stamp"):
+                token = await github_issued_tokens.create_pending(
+                    db,
+                    tenant_id=world.tenant.id,
+                    agent_id=world.agent_id,
+                    session_id=session_id,
+                    installation_id=I1,
+                    repo_ids=[R2],
+                    permissions=dict(WRITE_PERMISSIONS),
+                    grant_versions={"grant:102": 1, "authorization:102": 1},
+                    expires_at=now + timedelta(minutes=55),
+                    router_session_id=older.id,
+                )
+                await github_issued_tokens.store_token(
+                    db, token_id=token.token_id, token="fixture", fernet=world.fernet
+                )
+                if source == "closed-stamp":
+                    await github_router_sessions.close_local(db, router_session_id=older.id)
+
+    async with world.sm() as db:
+        if source in {"none", "closed-stamp"}:
+            assert await session_asker(db, session_id) is NoPerson.NO_ACCOUNT
+        else:
+            assert await session_asker(db, session_id) == expected_account
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("owner", ["person", "admin", "unlinked", "shared"])
+@pytest.mark.parametrize("scoped", [False, True], ids=["unscoped", "scoped"])
+@pytest.mark.parametrize("change", ["none", "removed", "stale", "stored", "pruned"])
+async def test_inactive_modes_keep_existing_checks(
+    world: World, mode: str, owner: str, scoped: bool, change: str
+) -> None:
+    grants = [(I1, R2, "write"), (I2, R3, "write")] if scoped else [(I1, R2, "write")]
+    await seed_person(world, grants, mode=mode)
+    session_id = (await world.turn()).ma_session_id
+    async with world.sm.begin() as db:
+        if owner != "person":
+            if owner == "shared":
+                account_id = await shared_account(world, db)
+            elif owner == "admin":
+                account_id = (await another_writer(world)).id
+            else:
+                account_id = (await make_account(db, tenant=world.tenant)).id
+            await db.execute(
+                update(ThreadSession)
+                .where(ThreadSession.ma_session_id == session_id)
+                .values(account_id=account_id)
+            )
+        i1_token = (GitHubIssuedToken.session_id == session_id) & (
+            GitHubIssuedToken.installation_id == I1
+        )
+        if change == "removed":
+            await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R2))
+        elif change == "stale":
+            await db.execute(
+                update(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R2).values(version=2)
+            )
+        elif change == "stored":
+            await db.execute(update(GitHubIssuedToken).where(i1_token).values(status="stored"))
+        elif change == "pruned":
+            await db.execute(
+                delete(GitHubIssuedToken).where(GitHubIssuedToken.session_id == session_id)
+            )
+    if change == "none":
+        assert await world.due(session_id) == ((), False)
+    elif change == "pruned":
+        assert await world.due(session_id) == (((I1, I2) if scoped else ()), True)
+    else:
+        assert await world.due(session_id) == ((I1,), True)
+
+
+async def fail_vault_write_after(world: World, session_id: str, offset: int) -> None:
+    before = world.secrets()
+    refuse_at = world.vault_writes + offset
+    world.fail_vault_write = lambda number: number == refuse_at
+    try:
+        with pytest.raises(BadRequestError, match="vault write refused"):
+            await world.rotate(session_id, active_turn=True)
+    finally:
+        world.fail_vault_write = lambda _number: False
+    assert world.secrets() == before
+
+
+@pytest.mark.parametrize("unrecorded", [False, True], ids=["recorded", "unrecorded"])
+async def test_retained_wider_token_is_made_due_after_successful_rotation(
+    world: World, unrecorded: bool
+) -> None:
+    grants = [*TWO, (I3, R9, "write")] if unrecorded else TWO
+    await seed_person(
+        world, grants, levels={R2: "write", R3: "write"}, working=R2 if unrecorded else None
+    )
+    session_id = (await world.turn()).ma_session_id
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I2, 0, (R3,), "write"),
+    ]
+    gained_repo = R9 if unrecorded else R1
+    await set_level(world, gained_repo, "write")
+    await fail_vault_write_after(world, session_id, 4 if unrecorded else 2)
+    [kept] = [
+        row
+        for row in await world.rows(session_id)
+        if row.superseded_at is not None and gained_repo in row.repo_ids
+    ]
+    assert kept.status == "delivered"
+    assert kept.revoke_after is not None and kept.revoke_after > datetime.now(UTC)
+    await set_level(world, gained_repo, "none")
+
+    if unrecorded:
+        assert await world.due(session_id) == ((I1, I2, I3), True)
+        assert (await world.turn()).ma_session_id == session_id
+    else:
+        assert await world.due(session_id) == ((I1,), True)
+        await fail_vault_write_after(world, session_id, 2)
+        assert await world.due(session_id) == ((I1,), True)
+        await world.rotate(session_id)
+
+    [after] = [row for row in await world.rows(session_id) if row.token_id == kept.token_id]
+    assert after.revoke_after is not None and after.revoke_after <= datetime.now(UTC)
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_turn_replaces_session_when_narrowing_changes_github_helper(world: World) -> None:
+    await seed_person(world, ONE, levels={R1: "read", R2: "write"})
+    old = (await world.turn()).ma_session_id
+    await set_level(world, R2, "read")
+
+    turn = await world.turn()
+    new = turn.ma_session_id
+
+    assert new != old
+    assert turn.continuity.state == "replaced"
+    assert "github_helper" in turn.continuity.applied
+    assert inventory(await world.current(new)) == [(I1, None, (R1, R2), "read")]
+    vault_id = (await world.snapshot()).vault_id
+    assert vault_id is not None
+    assert {key for key in world.secrets(vault_id=vault_id) if key.startswith("GH_TOKEN")} == {
+        "GH_TOKEN"
+    }
+
+
+@pytest.mark.parametrize("mcp", [False, True], ids=["mapped", "mcp"])
+@pytest.mark.parametrize(
+    ("before", "repo", "after", "mints"),
+    [
+        ("write", R2, "read", [(I1, (R2,), dict(READ_PERMISSIONS))]),
+        ("read", R2, "write", []),
+        ("write", R3, "write", []),
+        ("write", None, None, []),
+    ],
+    ids=["narrowed", "upgraded", "gained-installation", "unchanged"],
+)
+async def test_scheduler_renews_only_narrowed_access(
+    world: World,
+    fresh_scheduler: None,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp: bool,
+    before: str,
+    repo: int | None,
+    after: str | None,
+    mints: Any,
+) -> None:
+    offset = timedelta()
+
+    class SchedulerClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return datetime.now(tz) + offset
+
+    monkeypatch.setattr(scheduler, "datetime", SchedulerClock)
+    await seed_person(world, TWO if repo == R3 else ONE, levels={R2: before})
+    session_id = await mcp_session(world) if mcp else (await world.turn()).ma_session_id
+    for row in await world.current(session_id):
+        assert row.expires_at > datetime.now(UTC) + timedelta(minutes=15)
+    assert await scheduler_pass(world) == []
+    if repo is not None:
+        assert after is not None
+        await set_level(world, repo, after)
+    offset = timedelta(minutes=6)
+
+    assert await scheduler_pass(world) == mints
+    assert await world.due(session_id) == ((), False)
+    if repo == R3:
+        assert {key for key in world.secrets() if key.startswith("GH_TOKEN")} == {"GH_TOKEN"}
+
+
+@pytest.mark.parametrize("mcp", [False, True], ids=["mapped", "mcp"])
+async def test_running_session_gets_gained_access_at_ordinary_expiry(
+    world: World, fresh_scheduler: None, mcp: bool
+) -> None:
+    await seed_person(world, ONE, levels={R2: "read"})
+    session_id = await mcp_session(world) if mcp else (await world.turn()).ma_session_id
+    await set_level(world, R2, "write")
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GitHubIssuedToken)
+            .where(GitHubIssuedToken.session_id == session_id)
+            .values(expires_at=now + timedelta(minutes=10))
+        )
+        if not mcp:
+            await db.execute(
+                update(ThreadSession)
+                .where(ThreadSession.ma_session_id == session_id)
+                .values(active_turn_message_id="turn-one", active_turn_started_at=now)
+            )
+    if mcp:
+        sessions = world.transport.state.sessions
+        sessions[session_id] = sessions[session_id].model_copy(update={"status": "running"})
+
+    assert await scheduler_pass(world) == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+
+
+@pytest.mark.parametrize(
+    ("held", "desired", "expected"),
+    [
+        ({R2: {"contents": "write"}}, {R2: {"contents": "write"}}, False),
+        ({R2: {"contents": "write"}}, {R2: {"contents": "read"}}, True),
+        ({R2: {"contents": "read"}}, {R2: {"contents": "write"}}, False),
+        ({R2: {"contents": "write"}}, {}, True),
+    ],
+)
+def test_tokens_wider(held: Any, desired: Any, expected: bool) -> None:
+    assert tokens_wider(held, desired) is expected
+
+
+async def test_tokens_too_wide_only_names_excess_access(world: World) -> None:
+    await seed_person(world, TWO, levels={R2: "write"})
+    session_id = (await world.turn()).ma_session_id
+    [held] = await world.current(session_id)
+    async with world.sm() as db:
+        reach = await request_repositories(
+            db, tenant_id=world.tenant.id, agent_id=world.agent_id, asker=world.account.id
+        )
+        [target] = reach.rows
+        assert target[1].repo_id == R2
+    read_target = (*target[:2], "read")
+    extra_repo = (target[0], target[1].model_copy(update={"repo_id": R1}), "write")
+    extra_installation = (
+        target[0],
+        target[1].model_copy(update={"installation_id": I2, "repo_id": R3}),
+        "write",
+    )
+    weaker = held.model_copy(update={"permissions": dict(READ_PERMISSIONS)})
+    extra_held_repo = held.model_copy(update={"repo_ids": [R1, R2]})
+    assert tokens_too_wide([held], (read_target,)) == {I1}
+    assert tokens_too_wide([held, weaker], (read_target,)) == {I1}
+    assert tokens_too_wide([extra_held_repo], (target,)) == {I1}
+    assert tokens_too_wide([held], (extra_installation,)) == {I1}
+    assert tokens_too_wide([held.model_copy(update={"permissions": {}})], ()) == {I1}
+    assert tokens_too_wide([held], (target,)) == set()
+    assert tokens_too_wide([held], (target, extra_repo)) == set()
+    assert tokens_too_wide([weaker], (target,)) == set()
+    assert tokens_too_wide([held], (target, extra_installation)) == set()
+
+
+def _function(path: str, name: str) -> ast.AsyncFunctionDef:
+    tree = ast.parse((ROOT / path).read_text())
+    return next(
+        node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == name
+    )
+
+
+def _asker_argument(function: ast.AsyncFunctionDef, reader: str) -> str:
+    [call] = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == reader
+    ]
+    [asker] = [keyword.value for keyword in call.keywords if keyword.arg == "asker"]
+    return ast.unparse(asker)
+
+
+def _wider_references(tree: ast.AST) -> list[ast.AST]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Name) and node.id == "tokens_too_wide")
+        or (isinstance(node, ast.Attribute) and node.attr == "tokens_too_wide")
+        or (isinstance(node, ast.alias) and node.name == "tokens_too_wide")
+    ]
+
+
+def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None:
+    store = "packages/core/daimon/core/stores/github_issued_tokens.py"
+    check = _function(store, "session_installations_needing_rotation")
+    assert (
+        _asker_argument(check, "request_repositories") == "await session_asker(session, session_id)"
+    )
+    rotate = _function(
+        "packages/core/daimon/core/github_app_session.py", "_rotate_live_app_tokens_unlocked"
+    )
+    assert _asker_argument(rotate, "effective_app_grant_view") == "asker"
+    assignments = [
+        ast.unparse(node)
+        for node in ast.walk(rotate)
+        if isinstance(node, ast.Assign)
+        and any(ast.unparse(target) == "asker" for target in node.targets)
+    ]
+    assert assignments == ["asker = await session_asker(session, session_id)"]
+
+    [on] = [
+        node
+        for node in check.body
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "reach is not None and reach.mode == 'on'"
+    ]
+    [settled] = on.body
+    assert isinstance(settled, ast.If) and ast.unparse(settled.test) == "reach.settled"
+    assert len(_wider_references(settled)) == 2
+    assert [path for path, tree in _modules() for _ in _wider_references(tree)] == [store, store]
+
+    tail = check.body[check.body.index(on) + 1 :]
+    assert len(tail) == 2
+    stale, result = tail
+    assert isinstance(stale, ast.Assign) and [ast.unparse(target) for target in stale.targets] == [
+        "stale_ids"
+    ]
+    assert isinstance(result, ast.Return)
+    assert result.value is not None
+    assert ast.unparse(result.value) == (
+        "tuple(sorted(differing_installations | {row.installation_id for row in current "
+        "if row.status != 'delivered' or row.link_generation is not None or row.token_id in stale_ids}))"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_reference",
+    [
+        "from daimon.core.stores.github_issued_tokens import tokens_too_wide as compare",
+        "def compare(rows, target): return tokens_too_wide(rows, target)",
+        "issued_tokens.tokens_too_wide(current, admissible)",
+    ],
+    ids=["aliased-import", "extra-helper", "additional-caller"],
+)
+def test_rotation_scan_detects_unreviewed_references(extra_reference: str) -> None:
+    assert len(_wider_references(ast.parse(extra_reference))) == 1
+
+
+def test_scheduler_uses_one_permission_comparison_in_both_passes() -> None:
+    refresh = _function(
+        "packages/adapters/scheduler/daimon/adapters/scheduler/main.py",
+        "_refresh_github_app_sessions",
+    )
+    narrowed = [
+        ast.unparse(node.value)
+        for node in ast.walk(refresh)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "narrowed" for target in node.targets)
+    ]
+    assert narrowed == [
+        "tokens_wider(item.permissions_by_repo, desired_permissions)",
+        "tokens_wider(current.permissions_by_repo, desired_permissions)",
+    ]
