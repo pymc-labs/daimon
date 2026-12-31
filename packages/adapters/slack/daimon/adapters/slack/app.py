@@ -2333,12 +2333,7 @@ class SlackApp:
                 # the thread is claimed -- an await before the claim would let a
                 # second mention slip past the queue check -- and before anything
                 # is posted; the finally releases the claim.
-                if await turn_target_protected(
-                    self.runtime.sessionmaker,
-                    tenant_id=tenant_id,
-                    channel_id=channel,
-                    thread_id=thread_id,
-                ):
+                if await self._admitted_turn_protected(tenant_id, channel, thread_id):
                     log.info(
                         "turn.skipped.writers_none",
                         tenant_id=str(tenant_id),
@@ -2378,8 +2373,9 @@ class SlackApp:
                 error = exc
                 raise
             finally:
-                self._release_thread(thread_key)
-                still_pending = self._pending.pop(thread_key, [])
+                still_pending = self._thread_queue.release_pending(
+                    thread_key, lambda: self._release_thread(thread_key), retain_restored=True
+                )
                 await self._notify_undrained_mentions(
                     still_pending,
                     channel=channel,
@@ -2388,9 +2384,16 @@ class SlackApp:
                     error=error,
                 )
 
-    @property
+    @functools.cached_property
     def _thread_queue(self) -> ThreadQueue[tuple[str, str, str], dict[str, Any]]:
         return ThreadQueue(self._processing, self._pending, start_turn=self._processing.start_turn)
+
+    async def _admitted_turn_protected(
+        self, tenant_id: uuid.UUID, channel: str, thread_id: str
+    ) -> bool:
+        return await turn_target_protected(
+            self.runtime.sessionmaker, tenant_id=tenant_id, channel_id=channel, thread_id=thread_id
+        )
 
     async def _drain_pending_mentions(
         self,
@@ -2414,6 +2417,7 @@ class SlackApp:
         # the drain exits (authorless events, batches abandoned by a cancel) is
         # cleared here.
         unsettled: dict[int, dict[str, Any]] = {}
+        thread_key = (team_id, channel, thread_id)
 
         def compose(queued: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
             unsettled.update((id(event), event) for event in queued)
@@ -2423,6 +2427,7 @@ class SlackApp:
 
         async def run(user_events: list[dict[str, Any]]) -> None:
             failure = TurnFailure()
+            completed = False
             try:
                 await self._run_thread_turn(
                     user_events[0],
@@ -2454,7 +2459,12 @@ class SlackApp:
                             thread_ts=thread_id,
                             **render_error_notice(exc, request_id=failure.request_id),
                         )
+                completed = True
+            else:
+                completed = True
             finally:
+                if completed:
+                    self._thread_queue.handed_off(thread_key, user_events)
                 for event in user_events:
                     unsettled.pop(id(event), None)
                 await self._clear_pending_reactions(
@@ -2464,17 +2474,32 @@ class SlackApp:
         async def taken(events: list[dict[str, Any]]) -> None:
             await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
 
+        async def omitted(events: list[dict[str, Any]]) -> None:
+            await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
+            self._thread_queue.handed_off(thread_key, events)
+            for event in events:
+                unsettled.pop(id(event), None)
+
+        async def before_run(events: list[dict[str, Any]]) -> bool:
+            if not await self._admitted_turn_protected(tenant_id, channel, thread_id):
+                return True
+            await omitted(events)
+            return False
+
         try:
             await self._thread_queue.drain(
-                (team_id, channel, thread_id),
+                thread_key,
                 compose=compose,
                 run=run,
                 steered=(_steer_key, taken),
+                omit=omitted,
+                before_run=before_run,
             )
         finally:
-            await self._clear_pending_reactions(
-                list(unsettled.values()), channel=channel, web_client=web_client
-            )
+            if unsettled:
+                await self._clear_pending_reactions(
+                    list(unsettled.values()), channel=channel, web_client=web_client
+                )
 
     async def _clear_pending_reactions(
         self,
@@ -4225,9 +4250,11 @@ class SlackApp:
             error = exc
             raise
         finally:
-            self._release_thread(thread_key)
+            still_pending = self._thread_queue.release_pending(
+                thread_key, lambda: self._release_thread(thread_key), retain_restored=True
+            )
             await self._notify_undrained_mentions(
-                self._pending.pop(thread_key, []),
+                still_pending,
                 channel=channel,
                 web_client=web_client,
                 thread_id=thread_id,

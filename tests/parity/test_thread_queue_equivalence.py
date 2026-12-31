@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import itertools
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from uuid import UUID
@@ -29,6 +32,30 @@ CLASSES = {"discord": discord.DaimonBot, "slack": slack.SlackApp, "teams": teams
 
 
 _RECORDING = Recording(Path(__file__).with_name("thread_queue_effects.json"))
+
+
+@asynccontextmanager
+async def open_policy_session() -> AsyncIterator[SimpleNamespace]:
+    """Supply empty query results so the real protection check uses its open default."""
+
+    async def execute(_statement: object) -> SimpleNamespace:
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+    async def scalars(_statement: object) -> SimpleNamespace:
+        return SimpleNamespace(all=list)
+
+    yield SimpleNamespace(execute=execute, scalars=scalars, get_transaction=lambda: None, info={})
+
+
+def test_notices_and_holds_match_main() -> None:
+    """The queue change may add answers, but not an adapter notice."""
+    expected = json.loads(Path(__file__).with_name("thread_queue_main_notices.json").read_text())
+    actual = {
+        key: [effect for effect in row[0] if effect[0] in ("response", "held")]
+        for key, row in _RECORDING.entries.items()
+        if isinstance(row, list) and row and isinstance(row[0], list)
+    }
+    assert {key: events for key, events in actual.items() if events} == expected
 
 
 class Replay:
@@ -59,7 +86,7 @@ class Replay:
             _recovery=None,
             _participation=None,
             draining=draining,
-            runtime=SimpleNamespace(sessionmaker=None, settings=None),
+            runtime=SimpleNamespace(sessionmaker=open_policy_session, settings=None),
             _processing_tasks={},
             _track_processing_task=lambda thread_id: None,
             _dm_bursts=DmBursts(lambda item: item.text),
@@ -80,6 +107,7 @@ class Replay:
                 "dispatch_continuations_in_thread",
             ],
             "slack": [
+                "_admitted_turn_protected",
                 "_drain_pending_mentions",
                 "_release_thread",
                 "dispatch_continuations_in_thread",
@@ -374,6 +402,11 @@ async def replay(platform, authors, pause_at, fault, cancel, draining):
         await task
     except (RuntimeError, asyncio.CancelledError) as exc:
         error = type(exc).__name__
+    # A later owner takes what the failed drain restored. This records the
+    # user-visible answer, not only the queue's internal pending state.
+    if platform in {"discord", "slack"} and run.obj._thread_queue._restored.get(run.state_key):
+        run.fault = "ok"
+        await run.external()
     return run.result(error)
 
 
