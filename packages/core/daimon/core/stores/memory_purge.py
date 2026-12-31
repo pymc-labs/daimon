@@ -52,7 +52,6 @@ async def pointer_rows(
                     "platform": None,
                     "channel_id": None,
                     "store_id": row.memory_store_id,
-                    "state": "pending",
                 }
             )
         for row in (await session.scalars(rooms)).all():
@@ -65,7 +64,6 @@ async def pointer_rows(
                     "platform": row.platform,
                     "channel_id": row.channel_id,
                     "store_id": row.memory_store_id,
-                    "state": "pending",
                 }
             )
         for row in (await session.scalars(people)).all():
@@ -78,7 +76,6 @@ async def pointer_rows(
                     "platform": None,
                     "channel_id": None,
                     "store_id": row.memory_store_id,
-                    "state": "pending",
                 }
             )
     return sorted(result, key=lambda row: (row["tenant_id"], row["kind"], row["store_id"]))
@@ -147,8 +144,6 @@ async def selfhosted_entries(
                 "tenant_id": str(tenant),
                 "store_id": str(store),
                 "file_ids": sorted(file_ids[store]),
-                "state": "pending",
-                "checked_own_delete": False,
             }
             for store, tenant in (await session.execute(query)).tuples()
         ]
@@ -160,7 +155,6 @@ async def delete_selfhosted_entry(
     tenant_id: str,
     store_id: str,
     file_ids: list[str],
-    stage_delete: Callable[[], None],
     before_delete: Callable[[AsyncSession], Awaitable[None]],
 ) -> str:
     """Check after the lock and identity reads, then before each SQL delete.
@@ -177,7 +171,7 @@ async def delete_selfhosted_entry(
             .with_for_update()
         )
         if owner is None:
-            return "done"
+            return "changed"
         if owner != tenant_uuid:
             return "changed"
         current_files = set(
@@ -189,7 +183,6 @@ async def delete_selfhosted_entry(
         )
         if current_files != inventoried_files:
             return "changed"
-        stage_delete()
         if inventoried_files:
             await _delete_own_files_now(session, store_uuid, inventoried_files, before_delete)
         deleted = await _delete_own_store_now(session, store_uuid, tenant_uuid, before_delete)

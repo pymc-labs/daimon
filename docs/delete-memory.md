@@ -4,11 +4,9 @@ This operation cannot be undone. Start with one workspace. Turn off and lock
 shared, channel and personal memory on every service. Confirm every service
 runs a build that creates no store while memory is locked off. A conversation
 that still has a deleted store attached goes on without it; nothing recreates
-the store.
-Finish erasure and workspace retirement work. Stop agent conversion and deletion
-while the run proceeds.
-Do not move to another provider workspace between locking memory off and
-completing the deletion proof.
+the store. Finish erasure and workspace retirement work. Stop agent conversion
+and deletion while the run proceeds. Do not move to another provider workspace
+between locking memory off and completing the deletion proof.
 
 Record the date and time the three switches were locked on every service. The
 longest locally bounded chat, workflow, scheduled and operator turn is 45
@@ -17,9 +15,6 @@ without ending the provider's turn; its running time has no proven upper limit.
 Running MCP chats therefore cannot be excluded by elapsed time. Paused turns
 are knowingly not hunted.
 
-A conversation that still holds a deleted store keeps working and loses only
-its notes folder.
-
 ```bash
 uv run daimon memory purge-inventory --workspace-id <workspace-uuid> --file memory-inventory.json
 uv run daimon memory purge --workspace-id <workspace-uuid> --file memory-inventory.json
@@ -27,62 +22,63 @@ uv run daimon memory purge --workspace-id <workspace-uuid> --file memory-invento
 uv run daimon memory purge-verify --workspace-id <workspace-uuid> --file memory-inventory.json
 ```
 
-The inventory is an owner-only file of store IDs, own-memory file IDs, row
-keys, fetch results and deletion classes. Printed output is counts per known
-local workspace id; `unknown` is reserved for nonlocal ids. It carries no store
-id, file id, name, path or content.
+Use `--all-workspaces` instead of `--workspace-id` for a deployment-wide run.
+The inventory file is owner-only and written only by this command. It records
+the selected scope, approved store and pointer IDs with their workspaces,
+counts of Daimon's own memory rows, and notes of what each run did. The file
+only narrows work found again in the database and provider. Its notes never
+authorize deletion or pointer clearing.
 
-Each workspace and kind retains its original inventory counts, then shows how
-many entries are not started, waiting to finish a confirmed disappearance,
-confirmed deleted, sent with an unknown outcome, kept for review, or in use.
-It also counts stores this command deleted and delete requests whose outcome
-remains unknown. A live store found after a prior delete cancels that delete's
-confirmed status. An in-scope entry kept for review leaves apply incomplete;
-out-of-scope review entries have their own count. Own-memory rows show the same
-progress. The known conversation-kind count never blocks deletion. Review the
-counts before `--apply`.
+The dry run prints counts by workspace and kind, plus the IDs of pointer rows
+whose stores are not found. It prints no file ID, name, path or content. Review
+these counts and missing-row IDs before applying. Known kinds of active
+conversation appear as counts only; they cannot prove that all use has stopped.
 
-Apply can resume from the file after interruption. It deletes Daimon's own memory
-files before their store rows in the selected workspaces. File errors produce a
-fixed refusal without a path. A write failure before replacement leaves the
-previous file intact. A failure after replacement means the checkpoint was
-saved, but its durability was not confirmed. In either case, fix file storage
-and run apply again with the same file. If the file cannot be loaded, make a
-new inventory; rows whose stores are already gone will be listed for a person.
+Apply derives the selected workspaces, pointer rows and move records from the
+database and lists the provider's stores again under the same key. A pointer
+store is deletable only when a fresh fetch returns the requested ID and names
+the pointer row's workspace. An unbound store is deletable only when its ID is
+the new memory-store ID in a move record. Metadata alone does not grant
+ownership. A listed store outside the selection is kept.
 
-A provider-refused in-use store and its pointer remain for a later run. Before
-each provider store, pointer row, own file or own store delete, the command
-checks the three locked-off switches and pending erasure or retirement work.
-It also checks that the inventory is at most 24 hours old. These checks are
-the last step before each delete, after its pacing or lock wait. Provider
-deletes are sent without automatic retries.
-It cannot recheck a request already sent.
+Before each provider or own-memory deletion, apply checks that all three
+switches remain off and locked, no erasure or retirement work is pending, and
+the inventory is at most 24 hours old. These checks follow provider pacing and
+own-memory store locks. Provider deletes use no automatic retries. A request
+already sent cannot be rechecked. Daimon's own memory files are deleted before
+their store rows. Work derived from current records but absent from the file is left
+untouched, counted, and requires a new inventory.
 
-If a check fails part-way, completed entries stay done and later deletions stop.
-Rerun the saved file after restoring the preconditions; an expired file needs a
-fresh inventory. Only an entry whose provider delete this command made after
-passing the check can finish without these preconditions. If the store is found
-alive again, it needs the checks before another delete. A different provider key
-is refused. Stores without ownership proof remain for a person to review.
+After deleting a provider store, apply immediately clears its pointer row if
+the row still names that store. If the delete request was sent and a fresh
+fetch says the store is gone, it can also clear the row. A row whose store is
+missing for any other reason stays on the printed list for a person. An
+interrupted run can leave one such row. The file's note helps the person
+review it; the note does not let the command clear it automatically.
 
-Verification fails while any inventoried store or pointer row remains,
-including rows left for a person. It checks rows across the deployment, so a
-one-workspace inventory can leave a nonzero result. Use `--all-workspaces` for
-a deployment-wide run. A fresh listing checks for stores created after the
-inventory.
+To clear one reviewed row, type the store ID printed by the dry run:
 
-A one-workspace verify reports stores that appeared after inventory when their
-metadata names that workspace. A deployment-wide verify reports stores that
-appeared after inventory when their metadata names a local workspace or their
-ID appears in a move record. It also fails on stores with no owner evidence,
-because their owner cannot be ruled out. A one-workspace verify counts those
-stores without failing for that count alone. Verify prints counts and saves
-appeared-store IDs in the owner-only inventory file's
-`appeared_after_inventory_ids` field.
+```bash
+uv run daimon memory purge-clear-missing --workspace-id <workspace-uuid> --file memory-inventory.json --store-id <printed-store-id>
+```
 
-Run record: switches locked at [DATE AND TIME]; no provider workspace move until
-the deletion proof: [CONFIRMED]; longest local turn limit 45
-minutes; MCP provider turn upper limit **none proven**; deletion at [DATE AND
-TIME]. After deletion, send one
+The command fetches it again and clears only a row that still names that ID.
+If the store is found or the row changed, it clears nothing. An in-use provider
+refusal leaves the store and row for a later run. For an interrupted run, fix
+the cause and rerun apply with the same file. A file write failure before
+replacement leaves the previous file intact. A failure after replacement
+means the new file was saved, but durability was not confirmed. If the file
+cannot load, take a new inventory and review any missing-store rows manually.
+
+Verify reads the database again, fetches approved IDs, and makes a separate
+full provider listing. It fails while selected pointer rows, owned stores or
+Daimon's own memory rows remain. Stores kept outside the selected workspace do
+not fail a one-workspace verify. If the final listing fails after deletions,
+the command reports how many delete requests it already sent.
+
+Run record: switches locked at [DATE AND TIME]; no provider workspace move
+until the deletion proof: [CONFIRMED]; longest local turn limit 45 minutes;
+MCP provider turn upper limit **none proven**; measured paused-turn outcome:
+[STAGING MEASUREMENT]; deletion at [DATE AND TIME]. After deletion, send one
 message to an old chat thread, then list the provider's stores again and
 confirm no Daimon store was recreated.
