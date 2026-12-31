@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,7 @@ from daimon.core import direct_messages
 from daimon.core.direct_messages import bounded_turns, reply_to_dm
 from daimon.core.features.model_input import DmHistoryCap
 from daimon.core.handoff_context import TranscriptTurn
-from daimon.core.stores.direct_messages import OwnerDmFence, get_conversation
+from daimon.core.stores.direct_messages import DirectMessageRow, OwnerDmFence, get_conversation
 from daimon.core.stores.domain import Role
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
@@ -237,3 +238,23 @@ async def test_the_fence_watcher_survives_one_failed_ping(
     fence = await _watch(monkeypatch, db, [True, True, False])
     assert db.pings == 2, "a ping after the failed one resets the count"
     assert fence.lost.is_set(), "only the lock check ended the watch"
+
+
+def test_a_direct_message_row_can_omit_the_memory_read_only_flag() -> None:
+    data: dict[str, object] = {
+        "platform": "discord",
+        "route_key": "dm",
+        "external_user_id": "user",
+        "tenant_id": uuid.UUID(int=1),
+        "account_id": uuid.UUID(int=2),
+        "workspace_id": "workspace",
+        "channel_id": "dm",
+        "scope_id": "dm:1",
+        "source_url": "https://example.com/source",
+        "context": "",
+        "history": [],
+        "recent_message_ids": [],
+        "claimed_at": None,
+    }
+
+    assert DirectMessageRow.model_validate(data).memory_read_only is False

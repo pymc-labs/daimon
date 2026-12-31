@@ -55,8 +55,8 @@ class SessionIdentity:
 
     @classmethod
     def frozen(cls, stored: Collection[tuple[str, str]]) -> SessionIdentity:
-        """What a recorded session was created with (`SessionSnapshot.identity_features`)."""
-        return cls(dict(stored))
+        """What a recorded session was created with, limited to features still registered."""
+        return cls({key: value for key, value in stored if key in FEATURES})
 
     def on(self, key: str) -> bool:
         return self.values.get(key, FEATURES[key].default) != "off"
