@@ -245,9 +245,7 @@ async def test_a_dead_saved_id_reads_the_name_afresh(
     router.add(
         "GET",
         r"/v1/agents/ag_gone",
-        lambda _r, _m: httpx.Response(
-            404, json={"type": "error", "error": {"type": "not_found_error", "message": "gone"}}
-        ),
+        lambda _r, _m: not_found_response("gone"),
     )
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([_agent_payload(current)]))
     out = await resolve_agent(
@@ -270,9 +268,7 @@ async def test_a_dead_saved_id_and_a_name_the_listing_lacks_leave_nothing_rememb
     router.add(
         "GET",
         r"/v1/agents/ag_gone",
-        lambda _r, _m: httpx.Response(
-            404, json={"type": "error", "error": {"type": "not_found_error", "message": "gone"}}
-        ),
+        lambda _r, _m: not_found_response("gone"),
     )
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
     with pytest.raises(MAResolverMissError):
