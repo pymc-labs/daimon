@@ -282,3 +282,94 @@ def test_every_lead_intake_tool_says_its_refusals_in_words() -> None:
     assert len(tools) >= 9, [t.name for t in tools]
     for tool in tools:
         assert "_in_words()" in ast.unparse(tool), f"{tool.name} says refusals as codes"
+
+
+def test_mail_tools_declare_every_fixed_reply() -> None:
+    import ast
+    import inspect
+
+    from daimon.adapters.mcp.tools import lead_intake
+
+    def texts(node: ast.expr, assignments: dict[str, list[ast.expr]]) -> set[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.Name):
+            value = getattr(lead_intake, node.id, None)
+            if isinstance(value, str):
+                return {value}
+            return {text for value in assignments[node.id] for text in texts(value, assignments)}
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            return {text for value in node.values for text in texts(value, assignments)}
+        if isinstance(node, ast.Call) and ast.unparse(node) == "refusal_words(exc.code)":
+            # parse_draft raises draft_invalid when it cannot read the draft.
+            reply = lead_intake.refusal_words("draft_invalid")
+            assert reply == "The draft has the wrong form. Send it as the tool describes."
+            return {reply}
+        if isinstance(node, ast.IfExp):
+            return texts(node.body, assignments) | texts(node.orelse, assignments)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return {
+                left + right
+                for left in texts(node.left, assignments)
+                for right in texts(node.right, assignments)
+            }
+        if isinstance(node, ast.JoinedStr):
+            combined = {""}
+            for part in node.values:
+                combined = {left + right for left in combined for right in texts(part, assignments)}
+            return combined
+        if (
+            isinstance(node, ast.FormattedValue)
+            and node.conversion == -1
+            and node.format_spec is None
+        ):
+            return texts(node.value, assignments)
+        raise AssertionError(f"Unresolved reply: {ast.unparse(node)}")
+
+    targets = {"lead_intake_read_source", "lead_intake_decide", "_mail_args", "_GuardedMailTool"}
+    found: set[str] = set()
+    for target in ast.walk(ast.parse(inspect.getsource(lead_intake))):
+        if not isinstance(target, (ast.AsyncFunctionDef, ast.FunctionDef, ast.ClassDef)):
+            continue
+        if target.name not in targets:
+            continue
+        found.add(target.name)
+        nodes = list(ast.walk(target))
+        # A name assigned more than once keeps every value it was given.
+        assignments: dict[str, list[ast.expr]] = {}
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                for name in node.targets:
+                    if isinstance(name, ast.Name):
+                        assignments.setdefault(name.id, []).append(node.value)
+
+        service_refusals = {
+            statement
+            for node in nodes
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "exc.code in _DRAFT_REFUSALS"
+            for statement in node.body
+        }
+        for node in nodes:
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            if not isinstance(node.exc.func, ast.Name) or node.exc.func.id != "ToolError":
+                continue
+            (arg,) = node.exc.args
+            if node in service_refusals and ast.unparse(arg) == "exc.sentence":
+                # These service decisions use the default sentence for their refusal code.
+                assert all(
+                    lead_intake.SubmitRefused(code).sentence in lead_intake.MAIL_TOOL_REPLIES
+                    for code in lead_intake._DRAFT_REFUSALS  # pyright: ignore[reportPrivateUsage]
+                )
+                continue
+            if isinstance(arg, ast.Name) and arg.id == "WORKFLOW_REFUSED":
+                # This is a refusal code. _in_words converts it before the filter sees it.
+                assert lead_intake.WORKFLOW_REFUSED == "workflow_not_authorized"
+                assert (
+                    lead_intake.refusal_words("workflow_not_authorized")
+                    in lead_intake.MAIL_TOOL_REPLIES
+                )
+                continue
+            replies = texts(arg, assignments)
+            assert replies and replies <= lead_intake.MAIL_TOOL_REPLIES, (target.name, replies)
+    assert found == targets
