@@ -298,6 +298,7 @@ class FakeTransport:
         if interaction_id in self.attached:  # observed 2026-12-25
             raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
         self.cancelled.append(interaction_id)
+        # Observed (probe: cancel and stream shapes, 31 Dec): the whole run, with its status.
         return await self.get(interaction_id)
 
     async def open_stream(

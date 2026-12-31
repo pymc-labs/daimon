@@ -20,6 +20,7 @@ import contextvars
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Literal
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
@@ -51,6 +52,16 @@ type Load = Callable[[], Awaitable[Attached]]
 type End = Callable[[], Awaitable[None]]
 """End the reply's turn at the backend, unless it ended or its own stop asked already."""
 
+type Status = Literal["taken", "not_taken", "undecided"]
+"""What one reply knows about a message it was offered (`Reply.resolve`)."""
+
+type Reserve = Callable[[str], Awaitable[bool]]
+"""Record, before an offer is sent, that the message keyed so may reach the reply; False
+refuses the offer."""
+
+type OnTaken = Callable[[str], Awaitable[None]]
+"""Record that the reply's backend took the message keyed so."""
+
 SETTLE_S = 10.0
 _ASKS = 20
 _ASK_GAP_S = 0.25
@@ -80,6 +91,15 @@ class Reply:
         self._ended = False
         self._offers: dict[str, asyncio.Task[str | None]] = {}
         self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
+        self.reserve: Reserve | None = None
+        self.on_taken: OnTaken | None = None
+        # Its caller records each offer's outcome itself and reads it with `resolve`:
+        # nothing of this reply is kept for `took`.
+        self.keeps_record = False
+        self._settled = False
+        self._confirmed: set[str] = set()
+        self._refused: set[str] = set()
+        self._resolving: dict[str, asyncio.Task[None]] = {}
 
     def open(self, session: str, steer: Steer, end: End) -> None:
         """The backend can take steered messages from now on; only the session of the turn
@@ -121,6 +141,14 @@ class Reply:
 
     async def _post(self, steer: Steer, text: str, key: str, load: Load | None) -> str | None:
         """Read the message's files once; every resend posts the same input."""
+        if self.reserve is not None:
+            try:
+                reserved = await self.reserve(key)
+            except Exception:
+                log.warning("steering.reserve_failed", exc_info=True)
+                reserved = False
+            if not reserved or self._closed:  # refused, or the reply ended meanwhile
+                return None
         media: list[MediaBlockParam] = []
         if load is not None and self.profile is not None:
             try:
@@ -145,20 +173,42 @@ class Reply:
         """Close, then record each offer the backend delivered; one still waiting ends the
         turn, so its answer becomes final. One undecided at the bound waits for `took`."""
         self._closed = True
-        offers = list(self._offers.items())
-        for key, _ in offers:
-            _hold(_unsettled, key, self)
-        firsts = await asyncio.gather(*(task for _, task in offers), return_exceptions=True)
-        for (key, _), first in zip(offers, firsts, strict=True):
-            await self.decide(key, first if isinstance(first, str | None) else "unknown")
+        try:
+            offers = list(self._offers.items())
+            if not self.keeps_record:
+                for key, _ in offers:
+                    _hold(_unsettled, key, self)
+            firsts = await asyncio.gather(*(task for _, task in offers), return_exceptions=True)
+            for (key, _), first in zip(offers, firsts, strict=True):
+                await self.decide(key, first if isinstance(first, str | None) else "unknown")
+        finally:
+            self._settled = True
 
     async def decide(self, key: str, state: str | None) -> None:
         """Ask until the offer's answer is final; a resend of the same key is safe."""
+        state = await self._ask(key, state)
+        if state in ("queued", "unknown"):
+            return
+        if not self.keeps_record:
+            _unsettled.pop(key, None)
+        if state == "processed":
+            if not self.keeps_record:
+                _hold(_taken, key, None)
+            await self.confirm(key)
+        elif state is None:
+            self._refused.add(key)
+
+    async def _ask(self, key: str, state: str | None) -> str | None:
+        def recorded() -> bool:
+            # A delivery this reply's own events already showed needs no further ask.
+            return self.keeps_record and key in self._confirmed
+
         for _ in range(_ASKS):
             if (
                 state not in ("queued", "unknown")
                 or self._steer is None
                 or (post := self._posts.get(key)) is None
+                or recorded()
             ):
                 break
             if not self._ended and self._end is not None:
@@ -169,12 +219,67 @@ class Reply:
                     log.warning("steering.end_failed", exc_info=True)
             else:
                 await asyncio.sleep(_ASK_GAP_S)
+            if recorded():
+                break
             state = await _status(self._steer, key, *post)
-        if state in ("queued", "unknown"):
+        return state
+
+    async def confirm(self, key: str) -> None:
+        """The backend took this offer: tell whoever records it (`on_taken`), once. The call
+        is one attempt at that record, not proof of it."""
+        if key not in self._offers or key in self._confirmed:
             return
-        _unsettled.pop(key, None)
-        if state == "processed":
-            _hold(_taken, key, None)
+        self._confirmed.add(key)
+        if self.on_taken is not None:
+            try:
+                await self.on_taken(key)
+            except Exception:
+                log.warning("steering.on_taken_failed", exc_info=True)
+
+    async def resolve(self, key: str) -> Status:
+        """What this reply knows of an offer, for a caller that keeps its own record. Reads:
+        it consumes nothing, and until the reply has settled it asks nothing and ends
+        nothing. After that it asks the backend about an offer settling left undecided,
+        within settling's bound; callers share one ask, and a cancelled caller does not
+        cancel it."""
+        if (known := self._known(key)) is not None:
+            return known
+        if not self._settled:
+            return "undecided"
+        task = self._resolving.get(key)
+        if task is None:
+            task = asyncio.get_running_loop().create_task(self._resolve(key))
+            self._resolving[key] = task
+            task.add_done_callback(lambda _: self._resolving.pop(key, None))
+        await asyncio.shield(task)
+        return self._known(key) or "undecided"
+
+    def _known(self, key: str) -> Status | None:
+        if key not in self._offers:
+            return "not_taken"
+        if key in self._confirmed:  # a delivery outranks a later refusal
+            return "taken"
+        if key in self._refused:
+            return "not_taken"
+        return None
+
+    async def _resolve(self, key: str) -> None:
+        offer = self._offers[key]
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(SETTLE_S):
+                await asyncio.wait({offer})
+                if key not in self._posts:  # it ended before anything was posted
+                    self._refused.add(key)
+                    return
+                failed = offer.cancelled() or offer.exception() is not None
+                state = None if failed else offer.result()
+                # Anything but a delivery or a sure refusal is asked about again.
+                final = not failed and state in (None, "processed")
+                state = await self._ask(key, state if final else "unknown")
+                if state == "processed":
+                    await self.confirm(key)
+                elif state is None:
+                    self._refused.add(key)
 
 
 def _hold[V](held: dict[str, V], key: str, value: V) -> None:
@@ -240,6 +345,31 @@ async def offer(
             raise
         # Settling cut the offer short (its files still loading): the next reply takes it.
         return False
+
+
+async def offer_for_answer(
+    reply: Reply | None,
+    *,
+    current: Callable[[], bool],
+    answer: Callable[[], Awaitable[str | None]],
+    matches: Callable[[str | None], bool],
+    person: str,
+    text: str,
+    key: str,
+    load: Load | None = None,
+) -> bool:
+    """Offer only to the reply captured before looking up the current answer.
+
+    The lookup may let the queued message start its own next turn. The current
+    check and task creation have no await between them, so that turn cannot
+    receive the same message as both initial and steered input.
+    """
+    if reply is None:
+        return False
+    name = await answer()
+    if not current() or not matches(name):
+        return False
+    return await offer(reply, person, text, key, load)
 
 
 async def settle(reply: Reply | None) -> None:

@@ -16,6 +16,7 @@ from decimal import Decimal
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.adapters.discord.checks import event_roles
 from daimon.core.config import Settings, ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.participation_gates import ParticipationGates
@@ -90,9 +91,10 @@ class ThreadParticipant:
             channel_id=str(thread.parent_id),
             thread_id=str(thread.id),
             caller_id=str(trigger.author.id),
+            event_role_ids=event_roles(trigger.author),
             candidates=[
                 ClassifierMessage(
-                    author_name=m.author.display_name, content=m.content, is_bot=False
+                    author_name=trigger.author.display_name, content=m.content, is_bot=False
                 )
                 for m in candidates
             ],

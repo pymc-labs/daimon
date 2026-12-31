@@ -134,6 +134,7 @@ async def test_web_binding_answers_only_its_creator(
 
     admission = await _admit(db_session_factory, tmp_path, tenant, user="owner")
     assert admission.agent.id == "ag_1", "the chat's own agent answers"
+    assert admission.person is None, "a web binding cannot turn unknown roles into known roles"
     assert admission.config.thread_binding_kind == "web"
 
     with pytest.raises(UserFacingError):

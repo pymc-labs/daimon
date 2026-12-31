@@ -43,6 +43,7 @@ from daimon.core.scope import (
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores import agent_mcp_credentials, mcp_oauth_flows, scoped_config_read
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.domain import McpOAuthGrantRow, Platform
 from daimon.core.stores.github_access import AskerNotKnown, asker_or_unknown
 from daimon.core.stores.identity import (
@@ -485,6 +486,8 @@ async def load_here_card(
     is_admin: bool,
     is_dm: bool = False,
     caller_account_id: uuid.UUID | None,
+    requester_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
     resolve_setter_display: Callable[[str], Awaitable[str | None]] | None = None,
     channel_level_only: bool = False,
     visible_channel_ids: Collection[str] | None = None,
@@ -500,6 +503,22 @@ async def load_here_card(
     """Load the current routing and credential names for one caller's place. `web` is
     offered where `web_awareness` is On for the answering agent here (`links_at`)."""
     policy = await load_access_policy(session, tenant_id=tenant_id)
+    from daimon.core.stores.answering import resolve_asking_person
+
+    requester = (
+        (
+            await resolve_asking_person(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                user_id=requester_id,
+                event_role_ids=event_role_ids,
+            )
+        ).person
+        if requester_id is not None
+        else None
+    )
     viewer = await load_rule_viewer(
         session,
         anthropic,
@@ -510,6 +529,7 @@ async def load_here_card(
         thread_id=thread_id,
         default=default,
         records=records,
+        person=requester,
     )
     roster = await load_roster(
         session,
@@ -521,15 +541,20 @@ async def load_here_card(
         default=default,
         viewer=viewer,
         records=records,
+        person=requester,
     )
     answering = roster.answering.ma_agent_id if roster.answering is not None else None
     if web is not None:
         place = FeaturePlace.of(tenant_id, platform, channel_id, thread_id, agent_id=answering)
-        web = None if records is None else await links_at(records, settings, place, web)
+        web = None if records is None else await links_at(records, settings, place=place, links=web)
     resolved = await scoped_config_read.resolve(
         session,
         context=ScopeContext(
-            tenant_id=tenant_id, channel_id=channel_id, platform=platform, thread_id=thread_id
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            platform=platform,
+            thread_id=thread_id,
+            **requester_fields(requester),
         ),
         default=default,
     )
@@ -579,6 +604,7 @@ async def load_here_card(
             channel_label=channel_id,
             preloaded_agent=ma_agent,
             records=records,
+            person=requester,
         )
         # Keep aliases local to this card; get_agent's response stays unchanged.
         rule_names = agent_pin_names(ma_agent.name, ma_agent.metadata)

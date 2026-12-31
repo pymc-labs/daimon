@@ -12,6 +12,11 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.context import DEFAULT_PAGE_LIMIT
 from daimon.core.access_policy import real_thread_id
+from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
+    HumanMessage,
+    RecentMessages,
+)
 from daimon.core.continuity.dispatch import dispatch_pending_continuations as dispatch_core
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.turn.protection import protection_state
@@ -23,6 +28,7 @@ log = structlog.get_logger(__name__)
 __all__ = ["RunFollowUp", "dispatch_pending_continuations"]
 
 _NO_HISTORY: frozenset[str] = frozenset({"timer", "watch_fired", "job_finished", "confirmed_call"})
+_HISTORY_MAX_PAGES = 20
 RunFollowUp = Callable[[TaskContinuationRow, str], Awaitable[None]]
 
 
@@ -33,33 +39,40 @@ async def _latest_human_message_at(
     thread_ts: str,
     after: datetime,
     page_limit: int = DEFAULT_PAGE_LIMIT,
-) -> datetime | None:
-    """The newest human (non-bot) message timestamp after `after`, one page.
-
-    Mirrors `context.build_delta_xml`'s `conversations.replies` call exactly
-    (`oldest`, `inclusive=False`, `limit=page_limit`): the dispatch
-    decision must never depend on Slack history beyond what an ordinary turn
-    would ever read.
-    """
-    response = await web_client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
-        channel=channel,
-        ts=thread_ts,
-        oldest=f"{after.timestamp():.6f}",
-        inclusive=False,
-        limit=page_limit,
-    )
-    messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
-    latest: datetime | None = None
-    for msg in messages:
-        if "bot_id" in msg or not msg.get("user"):
-            continue
-        ts_value = cast(str | None, msg.get("ts"))
-        if not ts_value:
-            continue
-        candidate = datetime.fromtimestamp(float(ts_value), tz=UTC)
-        if latest is None or candidate > latest:
-            latest = candidate
-    return latest
+) -> RecentMessages:
+    """Human posts after `after`, through at most 20 pages; core matches the requester."""
+    recent: list[HumanMessage] = []
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(_HISTORY_MAX_PAGES):
+        response = await web_client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
+            channel=channel,
+            ts=thread_ts,
+            oldest=f"{after.timestamp():.6f}",
+            inclusive=False,
+            limit=page_limit,
+            cursor=cursor,
+        )
+        messages = cast(list[dict[str, Any]], response["messages"])  # pyright: ignore[reportUnknownVariableType]
+        for msg in messages:
+            if "bot_id" in msg or not msg.get("user"):
+                continue
+            ts_value = cast(str | None, msg.get("ts"))
+            if not ts_value:
+                continue
+            recent.append(
+                HumanMessage(str(msg["user"]), datetime.fromtimestamp(float(ts_value), tz=UTC))
+            )
+        if not response.get("has_more"):
+            return RecentMessages(tuple(recent))
+        metadata = cast(dict[str, Any], response.get("response_metadata") or {})
+        next_cursor = str(metadata.get("next_cursor") or "")
+        if not next_cursor or next_cursor in seen:
+            raise ContinuationContextUnavailable("Slack history cursor unavailable")
+        seen.add(next_cursor)
+        cursor = next_cursor
+    log.warning("continuation.history_cap_reached", thread_id=thread_ts)
+    return RecentMessages(tuple(recent), cap_reached=True)
 
 
 async def dispatch_pending_continuations(
@@ -77,7 +90,7 @@ async def dispatch_pending_continuations(
 ) -> None:
     """Dispatch under the caller's guard, preserving its active-turn check."""
 
-    async def latest(row: TaskContinuationRow) -> datetime | None:
+    async def latest(row: TaskContinuationRow) -> RecentMessages:
         return await _latest_human_message_at(
             web_client,
             channel=channel,
@@ -86,10 +99,10 @@ async def dispatch_pending_continuations(
             page_limit=page_limit,
         )
 
-    async def context(row: TaskContinuationRow) -> tuple[datetime | None, bool]:
+    async def context(row: TaskContinuationRow) -> tuple[RecentMessages, bool]:
         # A wake Daimon scheduled answers no human message, so a later one supersedes nothing.
         if row.reason in _NO_HISTORY:
-            return None, active_turn
+            return RecentMessages(), active_turn
         return await latest(row), active_turn
 
     async def post(row: TaskContinuationRow, text: str, reason: str) -> None:

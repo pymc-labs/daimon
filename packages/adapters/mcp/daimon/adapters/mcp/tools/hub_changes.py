@@ -133,9 +133,8 @@ def register_change_tools(
     async def confirm_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, change: str, request: str, details: str | None = None
     ) -> ToolResult:
-        """Make one everyday change to company data (Notion, Toggl, Dub), or to the person's
-        Google Calendar, Google Tasks or Google files (a new file or a copy), that a Daimon
-        prepared.
+        """Make one everyday change to company data, or to the person's Google Calendar, Google
+        Tasks or Google files (a new file or a copy), that a Daimon prepared.
 
         Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a
         change the person confirmed."""
@@ -146,7 +145,7 @@ def register_change_tools(
         ctx: Context, change: str, request: str, details: str | None = None
     ) -> ToolResult:
         """Make one change that gives others access, publishes, or reaches other people (Google
-        Drive sharing, Google Calendar events with guests, LinkedIn posts, HubSpot records) that a
+        Drive sharing, Google Calendar events with guests, public posts, CRM records) that a
         Daimon prepared.
 
         Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a
@@ -155,9 +154,8 @@ def register_change_tools(
 
     @mcp.tool(annotations=HUB_LABELS["check_change"])
     async def check_change(ctx: Context, request: str) -> ToolResult:  # pyright: ignore[reportUnusedFunction]
-        """See what became of a change (Notion, Toggl, Dub, HubSpot, LinkedIn, Google Drive,
-        Google Calendar, Google Tasks, Google files): waiting, done, not done, or not known.
-        It changes nothing."""
+        """See what became of a change (company data, Google Drive, Google Calendar, Google
+        Tasks, Google files): waiting, done, not done, or not known. It changes nothing."""
         hub = await _hub_auth(ctx)
         row = await desk.find(
             request,

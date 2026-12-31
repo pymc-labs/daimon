@@ -16,7 +16,11 @@ from daimon.adapters.discord import continuation_dispatch as discord_dispatch
 from daimon.adapters.slack import continuation_dispatch as slack_dispatch
 from daimon.core.continuity import dispatch as core_dispatch
 from daimon.core.continuity import wakes
-from daimon.core.continuity.continuation import ContinuationDecision, ResponderChanged
+from daimon.core.continuity.continuation import (
+    ContinuationDecision,
+    RecentMessages,
+    ResponderChanged,
+)
 from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.stores.task_continuations import get_continuation
@@ -173,7 +177,7 @@ async def test_dispatch_effects_match_recording(
                 raise DaimonError("history failed")
             if scenario == "history_death":
                 raise ProcessDeath()
-            return None
+            return RecentMessages()
 
         async def live(*args, **kwargs):
             events.append(("live", kwargs))

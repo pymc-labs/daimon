@@ -38,6 +38,7 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from daimon.core.continuity.continuation import RecentMessages
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import get_continuation, record_continuation
@@ -141,7 +142,7 @@ async def test_handoff_continuation_dispatches_exactly_one_follow_up_turn(
         patch(
             "daimon.adapters.discord.continuation_dispatch._latest_human_message_at",
             new_callable=AsyncMock,
-            return_value=None,
+            return_value=RecentMessages(),
         )
         if platform == "discord"
         else unsuperseded_continuations()

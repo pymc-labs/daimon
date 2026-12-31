@@ -23,6 +23,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn import gemini_prepare
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.binding import prepared_persistence
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -58,6 +59,8 @@ from mux.testing.drivers.gemini.fake import MemoryStorage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ._observed_store import ObservedStore
+from ._room_grant import with_room_grant
 from .test_gemini_codec import TrackedTransport, interaction
 
 TENANT, ACCOUNT = uuid.UUID(int=12001), uuid.UUID(int=12002)
@@ -172,6 +175,31 @@ async def prepare(
     )
 
 
+async def prepare_room(host: Host, *, answer_source: str) -> PreparedTurn:
+    """Prepare through the host with a room decision, bypassing only hand-built admission."""
+
+    def now() -> datetime:
+        return datetime.now(UTC)
+
+    request = ProviderPreparationRequest(
+        host.deps,
+        host.admission,
+        admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+        TENANT,
+        "slack",
+        "user",
+        "thread",
+        ACCOUNT,
+        True,
+        DEFAULT_MA_CAPABILITIES,
+        None,
+        now() + timedelta(seconds=30),
+        now,
+        continuity_decision=ContinuityDecision(answer_source, True),
+    )
+    return await gemini_prepare.prepare_gemini_turn(request)
+
+
 async def test_explicit_registered_preparation_reuses_authorized_persisted_binding(
     host: Host,
 ) -> None:
@@ -190,19 +218,124 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
     assert not host.transport.requests and not host.ancillary.requests
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_gemini_checks_recorded_answer_before_inline_session_reuse(
+    host: Host, recorded: str | None
+) -> None:
+    await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_room(host, answer_source="space")
+    assert not next_turn.reused
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with host.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            agent_id=host.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
+
+
+async def test_unstamped_gemini_binding_keeps_the_places_continuation(host: Host) -> None:
+    first = await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    bound = await store.get_binding(slot)
+    assert bound is not None
+    unstamped = bound.model_copy(
+        update={
+            "native_refs": {k: v for k, v in bound.native_refs.items() if k != "answers"},
+            "generation": bound.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=bound.generation)
+    continued = await prepare_room(host, answer_source="place")
+    assert continued.reused and continued.session_ref == first.session_ref
+    assert not continued.continuity.clean_start
+    assert await store.get_binding(slot) == unstamped
+
+
+async def test_gemini_place_continuation_prepares_without_a_write_or_lease(host: Host) -> None:
+    from daimon.testing.hang_limit import hang_limit
+
+    await prepare(host)
+    store = host.journal.state_store
+    slot = Slot(thread=ThreadRef(channel=CHANNEL, thread_id="thread"), account_id=str(ACCOUNT))
+    stamped = await store.get_binding(slot)
+    assert stamped is not None
+    unstamped = stamped.model_copy(
+        update={
+            "native_refs": {k: v for k, v in stamped.native_refs.items() if k != "answers"},
+            "generation": stamped.generation + 1,
+        }
+    )
+    await store.put_binding(unstamped, expected_generation=stamped.generation)
+    held = await store.acquire_lease(
+        slot, holder="first", turn_id="first-root", now=datetime.now(UTC), ttl=timedelta(minutes=5)
+    )
+    observed = ObservedStore(store)
+    runtime = host.deps.turn_runtimes[PROFILE]
+    journal = replace(host.journal, state_store=observed)  # pyright: ignore[reportArgumentType]
+    queued_host = replace(
+        host,
+        deps=replace(
+            host.deps,
+            state_store=observed,  # pyright: ignore[reportArgumentType]
+            turn_runtimes={PROFILE: replace(runtime, journal=journal)},
+        ),
+        journal=journal,
+    )
+    second = await prepare_room(queued_host, answer_source="place")
+    assert second.reused and observed.binding_writes == observed.lease_attempts == 0
+    assert await store.get_binding(slot) == unstamped
+    host.transport.responses.append(interaction("queued"))
+    sends_before = len(host.transport.requests)
+    task = asyncio.create_task(_turn(queued_host, second, "queued"))
+    async with hang_limit("the prepared room turn to queue behind its predecessor"):
+        await observed.blocked.wait()
+        await store.release_lease(held)
+        await task
+    assert len(host.transport.requests) == sends_before + 1
+    assert await store.get_binding(slot) == unstamped
+
+
 @pytest.mark.parametrize("final_space", ["south", ""])
 @pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_gemini_adopts_room_space_without_losing_its_session(
-    host: Host, final_space: str, reuse_existing: bool
+    host: Host, final_space: str, reuse_existing: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline")
+    room_admission = with_room_grant(
+        host.admission, tenant_id=TENANT, channel_id=CHANNEL.channel_id, thread_id="thread"
+    )
+
     async def with_space(space: str | None, *, reuse: bool = True) -> PreparedTurn:
         def now() -> datetime:
             return datetime.now(UTC)
 
         request = ProviderPreparationRequest(
             host.deps,
-            host.admission,
-            admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+            room_admission,
+            admitted_session_scope(room_admission, tenant_id=TENANT, session_id="preparation"),
             TENANT,
             "slack",
             "user",
@@ -215,6 +348,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
             now,
             space_binding=space,
         )
+        assert request.continuity.room_answer
         return await gemini_prepare.prepare_gemini_turn(request)
 
     before = await with_space(None)
@@ -233,7 +367,9 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     assert changed.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
-    assert moved.continuity.crossed_space
+    assert moved.continuity.clean_start
+    if reuse_existing:
+        assert moved.continuity.applied == ("space_binding",)
     from mux.state.store import released_successor
 
     await host.journal.state_store.put_binding(
@@ -388,7 +524,7 @@ async def test_the_next_slack_dm_message_keeps_the_conversation_unless_the_space
     assert outcome.state.error is None
     second = await next_message("south" if moved else "north")
     assert second.session_ref != first.session_ref
-    assert second.continuity.crossed_space is moved
+    assert second.continuity.clean_start is moved
     if moved:
         assert second.continuity.user_prefix == "" and second.continuity.system_blocks == ()
     else:

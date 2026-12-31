@@ -2021,6 +2021,7 @@ async def _request_agent_backend_switch_impl(
     What the new provider can't carry is off there and named in the summary, as
     information.
     """
+    del unsaved_work, handoff_summary
     model = await _switch_model(runtime, auth, target_backend, model)
     if auth.agent_id is not None or auth.platform_user_id is None:
         raise ToolError("Request this change from your active chat conversation.")
@@ -2034,10 +2035,6 @@ async def _request_agent_backend_switch_impl(
             "started this run. Nothing was changed."
         )
 
-    from daimon.adapters.mcp.tools.task_continuity import (
-        _hand_off_task_impl,  # pyright: ignore[reportPrivateUsage]
-        copy_awaiting_its_switch,
-    )
     from daimon.core.channel_backend import BackendActor, load_backend_agent, make_backend_service
     from daimon.core.confirmation import settings_line, stated_settings
     from daimon.core.model_hosts import hosts_words, named_rule
@@ -2046,9 +2043,6 @@ async def _request_agent_backend_switch_impl(
     from pydantic import ValidationError
 
     on_now: Provider | None = None
-    # A new copy of this conversation's responder, made here: the switch hands it
-    # this conversation too.
-    awaiting: str | None = None
     try:
         service = make_backend_service(
             runtime.session_factory,
@@ -2087,25 +2081,6 @@ async def _request_agent_backend_switch_impl(
         )
         await _require_agent_editor(service, agent, actor, auth)
         on_now = await _provider_now(service, agent)
-        if agent.source is not None and await copy_awaiting_its_switch(
-            runtime,
-            auth,
-            origin,
-            ma_agent_id=agent.source.ref.id,
-            metadata=agent.source.spec.metadata,
-        ):
-            awaiting = agent.source.ref.id
-            # Every hand-off check before the switch: its uncommitted-work question
-            # is one the person answers first.
-            await _hand_off_task_impl(
-                runtime,
-                auth,
-                origin_context_id=str(origin.id),
-                agent_id=awaiting,
-                unsaved_work=unsaved_work,
-                summary=handoff_summary,
-                switch="check",
-            )
         if thread_mode == "shared" and not (
             auth.admin_for(DelegatedAction.AGENT_SETTINGS) and auth.agent_id is None
         ):
@@ -2144,7 +2119,7 @@ async def _request_agent_backend_switch_impl(
         preview = await service.preview(agent, target_backend, model, settings)
         if not preview.allowed:
             raise ToolError("That model provider isn't turned on here. Nothing changed.")
-        if awaiting is None and (current := await service.current(agent)) is not None:
+        if (current := await service.current(agent)) is not None:
             same_settings = settings is None or (
                 settings.keeping_hosts(current).facts()
                 == channel_backend.AgentSettings.of(current).facts()
@@ -2228,36 +2203,6 @@ async def _request_agent_backend_switch_impl(
                 # Another switch landed first: name where the agent is now.
                 on_now = await _provider_now(service, agent)
             raise
-        if awaiting is not None:
-            # J1: the switch and the hand-off it promises, in one step.
-            try:
-                await _hand_off_task_impl(
-                    runtime,
-                    auth,
-                    origin_context_id=str(origin.id),
-                    agent_id=awaiting,
-                    unsaved_work=unsaved_work,
-                    summary=handoff_summary,
-                    switch="commit",
-                )
-            except Exception as exc:
-                # The switch landed: say so, whatever stopped the hand-off.
-                log.warning(
-                    "backend_switch.handoff_failed",
-                    agent=agent_name,
-                    error_type=type(exc).__name__,
-                    exc_info=True,
-                )
-                why = (
-                    str(exc).removesuffix(" Nothing was changed.")
-                    if isinstance(exc, ToolError)
-                    else "something went wrong on our side."
-                )
-                raise ToolError(
-                    f"{agent_name} now uses {uses_phrase(target_backend, model)}, but this "
-                    f"conversation couldn't be handed to it: {why} Ask {agent_name} "
-                    "in a new conversation."
-                ) from exc
         channel_pin = await _channel_pin_line(runtime, origin)
         moved = await _move_this_thread(
             runtime, auth, origin, agent_name, target_backend, pinned_here=channel_pin is not None
@@ -2654,13 +2599,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             For "make a copy of yourself on Gemini": copy the agent with
             fork_agent and new_copy_if_taken=true (always a NEW copy, never an earlier
             one; use the name it returns from here on), then switch the copy here.
-            Don't hand_off_task first: the switch hands this conversation to the copy
-            and moves it to Gemini from the next message.
-            Pass ``handoff_summary``: a short summary of this conversation
-            (what was asked, decided and still open; no secrets, keys or tool output),
-            which the copy starts from there, since the history itself can't move.
-            If the call asks the uncommitted-work question, ask the person and call
-            again with their answer as ``unsaved_work``.
+            A copy answers only where the current routing rule selects it.
             ``expected_revision`` refuses a switch when the agent changed since it was
             read; it is also what asks for the card. ``preview_digest`` and ``accepted_drops``
             are ignored.

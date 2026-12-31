@@ -37,8 +37,10 @@ from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import (
     NOT_REGISTERED_NOTICE,
     admin_caller,
+    event_roles,
     is_member_guild_admin,
     member_role_ids,
+    newest_message,
 )
 from daimon.adapters.discord.context import (
     build_channel_context_xml,
@@ -95,6 +97,7 @@ from daimon.adapters.discord.names import (
 from daimon.adapters.discord.output_delivery import Conversation, deliver_session_outputs
 from daimon.adapters.discord.outsiders import is_public_thread
 from daimon.adapters.discord.permissions import check_missing_permissions
+from daimon.adapters.discord.post_agent_names import PostAgentNames
 from daimon.adapters.discord.post_transport import (
     DiscordPostTransport,
     clear_webhook_backoff,
@@ -256,7 +259,7 @@ from daimon.core.stores.tenants import (
     list_tenants_by_platform,
     set_provision_status,
 )
-from daimon.core.stores.thread_agent_bindings import get_binding, update_lifecycle
+from daimon.core.stores.thread_agent_bindings import update_lifecycle
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
     clear_active_turn_if_message_id,
@@ -3368,6 +3371,8 @@ class DaimonBot(commands.Bot):
             thread_id, _ParticipationBatch(messages=[], first_at=now)
         )
         batch.messages.append(message)
+        # The reads above can finish out of order, so arrival is not the order they were sent.
+        batch.messages.sort(key=lambda queued: queued.id)
         del batch.messages[:-_PARTICIPATION_BATCH_MAX_MESSAGES]
         if batch.timer is not None:
             if now - batch.first_at >= quiet_seconds * _PARTICIPATION_BATCH_MAX_QUIET_PERIODS:
@@ -3416,7 +3421,7 @@ class DaimonBot(commands.Bot):
         # message's author is the caller, and only their messages are judged.
         # Coalescing other authors' text onto this caller's session would
         # reopen the confused-deputy hole the mention path closed.
-        trigger = batch.messages[-1]
+        trigger = newest_message(batch.messages)
         candidates = [m for m in batch.messages if m.author.id == trigger.author.id]
         try:
             # Re-resolved rather than carried from the batch: the quiet window
@@ -3534,7 +3539,7 @@ class DaimonBot(commands.Bot):
         `per_agent` reads it for the agent a thread is bound to, where one is."""
         # A thread's setting lives under its parent channel; its own id is no channel.
         channel = message.channel
-        agent_id = await self._message_agent(channel, tenant_id) if per_agent else None
+        agent_id = await self._message_agent(message, tenant_id) if per_agent else None
         if isinstance(channel, discord.Thread):
             place = FeaturePlace.of(
                 tenant_id, "discord", str(channel.parent_id), str(channel.id), agent_id=agent_id
@@ -3545,27 +3550,19 @@ class DaimonBot(commands.Bot):
             await place_feature(self.runtime.sessionmaker, self.runtime.settings, place, key)
         ).on
 
-    async def _message_agent(self, channel: object, tenant_id: uuid.UUID) -> str | None:
-        """The agent answering in a channel or thread, for a read before admission names the
-        agent; None when not known yet."""
-        if not isinstance(channel, discord.Thread):
-            channel_id = getattr(channel, "id", None)
-            if channel_id is None:
-                return None
-            return await channel_agent_id(self.runtime, tenant_id, str(channel_id))
-        try:
-            async with self.runtime.sessionmaker() as session:
-                binding = await get_binding(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="discord",
-                    parent_channel_id=str(channel.parent_id),
-                    thread_id=str(channel.id),
-                )
-        except SQLAlchemyError:
-            log.warning("thread_agent.read_failed", exc_info=True)
-            return None
-        return None if binding is None else binding.responder_ma_agent_id
+    async def _message_agent(self, message: discord.Message, tenant_id: uuid.UUID) -> str | None:
+        """The agent this message's author will ask, before admission."""
+        channel = message.channel
+        channel_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+        roles = event_roles(message.author)
+        return await channel_agent_id(
+            self.runtime,
+            tenant_id,
+            str(channel_id),
+            thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
+            requester_id=str(message.author.id),
+            role_ids=roles,
+        )
 
     async def _answers_bot(self, message: discord.Message, guild_id: str) -> bool:
         """Whether a bot's mention is answered: a QA driver's always (with its auto-approve),
@@ -4301,12 +4298,39 @@ class DaimonBot(commands.Bot):
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
         # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
-        steered = not isinstance(message, ButtonMessage) and await self._processing.offer(
+        tenant_id = (
+            derive_tenant_uuid(platform="discord", workspace_id=str(message.guild.id))
+            if message.guild is not None
+            else None
+        )
+
+        async def answer_name() -> str | None:
+            if tenant_id is None or isinstance(message, ButtonMessage):
+                return None
+            from daimon.core.stores.answering import current_answer_name
+
+            channel = message.channel
+            roles = event_roles(message.author)
+            return await current_answer_name(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                platform="discord",
+                channel_id=str(
+                    channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+                ),
+                thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
+                user_id=str(message.author.id),
+                default=self.runtime.deployment_default,
+                event_role_ids=roles,
+            )
+
+        steered = await self._processing.offer_for_answer(
             thread_id,
             str(message.author.id),
             message.content,
             str(message.id),
-            functools.partial(attached, message) if message.attachments else None,
+            answer=answer_name,
+            load=functools.partial(attached, message) if message.attachments else None,
         )
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(
@@ -4525,9 +4549,10 @@ class DaimonBot(commands.Bot):
         """Orchestrate thread creation/lookup, session lifecycle, and turn execution.
 
         When ``content_override`` is provided (drain path for queued mentions),
-        it replaces ``message.content`` as the active user query. Everything
-        else (author, channel, attachments, thread history) still comes from
-        ``message``.
+        it replaces ``message.content`` as the active user query. Facts about the
+        person (roles, admin, display name, history permission) come from the newest
+        of ``query_messages``; the place, the message id and the reply target still
+        come from ``message``.
 
         ``created_thread_ids``, when provided, receives the id of a bot-created
         thread even if the turn subsequently fails — the return value dies with
@@ -5555,6 +5580,7 @@ class DaimonBot(commands.Bot):
             category_id, category_unresolved = await _resolve_category(thread, fetch=False)
         admission = await admit(
             self.runtime.turn_deps,
+            event_role_ids=event_role_ids,
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,
             # Only a failed lookup has no event evidence; then the member mirror
@@ -6435,6 +6461,7 @@ class DaimonBot(commands.Bot):
         live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
     ) -> None:
+        author = newest_message(query_messages or (message,)).author
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
@@ -6447,7 +6474,8 @@ class DaimonBot(commands.Bot):
             thread_id=str(message.channel.id)
             if isinstance(message.channel, discord.Thread)
             else None,
-            caller_id=str(message.author.id),
+            caller_id=str(author.id),
+            event_role_ids=event_roles(author),
             default=self.runtime.deployment_default,
             force=False,
         ):
@@ -6585,7 +6613,10 @@ class DaimonBot(commands.Bot):
             parent_channel_id = str(message.channel.id)
             thread = None
 
-        author = message.author
+        # Queued messages are one turn, admitted as the newest one alone would be: every fact
+        # about the person comes from it. The place and the reply target stay `message`'s.
+        newest = newest_message(query_messages or (message,))
+        author = newest.author
         is_admin = isinstance(author, discord.Member) and is_member_guild_admin(
             author, guild_owner_id=message.guild.owner_id if message.guild else None
         )
@@ -6605,17 +6636,17 @@ class DaimonBot(commands.Bot):
                 log.debug("discord.facts_wait_typing_failed", error=str(exc))
 
         try:
+            request_roles = event_roles(author)
             admission = await admit(
                 self.runtime.turn_deps,
+                event_role_ids=request_roles,
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=RequesterOrg.HOST,
                 # Admission works out the standing in its own transaction.
-                standing=StandingRequest(
-                    tuple(member_role_ids(author)) if isinstance(author, discord.Member) else None
-                ),
+                standing=StandingRequest(request_roles),
                 platform="discord",
-                external_user_id=str(message.author.id),
+                external_user_id=str(author.id),
                 channel_id=parent_channel_id,
                 thread_id=str(thread.id) if thread else None,
                 role=role,
@@ -6749,7 +6780,7 @@ class DaimonBot(commands.Bot):
 
         agent = admission.agent
         surface.private_offer = _private_offer_for(
-            message,
+            newest,
             admission,
             tenant_id=tenant_id,
             channel_id=parent_channel_id,
@@ -6906,6 +6937,7 @@ class DaimonBot(commands.Bot):
             )
 
         surface.thread = thread
+        self._processing.set_responder(thread.id, admission.config.agent_name or agent.name)
 
         # --- Wire lifecycle with send/edit callables ---
         # kwargs are forwarded verbatim to discord.py's overloaded send()/edit().
@@ -7428,6 +7460,9 @@ class DaimonBot(commands.Bot):
         # The turn's own status card is already posted and would read as an empty
         # message from the agent right before the query. Earlier turns' cards stay.
         own_card_ids = tuple(i for i in (lifecycle.card_message_id,) if i is not None)
+
+        post_agent = PostAgentNames(self.runtime.sessionmaker, self.runtime.anthropic, tenant_id)
+
         if isinstance(message.channel, discord.Thread):
             if prepared.reused and prepared.watermark is not None:
                 user_message, _ = await build_delta_xml(
@@ -7451,6 +7486,7 @@ class DaimonBot(commands.Bot):
                     query_text=content_override,
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
+                    post_agent=post_agent,
                 )
             else:
                 user_message, _ = await build_context_xml(
@@ -7466,6 +7502,7 @@ class DaimonBot(commands.Bot):
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
                     excluded_message_ids=own_card_ids,
+                    post_agent=post_agent,
                 )
         else:
             if isinstance(message.channel, discord.TextChannel):
@@ -7481,6 +7518,7 @@ class DaimonBot(commands.Bot):
                     query_text=content_override,
                     query_message_ids=tuple(int(i) for i in admitted_message_ids),
                     query_messages=query_messages,
+                    post_agent=post_agent,
                 )
             else:
                 # Forum/voice channels: fall back to raw message content
@@ -7549,6 +7587,7 @@ class DaimonBot(commands.Bot):
                     *own_card_ids,
                     *(i for i in (lifecycle_holder[0].card_message_id,) if i is not None),
                 ),
+                post_agent=post_agent,
             )
             reseed_prefix = _prefix_with_forwards(omit_oversized_image_urls=True)
             if reseed_prefix:

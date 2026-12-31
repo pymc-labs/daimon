@@ -17,7 +17,7 @@ from daimon.core.purge import sweep_privacy_session_deletes
 from daimon.core.stores.gemini_retention import single_runner
 from daimon.core.stores.privacy_session_deletes import ensure_work, get_work
 from daimon.testing.db import DatabasePreflight
-from sqlalchemy import event, text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -25,6 +25,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+
+from .test_github_tokens_follow_person import RENEWAL_STARTS, World, three_with_first_revoked
 
 # Create the preflighted worker schema before adding independent role connections.
 pytestmark = pytest.mark.usefixtures("db_engine")
@@ -308,4 +310,31 @@ async def test_retention_runner_disables_the_app_role_idle_timeout(
 
         async with single_runner(async_sessionmaker(app)) as mine:
             assert mine
+    assert observed == ["0"]
+
+
+async def test_a_turns_token_renewal_keeps_its_locks_past_the_app_idle_limit(
+    db_clean: None, db_preflight: DatabasePreflight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The renewal writes on other connections, so the one holding the locks sits idle."""
+    locks: list[Connection] = []
+    observed: list[str] = []
+    async with _engine(db_preflight) as app:
+        world = World(async_sessionmaker(app, expire_on_commit=False), monkeypatch)
+        session_id = await three_with_first_revoked(world)
+
+        @event.listens_for(app.sync_engine, "before_cursor_execute")
+        def capture(conn, _cursor, statement, parameters, _context, _executemany):
+            if "pg_try_advisory_xact_lock" in statement:
+                locks.append(conn)
+            elif RENEWAL_STARTS in statement and not observed:
+                preparation, mutation = locks
+                assert preparation is mutation is not conn
+                observed.append(
+                    mutation.exec_driver_sql(
+                        "SHOW idle_in_transaction_session_timeout"
+                    ).scalar_one()
+                )
+
+        assert (await world.turn()).ma_session_id == session_id
     assert observed == ["0"]

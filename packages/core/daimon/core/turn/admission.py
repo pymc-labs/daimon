@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic import APIError, APIStatusError
@@ -263,9 +263,6 @@ __all__ = [
 ]
 
 
-if TYPE_CHECKING:
-    pass
-
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
     tuple[MaSkill, ...], tuple[MaSkill, ...], tuple[MaSkill, ...], tuple[MaSkill, ...]
@@ -382,6 +379,7 @@ class AdmitRequest:
     thread_id: str | None
     role: Role | None
     role_ids: tuple[str, ...]
+    event_role_ids: tuple[str, ...] | None
     verified_membership: bool | None
     is_dm: bool
     dm_source_channel_id: str | None
@@ -879,6 +877,7 @@ async def admit(
     category_unresolved: bool = False,
     observer: AdmissionObserver | None = None,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -947,6 +946,7 @@ async def admit(
                 category_id=category_id,
                 category_unresolved=category_unresolved,
                 requester_org=requester_org,
+                event_role_ids=event_role_ids,
                 standing=standing,
                 requester_home_id=requester_home_id,
                 channel_shared=channel_shared,
@@ -1001,6 +1001,7 @@ async def admit(
         thread_id=thread_id,
         role=role,
         role_ids=role_ids,
+        event_role_ids=event_role_ids,
         verified_membership=verified_membership,
         is_dm=is_dm,
         dm_source_channel_id=dm_source_channel_id,
@@ -1047,6 +1048,7 @@ async def admit_helper(
         thread_id=request.thread_id,
         role=request.role,
         role_ids=request.role_ids,
+        event_role_ids=request.event_role_ids,
         verified_membership=request.verified_membership,
         is_dm=request.is_dm,
         dm_source_channel_id=request.dm_source_channel_id,
@@ -1106,6 +1108,7 @@ async def admit_impl(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1153,6 +1156,7 @@ async def admit_impl(
         category_id=category_id,
         category_unresolved=category_unresolved,
         requester_org=requester_org,
+        event_role_ids=event_role_ids,
         standing=standing,
         requester_home_id=requester_home_id,
         channel_shared=channel_shared,
@@ -1202,6 +1206,7 @@ async def _admit_gates(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1253,7 +1258,7 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
-        github_mode, person = await _turn_person(
+        github_mode, person, standing_roles = await _turn_person(
             session,
             deps,
             tenant_id=tenant_id,
@@ -1267,6 +1272,7 @@ async def _admit_gates(
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
+            requester_roles: list[tuple[str, ...]] = []
             requester_org = await requester_standing(
                 session,
                 tenant_id=tenant_id,
@@ -1278,7 +1284,10 @@ async def _admit_gates(
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
                 known=person if helper is None and not foreign else None,
+                roles_read=requester_roles,
             )
+            if standing_roles is None and requester_roles:
+                standing_roles = requester_roles[0]
         client = requester_org is not RequesterOrg.HOST or foreign
         # Web combines the account role with workspace grants and chat membership.
         # Writing that result back would make a grant survive revocation.
@@ -1342,10 +1351,13 @@ async def _admit_gates(
         )
         if deps.backend_selection_enabled and slot_thread_id is not None and not is_dm:
             released = await release_due(deps.sessionmaker, state_store, own_slot)
-        if is_dm and client:
-            # A client has no private conversation with Daimon.
-            raise AdmissionDenied(reason="client_requester")
-        hold = TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+        hold = turn_start_hold(
+            platform=platform,
+            channel_id=channel_id,
+            client=client,
+            shared=shared,
+            is_dm=is_dm,
+        )
         # Read after the role commit, so a refused turn still records the role.
         policy = await load_access_policy(session, tenant_id=tenant_id)
         providers = await configured_providers(session, tenant_id=tenant_id)
@@ -1423,6 +1435,19 @@ async def _admit_gates(
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
+        from daimon.core.stores.answering import requester_fields, resolve_asking_person
+
+        asking_evidence = await resolve_asking_person(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=external_user_id,
+            event_role_ids=event_role_ids if event_role_ids is not None else standing_roles,
+            mode=mode,
+            internal_role_ids=policy.internal_role_ids,
+        )
+        asking = asking_evidence.person
         scope = ScopeContext(
             account_id=account_id,
             tenant_id=tenant_id,
@@ -1430,20 +1455,31 @@ async def _admit_gates(
             platform=platform,
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
+            **requester_fields(asking),
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)
         if dm_agent_name is not None:
             if not is_dm or thread_id is not None:
                 raise ValueError("A cold DM agent override requires a fresh private scope")
             config = config.model_copy(
-                update={"agent_name": dm_agent_name, "responder_ma_agent_id": None}
+                update={
+                    "agent_name": dm_agent_name,
+                    "responder_ma_agent_id": None,
+                    "answer_reason": None,
+                    "answer_source": "explicit",
+                }
             )
         if own_agent_name is not None:
             # A routine or an agent chat runs its own agent, not the channel's, in a fresh scope.
             if thread_id is not None:
                 raise ValueError("An own-agent override requires a fresh scope")
             config = config.model_copy(
-                update={"agent_name": own_agent_name, "responder_ma_agent_id": own_agent_id}
+                update={
+                    "agent_name": own_agent_name,
+                    "responder_ma_agent_id": own_agent_id,
+                    "answer_reason": None,
+                    "answer_source": "explicit",
+                }
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
@@ -1594,6 +1630,7 @@ async def _admit_gates(
     mark("config")
 
     # --- Missing config check (before any MA call) ---
+    require_known_answer(config.answer_reason)
     if config.agent_name is None or config.environment_name is None:
         missing: tuple[Literal["agent", "environment"], ...]
         if config.agent_name is None and config.environment_name is None:
@@ -2625,7 +2662,7 @@ async def _turn_person(
     mode: AudienceMode,
     event_role_ids: tuple[str, ...] | None,
     helper_person: Standing | None = None,
-) -> tuple[AudienceMode, Standing | None]:
+) -> tuple[AudienceMode, Standing | None, tuple[str, ...] | None]:
     """The mode the room rule reads a turn under, and the standing of the person it is for.
 
     A Discord turn reads its server's mode; a web chat of a Discord server reads that
@@ -2639,30 +2676,30 @@ async def _turn_person(
 
         tenant = await get_tenant(session, tenant_id)
         if tenant is None or tenant.platform != "discord":
-            return "off", None
+            return "off", None, None
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
     elif platform != "discord":
-        return "off", None
+        return "off", None, None
     if mode == "off":
-        return "off", None
+        return "off", None, None
     if foreign:
-        return mode, "not_internal"
+        return mode, "not_internal", None
     if platform == "web" and (
         requester_org is RequesterOrg.OTHER or (principal_platform or platform) != "discord"
     ):
-        # A visitor, or a person with no linked Discord account: no member of the server.
-        return mode, "not_internal"
+        return mode, "not_internal", None
     if helper_person is not None:
-        return mode, helper_person
-    # Read from the person's own role sources, never from the organisation the caller
-    # passed in, so nobody the sources cannot place counts as "not internal".
-    return mode, await person_standing(
+        return mode, helper_person, None
+    roles_read: list[tuple[str, ...]] = []
+    person = await person_standing(
         session,
         tenant_id=tenant_id,
         user_id=external_user_id,
         event_role_ids=event_role_ids,
         resolver=deps.membership_resolver,
+        roles_read=roles_read,
     )
+    return mode, person, roles_read[0] if roles_read else None
 
 
 def _room_rule(
@@ -2732,10 +2769,41 @@ def _log_shadow_hold(
     )
 
 
+def requester_is_client(requester_org: RequesterOrg, *, foreign: bool = False) -> bool:
+    """The requester needs a channel hold when outside this workspace."""
+    return requester_org is not RequesterOrg.HOST or foreign
+
+
+def require_known_answer(reason: str | None) -> None:
+    """Turn every non-configuration no-answer into its own refusal."""
+    refusals: dict[str, AdmissionDenialReason | None] = {
+        "not_known": "membership_unavailable",
+        "several_agents": "several_agents",
+        "not_their_space": "not_their_space",
+        "no_private_agent": "no_private_agent",
+        "outside_private_place": "outside_private_place",
+        "no_agent": None,
+    }
+    if reason is not None and (refusal := refusals[reason]) is not None:
+        raise AdmissionDenied(reason=refusal)
+
+
+def turn_start_hold(
+    *, platform: str, channel_id: str, client: bool, shared: bool, is_dm: bool
+) -> TurnHold | None:
+    """The turn's hold, or the private-chat refusal before any agent is picked."""
+    if is_dm and client:
+        raise AdmissionDenied(reason="client_requester")
+    return TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+
+
 def require_turn_start(
-    policy: TenantAccessPolicy, subject: Subject, place: Place, hold: TurnHold | None
+    policy: TenantAccessPolicy,
+    subject: Subject,
+    place: Place,
+    hold: TurnHold | None,
 ) -> None:
-    """Protection, then the invoker allowlist; any denial refuses the turn."""
+    """Membership, protection, then invoker allowlist; any denial refuses the turn."""
     decision = authorize(policy, subject=subject, action=Action.START_TURN, place=place, hold=hold)
     if not decision:
         raise AdmissionDenied(

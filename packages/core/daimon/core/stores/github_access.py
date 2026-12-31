@@ -415,7 +415,6 @@ class NoPerson(Enum):
     NO_ACCOUNT = "no account"
     HEADLESS_SESSION = "shared conversation"
     DECLARED_REPOSITORIES = "no account"
-    TOKEN_ROTATION = "no account"
     ROUTER_SESSION = "no account"
     SKILL_TOKEN = "no account"
     AGENT_DETAILS = "no account"
@@ -447,6 +446,8 @@ class RequestReach:
     identity: GitHubIdentity | None
     withheld: int
     would: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] | None = None
+    # Repositories whose missing facts could still raise their level, at that level.
+    undecided: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] = ()
 
 
 async def warm_answer_candidates(
@@ -667,6 +668,7 @@ async def request_repositories(
     missing_answer = False
     withheld = 0
     on_rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
+    undecided: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
     for grant, repo in rows:
         fact = facts.get(repo.repo_id)
         fact_fresh = fresh_held_answer(fact, now=now)
@@ -680,6 +682,16 @@ async def request_repositories(
             missing_answer = True
         person: Access = answer.level if active and answer_fresh and answer is not None else "none"
         level = person_level(repo.max_access, grant.ceiling_access, person, public, multi, "on")
+        most = person_level(
+            repo.max_access,
+            grant.ceiling_access,
+            "write" if active and not answer_fresh else person,
+            public or not fact_fresh,
+            multi,
+            "on",
+        )
+        if most != level and most != "none" and (not working_only or grant.is_working_repo):
+            undecided.append((grant, repo, most))
         if level == "none":
             withheld += 1
         if level in ("read", "write") and (not working_only or grant.is_working_repo):
@@ -706,6 +718,7 @@ async def request_repositories(
         identity,
         withheld,
         on if mode == "shadow" else None,
+        tuple(undecided),
     )
 
 

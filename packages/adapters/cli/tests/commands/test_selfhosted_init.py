@@ -633,6 +633,7 @@ def _admitted_backend(sessions, tenant_id, name: str) -> tuple[str, str | None] 
                 agent_backends=True,
                 turn_runtime_factory=build_channel_runtime,
             ),
+            event_role_ids=None,
             origin="chat",
             tenant_id=tenant_id,
             requester_org=RequesterOrg.HOST,

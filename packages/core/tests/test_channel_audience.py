@@ -249,10 +249,17 @@ async def test_standing_follows_event_roles_then_mirror_then_one_fetch_then_outs
 
     assert await standing(event_role_ids=(INTERNAL,)) is RequesterOrg.HOST
     assert await standing(event_role_ids=("1",)) is RequesterOrg.OUTSIDER
+    observed: list[tuple[str, ...]] = []
+    assert await standing(event_role_ids=(), roles_read=observed) is RequesterOrg.OUTSIDER
+    assert observed == [()], "a verified member with no roles is not missing evidence"
 
     fetch = AsyncMock()
-    fetch.resolve.return_value = Membership(is_member=True, role_ids=(INTERNAL,))
-    assert await standing(resolver=fetch) is RequesterOrg.HOST, "cleared mirror: one fetch"
+    fetch.resolve.return_value = Membership(is_member=True, role_ids=(INTERNAL, "guest"))
+    observed.clear()
+    assert await standing(resolver=fetch, roles_read=observed) is RequesterOrg.HOST, (
+        "cleared mirror: one fetch"
+    )
+    assert observed == [(INTERNAL, "guest")], "the verdict and roles came from one fetch"
     assert fetch.resolve.await_count == 1
     assert fetch.resolve.await_args.kwargs["require_fresh"] is True
 
@@ -264,7 +271,11 @@ async def test_standing_follows_event_roles_then_mirror_then_one_fetch_then_outs
         now=datetime.now(UTC),
         role_ids=("1",),
     )
-    assert await standing(resolver=fetch) is RequesterOrg.OUTSIDER, "the mirror comes first"
+    observed.clear()
+    assert await standing(resolver=fetch, roles_read=observed) is RequesterOrg.OUTSIDER, (
+        "the mirror comes first"
+    )
+    assert observed == [("1",)]
     assert fetch.resolve.await_count == 1
 
     assert await standing(event_role_ids=None, resolver=None) is RequesterOrg.OUTSIDER

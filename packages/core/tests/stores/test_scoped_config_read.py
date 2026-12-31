@@ -559,8 +559,8 @@ async def test_resolve_reports_setup_as_the_thread_binding_kind(db_session: Asyn
     assert resolved.agent_name_tier == "thread", "the thread tier still wins"
 
 
-async def test_resolve_reports_handoff_as_the_thread_binding_kind(db_session: AsyncSession) -> None:
-    """Both kinds win the cascade; only the kind tells them apart downstream."""
+async def test_resolve_ignores_a_room_handoff_binding(db_session: AsyncSession) -> None:
+    """A room's answer does not change because someone previously moved its thread."""
     from daimon.core.stores.thread_agent_bindings import create_binding
 
     tenant = await make_tenant(db_session)
@@ -583,9 +583,38 @@ async def test_resolve_reports_handoff_as_the_thread_binding_kind(db_session: As
         default=_DEFAULT,
     )
 
-    assert resolved.thread_binding_kind == "handoff", "a handed-over task is not a setup thread"
-    assert resolved.agent_name == "stats-bot", "the agent holding the task answers"
-    assert resolved.responder_ma_agent_id == "ag_stats", "the concrete identity comes through"
+    assert resolved.thread_binding_kind is None
+    assert resolved.agent_name == "daimon"
+    assert resolved.responder_ma_agent_id is None
+
+
+async def test_resolve_keeps_a_private_conversation_binding(db_session: AsyncSession) -> None:
+    from daimon.core.stores.thread_agent_bindings import create_binding
+
+    tenant = await make_tenant(db_session)
+    await create_binding(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        parent_channel_id="dm:account",
+        thread_id="dm:account",
+        responder_ma_agent_id="ag_private",
+        responder_name="private-agent",
+        kind="handoff",
+    )
+    resolved = await resolve(
+        db_session,
+        context=ScopeContext(
+            tenant_id=tenant.id,
+            channel_id="dm:account",
+            platform="discord",
+            thread_id="dm:account",
+        ),
+        default=_DEFAULT,
+    )
+    assert resolved.thread_binding_kind == "handoff"
+    assert resolved.agent_name == "private-agent"
+    assert resolved.responder_ma_agent_id == "ag_private"
 
 
 async def test_resolve_reports_no_binding_kind_for_an_ordinary_thread(

@@ -9,6 +9,7 @@ tests assert claim/skip/dispatch behavior without running a second real turn.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,12 @@ import pytest
 import yarl
 from daimon.adapters.slack import continuation_dispatch
 from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continuations
-from daimon.core.continuity.continuation import ContinuationRequest, record_continuation
+from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
+    ContinuationRequest,
+    RecentMessages,
+    record_continuation,
+)
 from daimon.core.continuity.wakes import (
     WAKE_CLAIM_LEASE,
     WAKE_RUN_LEASE,
@@ -61,6 +67,23 @@ async def test_continuation_history_requests_the_configured_window(
         if method == "GET" and url.path == "/api/conversations.replies"
     ]
     assert queries == ["75"], "continuation decisions use the ordinary turn's history window"
+
+
+async def test_history_with_no_next_cursor_is_a_failed_read(fake_slack_web_client: Any) -> None:
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+        re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+        payload={"ok": True, "messages": [], "has_more": True},
+    )
+    with pytest.raises(ContinuationContextUnavailable, match="cursor"):
+        await continuation_dispatch._latest_human_message_at(  # pyright: ignore[reportPrivateUsage]
+            fake_slack_web_client.client,
+            channel="C_TEST",
+            thread_ts="100.0",
+            after=datetime.now(UTC),
+        )
 
 
 class _SimulatedProcessDeath(BaseException):
@@ -252,6 +275,122 @@ async def _read(
     return row
 
 
+async def test_capped_history_with_only_another_person_settles_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    request = await _seed_request(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_DISPATCH_PARTIAL",
+        thread_id="9200000099.000001",
+    )
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    for page in range(20):
+        fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+            re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+            payload={
+                "ok": True,
+                "messages": [
+                    {
+                        "user": "U_ANOTHER",
+                        "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
+                    }
+                ],
+                "has_more": True,
+                "response_metadata": {"next_cursor": f"page-{page + 1}"},
+            },
+        )
+    calls, run_follow_up = _recorder()
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+        page_limit=1,
+    )
+    row = await _read(db_session_factory, request.idempotency_key)
+    assert row.status == "skipped" and row.skip_reason == "history_cap"
+    assert row.attempts == 1 and calls == []
+    requests = [
+        url
+        for (method, url), sent in fake_slack_web_client.mock.requests.items()
+        if method == "GET" and url.path == "/api/conversations.replies"
+        for _ in sent
+    ]
+    assert len(requests) == 20
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+        page_limit=1,
+    )
+    assert calls == []
+    assert not any(
+        method == "POST" and url.path == "/api/chat.postMessage"
+        for method, url in fake_slack_web_client.mock.requests
+    )
+
+
+async def test_requester_on_second_history_page_supersedes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    request = await _seed_request(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_DISPATCH_SECOND_PAGE",
+        thread_id="9200000098.000001",
+    )
+    for key, match in list(fake_slack_web_client.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+        if "conversations" in str(getattr(match, "url_or_pattern", "")):
+            del fake_slack_web_client.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+    for author, cursor in (("U_ANOTHER", "next"), ("U_REQUESTER", "")):
+        fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]
+            re.compile(r"https://slack\.com/api/conversations\.replies.*"),
+            payload={
+                "ok": True,
+                "messages": [
+                    {
+                        "user": author,
+                        "ts": str((datetime.now(UTC) + timedelta(days=1)).timestamp()),
+                    }
+                ],
+                "has_more": bool(cursor),
+                "response_metadata": {"next_cursor": cursor},
+            },
+        )
+    calls, run_follow_up = _recorder()
+    await _dispatch_pending_continuations(
+        db_session_factory,
+        build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id))),
+        fake_slack_web_client.client,
+        tenant_id=request.tenant_id,
+        thread_id=request.thread_id,
+        run_follow_up=run_follow_up,
+        page_limit=1,
+    )
+    row = await _read(db_session_factory, request.idempotency_key)
+    assert row.status == "skipped" and row.skip_reason == "skip_superseded"
+    assert calls == []
+    requests = [
+        url
+        for (method, url), sent in fake_slack_web_client.mock.requests.items()
+        if method == "GET" and url.path == "/api/conversations.replies"
+        for _ in sent
+    ]
+    assert len(requests) == 2 and requests[1].query["cursor"] == "next"
+
+
 async def test_a_handoff_survives_any_number_of_busy_binds_as_on_main(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -272,8 +411,8 @@ async def test_a_handoff_survives_any_number_of_busy_binds_as_on_main(
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
     tails = 0
@@ -325,8 +464,8 @@ async def test_process_death_before_the_fence_is_retried_after_lease_expiry(
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     async def _die_reading_history(*_args: object, **_kwargs: object) -> None:
         raise _SimulatedProcessDeath
@@ -383,8 +522,8 @@ async def test_process_death_after_the_fence_settles_interrupted_and_never_rerun
     visible_effects: list[str] = []
     now = datetime.now(UTC)
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 
@@ -436,8 +575,8 @@ async def test_a_timer_refused_for_a_changed_responder_posts_why_and_settles_ski
     )
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 
@@ -500,8 +639,8 @@ async def test_skip_copy_reaches_only_a_thread_the_agent_may_post_in(
         monkeypatch.setattr("daimon.core.turn.protection.load_access_policy", _policy_read_fails)
     anthropic = build_fake_anthropic(_fake_target_agent_handler(str(request.tenant_id)))
 
-    async def _no_newer_message(*_args: object, **_kwargs: object) -> None:
-        return None
+    async def _no_newer_message(*_args: object, **_kwargs: object) -> RecentMessages:
+        return RecentMessages()
 
     monkeypatch.setattr(continuation_dispatch, "_latest_human_message_at", _no_newer_message)
 

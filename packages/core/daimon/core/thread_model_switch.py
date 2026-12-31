@@ -39,7 +39,6 @@ from daimon.core.models_catalog import catalog_model, list_model_choices
 from daimon.core.roster import load_roster
 from daimon.core.stores import security_audit
 from daimon.core.stores.thread_models import (
-    get_thread_choice,
     put_thread_consent,
     set_thread_model,
 )
@@ -89,6 +88,7 @@ async def thread_pick_for(
     channel_id: str,
     thread_id: str,
     platform_user_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> ThreadPick | None:
     """The pick for the agent answering in this conversation; None when none answers.
 
@@ -105,6 +105,8 @@ async def thread_pick_for(
             thread_id=thread_id,
             default=default,
             records=sessionmaker,
+            requester_id=platform_user_id,
+            event_role_ids=event_role_ids,
         )
     answering = roster.answering
     if answering is None:
@@ -142,14 +144,29 @@ def _ambiguous(value: str) -> SwitchRefusal:
 
 
 async def moves_conversation(pick: ThreadPick, provider: str, *, thread_id: str) -> bool:
-    """Whether a pick sends the conversation to a provider neither it nor its agent runs on."""
+    """Whether this agent's effective provider would change for the new pick."""
+    from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+    from daimon.core.thread_models import thread_backend
+
     revision = await pick.service.current(pick.agent)
     agents = revision.backend if revision is not None and revision.backend else DEFAULT_BACKEND
     async with pick.sessionmaker() as session:
-        choice = await get_thread_choice(
-            session, tenant_id=pick.agent.tenant_id, platform=pick.platform, thread_id=thread_id
+        applied = await thread_backend(
+            session,
+            tenant_id=pick.agent.tenant_id,
+            platform=pick.platform,
+            conversation_id=thread_id,
+            agent_id=pick.agent.agent_id,
+            daimon_record=pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES),
         )
-    return provider not in {agents, choice.provider if choice is not None else agents}
+    effective = (
+        applied.consent.backend
+        if applied is not None and applied.consent is not None
+        else DEFAULT_BACKEND
+        if applied is not None
+        else agents
+    )
+    return provider != effective
 
 
 async def preview_thread_pick(
@@ -286,6 +303,7 @@ async def _keep(
             thread_id=thread_id,
             model=shown.model.id,
             provider=shown.model.provider,
+            agent_id=pick.agent.agent_id,
         )
         if run is not None:
             await put_thread_consent(
@@ -306,6 +324,7 @@ async def _keep(
         )
     note = f"This conversation runs on {shown.label} from the next reply."
     if shown.model.provider != shown.before:
+        note = f"{pick.agent.name}'s replies here run on {shown.label} from the next reply."
         note += " Earlier messages carry over."
     note = " ".join((note, *shown.lines()))
     return ThreadModelChange(model_id=shown.model.id, note=note)

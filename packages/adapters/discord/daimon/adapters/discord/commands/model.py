@@ -21,6 +21,7 @@ from typing import Literal, cast
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.checks import (
+    event_roles,
     is_guild_admin,
     require_registered_guild_or_dm,
     resolve_tenant_for_interaction,
@@ -151,6 +152,7 @@ async def _pick_in(interaction: BotInteraction, place: _Place, *, admin: bool) -
 async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -> ThreadPick | None:
     runtime = _runtime_of(interaction)
     tenant_id = place.tenant_id
+    role_ids_from_event = event_roles(interaction.user)
     async with runtime.sessionmaker() as session:
         principal = await get_or_create_platform_principal(
             session,
@@ -182,6 +184,7 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
         channel_id=place.channel_id,
         thread_id=place.conversation_id,
         platform_user_id=str(interaction.user.id),
+        event_role_ids=role_ids_from_event,
     )
 
 
@@ -438,11 +441,15 @@ class ModelCog(commands.Cog):
         )
         if legacy:
             provider = agent_model = None
+            pick = None
+            if (choice is not None and word != "default") or effort is not None:
+                admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
+                pick = await _pick_in(interaction, place, admin=admin)
+                if pick is None:
+                    raise UserFacingError(NO_AGENT)
             if effort is not None and channel_backend.backend_selection_enabled(
                 runtime.settings.turn
             ):
-                admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
-                pick = await _pick_in(interaction, place, admin=admin)
                 provider = await _agent_provider(pick) if pick is not None else None
                 if pick is not None and provider is not None and open_models(provider):
                     revision = await pick.service.current(pick.agent)
@@ -456,6 +463,7 @@ class ModelCog(commands.Cog):
                 effort=effort,
                 agent_provider=provider,
                 agent_model=agent_model,
+                agent_id=pick.agent.agent_id if pick is not None else None,
             )
             return change.note
         assert choice is not None
@@ -492,6 +500,7 @@ class ModelCog(commands.Cog):
                 platform="discord",
                 thread_id=place.conversation_id,
                 effort=effort,
+                agent_id=pick.agent.agent_id,
             )
         except ThreadModelRefused as refused:
             return f"{text} The effort was not set: {refused}"

@@ -1,0 +1,1 @@
+- **Private legal mail review.** A lead intake workflow can hold a contract for named recipients. They receive a private mailbox link, the mail stays unread, and Daimon keeps no intake record or mail text for it.

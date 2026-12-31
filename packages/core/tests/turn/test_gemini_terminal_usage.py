@@ -7,19 +7,30 @@ import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsEventParams
+from daimon.core._models import Account
 from daimon.core.errors import TurnError
 from daimon.core.mux_backend import TurnBackendRequest
 from daimon.core.pricing import provider_cost_of
-from daimon.core.stores import tenant_ledger, turn_outcomes, usage_events
+from daimon.core.stores import gemini_pending_deletes, tenant_ledger, turn_outcomes, usage_events
 from daimon.core.turn import driver
-from daimon.core.turn.gemini import PROFILE, GeminiTurnIO, GeminiUsageRuntime, gemini_backend
+from daimon.core.turn.gemini import (
+    PROFILE,
+    GeminiTransportRuntime,
+    GeminiTurnIO,
+    GeminiUsageRuntime,
+    gemini_backend,
+)
+from daimon.core.turn.gemini_state import PostgresFlashAccounting, PostgresGeminiStorage
 from daimon.core.turn.io import TurnConnectionLost, TurnIO
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.run import prepared_billing
@@ -31,6 +42,7 @@ from mux.contracts.ids import Page, PageRequest, Provider, ResourceRef, Scope
 from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.drivers.gemini.storage import Records
+from mux.drivers.gemini.transport import NO_TOOLS_FUNCTION, SDKTransport
 from mux.errors import ProviderError, ProviderErrorCategory
 from mux.testing.conformance.budget import (
     ActualSpend,
@@ -43,12 +55,14 @@ from mux.testing.conformance.budget import (
     TokenUsage,
 )
 from mux.testing.drivers.gemini.live_cert import ReceiptGuard
+from mux.testing.isolated_sdk import build_gemini_client
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
-from .test_gemini_preparation import CONFIG, TENANT
+from .test_gemini_postgres_state import Reported, unlike
+from .test_gemini_preparation import ACCOUNT, CHANNEL, CONFIG, TENANT
 from .test_gemini_termination import (
     SCOPE,
     NativeHost,
@@ -785,3 +799,96 @@ async def test_completed_final_fetch_refuses_failure_only_usage_policy(
     # Genuine live usage was already billed; final-fetch failure neither
     # erases that debit nor bills a retained snapshot again.
     assert before_fetch == [(Decimal("-0.000078"), 1)]
+
+
+async def test_a_whole_turn_is_stored_with_ids_at_the_bound(native_host: NativeHost) -> None:
+    """Every place that indexes a provider id takes the longest we admit, two in one key too."""
+    first, second, environment = (unlike(512, name) for name in ("first", "second", "environment"))
+    wire, sessions = native_host.wire, native_host.deps.sessionmaker
+    wire.run_ids, wire.environment_id = (first, second), environment
+    # The first run calls the placeholder tool; its answer goes on as a second run.
+    wire.status, wire.function_name = "requires_action", NO_TOOLS_FUNCTION
+    async with sessions.begin() as db:
+        db.add(Account(id=ACCOUNT, tenant_id=TENANT))
+    storage = PostgresGeminiStorage(sessions, scope=SCOPE, project="project")
+    holds = PostgresFlashAccounting(
+        sessions, scope=SCOPE, project="project", hold_usd=Decimal("0.1"), cap_usd=Decimal(1)
+    )
+    check = Reported()
+    with build_gemini_client(transport=httpx.MockTransport(wire.handle)) as client:
+        async with client.aio:
+            transport = GeminiTransportRuntime(SDKTransport(client, dispatch_check=check))
+            runtime = native_host.deps.turn_runtimes[PROFILE]
+            assert isinstance(runtime.usage_store, GeminiUsageRuntime)
+            runtime = replace(
+                runtime,
+                transport_factory=lambda config, scope: transport,
+                journal=replace(native_host.journal, storage=storage),
+                usage_store=replace(runtime.usage_store, accounting=holds),
+            )
+            native = replace(
+                native_host, deps=replace(native_host.deps, turn_runtimes={PROFILE: runtime})
+            )
+            outcome = await run(native)
+            assert outcome.state.termination == TerminationReason.COMPLETED
+            # A later reading of the second run's usage settles as an adjustment.
+            wire.saved[second]["updated"] = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+            wire.saved[second]["usage"] = {
+                "total_input_tokens": 640,
+                "total_cached_tokens": 0,
+                "total_output_tokens": 80,
+                "total_thought_tokens": 0,
+            }
+            io, billing = await codec(native)
+            await driver._replay_usage(io, billing, [TurnState()], set())  # pyright: ignore[reportPrivateUsage]
+    assert check.made_ids == [environment, first, second]
+
+    async with sessions.begin() as db:
+        for kind, id_ in (("interaction", first), ("interaction", second)) + (
+            ("environment", environment),
+        ):
+            await gemini_pending_deletes.enqueue(
+                db, owner=(TENANT, ACCOUNT, "project"), kind=kind, provider_id=id_, key_digest="d"
+            )
+        # An eval's spend is copied to its workspace, under the same keys with a prefix.
+        for copy in (
+            partial(
+                tenant_ledger.copy_channel_entries,
+                copy_prefix="eval:",
+                offset_prefix="eval-offset:",
+                offset_reason="eval_rebilled",
+            ),
+            partial(usage_events.copy_channel_events, platform_user_id=None, prefix="eval:"),
+        ):
+            await copy(db, tenant_id=TENANT, channel_id=CHANNEL.channel_id, to_tenant_id=TENANT)
+
+    async def column(sql: str) -> set[str]:
+        async with sessions() as db:
+            return set(await db.scalars(text(sql)))
+
+    async with storage.read() as records:
+        ((session, record),) = records.sessions.items()
+    assert (record.current, record.environment_id) == (second, environment)
+    (binding,) = await column("SELECT DISTINCT binding_id FROM usage_observation")
+    ends = f"{second}:root:{first}:end"
+    assert ends in await column("SELECT source_key FROM journal")
+    assert await column("SELECT DISTINCT event ->> 'turn_id' FROM journal") == {first}
+    usages = {f"gemini:{first}:usage", f"gemini:{second}:usage"}
+    for table in ("usage_observation", "accounting_outbox"):
+        assert await column(f"SELECT observation_id FROM {table}") == usages
+    turns = {f"turn:{session}:{usage}" for usage in usages}
+    adjusted = f"adjust:{binding}:gemini:{second}:usage:2"
+    keys = {*turns, adjusted}
+    assert await column("SELECT idempotency_key FROM tenant_ledger") == {
+        f"{prefix}{key}" for prefix in ("", "eval:", "eval-offset:") for key in keys
+    }
+    assert await column("SELECT provider_id FROM gemini_pending_deletes") == {
+        first,
+        second,
+        environment,
+    }
+    (ledger,) = await column("SELECT body FROM gemini_runtime_state WHERE kind = 'holds'")
+    assert {row["interaction_id"]: row["held_usd"] for row in json.loads(ledger).values()} == {
+        first: "0",
+        second: "0",
+    }

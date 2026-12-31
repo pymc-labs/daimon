@@ -19,6 +19,8 @@ from daimon.core.continuity.continuation import (
     MAX_REQUESTED_WORK,
     MIN_REQUESTED_WORK,
     ContinuationRequest,
+    HumanMessage,
+    RecentMessages,
     ResponderChanged,
     build_input_continuation,
     check_wake_responder,
@@ -48,7 +50,7 @@ from ..shared_fakes import concurrency_dsn as _concurrency_dsn
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
 
 _decide_continuation = partial(
-    decide_continuation, now=_NOW, latest_user_message_at=None, active_turn=False
+    decide_continuation, now=_NOW, recent_messages=RecentMessages(), active_turn=False
 )
 
 _TARGET_ID = "agt_stats"
@@ -237,7 +239,9 @@ async def test_decide_skips_when_the_person_has_spoken_again_since_queueing(
         db_session_factory,
         _live_target(tenant_id),
         request=request,
-        latest_user_message_at=row.created_at + timedelta(seconds=1),
+        recent_messages=RecentMessages(
+            (HumanMessage("discord-user-1", row.created_at + timedelta(seconds=1)),)
+        ),
     )
 
     assert decision.action == "skip_superseded", "a newer message replaces the queued work"
@@ -259,10 +263,84 @@ async def test_decide_dispatches_when_the_last_message_predates_the_queued_work(
         db_session_factory,
         _live_target(tenant_id),
         request=request,
-        latest_user_message_at=row.created_at - timedelta(seconds=1),
+        recent_messages=RecentMessages(
+            (HumanMessage("discord-user-1", row.created_at - timedelta(seconds=1)),)
+        ),
     )
 
     assert decision.action == "dispatch", "the request that caused the handoff cannot supersede it"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_bounded_history_with_only_another_person_runs_the_follow_up(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    platform: str,
+) -> None:
+    request = _request(tenant_id=caller[0], account_id=caller[1]).model_copy(
+        update={"platform": platform}
+    )
+    await record_continuation(db_session_factory, request)
+    decision = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages((HumanMessage("another-person", _NOW + timedelta(days=1)),)),
+    )
+    assert decision.action == "dispatch"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_history_cap_settles_without_superseding_or_running(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    platform: str,
+) -> None:
+    request = _request(tenant_id=caller[0], account_id=caller[1]).model_copy(
+        update={"platform": platform}
+    )
+    await record_continuation(db_session_factory, request)
+    later = _NOW + timedelta(days=1)
+    decision = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages((HumanMessage("another-person", later),), cap_reached=True),
+    )
+    assert decision.action == "history_cap" and decision.message is None
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_only_the_requesters_newer_message_supersedes_a_follow_up_on_each_platform(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caller: tuple[uuid.UUID, uuid.UUID],
+    platform: str,
+) -> None:
+    request = _request(tenant_id=caller[0], account_id=caller[1]).model_copy(
+        update={"platform": platform}
+    )
+    await record_continuation(db_session_factory, request)
+    async with db_session_factory() as session:
+        row = await get_continuation(session, idempotency_key=request.idempotency_key)
+    assert row is not None
+    later = row.created_at + timedelta(seconds=1)
+    bob_only = RecentMessages((HumanMessage("another-person", later),))
+    kept = await _decide_continuation(
+        db_session_factory, _live_target(caller[0]), request=request, recent_messages=bob_only
+    )
+    assert kept.action == "dispatch"
+    alice_later = RecentMessages((*bob_only.items, HumanMessage("discord-user-1", later)))
+    replaced = await _decide_continuation(
+        db_session_factory, _live_target(caller[0]), request=request, recent_messages=alice_later
+    )
+    assert replaced.action == "skip_superseded"
+    capped = await _decide_continuation(
+        db_session_factory,
+        _live_target(caller[0]),
+        request=request,
+        recent_messages=RecentMessages(alice_later.items, cap_reached=True),
+    )
+    assert capped.action == "skip_superseded"
 
 
 async def _approved_call(

@@ -26,8 +26,10 @@ from daimon.core.anthropic_guard import (
 from daimon.core.bot_access import BOT_ACCESS_RETRY_DELAY, BotAccessUnavailable
 from daimon.core.channel_backend import AnsweringAgent, backend_refusal_causes
 from daimon.core.continuity.continuation import (
+    ContinuationContextUnavailable,
     ContinuationDecision,
     ContinuationRequest,
+    RecentMessages,
     ResponderChanged,
     decide_continuation,
 )
@@ -65,10 +67,6 @@ PROVIDER_REFUSED = (
 )
 
 
-class ContinuationContextUnavailable(Exception):
-    """The adapter could not safely decide whether a queued turn is still current."""
-
-
 __all__ = [
     "ContinuationContextUnavailable",
     "LatestMessageAt",
@@ -80,10 +78,10 @@ __all__ = [
 #: Runs the receiving agent's turn seeded with the requested work; raises on failure.
 RunFollowUp = Callable[[TaskContinuationRow, str], Awaitable[None]]
 #: When a person last posted in the row's thread, or None when unknown.
-LatestMessageAt = Callable[[TaskContinuationRow], Awaitable[datetime | None]]
+LatestMessageAt = Callable[[TaskContinuationRow], Awaitable[RecentMessages]]
 #: Posts a notice (a decision's skip copy, a changed responder) into the thread.
 PostNotice = Callable[[str], Awaitable[None]]
-DecisionContext = Callable[[TaskContinuationRow], Awaitable[tuple[datetime | None, bool]]]
+DecisionContext = Callable[[TaskContinuationRow], Awaitable[tuple[RecentMessages, bool]]]
 Notice = Callable[[TaskContinuationRow, str, str], Awaitable[None]]
 RunDecision = Callable[[TaskContinuationRow, ContinuationDecision], Awaitable[None]]
 
@@ -232,7 +230,7 @@ async def dispatch_pending_continuations(
             )
             decision: ContinuationDecision | None = None
             decision_now: datetime | None = None
-            latest: datetime | None = None
+            recent = RecentMessages()
             active_turn = False
             try:
                 if decision_context is None:
@@ -247,10 +245,10 @@ async def dispatch_pending_continuations(
                     # Preserve core's clock read before the history callback.
                     decision_now = now()
                     assert latest_user_message_at is not None
-                    latest = await latest_user_message_at(row)
+                    recent = await latest_user_message_at(row)
                     active_turn = live is not None and live.active_turn_message_id is not None
                 else:
-                    latest, active_turn = await decision_context(row)
+                    recent, active_turn = await decision_context(row)
                     decision_now = now()
                 if decision is None:
                     assert decision_now is not None
@@ -259,7 +257,7 @@ async def dispatch_pending_continuations(
                         anthropic,
                         request=request,
                         now=decision_now,
-                        latest_user_message_at=latest,
+                        recent_messages=recent,
                         active_turn=active_turn,
                     )
             except AnthropicDisabled:
@@ -271,7 +269,7 @@ async def dispatch_pending_continuations(
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
                 continue
             except ContinuationContextUnavailable as exc:
-                # An incomplete history must never authorize a stale handoff.
+                # A failed history read cannot decide whether this follow-up is current.
                 log.warning("continuation.context_unavailable", row_id=str(row.id), reason=str(exc))
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
                 continue

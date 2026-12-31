@@ -92,11 +92,11 @@ async def move_this_thread(
             parent_channel_id=parent_channel_id,
             thread_id=thread_id,
         )
-    # Who answers this conversation's next message: a hand-off's agent, else this
-    # turn's responder. A setup conversation's configuration target never moves it.
+    # Use the same binding rule as turn admission. A historical room hand-off
+    # cannot change who this switch treats as the answering agent.
     answering = (
         handed.responder_name
-        if handed is not None and handed.kind in ("handoff", "owner")
+        if handed is not None and thread_agent_bindings.answers_here(handed, thread_id)
         else responder_name
     )
     if (handed is not None and handed.kind == "setup") or agent_name != answering:
@@ -122,7 +122,11 @@ async def move_this_thread(
             generation=pinned.generation if pinned is not None else 0,
             now=datetime.datetime.now(datetime.UTC),
         )
-    if handed is not None and handed.kind == "handoff":
+    if (
+        handed is not None
+        and thread_agent_bindings.answers_here(handed, thread_id)
+        and handed.kind == "handoff"
+    ):
         # A copy answers from the summary it was handed; the history doesn't move.
         return (
             f"This conversation moves to {provider} from the next message, and "

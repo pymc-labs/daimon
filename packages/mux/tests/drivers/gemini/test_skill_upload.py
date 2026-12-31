@@ -575,7 +575,7 @@ async def test_the_sdk_transport_speaks_the_environment_routes() -> None:
     create, upload, files, more, delete = seen
     assert more.url.params["page_token"] == "p2"
     assert (create.method, create.url.path) == ("POST", "/v1beta/environments")
-    assert json.loads(create.content) == {"sources": [], "network": "disabled"}
+    assert create.content == b'{"sources":[],"network":"disabled"}'
     assert upload.method == "PUT"
     assert raw(upload) == "/upload/v1beta/environments/env%2F1/files/.agents/skills/x/"
     assert dict(upload.url.params) == {"extract": "true", "overwrite": "true"}

@@ -332,6 +332,53 @@ raise RuntimeError("synthetic crash")
     assert requests == [("openidconfiguration", None)]
 
 
+@pytest.mark.parametrize(
+    ("answers", "message"),
+    [
+        ({}, ""),
+        ({"cancel /interactions/1": 400, "delete /interactions/1": 404}, ""),
+        ({"delete /interactions/1": 500}, "delete /interactions/1 (500)"),
+        # Not a transport error: a reply that can't be decoded, as httpx raises it.
+        ({"cancel /interactions/1": None}, "cancel /interactions/1 (DecodingError)"),
+        (
+            {"delete /interactions/2": None, "delete /environments/1": 403},
+            "delete /interactions/2 (DecodingError), delete /environments/1 (403)",
+        ),
+    ],
+    ids=["all-gone", "already-ended", "refused", "cancel-raises", "delete-raises"],
+)
+def test_every_cleanup_step_is_tried_and_a_failed_one_is_named(answers, message):
+    launcher = f"""
+import sys
+import httpx
+sys.path.insert(0, sys.argv[1])
+from answer import clean_up
+answers = {answers!r}
+def step(name):
+    print(name)
+    if answers.get(name, 200) is None:
+        raise httpx.DecodingError("synthetic")
+    return answers.get(name, 200)
+clean_up(
+    ["/environments/1", "/interactions/1", "/interactions/2"],
+    cancel=lambda path: step("cancel " + path),
+    delete=lambda path: step("delete " + path),
+)
+"""
+    done = run_probe("http://probe.invalid", launcher=launcher)
+    assert (done.returncode, done.stdout.splitlines(), done.stderr) == (
+        1 if message else 0,
+        [
+            "cancel /interactions/1",
+            "cancel /interactions/2",
+            "delete /interactions/2",
+            "delete /interactions/1",
+            "delete /environments/1",
+        ],
+        f"Not cleaned up: {message}\n" if message else "",
+    ), done
+
+
 def test_every_read_probe_has_its_facts_and_changes_nothing() -> None:
     probes = sorted(_READ.glob("*.py"))
     assert probes

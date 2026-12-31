@@ -56,11 +56,12 @@ from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.lead_intake import IntakeStore, workflow_execution_is_active
+from daimon.core.workflows import step_tools
 from daimon.core.workflows.action_step import DEFAULT_TIMEOUT_S, ToolFailed, action_time_limit
 from daimon.core.workflows.delivery import place_refusal, speaker_refusal
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
-from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
+from daimon.core.workflows.runs import StepWork, key_of, running_agent_work, spec_of
 from daimon.core.workflows.spec import ActionNode, ForEachNode
 from daimon.core.workflows.validate import decide_step_problems, research_step_problems
 from pydantic import JsonValue
@@ -107,6 +108,11 @@ class MailboxClaim:
             raise PermissionError(WORKFLOW_REFUSED)
         running = await workflow_runs.running_attempt(session, original.id)
         if running is None or running.id != self.attempt_id:
+            raise PermissionError(WORKFLOW_REFUSED)
+        prior = await step_tools.recorded(
+            session, run_id=original.run_id, key=key_of(original), attempt_id=self.attempt_id
+        )
+        if prior is not None and prior.result == "fail":
             raise PermissionError(WORKFLOW_REFUSED)
 
     async def require(
@@ -198,9 +204,11 @@ async def admit_workflow_step(
     # one held to the research profile names a lead it may look up.
     decides = not decide_step_problems(work.spec, work.step.node_id)
     researches = not research_step_problems(work.spec, work.step.node_id)
+    claim = MailboxClaim(work.step, running_attempt)
+    await claim.require(sessions)
     return WorkflowStep(
         run_id,
-        MailboxClaim(work.step, running_attempt),
+        claim,
         home,
         _mail_of(work.step) if decides else None,
         _lead_of(work.step) if researches else None,

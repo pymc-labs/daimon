@@ -588,7 +588,8 @@ async def private_rooms(
     for who, person in people.items():
         user = person.platform_user_id
         admission = await admit(
-            deps, origin="chat", requester_org=RequesterOrg.HOST, tenant_id=tenant_id,
+            deps, event_role_ids=None,
+                  origin="chat", requester_org=RequesterOrg.HOST, tenant_id=tenant_id,
             platform=person.platform, external_user_id=user, channel_id=SOURCE, is_dm=True,
             role=Role.ADMIN if who == "admin" else Role.USER, now=datetime.now(UTC),
         )  # fmt: skip

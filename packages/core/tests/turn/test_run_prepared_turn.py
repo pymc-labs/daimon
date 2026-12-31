@@ -6853,7 +6853,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="c1",
-            thread_id="t1",
+            thread_id="dm:thread",
             responder_ma_agent_id="ag_dest",
             responder_name="dest",
             kind="handoff",
@@ -6863,7 +6863,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="c1",
-            thread_id="t1",
+            thread_id="dm:thread",
             responder_ma_agent_id="ag_dest",
             account_id=account.id,
             from_name="old",
@@ -6875,6 +6875,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             agent=SimpleNamespace(id="ag_dest"),
             account_id=account.id,
             relay_scoped=relay,
+            config=SimpleNamespace(thread_binding_kind="handoff"),
         )
     )
     deps = SimpleNamespace(sessionmaker=db_session_factory)
@@ -6884,7 +6885,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
         prepared,  # pyright: ignore[reportArgumentType]
         tenant_id=tenant.id,
         platform="discord",
-        thread_id="t1",
+        thread_id="dm:thread",
         user_message="hello",
     )
 
@@ -6896,7 +6897,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
                 tenant_id=tenant.id,
                 platform="discord",
                 parent_channel_id="c1",
-                thread_id="t1",
+                thread_id="dm:thread",
                 responder_ma_agent_id="ag_dest",
                 account_id=account.id,
             )
