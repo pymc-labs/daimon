@@ -70,6 +70,7 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
+    ReadSetup,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
@@ -3084,7 +3085,7 @@ async def test_room_write_from_mention_to_relay(
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
 @pytest.mark.parametrize("held", [False, True], ids=["owner", "held_connection"])
 async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
-    read_setup, signed_call, wire, call_log, held: bool
+    read_setup: ReadSetup, signed_call, wire, call_log, held: bool
 ):
     """The signed sender reaches the mounted relay with only claims from the tool call."""
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
@@ -3094,9 +3095,6 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
     from daimon.adapters.mcp.tools.skill_loading import register_skill_loading_tools
-    from daimon.core._models import Connection as ConnectionModel
-    from daimon.core._models import ProviderBinding as ProviderBindingModel
-    from daimon.core._models import ThreadLease
     from daimon.core.connections.declared import agrees
     from daimon.core.connections.deps import build as build_connection_deps
     from daimon.core.connector_relay import relay_url
@@ -3120,7 +3118,6 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     from mux.contracts.resources import AgentSpec, MCPConnection, SkillRef
     from mux.profiles.openai import PERSISTENT_WORKSPACE
     from mux.testing.isolated_sdk import build_async_anthropic
-    from sqlalchemy import select, update
 
     from packages.adapters.mcp.tests.harness import production_identity_middleware
     from packages.core.tests.test_door_routine import start_fire
@@ -3189,18 +3186,40 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     )
     await setup.change_mapping(effective_config=setup.snapshot.model_dump(mode="json"))
     async with setup.sessions.begin() as session:
-        binding = await session.scalar(select(ProviderBindingModel))
-        assert binding is not None
-        binding.provider = PERSISTENT_WORKSPACE.provider
-        binding.profile = PERSISTENT_WORKSPACE.profile_id
-        binding.binding = {
-            **binding.binding,
-            "provider": PERSISTENT_WORKSPACE.provider,
-            "profile": PERSISTENT_WORKSPACE.profile_id,
-        }
-        lease = await session.scalar(select(ThreadLease))
-        assert lease is not None and lease.active is not None
-        lease.active = {**lease.active, "expires_at": (now + timedelta(minutes=5)).isoformat()}
+        binding = await session.execute(
+            text("""
+                UPDATE provider_binding
+                SET provider = :provider, profile = :profile,
+                    binding = CAST(binding AS jsonb) || CAST(:fields AS jsonb)
+                WHERE tenant_id = :tenant_id
+                RETURNING binding_id
+            """),
+            {
+                "provider": PERSISTENT_WORKSPACE.provider,
+                "profile": PERSISTENT_WORKSPACE.profile_id,
+                "fields": json.dumps(
+                    {
+                        "provider": PERSISTENT_WORKSPACE.provider,
+                        "profile": PERSISTENT_WORKSPACE.profile_id,
+                    }
+                ),
+                "tenant_id": setup.room.tenant_id,
+            },
+        )
+        assert binding.scalar_one() is not None
+        lease = await session.execute(
+            text("""
+                UPDATE thread_lease
+                SET active = CAST(active AS jsonb) || CAST(:fields AS jsonb)
+                WHERE tenant_id = :tenant_id AND active IS NOT NULL
+                RETURNING id
+            """),
+            {
+                "fields": json.dumps({"expires_at": (now + timedelta(minutes=5)).isoformat()}),
+                "tenant_id": setup.room.tenant_id,
+            },
+        )
+        assert lease.scalar_one() is not None
     async with setup.sessions.begin() as session:
         connection = await create_connection(
             session,
@@ -3214,9 +3233,15 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             preapproved=True,
         )
         await session.execute(
-            update(ConnectionModel)
-            .where(ConnectionModel.id == connection.id)
-            .values(kept_to_spaces=True, answers_per_person=declaration.answers_per_person)
+            text("""
+                UPDATE connections
+                SET kept_to_spaces = true, answers_per_person = :answers_per_person
+                WHERE id = :connection_id
+            """),
+            {
+                "answers_per_person": declaration.answers_per_person,
+                "connection_id": connection.id,
+            },
         )
         configured = await get_connection(
             session, tenant_id=setup.room.tenant_id, connection_id=connection.id

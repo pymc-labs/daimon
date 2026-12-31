@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from itertools import product
 
 import pytest
-from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
 from daimon.adapters.mcp.contained_access import decide_contained
@@ -528,7 +527,7 @@ async def test_live_turn_cut_by_real_grant(
             backend=definition.model.provider,
             routine_id=place.routine_id,
         ),
-        BetaManagedAgentsAgent.model_construct(tools=[], metadata=dict(definition.metadata or {})),
+        ma_agent(id=agent_id, name=definition.name, metadata=definition.metadata),
     )
     connections_open = (definition.metadata or {}).get(
         MA_METADATA_KEY_ISOLATED
