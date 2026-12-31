@@ -758,14 +758,6 @@ _PROFILE_RULES = {
     ),
 }
 _ADDED_RULES = {
-    (
-        "packages/adapters/cli/daimon/adapters/cli/commands/memory_purge.py",
-        "_delete_live_target",
-    ): ProviderRule(
-        "runtime",
-        "raises",
-        "current provider owner, database binding and pending work before one operator deletion",
-    ),
     ("apps/harness/src/daimon_harness/catalog.py", "Catalog.due.is_due"): ProviderRule(
         "unrelated", "neither", "harness catalog schedule, not an agent selection"
     ),
