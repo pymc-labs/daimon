@@ -272,7 +272,7 @@ async def test_second_poller_finishes_another_hold_while_first_is_in_flight(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, _tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-worker-1")
-    config = _config()
+    config, _ = await store.configuration()
     await store.set_policy(IntakePolicy(held_user_ids={"legal": ("9",)}))
     await store.capture_named_hold(
         config,
@@ -1064,13 +1064,17 @@ async def test_stopping_worker_releases_claim_without_retry_wait(
     ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
-@pytest.mark.parametrize(("spent_before", "stopping"), [(0, True), (4, True), (0, False)])
+@pytest.mark.parametrize(
+    ("spent_before", "stopping", "dms_off"),
+    [(0, True, False), (4, True, False), (0, False, False), (0, False, True)],
+)
 async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     db_nullpool_engine: AsyncEngine,
     db_clean: None,
     monkeypatch: pytest.MonkeyPatch,
     spent_before: int,
     stopping: bool,
+    dms_off: bool,
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(
         db_nullpool_engine, "hold-sibling-lock", ("8", "9")
@@ -1142,16 +1146,19 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
             async with hang_limit("send entry waits for the sibling's row lock"):
                 assert await eventually(entry_waited)
             stop[0] = stopping
+            if dms_off:
+                async with sessions() as session, session.begin():
+                    await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
             await locker.commit()
             async with hang_limit("send entry and settlement finish"):
-                assert await worker == (0 if stopping else 1)
+                assert await worker == (0 if stopping or dms_off else 1)
         finally:
             await locker.rollback()
             await locker.close()
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
     monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", normal_attempts)
     assert len(claimed) == 1
-    assert entered_after_lock == ["1"]
+    assert entered_after_lock == ([] if dms_off else ["1"])
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
@@ -1159,11 +1166,11 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         assert delivery["attempts"] == claimed[0][0] == spent_before + 1
         assert delivery["nonce"] == claimed[0][1]
         assert delivery["state"] == (
-            "refused" if spent_before == 4 else "retry" if stopping else "sent"
+            "refused" if spent_before == 4 else "retry" if stopping or dms_off else "sent"
         )
-        if stopping and spent_before == 0:
+        if (stopping or dms_off) and spent_before == 0:
             assert delivery["at"] == datetime.fromtimestamp(0, UTC).isoformat()
-    assert sends == ([] if stopping else [claimed[0][1]])
+    assert sends == ([] if stopping or dms_off else [claimed[0][1]])
     if stopping and spent_before == 0:
         reclaimed = await claim(
             sessions,
@@ -1447,8 +1454,8 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     # unique key, and purge, privacy counting and erasure must reach old rows.
     # Decision recovery checks for a receipt until the row is purged.
     all_ages = {
-        ("stores/lead_intake.py", "capture_named_hold"),
-        ("stores/lead_intake.py", "settled_without_record"),
+        ("stores/lead_intake.py", "_capture"),
+        ("stores/lead_intake.py", "_settled"),
         ("stores/lead_intake.py", "named_receipt"),
         ("stores/lead_intake.py", "_purge"),
         ("stores/lead_intake.py", "count_named_holds_for_user"),
@@ -1493,11 +1500,74 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     }
 
 
+def test_who_is_told_and_the_workspace_switch_are_each_read_under_the_lock() -> None:
+    import ast
+    from pathlib import Path
+
+    stores = Path(hold_data.__file__).parent
+
+    def functions(name: str) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+        return {
+            node.name: node
+            for node in ast.walk(ast.parse((stores / name).read_text()))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+    def calls(function: ast.AST, name: str) -> list[ast.Call]:
+        return [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == name)
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == name)
+            )
+        ]
+
+    intake = functions("lead_intake.py")
+    assert {
+        name
+        for name, function in intake.items()
+        if any(
+            isinstance(node, ast.Attribute) and node.attr == "held_user_ids"
+            for node in ast.walk(function)
+        )
+    } == {"_held_people"}
+    assert len(calls(intake["_held_people"], "_current")) == 1
+    # `notice_accounts`, outside the store, locks the same row to answer who gets a notice.
+    (store,) = (
+        node
+        for node in ast.parse((stores / "lead_intake.py").read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "IntakeStore"
+    )
+    assert {
+        function.name
+        for function in store.body
+        if isinstance(function, ast.AsyncFunctionDef)
+        and any(
+            isinstance(node, ast.Attribute) and ast.unparse(node) == "LeadIntakeConfig.policy"
+            for node in ast.walk(function)
+        )
+        and any(
+            keyword.arg == "read"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is True
+            for call in calls(function, "with_for_update")
+            for keyword in call.keywords
+        )
+    } == {"_current"}
+
+    entry = functions("lead_named_holds.py")["write_entry"]
+    (lock,) = calls(entry, "with_for_update")
+    (switch,) = calls(entry, "dm_enabled")
+    assert lock.end_lineno is not None and switch.lineno > lock.end_lineno
+
+
 async def test_stopping_worker_does_not_claim_rest_of_batch(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-batch-1")
-    config = _config()
+    config, _ = await store.configuration()
     second_source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-batch-2"
     )

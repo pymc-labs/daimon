@@ -2741,13 +2741,15 @@ async def test_a_failed_private_capture_refuses_a_decision_already_waiting(
     pid: int | None = None
     held_people = IntakeStore._held_people  # pyright: ignore[reportPrivateUsage]
 
-    async def park_capture(store: IntakeStore, session: AsyncSession, kind: str) -> tuple[str, ...]:
+    async def park_capture(
+        store: IntakeStore, session: AsyncSession, config: IntakeConfig, kind: str
+    ) -> tuple[str, ...]:
         nonlocal pid
         if not parked.is_set():
             pid = await session.scalar(sql_text("SELECT pg_backend_pid()"))
             parked.set()
             await release.wait()
-        return await held_people(store, session, kind)
+        return await held_people(store, session, config, kind)
 
     monkeypatch.setattr(IntakeStore, "_held_people", park_capture)
     async with _running_step(world, flow_id, owner, "decision", {"mails": [{"mail": digest}]}) as (
@@ -3121,3 +3123,199 @@ async def test_unreadable_settled_mail_has_one_workflow_refusal(
                 "missing_data",
                 "Mail decision failed.",
             )
+
+
+@pytest.mark.parametrize(
+    ("arrival", "reader", "readable"),
+    [
+        ("before", A_ONLY, False),
+        ("before", BOTH, True),
+        ("captured", A_ONLY, False),
+        ("captured", BOTH, True),
+        ("accepted", A_ONLY, False),
+        ("accepted", BOTH, True),
+    ],
+)
+async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    monkeypatch: pytest.MonkeyPatch,
+    arrival: str,
+    reader: str,
+    readable: bool,
+) -> None:
+    from daimon.core.lead_intake import CapturedRoute, IntakePolicy, LeadClassification
+    from daimon.core.workflows import runs, step_tools
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[reader]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    if arrival == "captured":
+        await world.store.set_policy(IntakePolicy(held_user_ids={"legal": ("43",)}))
+    message = "18c2f0a1b2c3d4e5"
+    edge.messages[message] = NEWSLETTER
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
+    digest = world.store.source_digest(config, message)
+    stored: list[IntakeRecord] = []
+
+    async def store_routed() -> None:
+        """Another decision sends the mail to channel B, which A_ONLY may not see."""
+        if stored:
+            return
+        stored.append(
+            await world.store.accept(
+                config,
+                LeadSubmission(
+                    source=source,
+                    evidence=LeadEvidence(original_text="Another team's enquiry."),
+                    classification=LeadClassification.PROJECT,
+                    opportunity_description="Training",
+                    thread_title="Training",
+                    thread_content="Training",
+                ),
+                BOTH,
+                route=CapturedRoute(name="training"),
+                channel_id=B,
+            )
+        )
+
+    async with _running_step(world, flow_id, owner, "decision", {"mails": [{"mail": digest}]}) as (
+        run,
+        item,
+        attempt,
+    ):
+        call = {"mail": digest, "step": str(attempt.id)}
+        refused, text = await world.mcp("decision", "lead_intake_read_source", **call)
+        assert not refused, text
+        call["read"] = json.loads(text)["read"]
+        if arrival == "before":
+            existing = IntakeStore.existing
+
+            async def settled_first(store: IntakeStore, mail: LeadSource) -> IntakeRecord | None:
+                await store_routed()
+                return await existing(store, mail)
+
+            monkeypatch.setattr(IntakeStore, "existing", settled_first)
+        else:
+
+            async def settle(path: str) -> None:
+                if path == f"messages/{message}":
+                    await store_routed()
+
+            edge.before = settle
+        reply = await world.mcp(
+            "decision",
+            "lead_intake_decide",
+            **call,
+            draft={"classification": "needs_person", "held_kind": "legal"},
+        )
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=run.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+            assert await session.scalar(sql_text("SELECT count(*) FROM lead_named_holds")) == 0
+    [record] = stored
+    assert ended is not None
+    if readable:
+        assert reply[0] is False
+        assert json.loads(reply[1])["intake_id"] == str(record.id)
+        assert json.loads(reply[1])["status"] == "pending"
+        assert ended.result == "complete"
+    else:
+        assert reply == (True, "This mail can no longer be decided here. The step has ended.")
+        assert (ended.result, ended.kind, ended.reason) == (
+            "fail",
+            "missing_data",
+            "Mail decision failed.",
+        )
+
+
+@pytest.mark.parametrize(
+    ("code", "held_kind", "reply"),
+    [
+        (
+            "policy_changed",
+            "legal",
+            "The decision could not be stored just now. Call lead_intake_decide again in a moment.",
+        ),
+        (
+            "held_kind_invalid",
+            "tax",
+            "Use `held_kind` exactly as the tool lists it and only with classification"
+            " needs_person, or leave it out, then decide again.",
+        ),
+        (
+            "mail_hold_undeliverable",
+            "legal",
+            "This mail could not be decided. The next run tries it again; if this keeps"
+            " happening, ask an admin. The step has ended.",
+        ),
+    ],
+)
+async def test_a_marked_step_reads_each_hold_refusal_and_its_log_keeps_the_code(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    capsys: pytest.CaptureFixture[str],
+    code: str,
+    held_kind: str,
+    reply: str,
+) -> None:
+    from daimon.core.lead_intake import IntakePolicy
+    from daimon.core.logging_setup import clear_process_state, configure_logging
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, credentials = await world.store.configuration()
+    # A person's id with a leading zero is none a hold can be delivered to.
+    person = "043" if code == "mail_hold_undeliverable" else "43"
+    await world.store.set_policy(IntakePolicy(held_user_ids={"legal": (person,)}))
+    message = "18c2f0a1b2c3d4e5"
+    edge.messages[message] = NEWSLETTER
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    digest = world.store.source_digest(config, message)
+
+    async def replace_configuration(path: str) -> None:
+        if path == f"messages/{message}":
+            await world.store.configure(
+                config.model_copy(
+                    update={"gmail_mailbox": "new@example.test", "revision": config.revision + 1}
+                ),
+                credentials,
+            )
+
+    configure_logging("INFO", process="test")
+    try:
+        async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": digest}]}) as (
+            _,
+            _,
+            attempt,
+        ):
+            claims = jwt.decode(world.tokens["step"], SECRET, algorithms=["HS256"])
+            world.tokens["step"] = jwt.encode(
+                {**claims, CONTENT_FREE_CLAIM: True}, SECRET, algorithm="HS256"
+            )
+            call = {"mail": digest, "step": str(attempt.id)}
+            refused, text = await world.mcp("step", "lead_intake_read_source", **call)
+            assert not refused, text
+            call["read"] = json.loads(text)["read"]
+            if code == "policy_changed":
+                edge.before = replace_configuration
+            capsys.readouterr()
+            assert await world.mcp(
+                "step",
+                "lead_intake_decide",
+                **call,
+                draft={"classification": "needs_person", "held_kind": held_kind},
+            ) == (True, reply)
+    finally:
+        clear_process_state()
+    output = capsys.readouterr()
+    lines = [
+        json.loads(line) for line in (output.out + output.err).splitlines() if line.startswith("{")
+    ]
+    assert [
+        line["code"] for line in lines if line.get("event") == "lead_intake.submit_refused"
+    ] == [code]

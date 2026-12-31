@@ -47,6 +47,7 @@ from daimon.core.lead_intake_service import (
 from daimon.core.lead_intake_workflow import MailboxClaim
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.lead_intake import (
+    DecidedElsewhere,
     IntakeStore,
     PolicyChanged,
     SettledElsewhere,
@@ -557,6 +558,7 @@ async def test_final_capture_refusal_calls_the_hook_in_its_own_transaction(
         "zero_guild_id",
         "slash_message_id",
         "space_message_id",
+        "changed_configuration",
     ],
 )
 async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
@@ -643,7 +645,14 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
                 row.intake_id,
             )
     await store.set_policy(IntakePolicy(held_user_ids={kind: people}))
-    if case == "no_people":
+    if case == "changed_configuration":
+        await store.configure(
+            config.model_copy(
+                update={"gmail_mailbox": "new@example.test", "revision": config.revision + 1}
+            ),
+            {"hubspot_access_token": "synthetic"},
+        )
+    if case in {"no_people", "changed_configuration"}:
         with pytest.raises(PolicyChanged):
             await store.capture_named_hold(config, source, kind)
     else:
@@ -1398,8 +1407,9 @@ async def test_guard_also_drops_a_direct_submit_of_ordinary_expired_undecided_ma
         )
 
 
+@pytest.mark.parametrize("entry", ["insert", "accept", "service"])
 async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
-    ddl_engine: AsyncEngine,
+    ddl_engine: AsyncEngine, entry: str
 ) -> None:
     async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
@@ -1411,7 +1421,8 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="edge")
     await _main_record_discovered(store, config, source.message_id)
     digest = store.digest_of(source)
-    early = datetime(2026, 1, 1, tzinfo=UTC)
+    # Ahead of this process's clock: only the guard's own clock passes the mail's expiry.
+    early = datetime.now(UTC) + timedelta(hours=1)
     expiry = early + timedelta(microseconds=1)
     late = expiry + timedelta(microseconds=1)
     async with _guard_test_clock(sessions, early) as (clock_schema, clock_path):
@@ -1464,6 +1475,42 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
                     .returning(LeadIntakeRecord.id)
                 )
 
+        async def before_decision(session: AsyncSession) -> None:
+            nonlocal waiter_pid
+            await session.scalar(
+                text("SELECT set_config('search_path', :path, true)"), {"path": clock_path}
+            )
+            waiter_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            waiter_ready.set()
+
+        async def submit() -> UUID | None:
+            """The mail's record id; an entry that names its refusal raises it instead."""
+            if entry == "insert":
+                return await direct_submit()
+            waiting = IntakeStore(
+                sessions, store.fernet, store.tenant_id, before_decision=before_decision
+            )
+            if entry == "accept":
+                submission = LeadSubmission(
+                    source=source,
+                    evidence=LeadEvidence(original_text="Please review this contract."),
+                    classification="other",  # pyright: ignore[reportArgumentType]
+                    opportunity_description="Review",
+                    thread_title="Review",
+                    thread_content="Review",
+                    needs_person=True,
+                )
+                return (await waiting.accept(config, submission, "7")).id
+            await store.configure(config, {"hubspot_access_token": "synthetic"})
+            service = IntakeService(
+                waiting,
+                cast(IntakePorts, _DecisionPorts()),
+                _allow_decision,
+                authorize_read=_allow_read,
+            )
+            draft = LeadDraft(message_id=source.message_id, classification="needs_person")
+            return (await service.decide(draft, "7")).id
+
         async with sessions() as blocker, blocker.begin():
             blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
             locked = await blocker.scalar(
@@ -1475,7 +1522,7 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
                 .with_for_update()
             )
             assert blocker_pid is not None and locked == digest
-            work = asyncio.create_task(direct_submit())
+            work = asyncio.create_task(submit())
             try:
                 async with hang_limit("submit reaches the ledger lock"):
                     await waiter_ready.wait()
@@ -1499,7 +1546,17 @@ async def test_guard_checks_expiry_after_waiting_for_the_ledger_row(
                 await asyncio.gather(work, return_exceptions=True)
                 raise
         async with hang_limit("guard finishes after the ledger lock"):
-            assert await work is None
+            if entry == "insert":
+                assert await work is None
+            elif entry == "accept":
+                with pytest.raises(SettledElsewhere) as settled:
+                    await work
+                assert settled.value.how == "other"
+            else:
+                with pytest.raises(SubmitRefused) as refused:
+                    await work
+                assert refused.value.code == "mail_already_settled"
+                assert refused.value.passing is False
         async with sessions() as session:
             assert (
                 await session.scalar(
@@ -1748,6 +1805,105 @@ async def test_policy_changes_while_a_workflow_decision_waits(
             assert await store.existing(source) is None
             async with store.sessions() as session:
                 assert list(await session.scalars(select(LeadNamedHold.recipient_ids))) == [["42"]]
+
+
+async def test_accept_refuses_an_unnamed_hold_of_a_replaced_configuration(
+    decision_store: IntakeStore,
+) -> None:
+    store = decision_store
+    config, credentials = await store.configuration()
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="contract"
+    )
+    await store.configure(
+        config.model_copy(
+            update={"gmail_mailbox": "new@example.test", "revision": config.revision + 1}
+        ),
+        credentials,
+    )
+    submission = LeadSubmission(
+        source=source,
+        evidence=LeadEvidence(original_text="Please review this contract."),
+        classification="other",  # pyright: ignore[reportArgumentType]
+        opportunity_description="Review",
+        thread_title="Review",
+        thread_content="Review",
+        needs_person=True,
+    )
+    with pytest.raises(PolicyChanged):
+        await store.accept(config, submission, "7", unnamed_kind="legal")
+    assert await store.existing(source) is None
+
+
+async def test_accept_without_replay_names_the_record_another_call_stored(
+    decision_store: IntakeStore,
+) -> None:
+    store = decision_store
+    config, _ = await store.configuration()
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="contract"
+    )
+    submission = LeadSubmission(
+        source=source,
+        evidence=LeadEvidence(original_text="Please review this contract."),
+        classification="other",  # pyright: ignore[reportArgumentType]
+        opportunity_description="Review",
+        thread_title="Review",
+        thread_content="Review",
+        needs_person=True,
+    )
+    first = await store.accept(config, submission, "7", replay=False)
+    # A scan wrote the mail's ledger row late: the second call must still settle it.
+    await _main_record_discovered(store, config, source.message_id)
+    with pytest.raises(DecidedElsewhere) as elsewhere:
+        await store.accept(config, submission, "8", replay=False)
+    assert elsewhere.value.record.id == first.id
+    async with store.sessions() as session:
+        ledger = (
+            await session.execute(
+                select(LeadMailboxMessageRecord.intake_id, LeadMailboxMessageRecord.disposition)
+            )
+        ).one()
+    assert ledger == (first.id, "rejected")
+    assert (await store.accept(config, submission, "8")).id == first.id
+
+
+@pytest.mark.parametrize("people", [("42",), ()], ids=["named", "unnamed"])
+async def test_a_replaced_configuration_refuses_a_waiting_step_decision_for_now(
+    decision_store: IntakeStore, people: tuple[str, ...]
+) -> None:
+    store = decision_store
+    config, credentials = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": people}))
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="contract"
+    )
+    await _main_record_discovered(store, config, source.message_id)
+
+    async def replace_configuration(_: AsyncSession) -> None:
+        # The decision holds its old configuration here, before its first lock.
+        await store.configure(
+            config.model_copy(
+                update={"gmail_mailbox": "new@example.test", "revision": config.revision + 1}
+            ),
+            credentials,
+        )
+
+    guarded = IntakeStore(
+        store.sessions, store.fernet, store.tenant_id, before_decision=replace_configuration
+    )
+    service = IntakeService(
+        guarded, cast(IntakePorts, _DecisionPorts()), _allow_decision, authorize_read=_allow_read
+    )
+    with pytest.raises(SubmitRefused) as refused:
+        await service.decide_in_step(
+            LeadDraft(source=source, classification="needs_person"), "7", "legal"
+        )
+    assert refused.value.code == "policy_changed" and refused.value.passing is True
+    assert await store.existing(source) is None
+    async with store.sessions() as session:
+        assert list(await session.scalars(select(LeadNamedHold.recipient_ids))) == []
+        assert await session.scalar(select(LeadMailboxMessageRecord.disposition)) == "discovered"
 
 
 async def test_policy_update_waits_for_a_shared_row_lock(decision_store: IntakeStore) -> None:

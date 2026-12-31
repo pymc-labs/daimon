@@ -70,7 +70,12 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import EmailAttachment, is_provider_account_notice
-from daimon.core.stores.lead_intake import IntakeStore, PolicyChanged, SettledElsewhere
+from daimon.core.stores.lead_intake import (
+    DecidedElsewhere,
+    IntakeStore,
+    PolicyChanged,
+    SettledElsewhere,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 log = structlog.get_logger()
@@ -306,6 +311,7 @@ _HELD_ONLY_CODES: Final = frozenset(
 declare_safe(
     frozenset(_REFUSALS)
     | _KNOWN_CODES
+    | _HELD_ONLY_CODES
     | {
         "lead_intake.submit_refused",
         "lead_intake.refused",
@@ -656,6 +662,16 @@ class IntakeService:
     ) -> IntakeRecord | NamedHoldReceipt:
         return await self._decide_mail(draft, actor_id, step=True, held_kind=held_kind)
 
+    async def _standing(self, record: IntakeRecord) -> IntakeRecord:
+        """A stored decision this call did not make reaches only a caller who may read it."""
+        try:
+            await self.authorize_read(read_target(record))
+        except Exception as exc:
+            if passing_failure(exc):
+                raise
+            raise SubmitRefused("mail_already_settled", recorded=False) from None
+        return record
+
     async def _decide_mail(
         self, draft: LeadDraft, actor_id: str | None, *, step: bool, held_kind: object | None
     ) -> IntakeRecord | NamedHoldReceipt:
@@ -678,7 +694,7 @@ class IntakeService:
                     raise SubmitRefused(failure_code(exc), access=True) from None
             existing = await self.store.existing(source)
             if existing is not None:
-                return existing
+                return await self._standing(existing) if step else existing
             digest = self.store.digest_of(source)
             settled = await self.store.settled_without_record(digest)
             if settled == "named" and step:
@@ -712,7 +728,9 @@ class IntakeService:
                         if str(exc) in {"mail_hold_undeliverable", "mail_already_settled"}:
                             raise SubmitRefused(str(exc)) from None
                         raise
-                    return captured if captured is not None else NamedHoldReceipt()
+                    if captured is None:
+                        return NamedHoldReceipt()
+                    return await self._standing(captured) if step else captured
                 unnamed_kind = kind.value
             try:
                 return await self._accept(
@@ -723,7 +741,10 @@ class IntakeService:
                     policy,
                     provider_notice,
                     unnamed_kind=unnamed_kind,
+                    replay=not step,
                 )
+            except DecidedElsewhere as other:
+                return await self._standing(other.record)
             except SettledElsewhere as settled:
                 if settled.how == "named" and step:
                     return NamedHoldReceipt()
@@ -860,6 +881,7 @@ class IntakeService:
         provider_notice: bool,
         *,
         unnamed_kind: str | None = None,
+        replay: bool = True,
     ) -> IntakeRecord:
         source = verified.source
         gmail = source.kind == LeadSourceKind.GMAIL
@@ -1027,6 +1049,7 @@ class IntakeService:
                     actor_id,
                     self.provenance,
                     unnamed_kind=unnamed_kind,
+                    replay=replay,
                     thread_id=actual_thread_id(earlier) if earlier is not None else None,
                 )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
@@ -1036,6 +1059,7 @@ class IntakeService:
             actor_id,
             self.provenance,
             unnamed_kind=unnamed_kind,
+            replay=replay,
             archive_due=settled and not keep and config.mode != "capture",
             route=(
                 CapturedRoute(name=route.name, notifier_user_ids=route.notifier_user_ids)

@@ -85,6 +85,14 @@ class SettledElsewhere(Exception):
         self.how = how
 
 
+class DecidedElsewhere(Exception):
+    """The mail already had an ordinary record, which this call did not store."""
+
+    def __init__(self, record: IntakeRecord) -> None:
+        super().__init__("decided_elsewhere")
+        self.record = record
+
+
 _FINAL_CAPTURE_REFUSALS: Final = frozenset({"mail_hold_undeliverable", "mail_already_settled"})
 
 
@@ -208,14 +216,27 @@ class IntakeStore:
             )
             return policy
 
-    async def _held_people(self, session: AsyncSession, kind: str) -> tuple[str, ...]:
+    async def _current(self, session: AsyncSession, config: IntakeConfig) -> IntakePolicy:
+        """The policy, read under a share lock with the configuration it belongs to.
+
+        A caller whose configuration is no longer the stored one is refused: who is told, and
+        of which mailbox, come from one row read once, in the transaction that stores them."""
+        row = (
+            await session.execute(
+                select(LeadIntakeConfig.config, LeadIntakeConfig.policy)
+                .where(LeadIntakeConfig.tenant_id == self.tenant_id)
+                .with_for_update(read=True)
+            )
+        ).one_or_none()
+        if row is None or IntakeConfig.model_validate(row.config) != config:
+            raise PolicyChanged()
+        return IntakePolicy.model_validate(row.policy or {})
+
+    async def _held_people(
+        self, session: AsyncSession, config: IntakeConfig, kind: str
+    ) -> tuple[str, ...]:
         """Keep the recipients stable until the decision commits."""
-        value = await session.scalar(
-            select(LeadIntakeConfig.policy)
-            .where(LeadIntakeConfig.tenant_id == self.tenant_id)
-            .with_for_update(read=True)
-        )
-        return IntakePolicy.model_validate(value or {}).held_user_ids.get(kind, ())
+        return (await self._current(session, config)).held_user_ids.get(kind, ())
 
     async def configuration(self) -> tuple[IntakeConfig, dict[str, str]]:
         async with self.sessions() as session:
@@ -306,8 +327,12 @@ class IntakeStore:
         channel_id: str | None = None,
         thread_id: str | None = None,
         unnamed_kind: str | None = None,
+        replay: bool = True,
     ) -> IntakeRecord:
         """Store one mail's decision once; a replay returns the first record.
+
+        With `replay` off, a record another call stored raises `DecidedElsewhere` instead,
+        once the mail's ledger row is settled to it.
 
         `thread_id` is the earlier lead's thread a follow-up (`follow_up_of`) is posted in,
         so its readers are that thread's from the start. A follow-up gets no research."""
@@ -349,7 +374,7 @@ class IntakeStore:
             settled = await self._settled(session, digest)
             if settled is not None:
                 raise SettledElsewhere(settled)
-            if unnamed_kind is not None and await self._held_people(session, unnamed_kind):
+            if unnamed_kind is not None and await self._held_people(session, config, unnamed_kind):
                 raise PolicyChanged()
             await session.execute(
                 insert(LeadIntakeRecord)
@@ -381,9 +406,16 @@ class IntakeStore:
                         LeadIntakeRecord.source_digest == digest,
                     )
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
+            if row is None:
+                # The database guard dropped the insert: the mail expired or settled during
+                # the lock wait.
+                raise SettledElsewhere(await self._settled(session, digest) or "other")
             await self._settle(session, digest, row.id, row.status)
-            return self._record(row)
+            found = self._record(row)
+        if not replay and found.id != record.id:
+            raise DecidedElsewhere(found)
+        return found
 
     async def _settle(
         self, session: AsyncSession, digest: str, intake_id: UUID, status: str
@@ -495,7 +527,7 @@ class IntakeStore:
         digest = self.digest_of(source)
         existing_id: UUID | None = None
         await self._lock_source(session, digest)
-        people = await self._held_people(session, kind)
+        people = await self._held_people(session, config, kind)
         if not people:
             raise PolicyChanged()
         ledger = (

@@ -213,6 +213,9 @@ async def enter_send(
             )
             if row is None:
                 return False
+            # The last database wait before the send is over: read the workspace switch now.
+            if not await dm_enabled(session, tenant_id=item.tenant_id):
+                return False
             delivery = row.deliveries.get(item.recipient, {})
             attempts = int(delivery.get("attempts", 0))
             if delivery.get("token") != item.token or not may_send(
