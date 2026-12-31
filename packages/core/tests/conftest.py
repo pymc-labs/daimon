@@ -61,6 +61,15 @@ def isolate_skill_reads() -> Iterator[None]:
     LATEST_VERSIONS.clear()
 
 
+@pytest.fixture
+def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A turn looks for its helpers' asks many times a second. No time limit is shorter."""
+    from daimon.core import helpers
+
+    monkeypatch.setattr(helpers, "POLL_S", 0.02)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
+
+
 class OriginClock:
     def __init__(
         self,

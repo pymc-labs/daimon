@@ -61,6 +61,7 @@ from mux.drivers.gemini.transport import (
     SelfHostedTransport,
     Transport,
 )
+from mux.drivers.gemini.usage import estimate, observation_from_interaction, running_usage
 from mux.errors import UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE as PROFILE
 from mux.state.store import StateStore
@@ -74,6 +75,19 @@ class GeminiUsage(Base):
         # Provider reads first, holding no lock; then a short write only on a change.
         record = await self._reconciled(scope, session)
         return tuple(record.observation_history.values())
+
+    async def keep_running(
+        self, scope: Scope, session: ResourceRef, running: UsageObservation
+    ) -> None:
+        """Save what a run's stream said it had used, for a run no reading told the usage of.
+        It is an estimate: a later reading that tells it replaces this."""
+        async with self._storage.transaction(session_keys(session.id, lock=True)) as records:
+            record = self._record(records, scope, session)
+            for interaction, saved in list(record.observations.items()):
+                if saved.id == running.id and saved.completeness != "measured":
+                    revised = saved.model_copy(update={"revision": saved.revision + 1})
+                    root = record.interactions[interaction]
+                    self._save_usage(record, interaction, root, estimate(revised, running))
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest
@@ -230,5 +244,7 @@ __all__ = [
     "configured_transport",
     "downscoped_storage_token",
     "native_server_name",
+    "observation_from_interaction",
+    "running_usage",
     "verify_retained_deployments",
 ]

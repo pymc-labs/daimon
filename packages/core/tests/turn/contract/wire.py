@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from typing import Literal
+from typing import Literal, Protocol
 
 import httpx
 from mux.contracts.usage import UsageObservation
@@ -72,6 +72,20 @@ class Progress:
         self.interrupts = 0
         self.order: list[str] = []
         """`interrupt` and `finalized`, in the order they happened."""
+        self.stop = asyncio.Event()
+        """The person's Stop."""
+
+    async def reply_to_send(self) -> None:
+        """The service has the message; hold its reply the way the script says."""
+        if self.script.stop_on_send is None:
+            return
+        self.stop.set()
+        for _ in range(20):
+            await asyncio.sleep(0)
+        if self.script.stop_on_send == "unanswered":
+            if self.script.quiet_entered is not None:
+                self.script.quiet_entered.set()
+            await asyncio.Event().wait()
 
     def mark_quiet(self) -> None:
         self.quiet = True
@@ -111,11 +125,10 @@ class Progress:
         if not self.quiet:
             return None
         phase = "status" if self.phase is None and self.polled else self.phase
-        if phase in ("status", "replay_usage") and self.script.status_refusal is not None:
-            if phase == "status":
-                self.status_failed += 1
-            else:
-                self.usage_failed += 1
+        if self.script.status_refusal is not None and phase != "replay":
+            # Lost access refuses the read before a stop too, which no phase marks.
+            self.status_failed += phase == "status"
+            self.usage_failed += phase == "replay_usage"
             return httpx.Response(self.script.status_refusal, json={"error": {"message": "denied"}})
         if phase == "status" and self.status_failed < self.script.status_failures:
             self.status_failed += 1
@@ -139,3 +152,21 @@ class Progress:
             "replay_failed": self.replay_failed,
             "order": self.order,
         }
+
+
+class HTTPWire(Protocol):
+    progress: Progress
+    sends: int
+
+    def handle(self, request: httpx.Request) -> httpx.Response: ...
+
+
+def transport(wire: HTTPWire) -> httpx.MockTransport:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        sends = wire.sends
+        response = wire.handle(request)
+        if wire.sends > sends:
+            await wire.progress.reply_to_send()
+        return response
+
+    return httpx.MockTransport(handle)

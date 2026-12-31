@@ -15,7 +15,12 @@ from typing import Literal
 import structlog
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core.authz import Subject
-from daimon.core.confirmation import ConfirmationAnswer, ConfirmationHook, ConfirmationPrompt
+from daimon.core.confirmation import (
+    ConfirmationAnswer,
+    ConfirmationHook,
+    ConfirmationPrompt,
+    asked_by_line,
+)
 from daimon.core.posted_controls.confirmation import ConfirmationCardState
 from daimon.core.posted_controls.lifecycle import PostedConfirmations
 from daimon.core.posted_controls.tool_rule_confirmation import (
@@ -101,6 +106,7 @@ class WebCards:
                     fold_details=prompt.fold_details,
                     always_allowed=scope is not None,
                     buttons=prompt.buttons,
+                    note=asked_by_line(prompt.asked_by),
                 )
                 row = await lifecycle().end_segment(card)
                 return _PostedCard(prompt, thread_id, card, row, scope)

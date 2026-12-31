@@ -75,7 +75,12 @@ from anthropic.types.beta.sessions import (
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.context_provider import ContextHook, ContextInput
 from daimon.core.errors import TurnError
-from daimon.core.ma import REPLAY_TIMEOUT_S, SessionEvent, terminal_stop_reason
+from daimon.core.ma import (
+    ORPHAN_INTERRUPT_TIMEOUT_S,
+    REPLAY_TIMEOUT_S,
+    SessionEvent,
+    terminal_stop_reason,
+)
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.mux_backend import TurnBackendRequest
 from daimon.core.tool_safety import ToolCall
@@ -110,7 +115,7 @@ from daimon.core.turn.mutation_gate import (
     unattended_execution,
     unattended_gate,
 )
-from daimon.core.turn.outcomes import current_outcome
+from daimon.core.turn.outcomes import current_outcome, note_threads
 from daimon.core.turn.persistence import LeaseWaitCancelled, current_persistence
 from daimon.core.turn.posture import (
     AutoApprove,
@@ -139,6 +144,7 @@ from daimon.core.turn.termination import (
 from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 from daimon.core.usage_billing import ObservationBilled
 from daimon.core.usage_recording import web_search_call
+from daimon.core.usage_sweep import note_child_costs
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -835,7 +841,7 @@ async def _await_or_cancel[T](
 ) -> T:
     """Race a setup await (`coro`) against `cancel_task` (`FIRST_COMPLETED`).
 
-    Reused at every setup call site (stream-open, send-initial) so a cancel
+    Used at every setup call site (stream-open, send-initial) so a cancel
     signalled while either is in flight is observed promptly instead of
     being silently ignored the way a plain `await` would ignore it — the
     same idiom the consume loop already uses for `stream.__anext__()`.
@@ -890,6 +896,54 @@ async def _await_or_cancel[T](
             await cancel_and_drain(work_task)
         raise _InterruptedDuringRecovery(phase=phase)
     return work_task.result()
+
+
+async def _send_or_stop(
+    send_initial: Callable[[asyncio.Event], Awaitable[None]],
+    *,
+    cancel: asyncio.Event,
+    io: TurnIO,
+    session_id: str,
+) -> None:
+    """Send the turn's message. A Stop before its request goes out ends the turn at once.
+
+    After that the session may have the message and work on it, so the Stop waits for the
+    answer, at most `ORPHAN_INTERRUPT_TIMEOUT_S`, and the consume loop then interrupts the
+    session. Without an answer the interrupt is asked here, and nothing depends on it.
+    """
+    out = asyncio.Event()
+
+    async def _stopped() -> bool:
+        await cancel.wait()
+        if out.is_set():
+            await asyncio.sleep(ORPHAN_INTERRUPT_TIMEOUT_S)
+        return True
+
+    async def _send() -> None:
+        await send_initial(out)
+
+    stopped = asyncio.create_task(_stopped(), name="turn.send_stop_waiter")
+    try:
+        await _await_or_cancel(_send(), cancel_task=stopped, phase="send-initial")
+    except _InterruptedDuringRecovery:
+        if out.is_set():
+            try:
+                await io.interrupt(timeout_s=CLEANUP_BUDGET_S)
+            except Exception as error:
+                log.warning(
+                    "turn.interrupt.unanswered_send",
+                    session_id=session_id,
+                    causes=backend_refusal_causes(error),
+                )
+        raise
+    except _CONNECTION_LOST:
+        raise  # It may have arrived: the reconnect sees the Stop and interrupts.
+    except Exception as error:
+        if out.is_set() and cancel.is_set():
+            raise _InterruptedDuringRecovery(phase="send-initial") from error
+        raise
+    finally:
+        await cancel_and_drain(stopped)
 
 
 async def run_turn(
@@ -1013,7 +1067,7 @@ async def run_turn(
 
     context_input = ContextInput()
 
-    async def _send_initial() -> None:
+    async def _send_initial(out: asyncio.Event) -> None:
         provider_system = context_input.response.system_fragment
         privileged = context_hook is not None and context_hook.system_message_supported
         # Older MA models reject mid-session system events. Follow continuity
@@ -1069,9 +1123,10 @@ async def run_turn(
                 content[-1] = BetaManagedAgentsTextBlockParam(type="text", text=text)
                 if claim.system_blocks:
                     batch = _batch(())
+            out.set()  # from here the message may have been delivered
             mark = SEND_ATTEMPTED.get()
             if mark is not None:
-                mark.append(True)  # from here the message may have been delivered
+                mark.append(True)
             send_check_token = initial_send_check.set(before_send)
             try:
                 await io.send(batch)
@@ -1096,6 +1151,7 @@ async def run_turn(
             io=io,
             anthropic=anthropic,
             session_id=session_id,
+            scope=scope,
             send_initial=_send_initial,
             render_anchor=TurnState(),
             seed_state=TurnState(),
@@ -1138,17 +1194,39 @@ async def run_turn(
             # "idle": the retried pump runs the turn normally.
             return await _new_pump()
 
-    async def _pump_metered() -> TurnState:
-        if not isinstance(billing, ObservationBilled):
-            return await _pump_unwedging()
+    async def abandon_native() -> None:
+        hook = getattr(io, "abandon_native", None)
+        if hook is not None:
+            await hook()
+
+    async def _pump_stopping() -> TurnState:
+        # A provider codec that runs work natively (Gemini) stops it when the
+        # host ends the turn as a failure, including a cancelled or timed-out
+        # pump. Codecs without the optional hook are unaffected.
         try:
-            final = await _pump_unwedging()
+            state = await _pump_unwedging()
+        except BaseException:
+            await abandon_native()
+            raise
+        # A rate-limited provider cannot take another call to stop it.
+        if (
+            state.termination is not None
+            and state.termination.is_failure
+            and state.termination != TerminationReason.RATE_LIMITED
+        ):
+            await abandon_native()
+        return state
+
+    async def _pump_metered() -> TurnState:
+        """The run's usage is read once it is stopped: what it then used is all it cost."""
+        try:
+            final = await _pump_stopping()
         except BaseException:
             # The codec's bounded post-run fetch retains pending unknown usage
             # on interrupted/failed runs too. Its callback is transactionally
             # idempotent, including observations already consumed live.
             try:
-                await _replay_usage(io, billing, [TurnState()], set())
+                await _replay_usage(io, billing, [TurnState()], set(), failed_session_id=session_id)
             except Exception as error:
                 _log_usage_failure(session_id, error)
             raise
@@ -1169,30 +1247,7 @@ async def run_turn(
         return final_cell[0]
 
     # Native usage reconciliation remains inside the admitted binding lease.
-    pumped = _pump_metered if isinstance(billing, ObservationBilled) else _pump_unwedging
-
-    async def abandon_native() -> None:
-        hook = getattr(io, "abandon_native", None)
-        if hook is not None:
-            await hook()
-
-    async def pump() -> TurnState:
-        # A provider codec that runs work natively (Gemini) stops it when the
-        # host ends the turn as a failure, including a cancelled or timed-out
-        # pump. Codecs without the optional hook are unaffected.
-        try:
-            state = await pumped()
-        except BaseException:
-            await abandon_native()
-            raise
-        # A rate-limited provider cannot take another call to stop it.
-        if (
-            state.termination is not None
-            and state.termination.is_failure
-            and state.termination != TerminationReason.RATE_LIMITED
-        ):
-            await abandon_native()
-        return state
+    pump = _pump_metered if isinstance(billing, ObservationBilled) else _pump_stopping
 
     async def contextual_pump() -> TurnState:
         nonlocal context_input
@@ -1311,7 +1366,8 @@ async def _pump(
     io: TurnIO,
     anthropic: AsyncAnthropic,
     session_id: str,
-    send_initial: Callable[[], Awaitable[None]],
+    scope: Scope | None,
+    send_initial: Callable[[asyncio.Event], Awaitable[None]],
     render_anchor: TurnState,
     seed_state: TurnState,
     lifecycle: TurnLifecycle,
@@ -1360,6 +1416,13 @@ async def _pump(
         if _diff(prev_cell[0], state).is_empty():
             return
         await _deliver(state)
+
+    async def _render_last(state: TurnState) -> None:
+        observation = current_outcome.get()
+        if scope is None or observation is None or not observation.child_threads.by_id:
+            return await _render_once(state)
+        await note_child_costs(anthropic, session_id, observation, scope=scope)
+        await _deliver(state)  # the cost is no part of the state `_render_once` compares
 
     async def _deliver(state: TurnState) -> None:
         # Named boundary (guideline:architecture): rendering is delivery,
@@ -1430,6 +1493,7 @@ async def _pump(
     # the FIRST generation only. On any later attempt (a connection-error
     # retry within a generation, or the first attempt of a generation
     # entered after an eventless cycle), replay + reattach replace them.
+    attempt_is_retry = False
     try:
         try:
             if preset_error is not None:
@@ -1526,6 +1590,7 @@ async def _pump(
                     )
                     _note_accepted(current_turn_events, accepted_tool_use_ids)
                     _note_requires_action_ids(current_turn_events, seen_requires_action_event_ids)
+                    note_threads(current_turn_events)
                     # Replay can add events the stream missed, but it must not
                     # discard events already folded and possibly rendered. A
                     # replay response is fetched through multiple pages and
@@ -1635,10 +1700,22 @@ async def _pump(
                     break
         except _InterruptedDuringRecovery as err:
             await _cancel_render()
+            if cancel.is_set() and attempt_is_retry:
+                # The message was sent before the stream was lost: the session, with
+                # any copies it runs, works on until it is told to stop.
+                return await _handle_interrupt_in_consume(
+                    io=io,
+                    session_id=session_id,
+                    state_cell=state_cell,
+                    lifecycle=lifecycle,
+                    render_once=_render_last,
+                    interrupt_timeout_s=interrupt_timeout_s,
+                    renders_failed=renders_failed_cell[0],
+                )
             return await _finalize_interrupted(
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 session_id=session_id,
                 phase=err.phase,
                 cause=err.__cause__,
@@ -1651,7 +1728,7 @@ async def _pump(
                 session_id=session_id,
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 interrupt_timeout_s=interrupt_timeout_s,
                 renders_failed=renders_failed_cell[0],
             )
@@ -1661,7 +1738,7 @@ async def _pump(
             return await _finalize_connection_lost(
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 session_id=session_id,
                 err=err,
                 renders_failed=renders_failed_cell[0],
@@ -1672,7 +1749,7 @@ async def _pump(
             return await _finalize_upstream(
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 session_id=session_id,
                 err=err,
                 rate_limit_until=rate_limit[0] if rate_limit else None,
@@ -1689,7 +1766,7 @@ async def _pump(
             return await _finalize_success_or_error(
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 session_id=session_id,
                 events_folded=events_folded_cell[0],
                 renders_failed=renders_failed_cell[0],
@@ -1701,7 +1778,7 @@ async def _pump(
             return await _finalize_upstream(
                 state_cell=state_cell,
                 lifecycle=lifecycle,
-                render_once=_render_once,
+                render_once=_render_last,
                 session_id=session_id,
                 err=err,
                 # A native provider's 429 names its wait (`ProviderError.retry_after_s`).
@@ -1716,7 +1793,7 @@ async def _pump(
             normalized_reason=normalized_terminal_cell[0],
             state_cell=state_cell,
             lifecycle=lifecycle,
-            render_once=_render_once,
+            render_once=_render_last,
             session_id=session_id,
             events_folded=events_folded_cell[0],
             renders_failed=renders_failed_cell[0],
@@ -2037,7 +2114,7 @@ async def _consume_with_reconnect(
     io: TurnIO,
     anthropic: AsyncAnthropic,
     session_id: str,
-    send_initial: Callable[[], Awaitable[None]],
+    send_initial: Callable[[asyncio.Event], Awaitable[None]],
     is_retry: bool,
     reconnect_reason: ReconnectReason,
     state_cell: list[TurnState],
@@ -2060,8 +2137,8 @@ async def _consume_with_reconnect(
     if cancel.is_set():
         raise _InterruptedDuringRecovery(phase="pre-stream")
 
-    # One waiter task for the whole attempt: races the stream-open and
-    # send-initial setup awaits below (via `_await_or_cancel`) as well as
+    # One waiter task for the whole attempt: races the stream-open setup
+    # await below (via `_await_or_cancel`; `_send_or_stop` has its own) and
     # every next-event fetch in the consume loop, so a cancel signalled at
     # ANY point after this line is observed promptly rather than only once
     # the consume loop starts. Cancelled + drained in the `finally` below,
@@ -2116,6 +2193,7 @@ async def _consume_with_reconnect(
             await _bill_replayed(billing, current_turn_events, billed_event_ids)
             _note_accepted(replayed, accepted_tool_use_ids)
             _note_requires_action_ids(current_turn_events, seen_requires_action_event_ids)
+            note_threads(current_turn_events)
             state_cell[0] = functools.reduce(apply, current_turn_events, state_cell[0])
             await _replay_usage(io, billing, state_cell, billed_event_ids)
             log.info(
@@ -2143,18 +2221,8 @@ async def _consume_with_reconnect(
             # Send user.message (or user.tool_confirmation on resume) exactly
             # once, after the first stream open. On retry the server already
             # has these events in its log.
-            async def _send_initial() -> None:
-                await send_initial()
-
-            try:
-                await _await_or_cancel(
-                    _send_initial(), cancel_task=cancel_task, phase="send-initial"
-                )
-            except _InterruptedDuringRecovery:
-                # The stream (opened above, on the WINNING side of that
-                # race) is now abandoned -- the `finally` below closes it
-                # unconditionally, so this cancel doesn't leak the connection.
-                raise
+            # A Stop here abandons the stream opened above; the `finally` closes it.
+            await _send_or_stop(send_initial, cancel=cancel, io=io, session_id=session_id)
 
         # Race each next-event fetch against the same `cancel_task` so the
         # inner loop is reactive to the interrupt signal even while the
@@ -2207,12 +2275,6 @@ async def _consume_with_reconnect(
                     continue
                 silence.status = status
                 if status in {"running", "rescheduling"}:
-                    # A provider whose stream omits what a status read stores
-                    # (Gemini: a running interaction's usage) replays it from
-                    # stored history into the same open stream.
-                    idle_running = getattr(io, "idle_running", None)
-                    if callable(idle_running):
-                        idle_running()
                     continue
                 log.info("turn.idle_check_ended", session_id=session_id, idle_check_s=idle_check_s)
                 raise _EventlessCycle(reason="read_timeout")
@@ -2260,6 +2322,7 @@ async def _consume_with_reconnect(
                 await lifecycle.on_sse_event(event)
                 delivered_event_ids.add(event.id)
             _note_accepted((event,), accepted_tool_use_ids)
+            note_threads((event,))
             state_cell[0] = apply(
                 state_cell[0],
                 event,
@@ -2740,6 +2803,7 @@ async def _handle_interrupt_in_consume(
     log.info("turn.interrupt.sent", session_id=session_id)
     await lifecycle.on_interrupt_sent("cancel_event")
     log.info("turn.interrupt.acked", session_id=session_id)
+    note_threads((), stopped=True)
     # Ack arrived -- partial state is "clean".
     state_cell[0] = dataclasses.replace(state_cell[0], termination=reason)
     await render_once(state_cell[0])

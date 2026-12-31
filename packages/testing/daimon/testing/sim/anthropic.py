@@ -34,6 +34,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
     skill_response,
 )
+from mux.testing.drivers.anthropic.ma_models import EMPTY_CLOUD_CONFIG
 
 HOST = "api.anthropic.com"
 _ID = r"([^/]+)"
@@ -53,6 +54,18 @@ def _zip(folder: str, files: dict[str, bytes]) -> bytes:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _answered_config(sent: Json) -> Json:
+    """An environment's config as the API answers it: a cloud one with each setting it left out
+    filled in (observed: core's `anthropic_live_root.json`)."""
+    if sent and sent["type"] != "cloud":
+        return sent
+    filled = EMPTY_CLOUD_CONFIG.model_dump(mode="json")
+    given: dict[str, Any] = sent or {}
+    named = {name: value for name, value in given.items() if value is not None}
+    packages: dict[str, Any] = {**filled["packages"], **(named.get("packages") or {})}
+    return {**filled, **named, "packages": packages}
 
 
 class AnthropicAPI(StrictFake):
@@ -377,13 +390,12 @@ class AnthropicAPI(StrictFake):
 
     def _create_environment(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
         body = json.loads(request.content)
-        env = {
+        env: dict[str, Any] = {
             "id": ma_id("env"),
             "type": "environment",
             "name": body["name"],
             "description": body.get("description") or "",
-            "config": body.get("config")
-            or {"type": "cloud", "networking": {"type": "unrestricted"}},
+            "config": _answered_config(body.get("config")),
             "metadata": body.get("metadata") or {},
             "created_at": _now(),
             "updated_at": _now(),

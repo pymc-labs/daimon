@@ -59,26 +59,39 @@ class Stream(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         await self.wire.sent.wait()
         root = self.wire.turns[-1]
+        answer = {
+            "type": "agent.session.turn.item.done",
+            "event_id": root["id"] + ":answer",
+            "turn_id": root["id"],
+            "item": self.wire.items[-1],
+        }
+        if self.wire.writing is not None:  # documented, never seen live
+            answer = {
+                "type": "agent.session.turn.output_text.delta",
+                "event_id": root["id"] + ":piece",
+                "turn_id": root["id"],
+                "item_id": root["id"] + ":answer",
+                "content_index": 0,
+                "delta": self.wire.writing,
+            }
         for event in (
             {
                 "type": "agent.session.turn.in_progress",
                 "event_id": root["id"] + ":running",
                 "turn": {**root, "status": "in_progress"},
             },
-            {
-                "type": "agent.session.turn.item.done",
-                "event_id": root["id"] + ":answer",
-                "turn_id": root["id"],
-                "item": self.wire.items[-1],
-            },
+            answer,
             {
                 "type": "agent.session.turn.completed",
                 "event_id": root["id"] + ":done",
                 "turn": {**root, "status": "completed"},
             },
         ):
+            if self.wire.running and event["type"].endswith("completed"):
+                break
             event["session_id"] = self.wire.session_id
             yield ("data: " + json.dumps(event) + "\n\n").encode()
+        self.wire.handled.set()
         await asyncio.Event().wait()
 
     async def aclose(self) -> None:
@@ -124,6 +137,19 @@ class Wire:
         self.upload_size = 0
         # What the agent saved in the session's workspace, by artifact id.
         self.artifacts: dict[str, bytes] = {}
+        # New turns go on until cancelled, one output token past `usage` at each reading.
+        self.running = False
+        # What a running turn has written of its answer, which is not saved until it is finished.
+        self.writing: str | None = None
+        # All that a stream sent was dealt with.
+        self.handled = asyncio.Event()
+        # What each new turn reports it used; None while the provider has not said.
+        self.usage: dict | None = {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "input_tokens_details": {"cached_tokens": 10},
+            "output_tokens_details": {"reasoning_tokens": 5},
+        }
 
     def session(self):
         return {
@@ -140,9 +166,14 @@ class Wire:
             },
             "environment": {"type": "openai_hosted", "id": "native-environment"},
             "metadata": {"mux_tenant": str(TENANT)},
-            "status": "idle",
+            "status": self.status,
             "created_at": 0,
         }
+
+    @property
+    def status(self) -> str:
+        going = self.turns and self.turns[-1]["status"] == "in_progress"
+        return "in_progress" if going else "idle"
 
     def file(self, req: httpx.Request, path: str) -> httpx.Response:
         if req.method == "POST":
@@ -246,6 +277,7 @@ class Wire:
             body = json.loads(req.content)
             if body["events"][0]["type"] == "agent.session.input.cancel":
                 self.cancelled = True
+                self.turns[-1]["status"] = "cancelled"
             else:
                 root = f"turn-{len(self.turns) + 1}"
                 text = body["events"][0]["input"][0]["content"][0]["text"]
@@ -255,14 +287,9 @@ class Wire:
                         "session_id": self.session_id,
                         "agent_id": "native-agent",
                         "subagent_id": None,
-                        "status": "completed",
+                        "status": "in_progress" if self.running else "completed",
                         "created_at": 0,
-                        "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 20,
-                            "input_tokens_details": {"cached_tokens": 10},
-                            "output_tokens_details": {"reasoning_tokens": 5},
-                        },
+                        "usage": self.usage,
                     }
                 )
                 self.items.extend(
@@ -283,7 +310,7 @@ class Wire:
                             "status": "completed",
                             "content": [{"type": "output_text", "text": "answer " + root}],
                         },
-                    ]
+                    ][: 2 if self.writing is None else 1]
                 )
             self.sent.set()
             return httpx.Response(202, json={})
@@ -298,9 +325,13 @@ class Wire:
                 },
             )
         if "/turns/" in path:
+            status = "completed"
+            if self.running:
+                turn, status = self.turns[-1], self.turns[-1]["status"]
+                used = turn["usage"]
+                turn["usage"] = {**used, "output_tokens": used["output_tokens"] + 1}
             return httpx.Response(
-                200,
-                json={**self.turns[-1], "status": "cancelled" if self.cancelled else "completed"},
+                200, json={**self.turns[-1], "status": "cancelled" if self.cancelled else status}
             )
         return httpx.Response(200, json=self.session())
 

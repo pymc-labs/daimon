@@ -12,7 +12,7 @@ import asyncio
 import io
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -20,12 +20,20 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon.core import helpers
+from daimon.core import helpers, output_delivery
 from daimon.core.config import McpSettings
+from daimon.core.helper_folder import folder_commands
 from daimon.core.helpers import helper_thread_key
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import agent_owners, file_uploads, helper_asks
-from daimon.core.stores.domain import HelperAskRow, Role, TenantRow, UploadedFile
+from daimon.core.stores import agent_owners, file_uploads, helper_asks, helper_folder
+from daimon.core.stores.domain import (
+    HelperAskRow,
+    HelperFolderFileRow,
+    Role,
+    TenantRow,
+    UploadedFile,
+)
+from daimon.core.stores.helper_folder import FolderAccess
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.prepare import bind_session
@@ -83,6 +91,7 @@ class Scene:
     streamed: bool = False
     session_agents: dict[str, str] = field(default_factory=dict[str, str])
     sent: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    sessions: FakeSessionsState | None = None
 
     async def ask(self, message: str = QUESTION, files: list[UploadedFile] | None = None) -> None:
         """Insert an ask for the running turn, as the `ask_helper` tool does."""
@@ -124,6 +133,7 @@ class Run:
     helper_slot: Slot
     store: PostgresStateStore
     final_ask: HelperAskRow
+    final_files: list[HelperFolderFileRow]
 
 
 async def run_asking_turn(
@@ -136,13 +146,12 @@ async def run_asking_turn(
     public_url: str | None = None,
     on_helper_stream: Callable[[Scene], Awaitable[None]] | None = None,
     helper_owned: bool = True,
+    helper_tool: bool = False,
 ) -> Run:
     """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers.
 
     The helper is the person's own agent unless `helper_owned` is False; then it is
     another member's, routed nowhere."""
-    monkeypatch.setattr(helpers, "POLL_S", poll_s)
-    monkeypatch.setattr(helpers, "IDLE_POLL_S", poll_s)
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
         await make_tenant_config(db, tenant=tenant, agent_name="daimon", environment_name="default")
@@ -171,10 +180,11 @@ async def run_asking_turn(
             usage_event_id=None,
             fresh_event_ids=True,
             router=resolution if agent_id == PARENT_ID else MARouter(),
+            tool_use="bash" if helper_tool and agent_id == HELPER_ID else None,
         )
         for agent_id, text in ((PARENT_ID, PARENT_TEXT), (HELPER_ID, HELPER_TEXT))
     }
-    scene = Scene(sessionmaker=db_session_factory, tenant=tenant)
+    scene = Scene(sessionmaker=db_session_factory, tenant=tenant, sessions=sessions)
     other = combine_handlers(
         make_fake_sessions_handler(sessions), make_fake_memory_store_handler(), resolution.dispatch
     )
@@ -262,21 +272,27 @@ async def run_asking_turn(
         platform_channel_id="channel",
     ) as origin:
         scene.origin_id = origin.id
-        outcome = await run_prepared(
-            deps,
-            prepared,
-            tenant_id=tenant.id,
-            platform="slack",
-            thread_id=THREAD,
-            external_user_id="writer",
-            user_message=QUESTION,
-            lifecycle=lifecycle,
-            reseed_user_message=reseed,
-            recovery_lifecycle=lambda _cancel: RecordingLifecycle(),
-            operation_key="helper-turn-test",
-        )
+        with monkeypatch.context() as patched:
+            patched.setattr(helpers, "POLL_S", poll_s)
+            patched.setattr(helpers, "IDLE_POLL_S", poll_s)
+            patched.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))  # One listing settles.
+            outcome = await run_prepared(
+                deps,
+                prepared,
+                tenant_id=tenant.id,
+                platform="slack",
+                thread_id=THREAD,
+                external_user_id="writer",
+                user_message=QUESTION,
+                lifecycle=lifecycle,
+                reseed_user_message=reseed,
+                recovery_lifecycle=lambda _cancel: RecordingLifecycle(),
+                operation_key="helper-turn-test",
+            )
         # The origin, and with it the asks, goes when this block ends.
         final_ask = await scene.current()
+        async with db_session_factory() as db:
+            final_files = await helper_folder.list_files(db, origin_id=origin.id)
     assert outcome.state.error is None, f"the asking turn should finish: {outcome.state.error}"
     assert PARENT_TEXT in str(outcome.state.content), "the asker answers in its own words"
     channel = ChannelRef(tenant_id=str(tenant.id), platform="slack", channel_id="channel")
@@ -290,6 +306,7 @@ async def run_asking_turn(
         ),
         store=PostgresStateStore(db_session_factory),
         final_ask=final_ask,
+        final_files=final_files,
     )
 
 
@@ -472,30 +489,34 @@ async def _land(scene: Scene, name: str, data: bytes) -> UploadedFile:
     return UploadedFile(id=row.id, name=name, size=len(data))
 
 
-async def test_files_reach_the_helper_by_link_and_its_files_come_back_with_the_reply(
+async def test_the_helper_gets_the_folder_and_what_it_saves_as_outputs_lands_in_it(
     db_session_factory: async_sessionmaker[AsyncSession],
     db_clean: None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The helper is told how to fetch the asker's file and send its own; what it sends lands."""
-    given: list[UploadedFile] = []
-    sent: list[UploadedFile] = []
+    """The helper is told the files it is shown and how to pull and push the folder; the file
+    it saves as output is added under its own name, and its reply stays plain text."""
+    saved: list[str] = []
 
     async def ask_with_a_file(scene: Scene) -> None:
-        given.append(await _land(scene, "data.csv", b"a,b"))
-        await scene.ask(files=given)
+        async with scene.sessionmaker.begin() as db:
+            await helper_folder.write_files(
+                db,
+                access=FolderAccess(scene.origin_id or uuid.uuid4(), scene.tenant.id),
+                files=_entries({"data.csv": b"a,b"}),
+                keep_newer=False,
+                now=datetime.now(UTC),
+            )
+        await scene.ask(files=[UploadedFile(id="data.csv", name="data.csv", size=3)])
         await scene.wait_finished()
 
-    async def helper_uploads(scene: Scene) -> None:
-        # What `PUT /helper-files/{token}/chart.png` does while the helper runs.
-        if sent:
+    async def helper_saves(scene: Scene) -> None:
+        if saved or scene.sessions is None:
             return
-        sent.append(await _land(scene, "chart.png", b"PNG"))
-        async with scene.sessionmaker.begin() as db:
-            await helper_asks.add_reply_file(
-                db, ask_id=(await scene.current()).id, file=sent[0], max_files=10, max_bytes=100
-            )
+        session = next(s for s, a in scene.session_agents.items() if a == HELPER_ID)
+        scene.sessions.write_output(session, "chart.png", b"PNG")
+        saved.append(session)
 
     run = await run_asking_turn(
         db_session_factory,
@@ -503,23 +524,65 @@ async def test_files_reach_the_helper_by_link_and_its_files_come_back_with_the_r
         monkeypatch,
         ask_with_a_file,
         public_url="https://daimon.example/mcp",
-        on_helper_stream=helper_uploads,
+        on_helper_stream=helper_saves,
+        helper_tool=True,
     )
 
     ask = run.final_ask
-    base = f"https://daimon.example/helper-files/{ask.files_token}"
-    helper_session = next(s for s, a in run.scene.session_agents.items() if a == HELPER_ID)
-    [helper_message] = run.scene.sent[helper_session]
+    pull, push, *_ = folder_commands(f"https://daimon.example/helper-folder/{ask.files_token}")
+    [request] = run.scene.sent[
+        next(s for s, a in run.scene.session_agents.items() if a == HELPER_ID)
+    ]
+    [event] = [e for e in json.loads(request)["events"] if e["type"] == "user.message"]
+    text = event["content"][-1]["text"]
     assert ask.status == "done" and ask.reply == HELPER_TEXT, "the helper still answers in text"
-    assert f'curl -sS -o data.csv \\"{base}/{given[0].id}\\"' in helper_message, (
-        "the helper is told how to download the asker's file"
-    )
-    assert f'curl -sS -T <file> \\"{base}/\\"' in helper_message, (
-        "the helper is told how to send files back"
-    )
-    assert ask.reply_files == sent, "the helper's file comes back with its reply"
+    assert "data.csv (3 bytes)" in text, "the helper is told which file it is shown"
+    assert pull in text and push in text, "and how to pull and push the folder, by its own link"
+    assert "/helper-files/" not in text, "no upload link of the previous release"
+    assert {(f.path, f.ask_id) for f in run.final_files} == {
+        ("data.csv", None),
+        ("helper/chart.png", ask.id),
+    }, "the helper's output is in the folder under its name, kept apart from the asker's file"
     shown = [str(state.content) for state in run.lifecycle.renders]
     assert all("chart.png" not in text for text in shown), "the helper's file is posted nowhere"
+
+
+async def test_a_helper_that_used_no_tool_is_not_asked_for_files(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply alone made no file; on Claude, looking would wait seconds for nothing."""
+    saved: list[str] = []
+
+    async def ask_it(scene: Scene) -> None:
+        await scene.ask()
+        await scene.wait_finished()
+
+    async def helper_saves(scene: Scene) -> None:
+        if saved or scene.sessions is None:
+            return
+        session = next(s for s, a in scene.session_agents.items() if a == HELPER_ID)
+        scene.sessions.write_output(session, "chart.png", b"PNG")
+        saved.append(session)
+
+    run = await run_asking_turn(
+        db_session_factory,
+        tmp_path,
+        monkeypatch,
+        ask_it,
+        public_url="https://daimon.example/mcp",
+        on_helper_stream=helper_saves,
+    )
+
+    assert run.final_ask.status == "done"
+    assert saved and run.final_files == [], "what it left lying about is not collected"
+
+
+async def _entries(files: dict[str, bytes]) -> AsyncIterator[tuple[str, bytes]]:
+    for path, content in files.items():
+        yield path, content
 
 
 def _png() -> bytes:

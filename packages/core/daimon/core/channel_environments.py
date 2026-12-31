@@ -22,7 +22,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from fnmatch import fnmatchcase
 from typing import Final
+from urllib.parse import urlsplit
 
 import anthropic
 from anthropic import AsyncAnthropic
@@ -36,6 +38,9 @@ from daimon.core.defaults.ma_index import (
     list_environments_by_tenant,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.finer_drops import kept_environment
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import source_environment_record
 from daimon.core.permissions import (
     SEALED_REFUSAL,
     facts_missing,
@@ -66,6 +71,8 @@ from daimon.core.stores.scoped_config_read import (
 )
 from daimon.core.stores.scoped_config_write import set_fields, unset_fields
 from daimon.core.stores.thread_sessions import recorded_thread_parents
+from mux.contracts.resources import NetworkPolicy
+from mux.profiles import MANAGED_AGENTS, network_effect
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -380,6 +387,41 @@ def has_unrestricted_network(environment: BetaEnvironment) -> bool:
     """
     config = environment.config
     return config.type != "cloud" or config.networking.type != "limited"
+
+
+def network_reaches(network: NetworkPolicy | None, url: str) -> bool:
+    """Whether a sandbox with this network reaches `url`'s host; `*.x` allows every host in x."""
+    policy, host = network_effect(network), urlsplit(url).hostname or ""
+    return policy.mode == "unrestricted" or any(
+        fnmatchcase(host, allowed.lower()) for allowed in policy.allowed_hosts
+    )
+
+
+def sandbox_reaches(
+    environment: BetaEnvironment,
+    url: str,
+    *,
+    tenant_id: uuid.UUID,
+    profile: str,
+    servers: Iterable[str],
+) -> bool:
+    """Whether the sandbox that `profile` runs on `environment` reaches `url`'s host.
+
+    Claude's also reaches its agent's own `servers` where the environment allows them. OpenAI's
+    and Gemini's have the network Daimon sets them up with (`kept_environment`). The
+    self-hosted harness has its host's, unknown here, so it counts as open.
+    """
+    if profile != MANAGED_AGENTS.profile_id:
+        source = source_environment_record(environment, resource_scope(tenant_id=str(tenant_id)))
+        kept = kept_environment(profile, source.spec)
+        return network_reaches(None if kept is None else kept.network, url)
+    config = environment.config
+    if config.type != "cloud" or config.networking.type != "limited":
+        return True
+    network = config.networking
+    own = [urlsplit(server).hostname or "" for server in servers if network.allow_mcp_servers]
+    allowed = (*network.allowed_hosts, *own)
+    return network_reaches(NetworkPolicy(mode="limited", allowed_hosts=allowed), url)
 
 
 async def may_pick_environment_in(
@@ -895,6 +937,8 @@ __all__ = [
     "environment_option_value",
     "has_open_network",
     "has_unrestricted_network",
+    "network_reaches",
+    "sandbox_reaches",
     "hidden_environment_names",
     "list_environment_names",
     "load_hidden_environment_names",

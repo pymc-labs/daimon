@@ -18,6 +18,7 @@ from daimon.adapters.teams.activity_feed import ActivityFeed
 from daimon.adapters.teams.card_actions import button, submitted_fields, toast
 from daimon.adapters.teams.identity import canonical_uuid
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
+from daimon.core.confirmation import asked_by_line
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
@@ -65,6 +66,8 @@ def provider_action_card(
     ]
     if status is not None:
         body.append(RichTextBlock(inlines=[TextRun(text=title)]))
+    if line := asked_by_line(prompt.asked_by):
+        body.append(RichTextBlock(inlines=[TextRun(text=line, size="Small", is_subtle=True)]))
     if token is not None:
         body.append(
             ActionSet(

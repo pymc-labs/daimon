@@ -52,6 +52,8 @@ from daimon.core.session_snapshot import (
     desired_snapshot,
     fingerprint_identity,
     fingerprint_mutable,
+    left_serverless,
+    narrowed_agent,
     needs_chat_session,
     snapshot_from_retrieved_session,
 )
@@ -420,6 +422,7 @@ async def desired_snapshot_for(
     compare equal. A bound repo with no resolvable clone token never reaches
     here — `create_session` raises instead of mounting nothing.
     """
+    agent = narrowed_agent(agent, toolset)
     async with sessionmaker() as session:
         rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
         github = await key_mode(session, tenant_id, agent_uuid) if rows else "app"
@@ -452,14 +455,18 @@ async def desired_snapshot_for(
         if recorded is not None
         else ()
     )
-    app_urls = await effective_repo_plan(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_id=agent_uuid,
-        account_id=account_id,
-        config=github_app or GithubAppSettings(),
-        fernet=fernet,
-        excluded_repo_urls=excluded,
+    app_urls = (
+        await effective_repo_plan(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            account_id=account_id,
+            config=github_app or GithubAppSettings(),
+            fernet=fernet,
+            excluded_repo_urls=excluded,
+        )
+        if toolset.repositories
+        else ((), (), (), ())
     )
     # Token scopes are labelled only in multi mode. A surviving installation
     # still needs the helper when another installation refused its mint, and
@@ -510,7 +517,7 @@ async def desired_snapshot_for(
         daimon_rule_tools=daimon_rule_tools,
         toolset=toolset,
         legacy_memory_servers=legacy_memory_servers,
-        vault_id=None if recorded is None else recorded.vault_id,
+        vault_id=None if recorded is None or left_serverless(agent, toolset) else recorded.vault_id,
         chat_session_id=(
             None
             if recorded is not None and recorded.receiver_only and not requires_chat_session

@@ -105,6 +105,7 @@ from daimon.core.stores.thread_sessions import (
     read_session_seals,
     record_session_seals,
 )
+from daimon.core.temporary_helpers import session_money
 from daimon.core.turn.admission import (
     Admission,
     is_direct_mention_admission,
@@ -867,6 +868,7 @@ async def create_ma_session(
             relay_dm_routine=admission.dm_routine_relay,
             identity=identity,
             session_kind=kind,
+            spend_limit=session_money(admission),
         )
 
     while True:
@@ -1204,6 +1206,8 @@ async def bind_session(
     observation.thread_id = thread_id
     observation.account_id = admission.account_id
     observation.agent_id = admission.agent.id
+    # A replay begins after the event that names the lead; one that is read corrects this.
+    observation.child_threads.lead_name = admission.agent.name
     observation.is_dm = admission.private_dm_id is not None
     try:
         with observation.activate():

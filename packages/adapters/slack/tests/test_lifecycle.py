@@ -79,6 +79,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.notices import render_termination_notice
+from daimon.core.turn.outcomes import HelperLine, TurnObservation
 from daimon.core.turn.state import (
     McpServerFailure,
     TextBlock,
@@ -859,6 +860,42 @@ async def test_unchanged_running_state_rerendered_moves_the_elapsed_time(
 
     assert _post_count(fake_slack_web_client) == 1
     assert footers == ["12s\nSonnet 4.6", "24s\nSonnet 4.6"]
+
+
+async def test_helper_lines_change_while_the_agent_only_waits(fake_slack_web_client: Any) -> None:
+    """An agent waiting on its helpers sends no events: the same turn state is
+    rendered, and the debounced update shows the helpers as they stand."""
+    clock_now = [100.0]
+    lc = SlackTurnLifecycle(
+        client=fake_slack_web_client.client,
+        channel="C_TEST",
+        thread_ts="1700000000.000000",
+        cancel=asyncio.Event(),
+        author_id="U_AUTHOR",
+        agent_name="test-agent",
+        model_id="claude-sonnet-4-6",
+        register=lambda ts, event, author: None,
+        deregister=lambda ts: None,
+        clock=lambda: clock_now[0],
+    )
+    waiting = _running_tool_turn("wait_for_helpers")
+    observation = TurnObservation(async_sessionmaker(), None, "slack")
+    observation.helpers = (HelperLine("Astra", "second opinion on pricing", "running"),)
+
+    def helper_block() -> str:
+        blocks = _last_update_blocks(fake_slack_web_client)
+        return next(b["elements"][0]["text"] for b in blocks if "*Helpers*" in str(b))
+
+    with observation.activate():
+        await lc.on_render(waiting)
+        observation.helpers = (HelperLine("Astra", "second opinion on pricing", "done"),)
+        await lc.on_render(waiting)  # inside the debounce window: no write
+        assert _update_count(fake_slack_web_client) == 0
+        clock_now[0] += 12.0
+        await lc.on_render(waiting)
+
+    assert _update_count(fake_slack_web_client) == 1
+    assert helper_block() == "*Helpers*\n☑️ Astra: second opinion on pricing"
 
 
 async def test_status_ts_is_none_before_anything_is_posted(fake_slack_web_client: Any) -> None:

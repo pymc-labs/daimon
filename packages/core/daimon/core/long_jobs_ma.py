@@ -364,6 +364,7 @@ class ManagedLongJobPort:
 
     async def settle(self, job: LongJob) -> None:
         assert job.worker_session_id is not None
+        # No child threads: `create_or_find` refuses an agent with a roster.
         await settle_session(
             self.client,
             self.sm,

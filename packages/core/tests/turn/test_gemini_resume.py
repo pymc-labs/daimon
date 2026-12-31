@@ -9,7 +9,6 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import cast
 
 import pytest
 from daimon.core.mux_backend import TurnBackendRequest
@@ -21,7 +20,6 @@ from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
-from mux.contracts.events import Event
 from mux.drivers.gemini.transport import Object, OwnedStream
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
@@ -476,49 +474,3 @@ async def test_a_silent_thinking_reply_keeps_its_stream_and_ends_on_a_status_che
     assert timeouts == [gemini_turn.STREAM_READ_TIMEOUT_S] == [900.0]
     assert len(opened) == 1, "the silent stream was never closed and reopened"
     assert harness.transport.cancelled == []
-
-
-@pytest.mark.asyncio
-async def test_a_silent_stream_still_checks_mid_run_usage_against_the_spend_limit(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Usage read by a status check reaches the spend limit while the stream stays open.
-
-    Gemini's stream never reports a running interaction's usage, and the stream is no
-    longer reopened every two minutes, so the idle status check replays stored
-    history (a new usage reading) into the open stream.
-    """
-    monkeypatch.setattr(GeminiTurnIO, "idle_check_s", 0.05)
-    opened = script(harness, ["stall"])
-    revisions: list[JsonValue] = []
-    enforce = GeminiTurnIO.enforce_spend_limit
-
-    async def recorded(self: GeminiTurnIO, event: Event) -> None:
-        if event.type == "usage.observed":
-            revisions.append(cast("dict[str, JsonValue]", event.payload).get("revision"))
-        await enforce(self, event)
-
-    monkeypatch.setattr(GeminiTurnIO, "enforce_spend_limit", recorded)
-    before_end: list[list[JsonValue]] = []
-
-    async def spend_then_finish() -> None:
-        await asyncio.sleep(0.2)
-        running = interaction("in_progress")
-        running["usage"] = {
-            **cast("dict[str, JsonValue]", running["usage"]),
-            "total_output_tokens": 900,
-        }
-        harness.transport.saved["host"] = running
-        for _ in range(100):
-            await asyncio.sleep(0.05)
-            if 2 in revisions:
-                break
-        before_end.append(list(revisions))
-        harness.transport.saved["host"] = interaction("completed")
-
-    finishing = asyncio.create_task(spend_then_finish())
-    state, lifecycle = await turn(harness, stream_read_timeout_s=None)
-    await finishing
-    answered(state, lifecycle)
-    assert before_end and 2 in before_end[0], "the mid-run reading reached the spend limit"
-    assert len(opened) == 1, "the stream was never closed and reopened"

@@ -4,7 +4,7 @@ Daimon records model usage and checks each tenant's balance before work runs. Ad
 
 ## What is metered
 
-The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls that use a model for media or classification are metered too.
+The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls by the copies and subagents Claude runs inside a reply are debited too. Calls that use a model for media or classification are metered too.
 
 A self-hosted request on a model priced by report is billed the cost its gateway reports, and on any other model its listed rates, plus the [infrastructure cost](self-hosted-harness.md#connect-daimon-to-a-harness) you set. A reported cost above ten times what the listed rates allow, as admitted, bills that bound instead. The request logs a warning, and `daimon usage turns` counts it under `capped_calls`.
 

@@ -21,7 +21,6 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
@@ -54,7 +53,7 @@ from mux.contracts.resources import (
     SkillUploadFile,
 )
 from mux.errors import MuxError, ProviderError
-from mux.profiles import INLINE_REUSE, PERSISTENT_WORKSPACE, network_effect
+from mux.profiles import INLINE_REUSE, PERSISTENT_WORKSPACE
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -939,6 +938,7 @@ def fetches_skill_files(request: ProviderPreparationRequest, profile: Profile) -
     execution), set up as the source's environment with egress that reaches Daimon's app
     host. A sandbox set up otherwise, as an operator's own OpenAI environment, is not
     Daimon's to know, so it gets no command."""
+    from daimon.core.channel_environments import network_reaches
     from daimon.core.turn.runtime_manifest import represented_source
 
     root, source = request.deps.mcp.app_root_url, request.source
@@ -952,11 +952,7 @@ def fetches_skill_files(request: ProviderPreparationRequest, profile: Profile) -
     kept = None if represented is None else represented.environment
     if represented is None or not represented.provider_execution or kept is None:
         return False
-    network = network_effect(kept.network)
-    host = urlsplit(root).hostname
-    return network.mode == "unrestricted" or (
-        network.mode == "limited" and host in network.allowed_hosts
-    )
+    return network_reaches(kept.network, root)
 
 
 async def _tell_missing_skills(

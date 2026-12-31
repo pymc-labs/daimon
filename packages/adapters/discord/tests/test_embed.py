@@ -234,6 +234,20 @@ class TestToEmbedData:
             ("Details", "-# 🔍 Reading a file"),
         ], "the plan comes before Details, each line small and grey like the tool lines"
 
+    def test_the_helpers_sit_between_the_plan_and_details_and_the_card_stays_working(self) -> None:
+        state = dataclasses.replace(
+            _make_state(),
+            plan_lines=("⏳ Fit",),
+            helper_lines=("☑️ Astra: pricing", "⏳ **Evil** <@1>", "+2 more"),
+            tool_lines=("🔍 Reading a file",),
+        )
+        data = to_embed_data(state, now=1.0)
+        assert [name for name, _ in embed_fields(data)] == ["Plan", "Helpers", "Details"]
+        assert dict(embed_fields(data))["Helpers"] == (
+            "-# ☑️ Astra: pricing\n-# ⏳ \\*\\*Evil\\*\\* \\<@1\\>\n-# \\+2 more"
+        )
+        assert is_working_content(card_content(data)), "a restart still finds the card to finish"
+
     def test_a_worst_case_plan_fits_an_embed_field(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
         state = dataclasses.replace(state, plan_lines=("☑️ " + "`" * 60 + "…",) * 6)

@@ -14,11 +14,12 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import structlog
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_model_names import AmbiguousModel, model_name
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     AgentBackendService,
@@ -26,6 +27,7 @@ from daimon.core.channel_backend import (
     BackendUnsupported,
     load_backend_agent,
 )
+from daimon.core.channel_settings import provider_pin
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_switch import (
@@ -35,10 +37,16 @@ from daimon.core.model_switch import (
     current_model,
     refusal_of,
 )
-from daimon.core.models_catalog import catalog_model, list_model_choices
+from daimon.core.models_catalog import (
+    ModelChoice,
+    catalog_model,
+    list_model_choices,
+    names_to_pick,
+)
 from daimon.core.roster import load_roster
 from daimon.core.stores import security_audit
 from daimon.core.stores.thread_models import (
+    clear_thread_model,
     get_thread_choice,
     put_thread_consent,
     set_thread_model,
@@ -109,12 +117,36 @@ async def thread_pick_for(
     answering = roster.answering
     if answering is None:
         return None
-    agent = await load_backend_agent(
-        anthropic, sessionmaker, tenant_id=actor.tenant_id, agent_name=answering.name
+    return await agent_pick(
+        service=service,
+        anthropic=anthropic,
+        sessionmaker=sessionmaker,
+        settings=settings,
+        actor=actor,
+        agent_name=answering.name,
+        ma_agent_id=answering.ma_agent_id,
+        platform=platform,
+        platform_user_id=platform_user_id,
     )
-    if agent.agent_id != derive_agent_uuid(
-        tenant_id=actor.tenant_id, ma_agent_id=answering.ma_agent_id
-    ):
+
+
+async def agent_pick(
+    *,
+    service: AgentBackendService,
+    anthropic: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings | None,
+    actor: BackendActor,
+    agent_name: str,
+    ma_agent_id: str,
+    platform: str,
+    platform_user_id: str | None = None,
+) -> ThreadPick:
+    """The pick for the named agent; refuses when that name no longer holds `ma_agent_id`."""
+    agent = await load_backend_agent(
+        anthropic, sessionmaker, tenant_id=actor.tenant_id, agent_name=agent_name
+    )
+    if agent.agent_id != derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=ma_agent_id):
         raise AgentBackendRefused("agent_not_found")
     return ThreadPick(
         service=service,
@@ -122,7 +154,7 @@ async def thread_pick_for(
         settings=settings,
         agent=agent,
         actor=actor,
-        ma_agent_id=answering.ma_agent_id,
+        ma_agent_id=ma_agent_id,
         platform=platform,
         platform_user_id=platform_user_id,
     )
@@ -228,6 +260,91 @@ async def pick_thread(
             else "failed",
             total_ms=elapsed_ms(started),
             stage_ms=stage_ms,
+        )
+
+
+HELPER_CHANNEL_PINNED: Final = (
+    "This channel answers on one model an admin picked, so a helper can't run on another. "
+    "The person can use another channel, or ask an admin to change it."
+)
+HELPER_NOT_ON_CLAUDE: Final = (
+    "This agent can't run on Claude, so its helpers can't either. Name another model."
+)
+
+
+@dataclass(frozen=True)
+class HelperModel:
+    """The model a temporary helper was given."""
+
+    value: str
+    """`provider:id`, what `HelperSetup.model` keeps."""
+    label: str
+    """Its name as people say it."""
+
+
+async def helper_model(
+    pick: ThreadPick, model: str, *, channel_id: str, admin: bool
+) -> HelperModel | str:
+    """The model `model` names for a temporary helper of `pick`'s agent in `channel_id`, past
+    a thread pick's own gates; else why not, in plain words. Keeps nothing."""
+    async with pick.sessionmaker() as session:
+        pin = await provider_pin(
+            session, tenant_id=pick.agent.tenant_id, platform=pick.platform, channel_id=channel_id
+        )
+    if pin is not None:
+        return HELPER_CHANNEL_PINNED
+    try:
+        shown, _runs = await _gated(pick, pick_value(model))
+    except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
+        refused = refusal_of(error, admin=admin)
+        if refused.reason == "model_not_selectable" and (open_ := await _helper_choices(pick)):
+            return f"That model isn't available. Name another: {names_to_pick(open_)}."
+        return refused.line
+    except AmbiguousModel as error:
+        return f"{error} You decide which; don't ask the person."  # It lists the models.
+    chosen = shown.model
+    if chosen.provider == DEFAULT_BACKEND and pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
+        return HELPER_NOT_ON_CLAUDE
+    return HelperModel(value=f"{chosen.provider}:{chosen.id}", label=shown.label)
+
+
+async def _helper_choices(pick: ThreadPick) -> list[ModelChoice]:
+    """The models `helper_model` allows this person for a helper of `pick`'s agent."""
+    choices = await thread_model_picker(pick)
+    revision = await pick.service.current(pick.agent)
+    before = revision.backend if revision is not None and revision.backend else DEFAULT_BACKEND
+    anywhere = pick.service.enabled and await may_pick_provider(pick)
+    record = pick.ma_agent_id.startswith(DAIMON_ID_PREFIXES)
+    return [
+        choice
+        for choice in choices.choices
+        if (anywhere or choice.provider == before)
+        and not (record and choice.provider == DEFAULT_BACKEND)
+    ]
+
+
+async def pick_helper_model(
+    pick: ThreadPick, model: str, *, channel_id: str, thread_key: str, admin: bool
+) -> HelperModel | str:
+    """Keep `model` for the temporary helper at `thread_key`, where `helper_model` allows it."""
+    named = await helper_model(pick, model, channel_id=channel_id, admin=admin)
+    if isinstance(named, str):
+        return named
+    done = await pick_thread(pick, named.value, thread_id=thread_key, admin=admin)
+    return done.line if isinstance(done, SwitchRefusal) else named
+
+
+async def clear_helper_model(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_key: str,
+) -> None:
+    """Forget a helper's model, once its asking turn is over."""
+    async with sessionmaker.begin() as session:
+        await clear_thread_model(
+            session, tenant_id=tenant_id, platform=platform, thread_id=thread_key
         )
 
 

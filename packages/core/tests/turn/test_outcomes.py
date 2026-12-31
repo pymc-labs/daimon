@@ -26,7 +26,13 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_outcomes import OutcomeRecord, list_for_tenant, record
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.outcomes import TurnObservation, drain_outcomes, observe_turn, record_refusal
+from daimon.core.turn.outcomes import (
+    SideCost,
+    TurnObservation,
+    drain_outcomes,
+    observe_turn,
+    record_refusal,
+)
 from daimon.core.turn.persistence import current_persistence
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.termination import TerminationReason
@@ -789,6 +795,19 @@ def test_billed_cost_is_the_marked_up_sum_of_the_turns_calls() -> None:
     )
     turn.note_usage(_call(tenant_id, "c").model_copy(update={"output_tokens": None}))
     assert turn.billed_cost(Decimal(2)) is None, "one unpriced call makes the total unknown"
+
+
+def test_what_helpers_cost_is_counted_apart_from_the_turns_own_calls() -> None:
+    tenant_id = uuid.uuid4()
+    turn = TurnObservation(async_sessionmaker(), tenant_id, "web", session_id="session")
+    turn.note_usage(_call(tenant_id, "a"), metered=True)
+    assert turn.side_cost(Decimal(2)) == (0, True), "no helper, nothing more to show"
+    turn.side_costs["helper"] = SideCost(Decimal("0.5"))
+    turn.side_costs["copy"] = SideCost(Decimal("0.25"))
+    assert turn.side_cost(Decimal(2)) == (Decimal("1.500000"), True)
+    assert turn.billed_cost(Decimal(2)) == Decimal("0.021000"), "the turn's own row leaves it out"
+    turn.side_costs["late"] = SideCost(None)
+    assert turn.side_cost(Decimal(2)) == (Decimal("1.500000"), False), "one is not known yet"
 
 
 @pytest.mark.parametrize(

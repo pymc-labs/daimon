@@ -951,9 +951,9 @@ async def run_turn_impl(
             _bound_usage_record = usage_record
 
             async def _record(
-                *, event: BetaManagedAgentsSpanModelRequestEndEvent | WebSearchCall
+                *, event: BetaManagedAgentsSpanModelRequestEndEvent | WebSearchCall, **child: object
             ) -> None:
-                await _bound_usage_record(event=event)
+                await _bound_usage_record(event=event, **child)
 
             billing = Billed(record=_record)
         else:

@@ -3474,6 +3474,14 @@ class TurnOrigin(Base):
     self_helpers: Mapped[FalseFlag]
     # A helper turn's own session key, when the helper's agent id does not give it.
     helper_key: Mapped[str | None]
+    # The capability in the asking agent's links to the folder it shares with its helpers.
+    # Set by the process that serves the turn's asks, so it also says that process knows
+    # lanes and temporary helpers: the release before it set none. No index: this table
+    # holds running turns only.
+    helper_folder_token: Mapped[str | None]
+    # The asking agent's own sandbox can't reach that folder: its network doesn't allow
+    # Daimon's address, so its tools say so instead of handing it the commands.
+    helper_folder_blocked: Mapped[FalseFlag]
     # Set at admission, never by a caller: the turn may read a limited room its person can
     # read themselves (`daimon.core.authz`, READ_CHANNEL). True only for an interactive owner
     # DM turn and a routine fired by the scheduler's owner-DM path.
@@ -3521,10 +3529,20 @@ class HelperAsk(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     tenant_id: Mapped[uuid.UUID]
     origin_id: Mapped[uuid.UUID]
+    # The agent the helper runs as: the asking agent itself for a copy or a temporary helper.
     helper_agent_id: Mapped[str]
     helper_name: Mapped[str]
+    # The helper's own conversation, when its agent id does not give it: a copy's or a
+    # temporary helper's (`HelperAskRow.conversation`).
+    lane: Mapped[str | None]
+    # The helper's job in a few words, for the progress card.
+    title: Mapped[str | None]
+    # How the asking agent set up a temporary helper (`HelperSetup`); null for any other.
+    setup: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     message: Mapped[str]
     status: Mapped[str] = mapped_column(server_default=text("'queued'"))
+    # The asking agent stopped it; it stays running until its turn has ended.
+    stop_requested: Mapped[bool] = mapped_column(server_default=text("false"))
     reply: Mapped[str | None]
     created_at: Mapped[datetime]
     finished_at: Mapped[datetime | None]
@@ -3535,6 +3553,35 @@ class HelperAsk(Base):
         JSONB, server_default=text("'[]'::jsonb")
     )
     files_token: Mapped[str | None]
+
+
+class HelperFolderFile(Base):
+    """One file in the folder a running turn's agent shares with its helpers.
+
+    Lives as long as the asking turn's origin: the cascade removes it with that origin.
+    """
+
+    __tablename__ = "helper_folder_files"
+    __table_args__ = (
+        PrimaryKeyConstraint("origin_id", "path", name="pk_helper_folder_files"),
+        ForeignKeyConstraint(["origin_id"], ["turn_origins.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
+    )
+
+    origin_id: Mapped[uuid.UUID]
+    path: Mapped[str]
+    tenant_id: Mapped[uuid.UUID]
+    content: Mapped[bytes]
+    size: Mapped[int]
+    sha256: Mapped[str]
+    # Hashes of the versions this one replaced: a whole-folder upload carries copies of
+    # files its sender never touched, and must not put an old version back.
+    old_sha256s: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
+    # A deleted file keeps its row, emptied: its hashes tell an old copy of it from a new file.
+    deleted: Mapped[FalseFlag]
+    # The ask whose helper wrote this version; null when the asking agent did.
+    ask_id: Mapped[uuid.UUID | None]
+    updated_at: Mapped[TsNow]
 
 
 class SharedChannel(Base):
@@ -5657,13 +5704,15 @@ class SessionSettleState(Base):
     `settle_requested_at` is written before the send and `settle_turn_event_id`
     (the send's own `user.message`) once it is accepted; both are cleared when
     that turn has been settled (`daimon.core.usage_sweep`). `covered_through`
-    is read only on the reserved cutoff rows: `backlog-cutoff`, when this
-    settle path was deployed, and `web-search-cutoff`, when search billing
-    was. `unattended_turn_event_id` is the latest turn an agent-chat send
-    started (`unattended_turn`), never cleared by a settle. The `agent_chat_*`
-    columns say who drives the session, which sends were recorded and where the
-    session came from (`daimon.core.agent_chat_requester`); the settle columns are
-    billing state and never decide that.
+    is how far a session's child threads are billed (`child_threads_covered`);
+    on the reserved cutoff rows it is a deploy time: `backlog-cutoff` this
+    settle path's, `web-search-cutoff` search billing's and
+    `child-threads-cutoff` child thread billing's.
+    `unattended_turn_event_id` is the latest turn an agent-chat send started
+    (`unattended_turn`), never cleared by a settle. The `agent_chat_*` columns say
+    who drives the session, which sends were recorded and where the session came
+    from (`daimon.core.agent_chat_requester`); the settle columns are billing
+    state and never decide that.
 
     The table keeps its original name; the former catch-up's cursor columns
     are no longer mapped and are dropped later. Private to

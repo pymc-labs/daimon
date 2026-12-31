@@ -45,7 +45,7 @@ from daimon.core.turn.gemini_state import (
     SQLiteFlashAccounting,
     SQLiteGeminiStorage,
 )
-from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier, spend_hearer
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.runtime_manifest import (
     ApiKeyEnvironment,
@@ -732,6 +732,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         request.deps.gemini_daily_model_cap_usd,
         key=provider_key,
     )
+    hear, spend_price = spend_hearer(request), prices.get(revision.model)
     runtime = TurnRuntime(
         transport_factory=transport,
         provider_key=provider_key,
@@ -752,12 +753,13 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
             prices,
             known_infrastructure_usd(PROFILE),
             spend_guard=None
-            if plan.spend_limit_usd_cents is None or (price := prices.get(revision.model)) is None
+            if spend_price is None or (plan.spend_limit_usd_cents is None and hear is None)
             else SpendGuard(
                 limit_cents=plan.spend_limit_usd_cents,
-                price=price,
+                price=spend_price,
                 notify=spend_cap_notifier(request),
                 provider=INLINE_REUSE.provider,
+                hear=hear,
             ),
         ),
     )

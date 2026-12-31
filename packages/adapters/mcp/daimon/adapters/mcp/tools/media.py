@@ -285,8 +285,8 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
         turn; posting it into that thread with this tool delivers a duplicate.
         Use this tool for a file you were asked to post to a channel or thread
         you were not invoked from, or from a scheduled routine, which has no
-        reply to attach to. It is also how you pass a helper a file: pass the
-        handle id in ``ask_helper``'s ``files``.
+        reply to attach to. Not for a helper: give it a file through the folder you
+        share with it (see ``ask_helper``).
 
         The intent words are in this first line on purpose: an agent looking
         for "post a file" has to find this tool by search and read where the
@@ -325,8 +325,8 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
             f"they did not name, and never the thread you were invoked from: a "
             f"file for that chat goes in /mnt/session/outputs instead, unless it is on "
             f"a cloud computer: then post it there. Max "
-            f"{MAX_UPLOAD_BYTES // 1_000_000} MB; the URL is single-use. To send "
-            f"it to a helper instead, pass the handle id in `ask_helper`'s `files`."
+            f"{MAX_UPLOAD_BYTES // 1_000_000} MB; the URL is single-use. A helper gets "
+            f"files through the folder you share with it, as `ask_helper` says."
         )
 
     @mcp.tool(name="attach", description=ATTACH_TEXT)

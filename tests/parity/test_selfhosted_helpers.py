@@ -70,7 +70,7 @@ async def _asked(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         seen.append(anthropic_disabled())
-        return "done", "ok", None
+        return "done", "ok"
 
     request = SimpleNamespace(
         tenant_id=tenant.id, platform="slack", channel_id="C1", external_user_id="U1"
@@ -86,7 +86,7 @@ async def _asked(
         runner=runner,
     )
     with without_anthropic() if asker_guarded else nullcontext():  # the asking turn's own guard
-        await desk._answer(ask, asyncio.Event(), None)  # pyright: ignore[reportPrivateUsage]
+        await desk._answer(ask, asyncio.Event())  # pyright: ignore[reportPrivateUsage]
     return seen[0], ask
 
 

@@ -88,6 +88,7 @@ from daimon.core.session_snapshot import (
     has_daimon_toolset,
     hash_mcp_servers,
     hash_tools,
+    narrowed_agent,
     needs_chat_session,
     refreshed_unavailable_state,
     session_mcp_servers,
@@ -323,6 +324,7 @@ async def apply_update_ops(
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="session_update_ops:apply_update_ops"
     )
+    agent = narrowed_agent(agent, toolset)
     snapshot = recorded
     receiver_only = recorded.receiver_only
     receiver_vault_id = recorded.receiver_vault_id
@@ -447,13 +449,15 @@ async def apply_update_ops(
                     # The live session's skills, which it keeps until `/new`.
                     has_skills=snapshot_has_skills(recorded),
                 )
-                await record_enabled_daimon_tools(
-                    sessionmaker,
-                    tenant_id=tenant_id,
-                    agent_id=agent_uuid,
-                    tools=[tool.model_dump(mode="json") for tool in tools],
-                    agent_version=agent.version,
-                )
+                # The record is the agent's, never a narrowed session's.
+                if toolset.servers is None:
+                    await record_enabled_daimon_tools(
+                        sessionmaker,
+                        tenant_id=tenant_id,
+                        agent_id=agent_uuid,
+                        tools=[tool.model_dump(mode="json") for tool in tools],
+                        agent_version=agent.version,
+                    )
                 promotes_receiver = scoped_vault is not None and needs_chat_session(
                     agent, uses_receiver_session_credentials=True, toolset=toolset, hidden=hidden
                 )

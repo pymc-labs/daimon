@@ -645,6 +645,8 @@ async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(host):
     io, wire, persistence, told = await _capped(host, limit_cents=1)
     # 100 input and 20 output tokens at $1000/M is $0.12 = 12 cents.
     source = await io.open_stream(read_timeout_s=2)
+    said = await source.__anext__()
+    assert said.native.type == "agent.message", "what came with the cost is handed on first"
     with pytest.raises(InterruptedDuringRecovery):
         await source.__anext__()
     assert told == ["notified"]
@@ -653,10 +655,27 @@ async def test_a_turn_over_the_spend_limit_is_cancelled_and_told(host):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit_cents", [100, 1])
+async def test_a_finished_answer_is_handed_on_whatever_it_cost(host, limit_cents):
+    io, wire, persistence, told = await _capped(host, limit_cents=limit_cents)
+    wire.turns[-1], wire.running = turn("root"), False
+    wire.live.append(wire.event("turn.completed", "done", turn=turn("root")))
+    source = await io.open_stream(read_timeout_s=2)
+    frames = [await source.__anext__() for _ in range(2)]
+    await source.close()
+    assert [frame.normalized.type for frame in frames] == ["agent.message", "session.turn_ended"]
+    assert told == [] and not wire.cancelled
+    assert bool(persistence.operations) is (limit_cents == 1)
+
+
+@pytest.mark.asyncio
 async def test_a_turn_under_the_spend_limit_runs_on(host):
     io, wire, persistence, told = await _capped(host, limit_cents=100)
+    more = message("more", "root", "more of it")
+    wire.live.append(wire.event("turn.item.done", "more-event", turn_id="root", item=more))
     source = await io.open_stream(read_timeout_s=2)
-    await source.__anext__()
+    for _ in range(2):  # the second read asks what the first one cost
+        await source.__anext__()
     await source.close()
     assert told == [] and not persistence.operations
 
@@ -677,6 +696,28 @@ async def test_the_guard_polls_the_meter_at_most_once_an_interval():
     assert reads == [0.0, 5.0]
     with pytest.raises(ValueError):
         SpendGuard(limit_cents=0, price=_price(), notify=notify)
+
+
+@pytest.mark.asyncio
+async def test_a_guard_with_no_limit_tells_each_new_cost_and_stops_nothing(host):
+    io, _, wire, persistence = host
+    io = OpenAITurnIO(io._backend, SCOPE, SESSION, persistence=persistence, root_turn_id="root")
+    wire.turns.append(turn("root", "in_progress"))
+    heard: list[Decimal] = []
+
+    async def notify() -> None:
+        raise AssertionError("nothing was stopped, so nobody is told")
+
+    guard = SpendGuard(
+        limit_cents=None, price=_price(), notify=notify, interval_s=0, hear=heard.append
+    )
+    # 100 input and 20 output tokens at $1000/M is $0.12; then 50 more are written.
+    for _ in range(2):
+        assert await guard.exceeded(io.replay_usage) is False
+    wire.turns[-1]["usage"] = {**wire.turns[-1]["usage"], "output_tokens": 70}
+    assert await guard.exceeded(io.replay_usage) is False
+    assert heard[0] < heard[1] and len(heard) == 2, "the same cost again is no news"
+    assert heard[1] - heard[0] == Decimal("0.05")
 
 
 @pytest.mark.asyncio

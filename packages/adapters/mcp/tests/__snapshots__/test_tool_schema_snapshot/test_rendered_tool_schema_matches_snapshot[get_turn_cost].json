@@ -1,6 +1,7 @@
 {
   "description": [
-    "Return a turn's raw provider cost, before markup.",
+    "Return a turn's raw provider cost, before markup, with its searches and the copies",
+    "of itself it ran.",
     "",
     "Pass the ``turn_started_at``/``turn_event_id`` returned by",
     "``start_turn`` or ``continue_turn``. It sums the turns started since",
@@ -9,7 +10,7 @@
     "not on every poll. Returns ``{\"cost_usd\": \"<decimal string>\" | None,",
     "\"event_count\": <int>}``, with ``\"estimated\": true`` when part of it",
     "is an estimate of a request not measured yet. ``cost_usd`` is",
-    "``None`` when the session's model has no pricing row (never zero —",
+    "``None`` when a model it used has no pricing row (never zero —",
     "zero would falsely claim the turn was free). This figure is NOT expected",
     "to equal the team ledger's debit for the same turn: the ledger applies",
     "``settings.billing.markup`` on top of it."

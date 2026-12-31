@@ -215,7 +215,7 @@ class TemplateMCPCredential:
             expected = expected | step_tools_for(admission.hold)
         toolset = admission.toolset
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
-        hidden = toolset.hidden_daimon_tools
+        hidden = toolset.hidden_host_tools
         fire = current_routine_fire()
         provider = TEMPLATE_TURN_PROVIDERS.get(self._label)
         hosted_dm_fire = (

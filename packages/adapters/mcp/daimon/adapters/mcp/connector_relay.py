@@ -1491,6 +1491,7 @@ class ConnectorRelay:
             # Only the person who asked presses: read who that is, never a claim.
             person = await get_account_with_tenant(session, account_id=turn.requester)
             own = await own_turn(session, origin, now=self._clock())
+            helper = await host_calls.helper_reference(session, origin)
         if person is None or person.tenant_id != turn.tenant_id or not person.platform_user_id:
             return _tool_text(REFUSED_TEXT)
         now = self._clock()
@@ -1517,6 +1518,7 @@ class ConnectorRelay:
                     "args": args,
                     "admin": False,
                     host_calls.OWN_TURN: own,
+                    **helper,
                     **({ASKED: asked} if asked is not None else {}),
                 },
                 expires_at=now + timedelta(seconds=timeout),

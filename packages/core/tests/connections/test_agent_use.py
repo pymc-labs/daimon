@@ -1004,6 +1004,32 @@ async def test_only_the_watch_of_the_turn_s_person_and_agent_gives_a_task(world:
         assert turn.task is None, kwargs
 
 
+async def test_a_helper_uses_what_the_person_who_asked_may_use_and_asks_them_nothing(
+    world: World,
+) -> None:
+    now = datetime.now(UTC)
+    turns: list[AgentTurn] = []
+    async with world.sessions.begin() as s:
+        asking: uuid.UUID | None = None
+        for _ in ("the turn that asks", "its helper"):
+            made = await create_origin(
+                s, tenant_id=world.tenant.id, account_id=world.asker.id, platform=world.platform,
+                parent_channel_id="dm:1", thread_id="dm:1", responder_ma_agent_id=AGENT,
+                responder_name="Analyst", configuration_target_ma_agent_id=None,
+                configuration_target_name=None, role=Role.USER, expires_at=now + timedelta(days=1),
+                now=now, sender_foreign=False, shared_channel=False, attended=True,
+                helper_of=asking,
+            )  # fmt: skip
+            made = made.model_copy(update={"human_invocation": True})
+            place = of_turn(made, person=world.asker.id, asker_user_id="u1", held=None)
+            turns.append(await rule.turn_of(s, made, place, now=now))
+            asking = made.id
+    own, helper = turns
+    assert own.asks and not helper.asks
+    assert helper.person == own.person
+    assert _keys(await world.ready(helper)) == _keys(await world.ready(own)) != []
+
+
 A_CHANNEL, B_CHANNEL = "100", "200"
 OTHER = replace(ROOM, room_id=B_CHANNEL)
 

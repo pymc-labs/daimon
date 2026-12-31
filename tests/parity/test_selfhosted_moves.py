@@ -32,10 +32,11 @@ from daimon.core.switch_cards import move_this_thread
 from daimon.core.thread_model_flow import build_thread_pick, pick_thread_model, thread_actor
 from daimon.core.thread_release import caller_slot
 from daimon.core.turn import openai_deployment
-from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.drivers.openai import mcp_auth, vaults
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
     list_response,
@@ -47,7 +48,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from packages.core.tests.turn.test_openai_full_source import FullWire
 from packages.core.tests.turn.test_openai_runtime_transport import clients_for
-from packages.core.tests.turn.test_openai_tenant_environment import DEPLOYMENT, FakeEnvironments
+from packages.core.tests.turn.test_openai_tenant_environment import DEPLOYMENT
+from packages.core.tests.turn.test_template_environment import SetupEnvironments
 
 from .selfhosted_e2e import (
     ASK,
@@ -91,6 +93,13 @@ class ClaudeWire:
     prompts: list[str] = field(default_factory=list)
     uploaded: list[bytes] = field(default_factory=list)
     mounted: list[bytes] = field(default_factory=list)
+    calls: list[httpx.Request] = field(default_factory=list)
+    copies: FakeSessionsState = field(default_factory=lambda: FakeSessionsState(ma=FakeMAState()))
+    """The shared stand-in: it lists a session's events, and the threads of the copies it
+    runs (`threads`, `thread_events`)."""
+
+    def __post_init__(self) -> None:
+        self.copies.events = self.events
 
     def client(self, tenant_id: uuid.UUID, mcp_url: str) -> Any:
         self.agent = ma_agent(
@@ -106,12 +115,13 @@ class ClaudeWire:
         self.agent.model.id = CLAUDE[1]
         self.environment = ma_environment(tenant_id=tenant_id)
         self.environment.metadata["daimon_name"] = "e2e"
-        router = MARouter()
+        router = self.router = MARouter()
         router.add_agent_list(self.agent)
         router.add_agent(self.agent)
         router.add_environment(self.environment)
         router.add_environment_list(self.environment)
         session = r"/v1/sessions/([^/]+)"
+        listed = make_fake_sessions_handler(self.copies)
         for method, path, handler in (
             ("GET", r"/v1/vaults(/.*)?", lambda *_: list_response([])),
             ("POST", r"/v1/vaults(/.*)?", self._vault),
@@ -120,14 +130,26 @@ class ClaudeWire:
             ("POST", r"/v1/files", self._upload),
             ("POST", r"/v1/sessions", self._create),
             ("GET", session, lambda _, m: httpx.Response(200, json=self.sessions[m[1]])),
-            ("POST", session, lambda c, m: self._configured(m[1], json.loads(c.content)["agent"])),
-            ("GET", rf"{session}/events", lambda _, m: list_response(self.events[m[1]])),
+            ("POST", session, lambda c, m: self._configured(m[1], json.loads(c.content))),
+            ("POST", rf"{session}/archive", self._archive),
+            ("GET", rf"{session}/events", lambda call, _: listed(call)),
             ("GET", rf"{session}/events/stream", lambda _, m: sse_response(self.events[m[1]][-3:])),
             ("POST", rf"{session}/events", self._send),
             ("POST", rf"{session}/resources", self._mount),
+            ("GET", rf"{session}/threads(/.*)?", lambda call, _: listed(call)),
         ):
             router.add(method, path, handler)
-        return build_fake_anthropic(router.dispatch)
+        return build_fake_anthropic(self._called)
+
+    def _called(self, call: httpx.Request) -> httpx.Response:
+        self.calls.append(call)
+        return self.router.dispatch(call)
+
+    def _archive(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if self.sessions[match[1]]["status"] == "running":  # synthetic: no probe has seen it
+            return httpx.Response(400, json={"type": "error", "error": {"type": "api_error"}})
+        self.sessions[match[1]]["archived_at"] = NOW
+        return httpx.Response(200, json=self.sessions[match[1]])
 
     def _vault(self, call: httpx.Request, match: re.Match[str]) -> httpx.Response:
         kind = "vault_credential" if match[1] else "vault"
@@ -152,14 +174,24 @@ class ClaudeWire:
             environment_id=self.environment.id,
             metadata=json.loads(call.content).get("metadata"),
         )
-        self.sessions[made.id] = made.model_dump(mode="json")
+        self.copies.sessions[made.id] = made
+        held = self.sessions[made.id] = made.model_dump(mode="json")
+        if self.agent.multiagent is not None:  # its roster here is only ever itself
+            held["agent"]["multiagent"] = {"type": "coordinator", "agents": [{**held["agent"]}]}
+        self.sessions[made.id]["usage"]["list_cost"] = {"amount": "0", "currency": "USD"}
         self.events[made.id] = []
-        return self._configured(made.id, json.loads(call.content).get("agent"))
+        return self._configured(made.id, json.loads(call.content))
 
-    def _configured(self, session: str, agent: Any) -> httpx.Response:
-        """The session with the tools and servers `agent` gives it, each as Claude reads it back."""
+    def _configured(self, session: str, asked: dict[str, Any]) -> httpx.Response:
+        """The session with what `asked` gives it, each as Claude reads it back."""
+        if "budget" in asked:
+            self.sessions[session]["budget"] = asked["budget"]
+        agent = asked.get("agent", {})
         held = self.sessions[session]["agent"]
         held |= {key: agent[key] for key in ("tools", "mcp_servers", "skills") if key in agent}
+        if "model" in agent:
+            named = agent["model"]
+            held["model"] |= {"id": named} if isinstance(named, str) else named
         return httpx.Response(200, json=self.sessions[session])
 
     def _mount(self, call: httpx.Request, _: re.Match[str]) -> httpx.Response:
@@ -183,14 +215,6 @@ class ClaudeWire:
         return httpx.Response(200, json={"data": events[:1]})
 
 
-class _Environments(FakeEnvironments):
-    def _environment(self, tenant_id: str, name: str) -> Any:
-        made = super()._environment(tenant_id, name)
-        project = DEFAULT_PROJECT
-        native = {"id": "native-template", "account_scope_id": project}
-        return made.model_copy(update={"ref": made.ref.model_copy(update=native)})
-
-
 @dataclass
 class Moves:
     """The team's Claude agent, which may run on any provider, answering `THREAD`."""
@@ -199,6 +223,8 @@ class Moves:
     claude: ClaudeWire
     openai: FullWire
     settings: Settings
+    sandboxes: SetupEnvironments
+    """The environments made at OpenAI."""
     sent: int = 0
 
     async def choose(self, how: str, to: Choice) -> None:
@@ -337,10 +363,10 @@ async def moves(
     claude = ClaudeWire()
     async with selfhosted_e2e(sm, tmp_path, monkeypatch, claude=claude.client) as e2e:
         monkeypatch.setenv(DEFAULT_KEY_ENV["openai"], "offline")
-        openai = FullWire(str(e2e.tenant_id))
+        openai, sandboxes = FullWire(str(e2e.tenant_id)), SetupEnvironments()
         clients_for(monkeypatch, openai.handle)
         monkeypatch.setattr(openai_deployment, "_deployment_id", AsyncMock(return_value=DEPLOYMENT))
-        monkeypatch.setattr(openai_deployment, "_environments", lambda *_: _Environments())
+        monkeypatch.setattr(openai_deployment, "_environments", lambda *_: sandboxes)
         async with sm.begin() as db:
             await scoped_config_write.set_fields(
                 db,
@@ -355,7 +381,7 @@ async def moves(
             turn=TurnSettings(channel_backends=True, agent_backends=True),
             _env_file=None,
         )
-        yield Moves(e2e, claude, openai, settings)
+        yield Moves(e2e, claude, openai, settings, sandboxes)
 
 
 @pytest.mark.parametrize("how", ["setting", "thread pick", "confirmed switch"])

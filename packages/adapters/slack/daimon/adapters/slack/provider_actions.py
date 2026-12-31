@@ -17,6 +17,7 @@ from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.core.access_policy import real_thread_id
 from daimon.core.agent_identity import AgentIdentity
+from daimon.core.confirmation import asked_by_line
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
@@ -61,6 +62,8 @@ def action_blocks(
     ]
     if status is not None:
         blocks.append({"type": "section", "text": {"type": "plain_text", "text": title}})
+    if line := asked_by_line(prompt.asked_by):
+        blocks.append({"type": "context", "elements": [{"type": "plain_text", "text": line}]})
     if token is not None:
         blocks.append(
             {

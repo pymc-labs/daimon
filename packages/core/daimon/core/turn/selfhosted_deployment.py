@@ -15,8 +15,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 import structlog
+from daimon.core.temporary_helpers import SEARCH_REFUSED, HelperRefused, narrowed_target
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier, spend_hearer
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -27,7 +29,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
 from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
-from mux.drivers.selfhosted.wire import Workers
+from mux.drivers.selfhosted.wire import BUILTIN_TOOLS, Workers
 from mux.errors import ProviderError, ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
@@ -171,6 +173,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     # A turn that runs its agent's source serves that spec on the setup's harness record.
     agent_origin = serves_source(request.admission)
     served = request.target_spec if agent_origin else None
+    limits = request.admission.limits
     if agent_origin and served is None:
         raise AdmissionDenied(reason="backend_unsupported")
     if not agent_origin and (
@@ -198,7 +201,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     isolated = isolated_chat(request.admission)
     if isolated and not agent_origin:
         raise AdmissionDenied(reason="backend_unsupported")
+    # Only servers read the reply's MCP credential, so one with none of them mints none.
+    serverless = isolated or (limits is not None and DAIMON_SERVER_NAME not in limits.servers)
     tariff = SelfhostedTariff.offered(turn.model, setup)
+    searches = tariff.abilities().web_search and claude_searches(
+        [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
+        request.admission.toolset,
+    )
+    if limits is not None and limits.bare and "web_search" in limits.builtins and not searches:
+        raise HelperRefused(SEARCH_REFUSED)
     charged_to = ChargedTo(
         platform_user_id=request.external_user_id,
         channel_id=revision.channel.channel_id,
@@ -216,12 +227,16 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
         async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
             live = await super().retrieve(scope, ref)
-            if ref != agent_ref or served is None:
+            if ref != agent_ref:
                 return live
-            return live.model_copy(update={"spec": served})
+            if served is not None:
+                return live.model_copy(update={"spec": served})
+            # The harness's own agent has no prepared target; a limited helper runs it narrowed.
+            narrowed = live.spec if limits is None else narrowed_target(live.spec, limits)
+            return live.model_copy(update={"spec": narrowed})
 
     agents, environments = (
-        (ServedAgents if agent_origin else SelfHostedAgents)(request.deps.sessionmaker),
+        ServedAgents(request.deps.sessionmaker),
         SelfHostedEnvironments(request.deps.sessionmaker),
     )
 
@@ -317,8 +332,13 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         )
         # The place's tool features can only take tools away here: deny never widens.
         toolset = preparation.admission.toolset
+        # The harness knows only its own tools; its web search is a switch of the turn.
         host_policy.update(
-            {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
+            {
+                name: "deny"
+                for name, enabled in toolset.builtins.items()
+                if not enabled and name in BUILTIN_TOOLS
+            }
         )
         if not toolset.daimon_tools:
             # Of Daimon's tools an agent marked isolated has these alone (`SessionToolset`).
@@ -328,7 +348,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                     host_policy[key] = "deny"
             for key in own:
                 host_policy.setdefault(key, "auto")
-        host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
+        host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_host_tools})
         from daimon.core.channel_skills import feature_skill_refs, platform_skill_refs
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
@@ -428,7 +448,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             single_tenant=settings.selfhosted.single_tenant,
             mcp_allowed_http_hosts=settings.selfhosted.mcp_allowed_http_hosts,
             # An isolated agent keeps the server for its memory; an isolated chat has none.
-            daimon_tools=toolset.daimon_tools or not isolated,
+            daimon_tools=toolset.daimon_tools
+            or not isolated
+            and (limits is None or DAIMON_SERVER_NAME in limits.servers),
             relayed=relayed,
             # The driver compiles permissions from the original pinned spec;
             # this builder only resolves credential-free connection fields. A Claude
@@ -565,8 +587,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         # Automatic execution must not bypass the unattended decider:
                         # every server tool waits for it (built-ins: `_builtins_allowed`).
                         # Preserve any stronger deny.
-                        from mux.drivers.selfhosted.wire import BUILTIN_TOOLS
-
                         servers = body.get("mcp_servers")
                         names = list(original_policy)
                         for server in servers if isinstance(servers, list) else ():
@@ -599,12 +619,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 )
                 active_turn = session_id, str(body["turn_id"])
                 session_bindings[session_id] = active.binding.id
-                if minted is None and not isolated:
+                if minted is None and not serverless:
                     minted = await mint_reply_credential()
             elif (
                 carries_mcp_authorization(method, route)
                 and minted is None
-                and not isolated
+                and not serverless
                 and left_s() > 0
             ):
                 # A decision sent by a host request that did not start the turn (one run
@@ -932,13 +952,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         tools_resolver=tools,
         price=tariff.price(),
         abilities=abilities,
-        web_search=tariff.abilities().web_search
-        and claude_searches(
-            [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
-            request.admission.toolset,
-        ),
+        web_search=searches,
         workers=Workers(max_parallel=MAX_RUNNING)
-        if runs_workers(request.admission) and not isolated
+        if runs_workers(request.admission) and not isolated and limits is None
         else None,
         infrastructure_usd=setup.infrastructure_usd,
         spend_guard=SpendGuard(
@@ -947,6 +963,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             notify=spend_cap_notifier(request),
             provider="selfhosted",
             infrastructure_usd=setup.infrastructure_usd,
+            hear=spend_hearer(request),
         ),
         session_plan=plan,
         agents=agents,

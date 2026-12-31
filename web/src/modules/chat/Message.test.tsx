@@ -44,6 +44,24 @@ describe("AssistantMessage", () => {
     errors.mockRestore()
   })
 
+  it("lists the helpers while it streams, a row each, and not once it is done", () => {
+    const helpers: Msg["helpers"] = [{ name: "Astra", title: "pricing", status: "done" }, { name: "DeepSeek", title: null, status: "running" }, { name: "Copy", status: "queued" }]
+    const { rerender } = view(reply({ streaming: true, content: "", helpers, more_helpers: 3 }))
+    expect(screen.getByText("Helpers")).toBeInTheDocument()
+    expect(screen.getByText("Astra").nextSibling).toHaveTextContent("pricing")
+    expect(screen.getByText("DeepSeek")).toBeInTheDocument()
+    expect(screen.getByText("+3 more")).toBeInTheDocument()
+    rerender(<QueryClientProvider client={newClient()}><TooltipProvider><AssistantMessage m={reply({ helpers })} agent={agent} first={false} last busy={false} onAnswer={() => {}} /></TooltipProvider></QueryClientProvider>)
+    expect(screen.queryByText("Helpers")).toBeNull()
+  })
+
+  it("draws a stopped helper with a square and a failed one with the alert sign", () => {
+    const helpers: Msg["helpers"] = [{ name: "Astra", status: "stopped" }, { name: "Copy", status: "failed" }]
+    const { container } = view(reply({ streaming: true, content: "", helpers }))
+    expect(container.querySelectorAll(".lucide-square")).toHaveLength(1)
+    expect(container.querySelectorAll(".lucide-circle-alert")).toHaveLength(1)
+  })
+
   it("shows a reply saved without the list as before", () => {
     view(reply({ id: "m1", files }))
     expect(screen.getByText("a.csv")).toBeInTheDocument()

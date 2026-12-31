@@ -18,13 +18,18 @@ function Icon({ icon: I, className }: { icon: LucideIcon; className?: string }) 
 }
 
 /** An answered card shrinks to one line. */
-function Settled({ icon, label, children, tone }: { icon: LucideIcon; label: string; children: React.ReactNode; tone?: "ok" | "no" }) {
+function Settled({ icon, label, children, tone, note }: { icon: LucideIcon; label: string; children: React.ReactNode; tone?: "ok" | "no"; note?: string | null }) {
   const I = icon
   return (
     <div className="flex min-h-10 items-center gap-2.5 rounded-xl border px-3 py-2 text-sm">
       <I className={cn("size-4 shrink-0", tone === "no" ? "text-muted-foreground" : "text-success")} />
-      <span className="font-medium">{label}</span>
-      <span className="min-w-0 truncate text-muted-foreground">{children}</span>
+      <div className="min-w-0 flex-1">
+        <div className="flex gap-2.5">
+          <span className="shrink-0 font-medium">{label}</span>
+          <span className="min-w-0 truncate text-muted-foreground">{children}</span>
+        </div>
+        {note && <div className="truncate text-xs text-faint">{note}</div>}
+      </div>
     </div>
   )
 }
@@ -36,7 +41,7 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
   const [yes, no] = card.buttons ?? [card.always_allowed ? "Approve once" : "Approve", "Deny"]
   if (card.state !== "pending") {
     const [label, icon] = card.state === "denied" ? [card.footer ?? card.buttons?.[1] ?? "Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : [card.buttons ? "Approved" : "Approved once", ShieldCheck] as const
-    return <Settled icon={icon} label={label} tone={card.state === "denied" ? "no" : "ok"}>{card.title.replace(/\?$/, "")}</Settled>
+    return <Settled icon={icon} label={label} tone={card.state === "denied" ? "no" : "ok"} note={card.note}>{card.title.replace(/\?$/, "")}</Settled>
   }
   return (
     <div className={frame}>
@@ -44,6 +49,7 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
         <Icon icon={ShieldQuestion} />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{card.title}</div>
+          {card.note && <p className="mt-0.5 text-xs text-faint">{card.note}</p>}
           {card.consequence && <p className="mt-0.5 whitespace-pre-line text-sm text-muted-foreground">{card.consequence}</p>}
           {card.details.length > 0 && (
             // Closed only where the lines above already say what a decision needs.

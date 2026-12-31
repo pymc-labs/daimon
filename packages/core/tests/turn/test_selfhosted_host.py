@@ -18,6 +18,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
+from daimon.core.temporary_helpers import HelperLimits
 from daimon.core.turn import selfhosted_host
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
@@ -88,8 +89,10 @@ class Wire:
         self.served: list[int] = []  # the seq of every event a replay handed back
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
+        self.workers: list[tuple[str, dict]] = []  # (thread, event) of a worker's own
         self.capabilities: list[str] = []
         self.intercept = None
+        self.held = False  # a turn runs on until it is cancelled
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
@@ -104,6 +107,10 @@ class Wire:
             events = [e for e in self.events if e["seq"] > after]
             self.served.extend(e["seq"] for e in events)
             return httpx.Response(200, json={"events": events, "complete": True})
+        if request.url.path.endswith("/cancel"):
+            ended = {"type": "turn_ended", "data": {"outcome": "interrupted"}}
+            self.events.append({**self.events[-1], "seq": len(self.events) + 1, **ended})
+            return httpx.Response(200, json={"cancelled": True})
         body = json.loads(request.content)
         if body["idempotency_key"] not in self.turns:
             self.turns[body["idempotency_key"]] = body
@@ -145,7 +152,10 @@ class Wire:
                     ),
                 )
                 self.pending_checkpoint_warning = False
-            for kind, data in events:
+            events[1:1] = [(kind, data, thread) for thread, kind, data in self.workers]
+            if self.held:
+                events.pop()
+            for kind, data, *thread in (e if len(e) == 3 else (*e, None) for e in events):
                 self.events.append(
                     dict(
                         seq=len(self.events) + 1,
@@ -154,6 +164,7 @@ class Wire:
                         at=datetime.now(UTC).isoformat(),
                         type=kind,
                         data=data,
+                        **({"thread_id": thread[0]} if thread[0] else {}),
                     )
                 )
         return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
@@ -543,8 +554,8 @@ async def test_a_harness_that_cannot_serve_reads_the_same_in_a_new_and_an_old_th
     assert text == f"{title}\n\n{next_step}"
 
 
-async def failed_reply(request):
-    """The person's reply in a new thread, which fails: its notice, and why it ended."""
+async def reply(request):
+    """The person's reply in a new thread, as the chat saw it."""
     from daimon.core.turn.outcomes import drain_outcomes
 
     prepared = await bind_session_impl(
@@ -577,14 +588,18 @@ async def failed_reply(request):
         render_interval_s=0.01,
     )
     await drain_outcomes()
-    [(state, error)] = lifecycle.terminal_failures
+    return lifecycle
+
+
+async def failed_reply(request):
+    """The person's reply, which fails: its notice, and why it ended."""
+    [(state, error)] = (await reply(request)).terminal_failures
     return render_termination_notice(state.termination, state=state, error=error)
 
 
-@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
-    request, _, _, _ = composed
-    # 15 tokens at $10,000/M is 15 cents, past the limit; the wire has the whole turn at once.
+def capped(request):
+    """The request with a limit of 5 cents a reply, and whom a stop at it told."""
+    # 15 tokens at $10,000/M is 15 cents, past the limit.
     rate = Decimal(10_000)
     price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
     told: list[str] = []
@@ -595,12 +610,32 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     guard = SpendGuard(limit_cents=5, price=price, notify=notify, provider="selfhosted")
     runtime = replace(request.deps.turn_runtimes[PROFILE], spend_guard=guard)
     deps = replace(request.deps, turn_runtimes={PROFILE: runtime})
-    notice = await failed_reply(replace(request, deps=deps))
+    return replace(request, deps=deps), told
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
+    request, wire, _, _ = composed
+    wire.held = True
+    limited, told = capped(request)
+    notice = await failed_reply(limited)
     assert notice.title == "This reply passed its $0.05 spend limit, so Daimon stopped it."
     assert (
         notice.next_step == "Ask whoever runs Daimon to raise the limit, or ask for less at once."
     )
     assert told == ["notified"], "the agent hears it too"
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_an_answer_that_is_finished_is_kept_over_the_spend_limit(composed):
+    from daimon.core.turn.state import TextBlock
+
+    request, _, _, _ = composed  # the wire has the whole turn at once
+    limited, told = capped(request)
+    lifecycle = await reply(limited)
+    assert not lifecycle.terminal_failures and told == []
+    [state] = lifecycle.terminal_success
+    assert [part.text for part in state.content if isinstance(part, TextBlock)] == ["answer 1"]
 
 
 async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
@@ -2575,6 +2610,149 @@ async def test_live_and_replayed_approval_permissions_match(composed, explicit, 
         )
 
 
+async def test_a_selfhosted_agents_copies_reach_the_card_and_never_the_reply(composed):
+    """A worker's start and end carry its thread, which the reply drops; the turn's
+    observation keeps them for the card, the same on every replay."""
+    from daimon.core.turn.outcomes import (
+        TurnObservation,
+        current_outcome,
+        drain_outcomes,
+        note_worker,
+    )
+    from daimon.core.turn.status_lines import format_helper_lines, turn_helpers
+
+    request, wire, _, _ = composed
+    wire.capabilities = ["open_events"]
+    wire.workers = [
+        ("w1", "thread_started", dict(thread_id="w1", title="Price the plans")),
+        ("w2", "thread_started", dict(thread_id="w2", title="Check the totals")),
+        ("w1", "thread_ended", dict(thread_id="w1", outcome="completed")),
+        ("w2", "thread_ended", dict(thread_id="w2", outcome="interrupted")),
+    ]
+    prepared = await prepare_selfhosted(request)
+    observation = TurnObservation(request.deps.sessionmaker, TENANT, "slack")
+
+    async def reseed():
+        return "question"
+
+    token = current_outcome.set(observation)
+    try:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="workers",
+        )
+        await drain_outcomes()
+        assert outcome.state.error is None, outcome.state.error
+        assert "Price the plans" not in str(outcome.state.content)
+        lines = ("☑️ Copy: Price the plans", "⏹️ Copy: Check the totals")
+        assert format_helper_lines(turn_helpers()) == lines
+        # A replay brings the same events again: the same lines.
+        note_worker("agent.thread.started", dict(thread_id="w1", title="Price the plans"))
+        note_worker("agent.thread.ended", dict(thread_id="w2", outcome="interrupted"))
+        assert format_helper_lines(turn_helpers()) == lines
+    finally:
+        current_outcome.reset(token)
+
+
+async def test_an_approval_card_names_the_worker_that_asked(composed):
+    """The reply and both its workers ask for a write, under one call id."""
+    from daimon.core.confirmation import asked_by_line
+    from daimon.core.turn.outcomes import TurnObservation, current_outcome, drain_outcomes
+
+    request, wire, _, _ = composed
+    callers = {"act-m": None, "act-1": "w1", "act-2": "w2"}
+    actions, asked = [], []
+
+    def scripted(call):
+        if call.method != "POST" or call.url.path == "/v0/healthz":
+            return None
+        body = json.loads(call.content)
+
+        def emit(kind, data, thread=None):
+            turn = wire.turns["asks"]
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=turn["session_id"],
+                    turn_id=turn["turn_id"],
+                    at=datetime.now(UTC).isoformat(),
+                    type=kind,
+                    data=data,
+                    **({"thread_id": thread} if thread else {}),
+                )
+            )
+
+        if call.url.path.endswith("/actions"):
+            actions.append((body["action_id"], body["decision"]))
+            if len(actions) == len(callers):
+                usage = {"request_id": "r", "model": "gpt-6-luna", "input_tokens": 1}
+                usage |= {"cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": 0}
+                text = {"message_id": "m", "parts": [{"type": "text", "text": "All written."}]}
+                emit("usage", usage)
+                emit("agent_message", text)
+                emit("turn_ended", {"outcome": "completed"})
+            return httpx.Response(200, json={"accepted": True})
+        wire.turns["asks"] = body
+        emit("status_running", {})
+        for thread in ("w1", "w2"):
+            emit("thread_started", {"thread_id": thread, "title": "Check the sums"}, thread)
+        for action, thread in callers.items():
+            tool = {"call_id": "call-1", "name": "docs/update_page", "input": {}, "executor": "mcp"}
+            emit("tool_use", tool, thread)
+            emit("requires_action", {"action_id": action, **tool}, thread)
+        return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
+
+    wire.intercept = scripted
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    async def confirm(prompt):
+        asked.append(asked_by_line(prompt.asked_by))
+        return "approved"
+
+    token = current_outcome.set(TurnObservation(request.deps.sessionmaker, TENANT, "slack"))
+    try:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="asks",
+            confirm_write=confirm,
+        )
+        await drain_outcomes()
+    finally:
+        current_outcome.reset(token)
+    assert outcome.state.error is None, outcome.state.error
+    assert sorted(actions) == [(action, "allow") for action in sorted(callers)]
+    assert asked == [
+        None,
+        "Asked by a helper, Copy 1: Check the sums",
+        "Asked by a helper, Copy 2: Check the sums",
+    ], "each worker as its own line says, the reply itself not at all"
+
+
 async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
     """The agent's own choice prepares and replies like a channel pin, shared threads too.
 
@@ -2990,6 +3168,10 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     watch = replace(prepared.runtime, read_only=True, repositories=())
     assert await selfhosted_host._with_checkout(request, watch) is watch
     assert len(opened) == 1, "a watch report's read-only turn mints nothing"
+    held = replace(request.admission, limits=HelperLimits(frozenset(), frozenset()))
+    whole = replace(prepared.runtime, repositories=())
+    assert await selfhosted_host._with_checkout(replace(request, admission=held), whole) is whole
+    assert len(opened) == 1, "a limited helper's turn mints nothing"
 
 
 def agent_chat_request(kind: str):

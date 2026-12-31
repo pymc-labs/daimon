@@ -145,9 +145,9 @@ def build_turns(
 
 
 @contextmanager
-def one_session() -> Iterator[None]:
-    """Every turn binds `SESSION_ID` instead of creating a session."""
-    session = ma_session(id=SESSION_ID, agent_id=AGENT_ID, environment_id=ENV_ID)
+def one_session(session_id: str = SESSION_ID) -> Iterator[None]:
+    """Every turn binds `session_id` instead of creating a session."""
+    session = ma_session(id=session_id, agent_id=AGENT_ID, environment_id=ENV_ID)
     with patch("daimon.core.turn.prepare.create_session", return_value=session):
         yield
 

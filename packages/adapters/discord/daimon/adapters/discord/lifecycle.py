@@ -93,6 +93,7 @@ from daimon.core.turn.notices import RefusalNouns, ended_label, render_terminati
 from daimon.core.turn.output import OutputGate, output_authorization, replaceable_output
 from daimon.core.turn.provider_events import ProviderDraft
 from daimon.core.turn.reply_links import display_reply_links
+from daimon.core.turn.side_costs import shown_cost
 from daimon.core.turn.state import (
     ToolUseBlock,
     TurnState,
@@ -1346,24 +1347,26 @@ class DiscordTurnLifecycle(OutputGate):
         Price the short and long prompt request totals at their respective rates.
         An unpriced model omits the cost from the footer.
         """
-        t = state.usage_totals
+        t, estimated = state.usage_totals, False
         if self._provider_draft is not None or isinstance(t, ProviderUsageTotals):
             # Compatibility counters never become an MA meter: priced from the observations.
             cost = LATE_TURN_COSTS.turn_debit(t, markup=self._markup, show=self._show_late_debit)
             estimated = LATE_TURN_COSTS.estimated(t)
-            self._state = dataclasses.replace(
-                self._state, cost_str=format_cost(cost, estimated=estimated)
+        else:
+            cost = cost_of_totals(
+                state.usage_totals,
+                state.long_prompt_usage_totals,
+                MODEL_PRICING.get(self._model_id),
             )
-            return
-        cost = cost_of_totals(
-            state.usage_totals,
-            state.long_prompt_usage_totals,
-            MODEL_PRICING.get(self._model_id),
+            if cost is not None:
+                # What the tenant is debited, markup included, so `used` matches `left`.
+                cost = float(debit_amount(cost, markup=self._markup))
+        cost, estimated = shown_cost(
+            cost, markup=self._markup, estimated=estimated, show=self._show_late_debit
         )
-        if cost is not None:
-            # What the tenant is debited, markup included, so `used` matches `left`.
-            cost = float(debit_amount(cost, markup=self._markup))
-        self._state = dataclasses.replace(self._state, cost_str=format_cost(cost))
+        self._state = dataclasses.replace(
+            self._state, cost_str=format_cost(cost, estimated=estimated)
+        )
 
     async def _footer_shown(self) -> bool:
         assert self._sessionmaker is not None and self._tenant_id is not None, "billing is set"
@@ -1838,8 +1841,9 @@ class DiscordTurnLifecycle(OutputGate):
         message = self._summary_ref or self._summary_card
         if message is None or self._summary is None or self._thread_stopped():
             return False
+        shown, estimated = shown_cost(debit, markup=self._markup, estimated=estimated)
         self._state = dataclasses.replace(
-            self._state, cost_str=format_cost(debit, estimated=estimated)
+            self._state, cost_str=format_cost(shown, estimated=estimated)
         )
         await self._apply_balance()
         summary = summary_line(to_embed_data(self._state, now=self._terminal_at))

@@ -14,6 +14,7 @@ import time
 from typing import Literal, cast
 
 import pytest
+from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S
 from daimon.core.turn import driver
 from daimon.core.turn import gemini as gemini_turn
 from daimon.core.turn.io import MuxTurnIO
@@ -239,6 +240,45 @@ async def test_missing_session_propagates_continuity_loss(
     script = Script(connections=[Conn(1, "hold")], status_refusal=404, deadline_s=2)
     with pytest.raises(error):
         await _status_after_quiet(BACKENDS[provider], monkeypatch, script)
+
+
+async def test_a_stop_while_the_message_is_on_its_way(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service has the message, so the Stop waits for the reply and then stops the
+    turn like any other Stop: told once, and confirmed."""
+    script = Script(
+        stop_on_send="answered",
+        connections=[Conn(end="hold")],
+        # Every read of the harness is a connection, so its turn would end by itself.
+        stuck=backend.name == "selfhosted",
+    )
+    result = await backend.run(monkeypatch, script)
+    assert result.facts["interrupts"] == 1
+    assert result.state.termination == TerminationReason.INTERRUPTED
+    assert result.state.error is None
+    assert len(result.lifecycle.terminal_success) == 1
+    assert result.sends == 1
+
+
+async def test_a_stop_while_the_message_is_never_answered(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reply never comes: the Stop gives it its bound, tells the service to stop
+    and ends."""
+    held = asyncio.Event()
+    script = Script(stop_on_send="unanswered", quiet_entered=held, stuck=True, deadline_s=60)
+    with stopped_clock() as clock:
+        turn = asyncio.create_task(backend.run(monkeypatch, script))
+        await clock.finish(wait_parked(held, turn, "unanswered message"))
+        await clock.advance(ORPHAN_INTERRUPT_TIMEOUT_S - 1)
+        assert not turn.done(), "the message still has time to be answered"
+        await clock.advance(1)
+        result = await clock.finish(turn)
+    assert result.facts["interrupts"] == 1
+    assert result.state.termination == TerminationReason.INTERRUPTED
+    assert result.state.error is not None and result.state.error.kind == "interrupted"
+    assert len(result.lifecycle.terminal_failures) == 1
 
 
 async def test_replay_fails_once_on_reconnect(

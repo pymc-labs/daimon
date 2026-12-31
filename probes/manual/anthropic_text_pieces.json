@@ -1,0 +1,6 @@
+{
+  "a message comes in pieces while it is written": true,
+  "a message cut short is saved": false,
+  "each piece is text and names its message": true,
+  "the saved events hold its pieces": false
+}

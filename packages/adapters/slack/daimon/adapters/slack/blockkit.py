@@ -306,10 +306,11 @@ def to_blocks(
             "expand": True,
             "text": {"type": "mrkdwn", "text": _draft_quote(draft_lines)},
         }
-    # The plan and the tool lines are drawn alike. Verbatim, so Slack turns no address
+    # The plan, the helpers and the tool lines are drawn alike. Verbatim, so Slack turns no address
     # and no channel name in them into a link.
     labelled: dict[LabelledSection, tuple[str, ...]] = {
         "plan": state.plan_lines,
+        "helpers": state.helper_lines,
         "tools": state.tool_lines,
     }
     for name, lines in labelled.items():

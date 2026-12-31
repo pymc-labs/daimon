@@ -17,6 +17,7 @@ import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -25,6 +26,7 @@ from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.outcomes import SideCost, TurnObservation
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import SHELL_UNATTENDED
 from daimon.testing.coordination import wait_parked
@@ -420,6 +422,29 @@ async def test_a_cancelled_harness_joins_its_waiters():
         for task in waiters:
             task.cancel()
         await asyncio.gather(*waiters, return_exceptions=True)
+
+
+async def test_a_turns_cost_has_what_its_helpers_used_once_each_is_known(world) -> None:
+    turn = TurnObservation(None, None, "discord", thread_id="t")
+    turn.side_costs |= {"ask": SideCost(None), "other": SideCost(None)}  # neither has reported
+    world.current["admission"] = replace(world.current["admission"], observation=turn)
+    harness = Harness()
+    harness.release.set()
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
+    assert row.cost_usd is None, "not priced while a helper's cost is not known"
+
+    async def reported(helper: str, used: str) -> Decimal | None:
+        turn.side_costs[helper] = SideCost(Decimal(used))
+        LATE_TURN_COSTS.poke(turn)
+        await LATE_TURN_COSTS.wait()
+        async with world.deps.sessionmaker() as db:
+            latest = await conversations.get(db, tenant_id=row.tenant_id, conversation_id=row.id)
+        assert latest is not None, "the conversation is still there"
+        return latest.cost_usd
+
+    assert await reported("ask", "0.2") is None, "the other's is still not known"
+    assert await reported("other", "0.3") == Decimal("2"), "(3.0 + 0.5 x 2) before markup"
 
 
 async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:

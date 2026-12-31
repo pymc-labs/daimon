@@ -163,7 +163,7 @@ OpenAI and Gemini memory shows as needing setup.
   A proven owner's DM routine can read company data through its data-server connection. Personal Google tools stay unavailable to hosted DM routines.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
-  the provider receives them. Copies get none, except self-hosted workers. The
+  the provider receives them. Copies and temporary helpers get none, except self-hosted workers. The
   `provider_keys_file` feature turns it off.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved

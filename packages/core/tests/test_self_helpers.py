@@ -9,9 +9,8 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import helpers
+from daimon.core.helper_spend import BUDGET_SPENT
 from daimon.core.helpers import (
-    SELF_BUDGET_SPENT,
-    SELF_COST_UNKNOWN,
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
     copies_as_workers,
@@ -19,8 +18,8 @@ from daimon.core.helpers import (
 )
 from daimon.core.self_helpers import (
     TURN_BUDGET_USD,
+    is_self_helper_thread,
     is_self_roster,
-    self_helper_thread_key,
     translates_self_roster,
 )
 from daimon.core.stores import helper_asks
@@ -31,6 +30,7 @@ from daimon.core.stores.domain import (
     TurnOriginRow,
     helper_thread_key,
 )
+from daimon.core.stores.thread_models import get_thread_choices, set_thread_model
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.admission import Admission, AdmitRequest
 from daimon.core.turn.runtime_manifest import (
@@ -44,6 +44,7 @@ from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Provider
 from mux.errors import UnsupportedCapability
 from pydantic import JsonValue
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .turn.source_projection_support import captured_source
@@ -69,8 +70,11 @@ def test_only_providers_without_multiagent_translate() -> None:
 
 
 def test_each_copy_has_its_own_conversation() -> None:
-    keys = {self_helper_thread_key("1.2", 1), self_helper_thread_key("1.2", 2)}
-    assert keys == {"1.2~helper~self~1", "1.2~helper~self~2"}
+    turns = uuid.uuid4(), uuid.uuid4()
+    keys = {
+        helper_thread_key("1.2", lane, turn=turn) for lane in ("self~1", "self~2") for turn in turns
+    }
+    assert len(keys) == 4 and all(map(is_self_helper_thread, keys))
     assert helper_thread_key("1.2", LEAD) not in keys
 
 
@@ -118,11 +122,14 @@ def test_a_copy_is_told_it_shares_no_files() -> None:
     )
     copy = helper_message("lead", ask, "https://daimon.example", copy=True)
     assert "You are a copy of lead" in copy and "files move only by link" in copy
-    assert "copy of" not in helper_message("lead", ask, "https://daimon.example")
+    temporary = helper_message("lead", ask, "https://daimon.example")
+    assert "copy of" not in temporary
+    assert "need something from lead to go on, end your reply with the question" in temporary
+    assert "end your reply" not in copy, "an ask of the previous release's is not asked again"
 
 
 def test_a_copys_turn_uses_its_own_key() -> None:
-    key = self_helper_thread_key("1.2", 2)
+    key = helper_thread_key("1.2", "self~2", turn=uuid.uuid4())
     origin = TurnOriginRow(
         id=uuid.uuid4(),
         tenant_id=uuid.uuid4(),
@@ -230,6 +237,7 @@ async def _ask_self(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow,
             helper_name="Your copy",
             message=text,
             now=datetime.now(UTC),
+            lane_kind="self",
         )
 
 
@@ -267,60 +275,8 @@ async def _settled(
             await asyncio.sleep(0.02)
 
 
-@pytest.fixture
-def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(helpers, "POLL_S", 0.02)
-    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
-
-
 @pytest.mark.usefixtures("fast_poll")
-async def test_a_fan_out_when_no_copy_has_cost_anything_then_runs_one_copy_first(
-    db_committing_engine: AsyncEngine,
-) -> None:
-    """Until a copy's cost is known, nothing bounds the next: the first runs alone."""
-    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    origin = await _desk_origin(sm)
-    for text in ("first", "second", "third"):
-        await _ask_self(sm, origin, text)
-    started: list[str] = []
-    alone: dict[str, int] = {}
-    both = asyncio.Event()
-    desk: _Desk
-
-    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        started.append(ask.message)
-        alone[ask.message] = len(desk.lanes)
-        if ask.message == "first":
-            await asyncio.sleep(0.1)
-            return "done", "ok", Decimal("0.5")
-        if len(started) == 3:
-            both.set()
-        # The later two answer only once both have started: they run at once.
-        await asyncio.wait_for(both.wait(), timeout=5)
-        return "done", f"answer to {ask.message}", Decimal("0.5")
-
-    desk = _desk(sm, origin, runner)
-    serving = asyncio.create_task(desk.serve())
-    try:
-        finished = await _settled(sm, origin, 3)
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
-        await desk.stop()
-
-    assert started[0] == "first" and alone["first"] == 1, "the first copy runs alone"
-    assert sorted(started[1:]) == ["second", "third"], started
-    assert [ask.status for ask in finished] == ["done"] * 3, "every copy answers"
-    assert desk.copies_spent == Decimal("1.5"), "each copy's cost is counted"
-
-
-@pytest.mark.parametrize(
-    ("spent", "words"), [(TURN_BUDGET_USD + 1, SELF_BUDGET_SPENT), (None, SELF_COST_UNKNOWN)]
-)
-@pytest.mark.usefixtures("fast_poll")
-async def test_the_spend_ceiling_stops_further_copies(
-    db_committing_engine: AsyncEngine, spent: Decimal | None, words: str
-) -> None:
+async def test_the_spend_ceiling_stops_further_copies(db_committing_engine: AsyncEngine) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     origin = await _desk_origin(sm)
     await _ask_self(sm, origin, "first")
@@ -328,7 +284,8 @@ async def test_the_spend_ceiling_stops_further_copies(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         calls.append(ask.message)
-        return "done", "ok", spent
+        desk.count(ask.conversation, ask.id, TURN_BUDGET_USD + 1, ended=True)
+        return "done", "ok"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())
@@ -341,9 +298,41 @@ async def test_the_spend_ceiling_stops_further_copies(
         await asyncio.gather(serving, return_exceptions=True)
         await desk.stop()
 
-    assert calls == ["first"], "an over-limit or unpriced copy stops the next one"
+    assert calls == ["first"], "an over-limit copy stops the next one"
     assert first.status == "done"
-    assert (second.status, second.reply) == ("failed", words), "the refusal says why"
+    assert (second.status, second.reply) == ("failed", BUDGET_SPENT), "the refusal says why"
+
+
+async def test_one_model_that_cannot_be_forgotten_keeps_no_other_and_ends_nothing(
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _desk_origin(sm)
+    desk = _desk(sm, origin, None)
+    cast(Any, desk.request).tenant_id = origin.tenant_id
+    lanes = ["1.2~helper~new~1", "1.2~helper~new~2"]
+    where: dict[str, Any] = {"tenant_id": origin.tenant_id, "platform": "slack"}
+    async with sm.begin() as db:
+        for lane in lanes:
+            await set_thread_model(db, **where, thread_id=lane, model="m", provider="openai")
+    desk.picked.update(dict.fromkeys(lanes, True))
+    tried: list[str] = []
+
+    def fail_first(_c: Any, _cur: Any, statement: str, *_: Any) -> None:
+        if statement.startswith("DELETE FROM thread_model_settings"):
+            tried.append(statement)
+            if len(tried) == 1:
+                raise OSError("the connection was lost")
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+    try:
+        await desk.stop()
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", fail_first)
+
+    async with sm() as db:
+        left = await get_thread_choices(db, **where, thread_ids=lanes)
+    assert len(tried) == 2 and len(left) == 1
 
 
 @pytest.mark.usefixtures("fast_poll")
@@ -360,13 +349,16 @@ async def test_a_copy_over_the_budget_stops_the_copies_still_running(
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
         if ask.message == "cheap":
-            return "done", "ok", Decimal(1)
+            desk.count(ask.conversation, ask.id, Decimal(1), ended=True)
+            return "done", "ok"
         if ask.message == "dear":
             await asyncio.wait_for(started.wait(), timeout=5)
-            return "done", "ok", TURN_BUDGET_USD + 1
+            desk.count(ask.conversation, ask.id, TURN_BUDGET_USD, ended=True)
+            assert not cancel.is_set(), "the one that ended keeps its reply"
+            return "done", "ok"
         started.set()
         await asyncio.wait_for(cancel.wait(), timeout=5)
-        return "stopped", "stopped", Decimal(0)
+        return "stopped", "stopped"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())
@@ -379,15 +371,7 @@ async def test_a_copy_over_the_budget_stops_the_copies_still_running(
 
     statuses = {ask.message: ask.status for ask in finished}
     assert statuses == {"cheap": "done", "dear": "done", "slow": "stopped"}, statuses
-
-
-def test_running_copies_hold_budget_before_another_starts() -> None:
-    """Each running copy holds the dearest copy's cost, so a fan-out cannot start past it."""
-    desk = _desk(cast(Any, None), cast(TurnOriginRow, None), None)
-    desk.copies_spent = desk.copy_high = Decimal(4)
-    assert desk.copies_refusal() is None, "4 spent plus 4 held is under the budget"
-    desk.lanes.add("lane-2")
-    assert desk.copies_refusal() == SELF_BUDGET_SPENT, "4 spent plus 8 held passes it"
+    assert {ask.message: ask.reply for ask in finished}["slow"] == BUDGET_SPENT, "it says why"
 
 
 async def test_a_desk_polls_fast_only_while_an_ask_runs(
@@ -408,7 +392,7 @@ async def test_a_desk_polls_fast_only_while_an_ask_runs(
     monkeypatch.setattr(asyncio, "sleep", sleep)
 
     async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
-        return "done", "ok", Decimal("0.1")
+        return "done", "ok"
 
     desk = _desk(sm, origin, runner)
     serving = asyncio.create_task(desk.serve())

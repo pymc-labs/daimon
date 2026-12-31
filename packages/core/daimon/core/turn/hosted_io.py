@@ -43,6 +43,7 @@ from daimon.core.turn.hosted_codec import (
     display_batch,
 )
 from daimon.core.turn.io import TurnConnectionLost, TurnEvent, TurnStream
+from daimon.core.turn.outcomes import note_text, note_worker, note_worker_call, wants_text
 from daimon.core.turn.persistence import UncertainSend
 from daimon.core.turn.posture import approved_on_card
 from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation, UserToolResult
@@ -270,6 +271,8 @@ class _HostedStream(AsyncIterator[TurnEvent]):
         self._source, self._owner = source, owner
         self._pending: deque[TurnEvent] = deque(initial)
         self._closed = False
+        # The last event handed on, whose cost the spend limit was not asked about yet.
+        self._unchecked: Event | None = None
 
     def __aiter__(self) -> _HostedStream:
         return self
@@ -279,6 +282,10 @@ class _HostedStream(AsyncIterator[TurnEvent]):
             if self._pending:
                 return self._pending.popleft()
             try:
+                # Only once what came with it was handed on: the limit can end the reply here.
+                checked, self._unchecked = self._unchecked, None
+                if checked is not None:
+                    await self._owner.check_spend(checked)
                 event = await _edge(self._source.__anext__(), self._owner.codec)
             except StopAsyncIteration:
                 ended = await self._owner.end_stream()
@@ -296,6 +303,7 @@ class _HostedStream(AsyncIterator[TurnEvent]):
             except BaseException:
                 await self.close()
                 raise
+            self._unchecked = event
         raise StopAsyncIteration
 
     async def close(self) -> None:
@@ -376,9 +384,9 @@ class HostedTurnIO:
     def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
         return ProviderError("upstream", retryable=False, native_code="host_root_failed")
 
-    async def _after_record(self, event: Event) -> None:
-        """Runs after an event's frames are built, before they are shown: cancels the
-        root once its priced usage passes the reply's spend limit (host-side cap)."""
+    async def check_spend(self, event: Event) -> None:
+        """Cancel the root once its priced usage passes the reply's spend limit (host-side
+        cap). Asked after `event`'s frames were handed on, so that a stop never drops them."""
         guard = self._spend_guard
         if (
             guard is None
@@ -459,6 +467,13 @@ class HostedTurnIO:
         return event if event.thread_id is None else None
 
     def _frames(self, event: Event) -> list[TurnEvent]:
+        if (
+            event.thread_id is not None
+            and event.turn_id == self._root
+            and event.native.provider == "selfhosted"
+            and event.type in ("agent.thread.started", "agent.thread.ended")
+        ):
+            note_worker(event.type, event.payload)  # the card shows a worker; the reply does not
         shown = self._shown(event)
         if shown is None or (
             event.turn_id != self._root and event.type != "session.status_terminated"
@@ -509,6 +524,8 @@ class HostedTurnIO:
     async def accept_record(self, event: Event) -> list[TurnEvent]:
         self._validate(event)
         if event.authority == "preview":
+            if self._root is None or event.turn_id == self._root:
+                note_text(event)
             return []
         self._check_terminal(event)
         await self._persistence.record(self._session, event, source_key=self._journal_source(event))
@@ -520,9 +537,11 @@ class HostedTurnIO:
                 )
             self._buffered.append(event)
             return []
-        pending, self._buffered = self._buffered, []
-        frames = [frame for value in (*pending, event) for frame in self._frames(value)]
-        await self._after_record(event)
+        values, self._buffered = (*self._buffered, event), []
+        frames = [frame for value in values for frame in self._frames(value)]
+        for value in values:
+            if value.turn_id == self._root:
+                note_text(value)
         return frames
 
     async def _resolve_inputs(
@@ -603,7 +622,9 @@ class HostedTurnIO:
         )
 
     async def _open_source(self) -> AsyncIterator[Event]:
-        return await self._edge(self._backend.events.open_stream(self._scope, self._session))
+        return await self._edge(
+            self._backend.events.open_stream(self._scope, self._session, previews=wants_text())
+        )
 
     async def _initial_frames(self) -> list[TurnEvent]:
         return []
@@ -1198,6 +1219,7 @@ class SelfHostedTurnIO(HostedTurnIO):
             return action
         key = selfhosted_state.call_key(action.call_id, thread_id)
         self._worker_calls[key] = (thread_id, action.call_id)
+        note_worker_call(self.codec.tool_display_id(key), thread_id)
         return action.model_copy(update={"call_id": key})
 
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
@@ -1365,7 +1387,9 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     async def _open_source(self) -> AsyncIterator[Event]:
         return await self._edge(
-            self._backend.events.open_stream(self._scope, self._session, after=str(self._after))
+            self._backend.events.open_stream(
+                self._scope, self._session, after=str(self._after), previews=wants_text()
+            )
         )
 
     async def _initial_frames(self) -> list[TurnEvent]:

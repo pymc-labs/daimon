@@ -58,6 +58,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "session_update_ops",
                 "sessions",
                 "skill_loading",
+                "temporary_helpers",
                 "turn/admission",
                 "turn/gemini_deployment",
                 "turn/openai_deployment",

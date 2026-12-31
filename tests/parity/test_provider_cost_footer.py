@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import inspect
 import itertools
+import re
 import textwrap
 import uuid
 from collections.abc import Callable
@@ -34,13 +35,28 @@ from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.selfhosted_usage import record_selfhosted_usage
 from daimon.core.turn import run
-from daimon.core.turn.outcomes import TurnObservation
-from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
+from daimon.core.turn.outcomes import SideCost, TurnObservation
+from daimon.core.turn.side_costs import count_helper_cost, follow_helper
+from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, UsageTotals
 from daimon.core.usage_totals import ProviderUsageTotals
+from daimon.testing.builders import plain_turn_deps
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.turn_fakes import run_prepared
 from microsoft_teams.api import MessageActivityInput, SentActivity
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.testing.drivers.anthropic.ma import sse_response
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from packages.core.tests.child_thread_support import (
+    FANOUT,
+    FIRST,
+    LEAD_MODEL,
+    FanoutMA,
+    prepared_fanout,
+    recorded,
+)
 
 # Observation rates per 1M tokens: input 0.10, output 0.50 (gpt-6-luna);
 # input 0.30, output 2.50 (gemini-3.5-flash-lite). 100k in and 10k out cost 0.015 and 0.055.
@@ -92,8 +108,8 @@ def _totals(provider: str, model: str, *, completeness: str = "measured") -> Pro
     )
 
 
-def _common(markup: Decimal = Decimal(1)) -> dict[str, Any]:
-    return {"agent_name": "Agent", "markup": markup, "model_id": "m"}
+def _common(markup: Decimal = Decimal(1), model_id: str = "m") -> dict[str, Any]:
+    return {"agent_name": "Agent", "markup": markup, "model_id": model_id}
 
 
 async def _footer(platform: str, totals: ProviderUsageTotals, markup: Decimal = Decimal(1)) -> str:
@@ -177,15 +193,27 @@ class _Teams:
 
 
 async def _finish_turn(
-    platform: str, totals: ProviderUsageTotals, outcome: TurnObservation | None = None
+    platform: str,
+    totals: UsageTotals,
+    outcome: TurnObservation | None = None,
+    model_id: str = "m",
 ) -> Callable[[], list[str]]:
-    """Run a finished GPT turn through the platform; reads every write it made, as text."""
+    """Run a finished turn through the platform; reads every write it made, as text."""
     with outcome.activate() if outcome else contextlib.nullcontext():
-        return await _finish(platform, totals)
+        return await _finish(platform, totals, model_id)
 
 
-async def _finish(platform: str, totals: ProviderUsageTotals) -> Callable[[], list[str]]:
+async def _finish(
+    platform: str, totals: UsageTotals, model_id: str = "m"
+) -> Callable[[], list[str]]:
     state = TurnState(content=[TextBlock(kind="text", text="The answer.")], usage_totals=totals)
+    lifecycle, writes = _lifecycle(platform, model_id)
+    await lifecycle.on_terminal_success(state)
+    return writes
+
+
+def _lifecycle(platform: str, model_id: str) -> tuple[Any, Callable[[], list[str]]]:
+    """The platform's own lifecycle, and every write it made, as text."""
     if platform == "discord":
         writes: list[Any] = []
 
@@ -196,24 +224,26 @@ async def _finish(platform: str, totals: ProviderUsageTotals) -> Callable[[], li
         async def edit(message: object, **kwargs: Any) -> None:
             writes.append(kwargs)
 
-        discord = DiscordTurnLifecycle(send=send, edit=edit, in_dm=False, **_common())
-        await discord.on_terminal_success(state)
+        discord = DiscordTurnLifecycle(
+            send=send, edit=edit, in_dm=False, **_common(model_id=model_id)
+        )
         # The answer's last line is its summary line (`embed.summary_line`).
-        return lambda: [str(write.get("content") or "").rsplit("\n", 1)[-1] for write in writes]
+        return discord, lambda: [
+            str(write.get("content") or "").rsplit("\n", 1)[-1] for write in writes
+        ]
     if platform == "slack":
         client = _Slack()
         slack = SlackTurnLifecycle(
             client=client, channel="C", thread_ts="1.0", cancel=asyncio.Event(), author_id="U",
-            register=lambda *a: None, deregister=lambda *a: None, **_common(),
+            register=lambda *a: None, deregister=lambda *a: None, **_common(model_id=model_id),
         )  # fmt: skip
-        await slack.on_terminal_success(state)
-        return lambda: [str(write["blocks"]) for write in client.writes]
+        return slack, lambda: [str(write["blocks"]) for write in client.writes]
     sender = _Teams()
     teams = TeamsTurnLifecycle(
-        sender=sender, conversation_id="c", service_url=None, cancel_key="k", **_common()
-    )
-    await teams.on_terminal_success(state)
-    return lambda: list(sender.writes)
+        sender=sender, conversation_id="c", service_url=None, cancel_key="k",
+        **_common(model_id=model_id),
+    )  # fmt: skip
+    return teams, lambda: list(sender.writes)
 
 
 def _settle(observation: UsageObservation) -> None:
@@ -328,6 +358,227 @@ async def test_an_estimated_debit_is_marked_in_every_footer_until_reported(platf
     await LATE_TURN_COSTS.wait()
     exact = writes()[ended:]
     assert exact and not any("estimate" in w for w in exact), f"{platform}: {exact}"
+
+
+def _with_helpers(platform: str, *side: SideCost) -> TurnObservation:
+    """A turn whose helpers used `side`, as its desk records it."""
+    outcome = TurnObservation(None, None, platform, thread_id=f"helpers-{platform}")
+    outcome.side_costs.update({f"ask-{n}": cost for n, cost in enumerate(side)})
+    return outcome
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_every_footer_counts_what_the_helpers_used(platform: str) -> None:
+    """$0.015 of its own and $0.5 of a helper's: one sum, the estimate wording while a helper
+    has not reported, and no cost at all while the turn's own is unknown."""
+    own = _totals("openai", "gpt-6-luna")
+    exact = await _finish_turn(platform, own, _with_helpers(platform, SideCost(Decimal("0.5"))))
+    assert any("$0.515" in write for write in exact()), f"{platform}: {exact()}"
+    unsure = await _finish_turn(
+        platform, own, _with_helpers(platform, SideCost(Decimal("0.5")), SideCost(None))
+    )
+    assert any("$0.515 (estimate)" in w for w in unsure()), f"{platform}: {unsure()}"
+    guessed = await _finish_turn(
+        platform, own, _with_helpers(platform, SideCost(Decimal("0.5"), estimated=True))
+    )
+    assert any("$0.515 (estimate)" in w for w in guessed()), f"{platform}: {guessed()}"
+    nothing = ProviderUsageTotals()
+    blank = await _finish_turn(platform, nothing, _with_helpers(platform, SideCost(Decimal("0.5"))))
+    assert not any("$" in write for write in blank()), f"{platform} showed a helper alone"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_late_debit_is_edited_in_with_what_the_helpers_used(platform: str) -> None:
+    session = f"late-helpers-{platform}"
+    unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=session)
+    outcome = _with_helpers(platform, SideCost(Decimal("0.5")))
+    writes = await _finish_turn(platform, ProviderUsageTotals().add_observation(unknown), outcome)
+    ended = len(writes())
+    _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))
+    await LATE_TURN_COSTS.wait()
+    late = writes()[ended:]
+    assert any("$0.515" in write for write in late), f"{platform} left the helpers out: {late}"
+
+
+#: What a Claude turn of 100k in and 10k out costs on the model below.
+_CLAUDE = "claude-sonnet-5-5"
+_CLAUDE_TOTALS = UsageTotals(input_tokens=100_000, output_tokens=10_000)
+
+
+def _asked(platform: str, name: str) -> tuple[TurnObservation, TurnObservation, str]:
+    """A turn and the helper it asked, as the desk starts them: what the helper used is not
+    known yet. The helper's own session is the third."""
+    asker = TurnObservation(None, None, platform, thread_id=f"asker-{name}")
+    helper = TurnObservation(None, None, platform, thread_id=f"helper-{name}")
+    follow_helper(helper, asker, "ask")
+    return asker, helper, f"helper-{name}"
+
+
+def _luna() -> ProviderPrice:
+    price = provider_prices(PERSISTENT_WORKSPACE.profile_id).get(("openai", "gpt-6-luna"))
+    assert price is not None
+    return price
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_helper_still_running_at_the_end_is_estimated_until_the_desk_counts_it(
+    platform: str,
+) -> None:
+    """$0.3 of the turn's own on Claude, which follows no late usage of its own."""
+    asker, helper, session = _asked(platform, f"running-{platform}")
+    writes = await _finish_turn(platform, _CLAUDE_TOTALS, asker, model_id=_CLAUDE)
+    ended = writes()
+    assert any("$0.3 (estimate)" in w for w in ended), f"{platform}: {ended}"
+    done = _observation("openai", "gpt-6-luna", final=True, session=session)
+    helper.note_usage(done, metered=True, provider_price=_luna(), infrastructure_usd=Decimal(0))
+    count_helper_cost(asker, "ask", helper, status="stopped")  # what `_Desk.stop` does
+    await LATE_TURN_COSTS.wait()
+    late = writes()[len(ended) :]
+    assert any("$0.315" in w for w in late), f"{platform} never edited the sum in: {late}"
+    assert not any("estimate" in w for w in late), f"{platform}: {late}"
+
+
+@pytest.mark.parametrize("own", ["claude", "gpt-late"])
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_helper_whose_provider_reports_late_is_counted_when_it_does(
+    platform: str, own: str
+) -> None:
+    name = f"{own}-{platform}"
+    asker, helper, session = _asked(platform, name)
+    unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=session)
+    helper.note_usage(unknown, metered=True, provider_price=_luna(), infrastructure_usd=Decimal(0))
+    count_helper_cost(asker, "ask", helper, status="done")  # answered, nothing reported yet
+    if own == "claude":
+        writes = await _finish_turn(platform, _CLAUDE_TOTALS, asker, model_id=_CLAUDE)
+        ended = writes()
+    else:
+        mine = _observation("openai", "gpt-6-luna", completeness="unknown", session=name)
+        writes = await _finish_turn(platform, ProviderUsageTotals().add_observation(mine), asker)
+        _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=name))
+        await LATE_TURN_COSTS.wait()
+        ended = writes()
+    shown, sum_ = ("$0.3", "$0.315") if own == "claude" else ("$0.015", "$0.03")
+    assert any(f"{shown} (estimate)" in w for w in ended), f"{platform}: {ended}"
+    _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))
+    await LATE_TURN_COSTS.wait()
+    late = writes()[len(ended) :]
+    assert any(sum_ in w for w in late), f"{platform} never edited the sum in: {late}"
+    assert not any("estimate" in w for w in late), f"{platform}: {late}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_copy_read_only_once_the_turn_ended_is_edited_into_the_footer(
+    platform: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Claude's own copies are read for the last render; one that could not be is read again
+    after the turn."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+
+    async def costs(*, unread: bool) -> list[str]:
+        """Every cost the turn's reply showed, in order."""
+        ma = FanoutMA()
+        ma.state.stream_scripts[FANOUT] = [sse_response(recorded("fanout"))]
+        if unread:
+            ma.fail = ma.until_listed_again(FIRST)
+        deps = plain_turn_deps(ma.client, db_session_factory)
+        lifecycle, writes = _lifecycle(platform, LEAD_MODEL)
+        outcome = TurnObservation(db_session_factory, tenant.id, platform, thread_id="copies")
+        with outcome.activate():
+            await run_prepared(
+                deps,
+                prepared_fanout(deps, tenant_id=tenant.id, account_id=account.id),
+                tenant_id=tenant.id,
+                platform=platform,
+                thread_id="copies",
+                lifecycle=lifecycle,
+            )
+        await LATE_TURN_COSTS.wait()
+        return re.findall(r"\$[\d.]+(?: \(estimate\))?", " ".join(writes()))
+
+    exact = await costs(unread=False)
+    assert exact and not any("estimate" in cost for cost in exact), f"{platform}: {exact}"
+    first, *_, last = await costs(unread=True)
+    assert "(estimate)" in first, f"{platform}: a copy's cost was missing"
+    assert last == exact[-1], f"{platform} kept {last}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_later_turn_in_the_thread_stops_a_helpers_late_edit(platform: str) -> None:
+    """Released by the asker's thread, not the helper's: the later turn may have edited it."""
+    asker, helper, session = _asked(platform, f"released-{platform}")
+    unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=session)
+    helper.note_usage(unknown, metered=True, provider_price=_luna(), infrastructure_usd=Decimal(0))
+    writes = await _finish_turn(platform, _CLAUDE_TOTALS, asker, model_id=_CLAUDE)
+    ended = writes()
+    LATE_TURN_COSTS.release(None, platform, f"asker-released-{platform}")
+    _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))
+    await LATE_TURN_COSTS.wait()
+    assert writes() == ended, f"{platform} edited a released footer"
+
+
+def test_every_function_that_words_a_cost_adds_what_the_helpers_used() -> None:
+    """Found from the code: a chat adapter function that formats a cost reads `shown_cost`."""
+    missing: list[str] = []
+    for platform in _PLATFORMS:
+        path = _ROOT / f"packages/adapters/{platform}/daimon/adapters/{platform}/lifecycle.py"
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                names = {
+                    n.func.id for n in ast.walk(node) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Name)
+                }  # fmt: skip
+                if "format_cost" in names and "shown_cost" not in names:
+                    missing.append(f"{platform}.{node.name}")
+                if "turn_debit" in names:  # a footer waiting on late usage also follows helpers
+                    for call in ast.walk(node):
+                        if (
+                            isinstance(call, ast.Call)
+                            and isinstance(call.func, ast.Name)
+                            and call.func.id == "shown_cost"
+                            and "show" not in {k.arg for k in call.keywords}
+                        ):
+                            missing.append(f"{platform}.{node.name} (late helper cost)")
+    assert not missing, f"these show a cost without its helpers: {missing}"
+
+
+async def test_a_web_reply_prices_again_with_its_helpers_and_keeps_the_estimate_mark(
+    db_session,
+) -> None:
+    """The reply lists its own requests and every helper's. Priced from all of them once each
+    has a usage row; until then it keeps the cost it ended with, and the mark."""
+    from daimon.core.stores import usage_events, web_chat
+    from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    refs = [
+        {"session_id": "web", "event_id": "usage"},
+        {"session_id": "helper", "event_id": "usage"},
+    ]
+    reply = WebMessageRow(
+        id=uuid.uuid4(), tenant_id=tenant.id, thread_id=uuid.uuid4(), role="assistant",
+        content="ok", blocks=WebMessageBlocks(cost_estimated=True), turn_id=None, status="done",
+        cost_usd=Decimal("0.015"), duration_ms=1, feedback=None, seq=1,
+        created_at=datetime.now(UTC), usage_refs=refs,
+    )  # fmt: skip
+    [ended] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert (ended.cost_usd, ended.cost_estimated) == (Decimal("0.015"), True)
+    for session in ("web", "helper"):
+        reported = _observation("openai", "gpt-6-luna", revision=2, final=True, session=session)
+        await usage_events.project_revision(
+            db_session,
+            tenant_id=tenant.id,
+            platform_user_id=None,
+            observation=reported.model_copy(update={"input_cache_write_tokens": 0}),
+            initial=True,
+            channel_id=None,
+        )
+    [read] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert (f"${read.cost_usd:.3f}", read.cost_estimated) == ("$0.030", False)
 
 
 def _calls(source: str, name: str) -> bool:

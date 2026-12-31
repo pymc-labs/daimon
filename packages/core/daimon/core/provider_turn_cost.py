@@ -11,6 +11,10 @@ recorder hands each recorded revision, priced with the turn's own tariff and
 infrastructure, to `LATE_TURN_COSTS`: the footer takes its debit when it renders,
 or waits for it and edits it in. A debit priced from an estimate
 (`UsageObservation.estimated`) shows as one until the exact report replaces it.
+
+The same footer follows what the turn's helpers used (`TurnObservation.side_costs`): a helper
+still running when the footer rendered, or one whose provider reports its usage late, edits
+the sum in when it is known.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -117,6 +122,10 @@ class _Footer:
     shown: tuple[Decimal, bool] | None
     latest: tuple[Decimal, bool] | None = None
     final: bool = False
+    #: The turn this footer closes, with its markup, and what its helpers used as shown.
+    turn: TurnObservation | None = None
+    markup: Decimal = Decimal(1)
+    sides: tuple[Decimal, bool, bool] | None = None
     #: The one edit in flight; it shows `latest` until that one landed.
     task: asyncio.Task[None] | None = None
 
@@ -125,6 +134,21 @@ def _place(outcome: TurnObservation | None) -> tuple[str, str, str | None] | Non
     return (
         None if outcome is None else (str(outcome.tenant_id), outcome.platform, outcome.thread_id)
     )
+
+
+def _sides(outcome: TurnObservation | None, markup: Decimal) -> tuple[Decimal, bool, bool] | None:
+    """What a footer shows of the turn's helpers: the sum, whether all is known, its mark."""
+    return None if outcome is None else (*outcome.side_cost(markup), outcome.side_estimated)
+
+
+@dataclass(eq=False)
+class _Watch:
+    """A helper's turn, whose late usage counts toward the turn that asked it."""
+
+    turn: TurnObservation
+    changed: Callable[[], None]
+    place: tuple[str, str, str | None] | None
+    expires: float
 
 
 class LateTurnCosts:
@@ -151,6 +175,7 @@ class LateTurnCosts:
         #: Each key's debit, whether it was final and whether it was an estimate.
         self._settled: OrderedDict[tuple[str, str], tuple[Decimal, bool, bool]] = OrderedDict()
         self._waiting: OrderedDict[tuple[str, str], _Footer] = OrderedDict()
+        self._watches: OrderedDict[uuid.UUID, _Watch] = OrderedDict()
         self._shows: set[asyncio.Task[None]] = set()
 
     def turn_debit(self, totals: UsageTotals, *, markup: Decimal, show: ShowDebit) -> float | None:
@@ -178,15 +203,68 @@ class LateTurnCosts:
             while self._waiting and next(iter(self._waiting.values())).expires <= now:
                 self._waiting.popitem(last=False)
             # The footer renders in the turn's context (its backend line), not the re-read's.
+            outcome = current_outcome.get()
             self._waiting[key] = _Footer(
                 show,
                 contextvars.copy_context(),
-                _place(current_outcome.get()),
+                _place(outcome),
                 now + self._max_age_s,
                 None if debit is None else (debit, estimated),
+                turn=outcome,
+                markup=markup,
+                sides=_sides(outcome, markup),
             )
             self._bound(self._waiting, key)
         return guessed if debit is None else float(debit)
+
+    def follow_sides(
+        self,
+        outcome: TurnObservation,
+        *,
+        own: float,
+        estimated: bool,
+        markup: Decimal,
+        show: ShowDebit,
+    ) -> None:
+        """A turn whose own cost is final has a footer too, when helpers ran beside it: what
+        they used may still change (`poke`). `show` gets the turn's own debit, as for a late one.
+        A turn whose own usage is not final has this footer already."""
+        if not outcome.side_costs or any(f.turn is outcome for f in self._waiting.values()):
+            return
+        key = ("turn", str(outcome.id))
+        self._waiting[key] = _Footer(
+            show,
+            contextvars.copy_context(),
+            _place(outcome),
+            self._clock() + self._max_age_s,
+            (Decimal(str(own)), estimated),
+            (Decimal(str(own)), estimated),
+            final=True,
+            turn=outcome,
+            markup=markup,
+            sides=_sides(outcome, markup),
+        )
+        self._bound(self._waiting, key)
+
+    def watch(
+        self, helper: TurnObservation, asker: TurnObservation, changed: Callable[[], None]
+    ) -> None:
+        """Usage `settle` is handed for a request of `helper`'s turn is noted on it, and
+        `changed` called, as long as the footer of `asker` can still take it."""
+        self._watches[helper.id] = _Watch(
+            helper, changed, _place(asker), self._clock() + self._max_age_s
+        )
+        self._bound(self._watches, helper.id)
+
+    def poke(self, outcome: TurnObservation) -> None:
+        """What the turn's helpers used changed: its footer shows the new sum."""
+        for key, footer in self._waiting.items():
+            if footer.turn is outcome:
+                if footer.expires <= self._clock():
+                    del self._waiting[key]
+                else:
+                    self._start(key, footer)
+                return
 
     def estimated(self, totals: UsageTotals) -> bool:
         """Whether the debit `turn_debit` shows counts an estimate."""
@@ -200,8 +278,10 @@ class LateTurnCosts:
         place = (str(tenant_id), platform, thread_id)
         for key in [key for key, footer in self._waiting.items() if footer.place == place]:
             del self._waiting[key]
+        for helper in [id_ for id_, watch in self._watches.items() if watch.place == place]:
+            del self._watches[helper]
 
-    def _bound[V](self, entries: OrderedDict[tuple[str, str], V], key: tuple[str, str]) -> None:
+    def _bound[K, V](self, entries: OrderedDict[K, V], key: K) -> None:
         entries.move_to_end(key)
         while len(entries) > self._max_waiting:
             entries.popitem(last=False)
@@ -216,6 +296,7 @@ class LateTurnCosts:
     ) -> None:
         """Hand a recorded revision's debit to the footer waiting on it; never raises or waits."""
         key = (observation.session.id, observation.id)
+        self._count_for_helpers(observation, price, infrastructure_usd)
         try:
             debit = observation_debit(
                 observation, price, infrastructure_usd=infrastructure_usd, markup=markup
@@ -237,10 +318,13 @@ class LateTurnCosts:
                 del self._waiting[key]
             return
         footer.latest, footer.final = (debit, observation.estimated), observation.final
+        self._start(key, footer)
+
+    def _start(self, key: tuple[str, str], footer: _Footer) -> None:
         if footer.task is not None and not footer.task.done():
             return  # one edit per footer: the one in flight shows the newest debit next
-        if footer.latest == footer.shown:
-            if observation.final:
+        if self._shown(footer):
+            if self._over(footer):
                 del self._waiting[key]
             return
         footer.task = asyncio.get_running_loop().create_task(
@@ -248,6 +332,34 @@ class LateTurnCosts:
         )
         self._shows.add(footer.task)
         footer.task.add_done_callback(self._shows.discard)
+
+    def _shown(self, footer: _Footer) -> bool:
+        """Whether the footer already shows the newest debit and what the helpers used."""
+        sides = _sides(footer.turn, footer.markup)
+        return footer.latest == footer.shown and sides == footer.sides
+
+    def _over(self, footer: _Footer) -> bool:
+        """Whether nothing can change what the footer shows: its debit is final, and no
+        helper ran beside the turn."""
+        return footer.final and not (footer.turn is not None and footer.turn.side_costs)
+
+    def _count_for_helpers(
+        self, observation: UsageObservation, price: ProviderPrice | None, infra: Decimal | None
+    ) -> None:
+        """A request a helper's turn recorded before its provider reported it: its turn
+        takes the report, and what its asker shows is told."""
+        ref = {"session_id": observation.session.id, "event_id": observation.id}
+        for id_, watch in list(self._watches.items()):
+            if watch.expires <= self._clock():
+                del self._watches[id_]
+            elif ref in watch.turn.usage_refs():
+                try:
+                    watch.turn.note_usage(
+                        observation, metered=True, provider_price=price, infrastructure_usd=infra
+                    )
+                    watch.changed()
+                except Exception:  # the footer is cosmetic: the settlement that called this goes on
+                    log.warning("late_turn_cost.helper_failed", exc_info=True)
 
     async def wait(self) -> None:
         """Until every footer edit started so far has finished."""
@@ -262,17 +374,18 @@ class LateTurnCosts:
             latest = footer.latest
             if self._waiting.get(key) is not footer or latest is None:
                 return  # released or expired
-            if latest == footer.shown:
-                if footer.final:
+            if self._shown(footer):
+                if self._over(footer):
                     del self._waiting[key]
                 return
+            sides = _sides(footer.turn, footer.markup)
             try:
                 applied = await footer.show(float(latest[0]), estimated=latest[1])
             except Exception:  # a footer edit is cosmetic: a failed one is retried, then dropped
                 log.warning("late_turn_cost.show_failed", key=":".join(key), exc_info=True)
                 applied = False
             if applied:
-                footer.shown = latest
+                footer.shown, footer.sides = latest, sides
             attempt = 0 if applied else attempt + 1
             if footer.latest != trying:  # settled meanwhile: the newest debit gets its own tries
                 attempt, trying = 0, footer.latest

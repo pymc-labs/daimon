@@ -72,6 +72,7 @@ class EmbedData:
     description: str
     footer: str | None
     plan: str | None = None
+    helpers: str | None = None
     details: str | None = None
     headline: str = ""
 
@@ -191,7 +192,7 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
             footer=None if state.footer_hidden else _clip(_one_line(footer), _FOOTER_MAX_CHARS),
         )
 
-    # In progress: the latest draft lines under the headline, then the plan
+    # In progress: the latest draft lines under the headline, then the plan, the helpers
     # and the tool lines (`embed_fields`), drawn alike by `card_lines`.
     elapsed_seconds = now - state.started_at if now is not None and state.started_at else None
 
@@ -213,18 +214,22 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
         description="\n".join(f"> {escape_markdown(line)}" for line in draft_lines),
         footer=footer or None,
         plan=card_lines(state.plan_lines),
+        helpers=card_lines(state.helper_lines),
         details=card_lines(state.tool_lines),
     )
 
 
 def embed_fields(data: EmbedData) -> list[tuple[str, str]]:
-    """The Plan and Details blocks as ``(name, value)``, in `CARD_SECTIONS` order.
+    """The Plan, Helpers and Details blocks as ``(name, value)``, in `CARD_SECTIONS` order.
 
-    Both stay short: at most ``MAX_PLAN_LINES`` and ``MAX_TOOL_LINES`` short lines.
+    Each stays short: at most ``MAX_PLAN_LINES``, ``MAX_HELPER_LINES`` or ``MAX_TOOL_LINES`` lines.
     """
     return in_card_order(
         {
             "plan": (SECTION_LABELS["plan"], data.plan) if data.plan is not None else None,
+            "helpers": (SECTION_LABELS["helpers"], data.helpers)
+            if data.helpers is not None
+            else None,
             "tools": (SECTION_LABELS["tools"], data.details) if data.details is not None else None,
         }
     )
@@ -267,7 +272,7 @@ def without_summary_line(text: str) -> str:
 def card_content(data: EmbedData) -> str:
     """The whole card as message text, within `CONTENT_LIMIT`.
 
-    In progress: the bold headline, the quoted draft lines and the Plan and
+    In progress: the bold headline, the quoted draft lines and the Plan, Helpers and
     Details blocks, without the status (`status_text`), which the card shows
     beside Stop. The headline never gives way; the oldest draft lines do first,
     then the last lines of the blocks. Finished: the error's bold title and

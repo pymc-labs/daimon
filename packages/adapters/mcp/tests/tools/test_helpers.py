@@ -1,36 +1,48 @@
 """Helper tools: who may be asked, by which turn, and how replies come back."""
 
+import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
+from daimon.adapters.mcp.tools.helpers import HelperAnswer
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.helper_folder import FOLDER_FULL, FOLDER_FULL_BLOCKED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_owners, helper_asks
+from daimon.core.stores import agent_owners, helper_asks, helper_folder
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import Role, TurnOriginRow, UploadedFile
+from daimon.core.stores.domain import HelperAskRow, Role, TurnOriginRow, UploadedFile
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, mark_serving_helpers
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_account, make_tenant, make_web_person
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent_payload
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
 from mux.profiles.selfhosted import LOOP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
@@ -72,6 +84,7 @@ async def _setup(
     helper_of: uuid.UUID | None = None,
     sender_foreign: bool = False,
     role: Role = Role.USER,
+    folder: bool = False,
 ) -> tuple[_World, AuthIdentity, TurnOriginRow]:
     """A Slack turn in C1 whose person may ask argon (theirs) and other (pinned to C1),
     but not theirs (another member's), elsewhere (pinned to C9) or gated (by role)."""
@@ -99,7 +112,9 @@ async def _setup(
         helper_of=helper_of,
     )
     if serving:
-        await mark_serving_helpers(db_session, origin_id=origin.id)
+        await mark_serving_helpers(
+            db_session, origin_id=origin.id, folder_token="folder-secret" if folder else None
+        )
     for agent_id, owner in (
         ("ag_argon", account),
         ("ag_elsewhere", account),
@@ -232,6 +247,78 @@ async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
         runtime, auth, origin_context_id=str(origin.id), helper="self", message="hi", wait=False
     )
     assert copy.helper == tool.COPY_NAME, "a copy of itself is still asked"
+
+
+@pytest.mark.parametrize(
+    ("folder", "copies", "ask_agents", "foreign", "names"),
+    [
+        (True, False, "on", False, ["new", "argon", "other"]),
+        (True, True, "on", False, ["self", "new", "argon", "other"]),
+        (True, True, "off", False, ["self"]),
+        (True, True, "on", True, ["self"]),
+        (True, False, "off", False, []),
+        (True, False, "on", True, []),
+        (False, True, "off", False, ["self"]),
+    ],
+    ids=[
+        "other-agents",
+        "and-copies",
+        "copies-only",
+        "foreign-copies",
+        "off",
+        "foreign",
+        "previous-release",
+    ],
+)
+async def test_new_is_offered_exactly_where_other_agents_may_be_asked(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    folder: bool,
+    copies: bool,
+    ask_agents: str,
+    foreign: bool,
+    names: list[str],
+) -> None:
+    world, auth, origin = await _setup(
+        db_session, committing_sessionmaker, serving=False, sender_foreign=foreign
+    )
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session,
+            origin_id=origin.id,
+            self_helpers=copies,
+            folder_token="folder-secret" if folder else None,
+        )
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=auth.tenant_id,
+            platform="slack",
+            key="ask_agents",
+            value=ask_agents,
+            account_id=None,
+            surface="cli",
+        )
+    ask = partial(
+        tool._ask_helper_impl,  # pyright: ignore[reportPrivateUsage]
+        world.runtime(),
+        auth,
+        origin_context_id=str(origin.id),
+        message="hi",
+        wait=False,
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        world.runtime(), auth, origin_context_id=str(origin.id)
+    )
+    assert [h.name for h in listed.helpers] == names
+    if "new" not in names:
+        with pytest.raises(ToolError):
+            await ask(helper="new")
+    for other in set(names) - {"new"}:
+        for given in ({"model": "Astra"}, {"tools": ["web_search"]}):
+            with pytest.raises(ToolError, match="Only new takes a model or tools"):
+                await ask(helper=other, **given)
 
 
 @pytest.mark.parametrize(
@@ -386,7 +473,7 @@ async def test_a_turn_asks_helpers_a_bounded_number_of_times(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool, "MAX_ASKS", 1)
+    monkeypatch.setattr(helper_asks, "MAX_ASKS", 1)
     world, auth, origin = await _setup(db_session, committing_sessionmaker)
     runtime = world.runtime()
 
@@ -441,9 +528,13 @@ async def test_a_helpers_turn_cannot_change_the_conversation(
 
 
 async def _landed(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *, of_person: bool = False
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    of_person: bool = False,
+    data: bytes = b"a,b",
 ) -> str:
-    """A file the asking agent uploaded with create_file_upload_url; its handle id.
+    """The file `data.csv` the asking agent uploaded with create_file_upload_url; its handle id.
 
     With `of_person`, a web person's own upload instead."""
     now = datetime.now(UTC)
@@ -462,7 +553,7 @@ async def _landed(
             content_type="text/csv",
             now=now,
         )
-        await store_upload_content(session, upload_token=token, data=b"a,b", now=now)
+        await store_upload_content(session, upload_token=token, data=data, now=now)
     return row.id
 
 
@@ -488,7 +579,7 @@ async def test_files_go_to_a_helper_and_its_files_come_back_as_links(
     )
     ask_id = uuid.UUID(started.ask_id)
     async with committing_sessionmaker.begin() as session:
-        await helper_asks.claim_queued(session, origin_id=origin.id, skip_helpers=(), limit=1)
+        await helper_asks.claim_queued(session, origin_id=origin.id, skip_conversations=(), limit=1)
         await helper_asks.add_reply_file(
             session,
             ask_id=ask_id,
@@ -509,7 +600,7 @@ async def test_files_go_to_a_helper_and_its_files_come_back_as_links(
     ).answers
 
     assert [f.id for f in ask.files] == [handle], "the ask carries the file it was given"
-    assert [(f.id, f.name, f.url) for f in answer.files] == [
+    assert [(f.id, f.path, f.url) for f in answer.files] == [
         ("h9", "chart.png", f"https://daimon.example/helper-files/{ask.files_token}/h9")
     ], "the helper's file comes back with a download link"
 
@@ -592,3 +683,569 @@ async def test_an_agent_without_native_multiagent_asks_fresh_copies_of_itself(
         )
     assert {(row.helper_agent_id, row.helper_name) for row in rows} == {("ag_lead", tool.COPY_NAME)}
     assert len(rows) == 2
+
+
+URL = "https://daimon.example/mcp"
+ROOT = "https://daimon.example"
+
+
+async def _put(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    path: str,
+    data: bytes,
+    *,
+    ask_id: uuid.UUID | None = None,
+) -> None:
+    """A file in the turn's folder, written by the asking agent or (with `ask_id`) a helper."""
+
+    async def one() -> AsyncIterator[tuple[str, bytes]]:
+        yield path, data
+
+    async with sessionmaker.begin() as session:
+        await helper_folder.write_files(
+            session,
+            access=helper_folder.FolderAccess(origin.id, auth.tenant_id, ask_id),
+            files=one(),
+            keep_newer=False,
+            now=datetime.now(UTC),
+        )
+
+
+async def _asks(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    *answers: HelperAnswer,
+) -> list[HelperAskRow]:
+    """The turn's asks that `answers` are of; all of them when none is given."""
+    async with sessionmaker() as session:
+        return await helper_asks.list_asks(
+            session,
+            tenant_id=auth.tenant_id,
+            origin_id=origin.id,
+            ids=[uuid.UUID(a.ask_id) for a in answers] or None,
+        )
+
+
+async def _ask(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, helper: str, **kw: object
+) -> HelperAnswer:
+    return await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime,
+        auth,
+        origin_context_id=str(origin.id),
+        helper=helper,
+        message="go",
+        wait=False,
+        **kw,  # pyright: ignore[reportArgumentType]
+    )
+
+
+async def test_files_in_the_folder_are_shown_to_a_helper_and_handles_are_copied_in(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    await _put(committing_sessionmaker, auth, origin, "pics/cat.png", b"png")
+    handle = await _landed(committing_sessionmaker, auth.tenant_id)
+
+    started = await _ask(runtime, auth, origin, "argon", files=["pics/cat.png", handle])
+
+    [ask] = await _asks(committing_sessionmaker, auth, origin, started)
+    assert [(f.id, f.size) for f in ask.files] == [("pics/cat.png", 3), ("data.csv", 3)]
+    async with committing_sessionmaker() as session:
+        held = {f.path for f in await helper_folder.list_files(session, origin_id=origin.id)}
+    assert held == {"pics/cat.png", "data.csv"}, "the uploaded file now lives in the folder"
+    with pytest.raises(
+        ToolError,
+        match=r"No file nope.png in the folder.*Put it in the folder first: curl -sS -T <file> \"\S+/helper-folder/\S+/<path>\"",
+    ):
+        await _ask(runtime, auth, origin, "argon", files=["nope.png"])
+
+
+async def test_an_uploaded_file_is_put_in_the_folder_once_under_a_name_of_its_own(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    sm = committing_sessionmaker
+    world, auth, origin = await _setup(db_session, sm, folder=True)
+    runtime, access = world.runtime(URL), helper_folder.FolderAccess(origin.id, auth.tenant_id)
+    ours = await _landed(sm, auth.tenant_id)
+    same = await _landed(sm, auth.tenant_id)
+    other = await _landed(sm, auth.tenant_id, data=b"other")
+
+    async def shown(*files: str) -> list[tuple[str, int]]:
+        started = await _ask(runtime, auth, origin, "argon", files=list(files))
+        [ask] = await _asks(sm, auth, origin, started)
+        return [(f.id, f.size) for f in ask.files]
+
+    async def held() -> dict[str, bytes | None]:
+        async with sm() as session:
+            return {
+                f.path: await helper_folder.read_file(session, origin_id=origin.id, path=f.path)
+                for f in await helper_folder.list_files(session, origin_id=origin.id)
+            }
+
+    assert await shown(ours, other, same) == [("data.csv", 3), ("data-2.csv", 5)]
+    assert await shown("data.csv", ours) == [("data.csv", 3)], "one file named twice is one"
+
+    await _put(sm, auth, origin, "data.csv", b"a,b,edited")
+    await _put(sm, auth, origin, "data-2.csv", b"other, edited")
+    assert await shown(ours, other) == [("data.csv", 10), ("data-2.csv", 13)]
+    edited = {"data.csv": b"a,b,edited", "data-2.csv": b"other, edited"}
+    assert await held() == edited, "asking again must not put the upload over an edit"
+
+    async with sm.begin() as session:
+        await helper_folder.delete_file(
+            session, access=access, path="data.csv", now=datetime.now(UTC)
+        )
+    assert await shown(other) == [("data-2.csv", 13)], "its own name is still where it is"
+    assert await shown(ours) == [("data.csv", 3)], "a deleted file is written again"
+    assert await held() == {**edited, "data.csv": b"a,b"}
+
+
+async def test_a_title_is_one_line_cut_at_sixty_characters(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+
+    started = await _ask(
+        world.runtime(URL), auth, origin, "argon", title="Read\nthe   paper " + "x" * 80
+    )
+
+    [ask] = await _asks(committing_sessionmaker, auth, origin, started)
+    assert ask.title == ("Read the paper " + "x" * 80)[:60]
+
+
+async def test_a_helper_asked_again_by_ask_id_keeps_its_conversation_and_checks(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session, origin_id=origin.id, self_helpers=True, folder_token="folder-secret"
+        )
+    runtime = world.runtime(URL)
+    first = await _ask(runtime, auth, origin, "argon", title="Read it")
+    copy = await _ask(runtime, auth, origin, "self", title="Part one")
+
+    again = await _ask(runtime, auth, origin, first.ask_id)
+    copy_again = await _ask(runtime, auth, origin, copy.ask_id, title="Part two")
+    other_copy = await _ask(runtime, auth, origin, "self")
+
+    one, two, three, four, five = await _asks(
+        committing_sessionmaker, auth, origin, first, copy, again, copy_again, other_copy
+    )
+    assert (three.helper_agent_id, three.helper_name, three.title) == (
+        "ag_argon",
+        "argon",
+        "Read it",
+    )
+    assert one.conversation == three.conversation, "the same conversation"
+    assert (two.lane or "").startswith("self~"), "a copy has a lane of its own"
+    assert (four.lane, four.helper_name, four.title) == (two.lane, "Your copy", "Part two")
+    assert five.lane not in (None, two.lane), "a new copy is a new conversation"
+    with pytest.raises(ToolError, match="No ask with that id"):
+        await _ask(runtime, auth, origin, str(uuid.uuid4()))
+    async with committing_sessionmaker.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=auth.tenant_id,
+            policy=TenantAccessPolicy(agent_rules={"argon": AgentRule(runs_in=("C9",))}),
+        )
+    with pytest.raises(ToolError, match="You can't ask that agent here"):
+        await _ask(runtime, auth, origin, first.ask_id)
+
+
+async def test_a_copy_is_not_asked_again_in_a_turn_the_previous_release_serves(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, serving=False)
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(session, origin_id=origin.id, self_helpers=True)
+    runtime = world.runtime(URL)
+    copy = await _ask(runtime, auth, origin, "self")
+    other = await _ask(runtime, auth, origin, "argon")
+
+    with pytest.raises(ToolError, match="A copy can't be asked again in this message"):
+        await _ask(runtime, auth, origin, copy.ask_id)
+    again = await _ask(runtime, auth, origin, other.ask_id)
+
+    one, two, three = await _asks(committing_sessionmaker, auth, origin, copy, other, again)
+    assert (one.lane, two.lane, three.lane) == (None, None, None), "no lanes on the old desk"
+    assert three.helper_agent_id == "ag_argon"
+    with pytest.raises(ToolError, match="Helpers can't be stopped in this message"):
+        await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id=other.ask_id
+        )
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id)
+    )
+    assert listed.folder is None, "no folder to point at"
+
+
+async def test_an_answer_lists_only_what_its_own_helper_put_in_the_folder(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tool, "MAX_ANSWER_FILES", 2)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    mine = await _ask(runtime, auth, origin, "argon")
+    theirs = await _ask(runtime, auth, origin, "other")
+    mine_id, theirs_id = uuid.UUID(mine.ask_id), uuid.UUID(theirs.ask_id)
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.claim_queued(session, origin_id=origin.id, skip_conversations=(), limit=2)
+    for path in ("argon/a.txt", "argon/b.txt", "argon/reply.md"):
+        await _put(committing_sessionmaker, auth, origin, path, b"abc", ask_id=mine_id)
+    await _put(committing_sessionmaker, auth, origin, "other/c.txt", b"c", ask_id=theirs_id)
+    await _put(committing_sessionmaker, auth, origin, "mine.txt", b"m")
+    async with committing_sessionmaker.begin() as session:
+        for ask_id in (mine_id, theirs_id):
+            await helper_asks.finish_ask(
+                session,
+                ask_id=ask_id,
+                status="done",
+                reply="x" * (tool.MAX_REPLY_CHARS + 1) if ask_id == mine_id else "ok",
+                now=datetime.now(UTC),
+            )
+
+    waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id), ask_ids=[mine.ask_id, theirs.ask_id]
+    )
+
+    first, second = waited.answers
+    token = "folder-secret"
+    assert [(f.path, f.size, f.url) for f in first.files] == [
+        ("argon/a.txt", 3, f"{ROOT}/helper-folder/{token}/argon/a.txt"),
+        ("argon/b.txt", 3, f"{ROOT}/helper-folder/{token}/argon/b.txt"),
+    ]
+    assert first.more_files == 1, "past the cap, the rest are counted"
+    assert first.reply is not None and first.reply.endswith(
+        "[reply cut; all of it is in argon/reply.md]"
+    )
+    assert [f.path for f in second.files] == ["other/c.txt"]
+
+
+async def test_waiting_for_the_first_returns_when_one_is_over(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    one = await _ask(runtime, auth, origin, "argon")
+    two = await _ask(runtime, auth, origin, "other")
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.finish_ask(
+            session, ask_id=uuid.UUID(two.ask_id), status="done", reply="ok", now=datetime.now(UTC)
+        )
+    ids = [one.ask_id, two.ask_id]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "WAIT_S", 3600.0)  # Out of time it answers the same.
+        async with hang_limit("the first reply"):
+            first = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                runtime, auth, origin_context_id=str(origin.id), ask_ids=ids, first=True
+            )
+
+    assert [(a.helper, a.status) for a in first.answers] == [("argon", "queued"), ("other", "done")]
+
+
+async def test_a_helper_is_stopped_with_the_rest_of_its_conversation(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    one = await _ask(runtime, auth, origin, "argon")
+    queued = await _ask(runtime, auth, origin, "argon")
+    other = await _ask(runtime, auth, origin, "other")
+
+    stopped = await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id), ask_id=one.ask_id
+    )
+
+    assert (stopped.ask_id, stopped.status) == (one.ask_id, "stopped"), "it returns at once"
+    assert stopped.reply == "argon was stopped before it started."
+    first, second, third = await _asks(committing_sessionmaker, auth, origin, one, queued, other)
+    assert (first.status, second.status, third.status) == ("stopped", "stopped", "queued")
+    with pytest.raises(ToolError, match="No ask with that id"):
+        await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id=str(uuid.uuid4())
+        )
+
+
+async def test_stopping_a_helper_by_an_earlier_ask_answers_with_the_one_that_was_running(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+
+    async def running() -> HelperAnswer:
+        ask = await _ask(runtime, auth, origin, "argon")
+        async with committing_sessionmaker.begin() as session:
+            await helper_asks.claim_queued(
+                session, origin_id=origin.id, skip_conversations=(), limit=1
+            )
+        return ask
+
+    async def stop(ask: HelperAnswer) -> tuple[str, str]:
+        answer = await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id=ask.ask_id
+        )
+        return answer.ask_id, answer.status
+
+    earlier = await running()
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.finish_ask(
+            session,
+            ask_id=uuid.UUID(earlier.ask_id),
+            status="done",
+            reply="ok",
+            now=datetime.now(UTC),
+        )
+    assert await stop(earlier) == (earlier.ask_id, "done"), "nothing was open"
+    later = await running()
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "STOP_GRACE_S", 0)
+        stopped = await stop(earlier)
+    assert stopped == (later.ask_id, "running"), "no desk has stopped it yet"
+
+
+async def test_the_list_gives_this_turns_asks_and_the_folder_commands(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    started = await _ask(runtime, auth, origin, "argon", title="Read it")
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id)
+    )
+
+    assert [(a.ask_id, a.helper, a.title, a.status) for a in listed.asks] == [
+        (started.ask_id, "argon", "Read it", "queued")
+    ]
+    assert listed.folder is not None
+    assert f"{ROOT}/helper-folder/folder-secret" in listed.folder.pull
+
+
+async def test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_commands(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime, host = world.runtime(URL), urlsplit(URL).hostname
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session, origin_id=origin.id, folder_token="folder-secret", folder_blocked=True
+        )
+    made = await _ask(runtime, auth, origin, "argon")
+    async with committing_sessionmaker.begin() as session:
+        await helper_asks.claim_queued(session, origin_id=origin.id, skip_conversations=(), limit=1)
+    await _put(
+        committing_sessionmaker, auth, origin, "argon/a.txt", b"abc", ask_id=uuid.UUID(made.ask_id)
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id)
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "WAIT_S", 0.0)  # That helper is still at work.
+        waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_ids=[made.ask_id]
+        )
+    shown = await _ask(runtime, auth, origin, "other", files=["argon/a.txt"])
+    with pytest.raises(ToolError) as refused:
+        await _ask(runtime, auth, origin, "other", files=["nope.txt"])
+
+    assert "No file nope.txt" in str(refused.value) and "curl" not in str(refused.value)
+    assert (listed.folder_note or "-") in str(refused.value), "what it can do instead"
+    assert listed.folder is None, "its commands would fail there"
+    assert listed.folder_note is not None and f"allowing {host}" in listed.folder_note
+    [answer] = waited.answers
+    assert [(f.path, f.url) for f in answer.files] == [("argon/a.txt", None)]
+    assert answer.folder_note == listed.folder_note, "it may never have listed its helpers"
+    [ask] = await _asks(committing_sessionmaker, auth, origin, shown)
+    assert [f.id for f in ask.files] == ["argon/a.txt"], "another helper can still be shown it"
+
+
+async def test_an_upload_that_cannot_go_in_the_folder_refuses_the_ask(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    await _put(committing_sessionmaker, auth, origin, "data.csv/inner.txt", b"x")
+    handle = await _landed(committing_sessionmaker, auth.tenant_id)
+
+    with pytest.raises(
+        ToolError, match=r"^data.csv can't .*\. Upload it again under another name\.$"
+    ):
+        await _ask(world.runtime(URL), auth, origin, "argon", files=[handle])
+
+    assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"
+
+
+@pytest.mark.parametrize(
+    ("blocked", "words"),
+    [(False, FOLDER_FULL), (True, FOLDER_FULL_BLOCKED)],
+    ids=["can-delete", "cannot-reach-it"],
+)
+async def test_an_upload_the_folder_has_no_room_for_refuses_the_ask(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    blocked: bool,
+    words: str,
+) -> None:
+    """What the agent is told to do is something it can do from its own sandbox."""
+    monkeypatch.setattr(helper_folder, "MAX_FOLDER_FILES", 1)
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(
+            session, origin_id=origin.id, folder_token="folder-secret", folder_blocked=blocked
+        )
+    await _put(committing_sessionmaker, auth, origin, "kept.txt", b"x")
+    handle = await _landed(committing_sessionmaker, auth.tenant_id)
+
+    with pytest.raises(ToolError) as refused:
+        await _ask(world.runtime(URL), auth, origin, "argon", files=[handle])
+
+    assert str(refused.value) == words
+    assert await _asks(committing_sessionmaker, auth, origin) == [], "no ask was made"
+
+
+async def test_waiting_and_stopping_say_which_ids_they_take(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+
+    for ids, words in (
+        ([], "Say which helpers to wait for: pass their ask ids."),
+        (["argon"], "Use the ask ids ask_helper gave you for this message."),
+    ):
+        with pytest.raises(ToolError) as refused:
+            await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                runtime, auth, origin_context_id=str(origin.id), ask_ids=ids
+            )
+        assert str(refused.value) == words
+    with pytest.raises(ToolError) as refused:
+        await tool._stop_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_id="argon"
+        )
+    assert str(refused.value) == "Use an ask id ask_helper gave you for this message."
+
+
+async def test_waiting_reads_the_folder_only_when_it_returns(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
+    runtime = world.runtime(URL)
+    started = await _ask(runtime, auth, origin, "argon")
+    sent: list[str] = []
+    bind = committing_sessionmaker.kw["bind"].sync_engine
+
+    def record(_conn: object, _cur: object, statement: str, *_rest: object) -> None:
+        sent.append(statement)
+
+    async def polled() -> bool:
+        return sum("FROM helper_asks" in sql for sql in sent) > 1
+
+    event.listen(bind, "before_cursor_execute", record)
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(tool, "_POLL_S", 0.0)
+            async with hang_limit("the helper's reply"), asyncio.TaskGroup() as tasks:
+                waiting = tasks.create_task(
+                    tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                        runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
+                    )
+                )
+                assert await eventually(polled), "it looks again until the helper is done"
+                async with committing_sessionmaker.begin() as session:
+                    await helper_asks.finish_ask(
+                        session,
+                        ask_id=uuid.UUID(started.ask_id),
+                        status="done",
+                        reply="ok",
+                        now=datetime.now(UTC),
+                    )
+    finally:
+        event.remove(bind, "before_cursor_execute", record)
+
+    assert [answer.status for answer in waiting.result().answers] == ["done"]
+    assert sum("FROM helper_folder_files" in sql for sql in sent) == 1
+
+
+class _As(Middleware):
+    """Stands in for the identity edge: every call is this agent's."""
+
+    def __init__(self, auth: AuthIdentity) -> None:
+        self._auth = auth
+
+    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
+        assert context.fastmcp_context is not None, "every request has a context"
+        await context.fastmcp_context.set_state("auth", self._auth, serializable=False)
+        return await call_next(context)
+
+
+async def test_what_the_model_gives_each_tool_reaches_it(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other tests call what is behind the tools; this one calls them as a model does."""
+    sm = committing_sessionmaker
+    world, auth, origin = await _setup(db_session, sm, folder=True)
+    await _put(sm, auth, origin, "notes.txt", b"abc")
+    mcp = FastMCP("helpers", middleware=[_As(auth)])
+    tool.register_helper_tools(mcp, world.runtime(URL))
+
+    async with hang_limit("the helper tools"), Client(mcp) as client:
+
+        async def call(name: str, **given: object) -> dict[str, Any]:
+            done = await client.call_tool(name, {"origin_context_id": str(origin.id), **given})
+            assert done.structured_content is not None, f"{name} answers with data"
+            return done.structured_content
+
+        reader = await call(
+            "ask_helper",
+            helper="argon",
+            message="Read the notes",
+            title="Reading",
+            files=["notes.txt"],
+            wait=False,
+        )
+        thinker = await call(
+            "ask_helper",
+            helper="new",
+            message="Think it over",
+            title="Thinking",
+            tools=["web_search"],
+            wait=False,
+        )
+        with pytest.raises(ToolError, match="Only new takes a model or tools"):
+            await call("ask_helper", helper="argon", message="go", model="Astra", wait=False)
+        stopped = await call("stop_helper", ask_id=reader["ask_id"])
+        asked = [thinker["ask_id"], reader["ask_id"]]
+        with monkeypatch.context() as patched:
+            patched.setattr(tool, "WAIT_S", 3600.0)  # Out of time it answers the same.
+            first = await call("wait_for_helpers", ask_ids=asked, first=True)
+        listed = await call("list_helpers")
+
+    one, two = await _asks(sm, auth, origin)
+    assert (one.helper_name, one.message, one.title) == ("argon", "Read the notes", "Reading")
+    assert [f.id for f in one.files] == ["notes.txt"]
+    assert (two.message, two.title, two.files) == ("Think it over", "Thinking", [])
+    assert two.setup is not None and two.setup.tools == ("web_search",)
+    assert (stopped["ask_id"], stopped["status"]) == (reader["ask_id"], "stopped")
+    statuses = {answer["ask_id"]: answer["status"] for answer in first["answers"]}
+    assert statuses == {reader["ask_id"]: "stopped", thinker["ask_id"]: "queued"}
+    assert [line["title"] for line in listed["asks"]] == ["Reading", "Thinking"]

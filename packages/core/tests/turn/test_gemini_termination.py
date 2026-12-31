@@ -27,6 +27,7 @@ from daimon.core.stores import turn_outcomes
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.turn_outcomes import OutcomeRecord
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.turn import gemini as gemini_turn
 from daimon.core.turn import outcomes
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
@@ -47,6 +48,7 @@ from daimon.testing.db import (
     preflight_test_database,
     require_owned_sessionmaker,
 )
+from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.gemini_termination import (
     REQUIRED_REASONS,
@@ -116,11 +118,25 @@ class NativeWire:
         self.saved: dict[str, Object] = {}
         # Accepted but never started: the stream stays silent, as under Gemini load.
         self.silent_stream = False
+        # What a run's stream tells before it goes silent or ends, and what happens then.
+        self.said: tuple[Object, ...] = ()
+        self.heard: Callable[[], None] = lambda: None
+        # How many stops it refuses first, as for some seconds after a stream closed, or
+        # never answers.
+        self.refused_stops = 0
+        self.unanswered_stops = 0
         # The function a requires_action interaction calls, and how many calls
         # to it follow each function_result before the run completes.
         self.function_name = "weather"
         self.repeat_calls = 0
         self.results: list[list[dict[str, object]]] = []
+
+    async def _stream(self, *, held: bool) -> AsyncIterator[bytes]:
+        for event in self.said:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        self.heard()
+        if held:
+            await asyncio.Event().wait()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -179,6 +195,13 @@ class NativeWire:
             return httpx.Response(200, json=raw)
         if request.method == "POST" and request.url.path.endswith("/cancel"):
             identity = request.url.path.rsplit("/", 2)[-2]
+            if self.unanswered_stops:
+                self.unanswered_stops -= 1
+                return httpx.Response(200, content=_silence())
+            if self.refused_stops:
+                self.refused_stops -= 1
+                refusal = {"message": "offline provider refusal", "status": "INVALID_ARGUMENT"}
+                return httpx.Response(400, json={"error": refusal})
             self.saved[identity]["status"] = "cancelled"
             return httpx.Response(200, json=self.saved[identity])
         if request.method == "GET":
@@ -201,14 +224,12 @@ class NativeWire:
                     },
                 )
             if request.url.params.get("stream") == "true":
+                # Only a run still waiting is silent: its continuation answers.
+                waiting = self.saved[identity]["status"] in ("in_progress", "requires_action")
                 return httpx.Response(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    # Only a run still waiting is silent: its continuation answers.
-                    content=_silence()
-                    if self.silent_stream
-                    and self.saved[identity]["status"] in ("in_progress", "requires_action")
-                    else b"",
+                    content=self._stream(held=self.silent_stream and waiting),
                 )
             if self.final_get_status is not None:
                 self.saved[identity]["status"] = self.final_get_status
@@ -335,6 +356,7 @@ async def run(
     thread: str = "thread",
     operation_key: str = "offline-c18",
     lifecycle: RecordingLifecycle | None = None,
+    cancel: asyncio.Event | None = None,
 ) -> RunOutcome:
     prepared = await prepare(native, thread=thread)
 
@@ -350,7 +372,7 @@ async def run(
         external_user_id="user",
         user_message="offline question",
         lifecycle=lifecycle or RecordingLifecycle(),
-        cancel=asyncio.Event(),
+        cancel=cancel or asyncio.Event(),
         reseed_user_message=reseed,
         recovery_lifecycle=lambda cancel: RecordingLifecycle(),
         render_interval_s=3600,
@@ -449,11 +471,17 @@ async def test_a_turn_gemini_never_starts_frees_its_hold_at_the_deadline(
     assert set(cast(Accounting, usage.accounting).released) == {identity}
 
 
-async def test_a_stop_cancels_the_running_gemini_interaction(native_host: NativeHost) -> None:
+@pytest.mark.parametrize("refused", [0, 3])
+async def test_a_stop_cancels_the_running_gemini_interaction(
+    native_host: NativeHost, refused: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also when Gemini refuses the stop at first, as it does just after a stream closed."""
     from daimon.core.turn.run import run_prepared_turn
 
+    monkeypatch.setattr(gemini_turn, "STOP_RETRY_S", (0.01,) * 5)
     native_host.wire.status = "in_progress"
     native_host.wire.silent_stream = True
+    native_host.wire.refused_stops = refused
     prepared = await prepare(native_host)
     cancel = asyncio.Event()
     asyncio.get_running_loop().call_later(0.5, cancel.set)
@@ -482,7 +510,30 @@ async def test_a_stop_cancels_the_running_gemini_interaction(native_host: Native
     assert outcome.state.termination == TerminationReason.INTERRUPTED
     # Gemini stops working (and spending) on the reply nobody will see.
     cancels = [r for r in native_host.wire.requests if r.url.path.endswith("/cancel")]
-    assert len(cancels) == 1
+    assert len(cancels) == refused + 1
+    assert [raw["status"] for raw in native_host.wire.saved.values()] == ["cancelled"]
+
+
+@pytest.mark.parametrize("first", ["refused", "unanswered"])
+async def test_a_stop_that_was_cut_off_is_asked_again(
+    native_host: NativeHost, first: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whoever stops a turn waits only so long: it may end between two refusals."""
+    monkeypatch.setattr(gemini_turn, "STOP_RETRY_S", (3600.0,))
+    wire, cancel = native_host.wire, asyncio.Event()
+    wire.status, wire.silent_stream, wire.heard = "in_progress", True, cancel.set
+    wire.refused_stops = 1 if first == "refused" else 0
+    wire.unanswered_stops = 1 if first == "unanswered" else 0
+
+    async def asked() -> bool:
+        return not (wire.refused_stops or wire.unanswered_stops)
+
+    turn = asyncio.create_task(run(native_host, cancel=cancel))
+    assert await eventually(asked)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert [raw["status"] for raw in wire.saved.values()] == ["cancelled"]
 
 
 async def test_public_binding_refusal_is_pre_native_and_committed(native_host: NativeHost) -> None:

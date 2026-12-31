@@ -64,8 +64,12 @@ class Script:
     """The service says running forever and never ends the turn."""
     deadline_s: float = 10.0
     """The turn's ceiling. Stuck cases shorten it."""
+    stop_on_send: Literal["answered", "unanswered"] | None = None
+    """A Stop lands once the service has the message and before its reply does. The
+    reply then arrives a moment later, or never."""
     quiet_entered: asyncio.Event | None = None
-    """A test may wait until a held stream has become quiet before advancing its clock."""
+    """A test may wait until a held stream, or the reply to the message, has become quiet
+    before advancing its clock."""
     after_restart: bool = False
     """The session already holds an earlier, finished turn whose answer was
     `EARLIER`, and the host IO is new (a restarted host has no in-memory cursor)."""

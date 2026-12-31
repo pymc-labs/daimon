@@ -253,7 +253,12 @@ async def priced(
 ) -> list[WebMessageRow]:
     """`rows` with each reply's cost priced from its requests' usage as it stands now, and
     marked while that holds an estimate, so a request read late corrects it in any process.
-    A reply keeps its stored cost while any request has no usage row (none metered yet)."""
+    A reply keeps its stored cost, and its mark, while any request has no usage row (none
+    metered yet)."""
+    rows = [
+        row.model_copy(update={"cost_estimated": True}) if row.blocks.cost_estimated else row
+        for row in rows
+    ]
     refs = {(r["session_id"], r["event_id"]) for row in rows for r in row.usage_refs}
     if not refs:
         return rows

@@ -47,6 +47,15 @@ from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
+from daimon.core.temporary_helpers import (
+    SANDBOX_TOOLS,
+    TOOL_REFUSED,
+    HelperRefused,
+    carries_named,
+    narrowed_source,
+    narrowed_target,
+    refuse_open_network,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.ceiling import PINNED_CHAT_TOKEN_MAX_TTL_S, remaining_s, turn_deadline
@@ -109,6 +118,7 @@ if TYPE_CHECKING:
         SourceRepresentation,  # pyright: ignore[reportPrivateUsage]
     )
     from daimon.core.stores.neutral_catalog import AgentRevision
+    from daimon.core.turn.deps import TurnDeps
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from mux.contracts.ids import Scope
     from mux.contracts.ports import ManagedAgents
@@ -121,8 +131,6 @@ _WILDCARD = "*"
 #: Built-in web tools an agent template never carries off Anthropic: named losses.
 #: Web search maps to the provider's own search, metered per search.
 _WEB_TOOLS = frozenset({"web_fetch"})
-_EXECUTION_TOOLS = frozenset({"bash", "read", "edit", "write", "grep", "glob"})
-"""Source tools the provider's one execution tool carries: any one off cuts them all."""
 """Reserved sentinel for 'every value' on `platform`, `channel_id` and
 `account_id` only. Never accepted for `tenant_id` or `profile`: a manifest
 row always authorizes resources for exactly one tenant, so the one hard
@@ -811,18 +819,12 @@ async def _capture_source_capabilities(
         spec, scope = source.effective_spec, source.resource_scope
         if spec is None or scope is None or scope != request.scope:
             raise ValueError("missing captured source")
-        loop_record = _loop_record(source)
-        if (loop_record or _host_supplies_tools(source)) and (
-            request.deps.mcp.public_url is not None
-        ):
-            from daimon.core.defaults.owned import host_tools_spec
-
-            spec = host_tools_spec(
+        if source.source is not None:
+            spec = hosted_spec(
+                request.deps,
+                source.source.ref.id,
                 spec,
-                str(request.deps.mcp.public_url),
-                tool_safety=request.deps.tool_safety,
                 asks_before_publishing=bool(source.asks_before_publishing),
-                daimon_mounted=loop_record,
             )
         isolated = not request.admission.toolset.daimon_tools
         if isolated:
@@ -1046,12 +1048,12 @@ async def _capture_source_capabilities(
             # pinned install keeps its exact allowlist; the server refuses them on call.
             # A built-in a place switched off leaves this reply, as on Claude.
             off = {name for name, on in request.admission.toolset.builtins.items() if not on}
-            if off & _EXECUTION_TOOLS:
-                off |= _EXECUTION_TOOLS
+            if off & SANDBOX_TOOLS:
+                off |= SANDBOX_TOOLS
             toolset = request.admission.toolset
             hidden = (
-                toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
-                if template
+                toolset.hidden_host_tools
+                if template or request.admission.limits is not None
                 else frozenset[str]()
             )
             if isolated:
@@ -1968,6 +1970,25 @@ def classify_source_obligations(
     return frozenset(missing)
 
 
+def hosted_spec(
+    deps: TurnDeps, agent_id: str, spec: AgentSpec, *, asks_before_publishing: bool = False
+) -> AgentSpec:
+    """`spec` of the agent `agent_id` with the toolsets its reply runs: a Daimon record's are
+    its host's to supply (`host_tools_spec`), any other agent's are its own."""
+    from daimon.core.defaults.owned import host_tools_spec
+
+    loop_record = keeps_daimon_memory(agent_id)
+    if deps.mcp.public_url is None or not (loop_record or agent_id.startswith("dm_agent_")):
+        return spec
+    return host_tools_spec(
+        spec,
+        str(deps.mcp.public_url),
+        tool_safety=deps.tool_safety,
+        asks_before_publishing=asks_before_publishing,
+        daimon_mounted=loop_record,
+    )
+
+
 def _host_supplies_tools(source: BackendAgent) -> bool:
     """A Daimon record: it runs its provider's template representation, never its raw spec."""
     return source.source is not None and source.source.ref.id.startswith("dm_agent_")
@@ -2311,6 +2332,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             # An edit landed between admission and this capture.
             raise AgentBackendRefused("revision_busy")
         raise UnsupportedCapability(("source_context",), revision.profile)
+    agent_ref = source.source.ref
     # Capture is evidence of source intent, not evidence that a target preserved it.
     spec = source.effective_spec
     if spec is None:
@@ -2359,6 +2381,16 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         if target is None:
             raise AdmissionDenied(reason="backend_unsupported")
         target = isolated_target(target)
+    limits = request.admission.limits
+    if limits is not None:
+        if target is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        source, target = narrowed_source(source, limits), narrowed_target(target, limits)
+        if limits.bare and not carries_named(target, limits):
+            # It reached here with a tool this provider can't give: never lost in silence.
+            raise HelperRefused(TOOL_REFUSED)
+        if limits.environment is not None and not _sandbox_is_ours(request, source, target):
+            refuse_open_network(limits, revision.backend)
     # A record runs a counterpart built from its representation, as a switched source does.
     retain_native = (
         not owned
@@ -2369,11 +2401,13 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     )
     missing = (
         frozenset[str]()
-        if runs_itself
+        # `preview_source_drops` judged a limited helper whole, by this rule; what it goes
+        # without since then, its limits left out on purpose.
+        if runs_itself or limits is not None
         else classify_source_obligations(
             source,
             target,
-            retained_agent=source.source.ref if retain_native else None,
+            retained_agent=agent_ref if retain_native else None,
             environment=source.environment.spec
             if retain_native and source.environment
             else represented.environment
@@ -2387,6 +2421,23 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if missing:
         raise UnsupportedCapability(tuple(sorted(missing)), revision.profile)
     return replace(request, source=source, target_spec=target)
+
+
+def _sandbox_is_ours(
+    request: ProviderPreparationRequest, source: BackendAgent, target: AgentSpec
+) -> bool:
+    """Whether the sandbox `target` runs in is set up as its representation asks: not one the
+    operator set up at OpenAI, which serves as it is. The harness never is."""
+    from daimon.core.turn.unattended import shell_always_on
+
+    profile = get_profile(backend_profile(target.model.provider))
+    represented = represented_source(source, target)
+    if profile.profile_id == LOOP.profile_id:
+        return False
+    if shell_always_on(profile.profile_id):
+        return represented is not None and not manifest_has_row(request)
+    runs = any(tool.name == profile.execution_tool for tool in target.tools or ())
+    return not runs or represented is not None and represented.provider_execution
 
 
 async def read_preparation_counterpart(
@@ -2437,6 +2488,8 @@ async def read_preparation_counterpart(
             else capture_preparation_source(request),
             timeout=timeout,
         )
+        if request.admission.limits is not None:
+            current_source = narrowed_source(current_source, request.admission.limits)
         remaining_s(request.deadline, now=request.now(), refuse_expired=True)
         if (target is not None) and current_source != source:
             # Edited mid-preparation: the next message builds from the edit.
@@ -2444,6 +2497,8 @@ async def read_preparation_counterpart(
         if target is None or counterpart.agent.spec != target or current_source != source:
             raise UnsupportedCapability(("source_drift",), revision.profile)
         return replace(selected, counterpart=counterpart, verified_counterpart=counterpart)
+    except HelperRefused:
+        raise  # Already in words for the agent that asked.
     except AdmissionDenied as error:
         # A refusal that names its own cause (e.g. GPT still being set up for this
         # tenant, or a self-hosted model the team no longer offers) reaches the

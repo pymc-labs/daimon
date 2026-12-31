@@ -16,6 +16,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 import structlog
+from daimon.core.confirmation import AskedBy
 from mux.contracts.events import Event, RequiredAction, RequiresActionPayload
 from mux.contracts.ids import ResourceRef, Scope
 from mux.errors import ScopeViolation, UnsupportedCapability
@@ -119,6 +120,8 @@ class ProviderActionPrompt:
     action: RequiredAction = field(repr=False)
     context: ProviderActionContext
     surface: ProviderActionSurface
+    # The helper that raised it, as the progress card shows it.
+    asked_by: AskedBy | None = None
 
 
 ProviderActionHook = Callable[[ProviderActionPrompt], Awaitable[NativeActionResponse | None]]

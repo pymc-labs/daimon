@@ -6254,11 +6254,11 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """After a turn whose thread was lost, request interruption of its bound session.
 
-        A Stop that lands before the driver has read any events (while the question
-        is still being sent) is finalised without a `user.interrupt`, so MA could
-        go on running a turn nobody can read. An interrupt on an idle session is
-        a no-op, so this is sent for every stopped turn without inspecting how far
-        the driver got. Best effort; runs before the sessions are retired.
+        A question whose send was never answered, or a turn torn down mid-send, can
+        end without a confirmed `user.interrupt`, so MA could go on running a turn
+        nobody can read. An interrupt on an idle session is a no-op, so this is sent
+        for every stopped turn without inspecting how far the driver got. Best effort;
+        runs before the sessions are retired.
         """
         if self._thread_stops.get(thread_id) is None:
             return

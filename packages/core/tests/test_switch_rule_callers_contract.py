@@ -88,6 +88,9 @@ _CORE_RULES = {
         "writer's check_backend refuses a model without a current published price; target preparation refuses it again",
         writer_refusal=(CORE + "channel_backend.py", "check_backend"),
     ),
+    ("channel_environments.py", "sandbox_reaches"): ProviderRule(
+        "runtime", "false", "current session's sandbox network, asked for the helpers' folder"
+    ),
     ("continuity/timers.py", "can_fire_on"): ProviderRule(
         "static", "false", "Whether `provider` runs a turn nobody waits on (`runs_scope_timers`)."
     ),
@@ -1522,7 +1525,7 @@ _SITE_COUNTS = {
     ): (1, 0),
     ("packages/core/daimon/core/turn/runtime_manifest.py", "_configured_rows"): (1, 0),
     ("packages/core/daimon/core/turn/runtime_manifest.py", "materialize_root_counterpart"): (2, 0),
-    ("packages/core/daimon/core/turn/runtime_manifest.py", "prepare_source"): (6, 0),
+    ("packages/core/daimon/core/turn/runtime_manifest.py", "prepare_source"): (7, 0),
     ("packages/core/daimon/core/turn/runtime_manifest.py", "preview_source_drops"): (5, 0),
     ("packages/core/daimon/core/turn/runtime_manifest.py", "read_counterpart"): (4, 0),
     ("packages/core/daimon/core/turn/runtime_manifest.py", "read_preparation_counterpart"): (10, 0),

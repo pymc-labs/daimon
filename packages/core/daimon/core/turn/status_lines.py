@@ -19,15 +19,18 @@ query, the web page's host name, the file's base name (`_DETAILS`).
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
+from daimon.core.stores.domain import HelperAskStatus
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
 from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line, reviewed_tool_title
 from daimon.core.turn.outcomes import (
+    HelperLine,
     current_outcome,
     server_tool_title,
     tool_server_names_shown,
@@ -41,6 +44,12 @@ DRAFT_LOG_LINES = 3
 DRAFT_LINE_MAX_CHARS = 120
 MAX_PLAN_LINES = 6
 PLAN_TOOL = "update_plan"
+MAX_HELPER_LINES = 6
+# The tools that ask, wait for, stop and list helpers: the Helpers section says it all.
+HELPER_TOOLS: frozenset[str] = frozenset(
+    {"ask_helper", "wait_for_helpers", "stop_helper", "list_helpers"}
+)
+_HELPER_NAME_MAX_CHARS = 24
 _LABEL_MAX_CHARS = 48
 _DETAIL_MAX_CHARS = 40
 _PLAN_STEP_MAX_CHARS = 60
@@ -51,6 +60,8 @@ SUMMARY_GAP = "\u2003\u2003"
 # vanish on a dark theme.
 _DONE_ICON = "☑️"
 _FAILED_ICON = "🚫"
+# A stopped helper was asked to end: calmer than a failed one.
+_STOPPED_ICON = "⏹️"
 _WRITE_ICON = "⏳"
 _LIST_ICON = "📜"
 _LOOKUP_ICON = "🔍"
@@ -64,10 +75,20 @@ _PLAN_ICONS: Mapping[PlanStatus, str] = {
     "in_progress": f"{_WRITE_ICON} ",
     "pending": f"{_PENDING_ICON} ",
 }
+_HELPER_ICONS: Mapping[HelperAskStatus, str] = {
+    "queued": _PENDING_ICON,
+    "running": _WRITE_ICON,
+    "done": _DONE_ICON,
+    "failed": _FAILED_ICON,
+    "stopped": _STOPPED_ICON,
+}
+# What stays in view when there are too many helpers: running first, then queued.
+_HELPER_KEEP_ORDER: Mapping[HelperAskStatus, int] = {"running": 0, "queued": 1}
 #: How a plan or tool line starts: an icon, or the count of the lines folded away.
 LINE_STARTS: tuple[str, ...] = (
     _DONE_ICON,
     _FAILED_ICON,
+    _STOPPED_ICON,
     _WRITE_ICON,
     _LIST_ICON,
     _LOOKUP_ICON,
@@ -76,13 +97,17 @@ LINE_STARTS: tuple[str, ...] = (
 )
 
 
-CardSection = Literal["updates", "plan", "tools"]
+CardSection = Literal["updates", "plan", "helpers", "tools"]
 # Under the headline, top down: the agent's latest updates (the draft lines)
-# first, as what a person reads for, then the plan, then the tool lines.
-CARD_SECTIONS: tuple[CardSection, ...] = ("updates", "plan", "tools")
-# The plan and the tool lines are drawn alike: a small header, then one line each.
-LabelledSection = Literal["plan", "tools"]
-SECTION_LABELS: Mapping[LabelledSection, str] = {"plan": "Plan", "tools": "Details"}
+# first, as what a person reads for, then the plan, the helpers, then the tool lines.
+CARD_SECTIONS: tuple[CardSection, ...] = ("updates", "plan", "helpers", "tools")
+# The plan, the helpers and the tool lines are drawn alike: a small header, then one line each.
+LabelledSection = Literal["plan", "helpers", "tools"]
+SECTION_LABELS: Mapping[LabelledSection, str] = {
+    "plan": "Plan",
+    "helpers": "Helpers",
+    "tools": "Details",
+}
 
 
 def in_card_order[T](sections: Mapping[CardSection, T | None]) -> list[T]:
@@ -245,7 +270,11 @@ def has_running_tool(content: Sequence[ContentBlock]) -> bool:
 
 
 def format_tool_lines(
-    content: Sequence[ContentBlock], *, finished_ids: Sequence[str] = (), plan_shown: bool = False
+    content: Sequence[ContentBlock],
+    *,
+    finished_ids: Sequence[str] = (),
+    plan_shown: bool = False,
+    helpers_shown: bool = False,
 ) -> tuple[str, ...]:
     """Finished calls, then running ones, within MAX_TOOL_LINES; running ones win.
 
@@ -253,12 +282,15 @@ def format_tool_lines(
     it does not list come first, in call order. Older calls fold into one
     ``+N earlier`` line on top. Lines are plain text for the adapter to escape;
     they carry no backtick, which not every client can escape. With ``plan_shown``, plan updates
-    are drawn as the plan (`format_plan_lines`), so they get no line here.
+    are drawn as the plan (`format_plan_lines`), so they get no line here;
+    with ``helpers_shown``, so do the helper tools (`is_helper_call`).
     """
     calls = [
         block
         for block in content
-        if isinstance(block, ToolUseBlock) and not (plan_shown and _is_plan_call(block))
+        if isinstance(block, ToolUseBlock)
+        and not (plan_shown and _is_plan_call(block))
+        and not (helpers_shown and is_helper_call(block))
     ]
     running = [call for call in calls if call.status == "pending"][-MAX_TOOL_LINES:]
     budget = MAX_TOOL_LINES - len(running)
@@ -392,6 +424,18 @@ def _is_plan_call(block: ToolUseBlock) -> bool:
     return daimon_tool_input(block, PLAN_TOOL) is not None
 
 
+def is_helper_call(block: ToolUseBlock) -> bool:
+    """Whether the call is a `HELPER_TOOLS` one, direct or through Daimon's proxy, failed or
+    not, or the self-hosted agent's own `delegate`."""
+    if block.type == "agent.tool_use" and block.name == "delegate":
+        return True
+    if block.mcp_server_name != DAIMON_SERVER_NAME:
+        return False
+    return (
+        block.input.get("name") if block.name == PROXY_TOOL_NAME else block.name
+    ) in HELPER_TOOLS
+
+
 def plan_steps(content: Sequence[ContentBlock]) -> tuple[PlanStep, ...]:
     """The steps of the turn's latest plan update; a malformed step is left out."""
     for block in reversed(content):
@@ -435,3 +479,80 @@ def format_plan_lines(content: Sequence[ContentBlock]) -> tuple[str, ...]:
         hidden = len(lines) - (MAX_PLAN_LINES - 1)
         lines = [*lines[: MAX_PLAN_LINES - 1], f"+{hidden} more"]
     return tuple(line.replace("`", "'") for line in lines)
+
+
+def labelled_helpers(helpers: Sequence[HelperLine]) -> tuple[HelperLine, ...]:
+    """The helpers as every card words them, first asked first.
+
+    A name and a title are other people's words: each becomes one short line of printable
+    characters, and each adapter escapes its own markup. Lines that would read the same get
+    a number in the order asked (``Copy 1``, ``Copy 2``), which never changes while the turn
+    runs.
+    """
+    clean = [
+        HelperLine(
+            _one_line(helper.name, _HELPER_NAME_MAX_CHARS),
+            _one_line(helper.title or "", _PLAN_STEP_MAX_CHARS) or None,
+            helper.status,
+        )
+        for helper in helpers
+    ]
+    same = Counter((helper.name, helper.title) for helper in clean)
+    seen: Counter[tuple[str, str | None]] = Counter()
+    labelled: list[HelperLine] = []
+    for helper in clean:
+        key = (helper.name, helper.title)
+        seen[key] += 1
+        name = f"{helper.name} {seen[key]}" if same[key] > 1 else helper.name
+        labelled.append(HelperLine(name, helper.title, helper.status))
+    return tuple(labelled)
+
+
+def shown_helpers(helpers: Sequence[HelperLine]) -> tuple[tuple[HelperLine, ...], int]:
+    """The helpers a card draws (`labelled_helpers`), and how many more there are.
+
+    At most ``MAX_HELPER_LINES``, the last of them the count of the rest, so running
+    helpers stay in view, then queued ones.
+    """
+    clean = labelled_helpers(helpers)
+    if len(clean) <= MAX_HELPER_LINES:
+        return clean, 0
+    room = MAX_HELPER_LINES - 1
+    ranked = sorted(
+        range(len(clean)), key=lambda i: (_HELPER_KEEP_ORDER.get(clean[i].status, 2), i)
+    )
+    return tuple(clean[i] for i in sorted(ranked[:room])), len(clean) - room
+
+
+def format_helper_lines(helpers: Sequence[HelperLine]) -> tuple[str, ...]:
+    """``☑️ Astra: second opinion on pricing``, a line each, ended by ``+N more`` when cut.
+
+    Lines are plain text without a backtick, like the plan lines.
+    """
+    shown, hidden = shown_helpers(helpers)
+    lines = [
+        f"{_HELPER_ICONS[helper.status]} {helper.name}{': ' + helper.title if helper.title else ''}"
+        for helper in shown
+    ]
+    if hidden:
+        lines.append(f"+{hidden} more")
+    return tuple(line.replace("`", "'") for line in lines)
+
+
+def turn_helpers() -> tuple[HelperLine, ...]:
+    """The helpers the turn's agent asked, then the copies its provider runs."""
+    observation = current_outcome.get()
+    if observation is None:
+        return ()
+    return (*observation.helpers, *observation.workers.values())
+
+
+def worker_of_call(tool_use_id: str) -> HelperLine | None:
+    """The copy that made a tool call, as its own line on the card reads; None for the agent's
+    own call."""
+    observation = current_outcome.get()
+    if observation is None:
+        return None
+    lines = labelled_helpers(turn_helpers())[len(observation.helpers) :]
+    by_thread = dict(zip(observation.workers, lines, strict=True))
+    return by_thread.get(observation.worker_calls.get(tool_use_id, ""))

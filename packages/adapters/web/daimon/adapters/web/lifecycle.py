@@ -24,7 +24,9 @@ from daimon.core.stores.domain import (
     WebOutputFile,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.outcomes import HelperLine
 from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response, last_tool_index
+from daimon.core.turn.status_lines import turn_helpers
 
 log = structlog.get_logger(__name__)
 
@@ -56,7 +58,8 @@ class WebTurnLifecycle(TurnLifecycle):
         self._clock = clock
         self._started = clock()
         self._state = TurnState()
-        self._view = ReplyView()
+        self._view = ReplyView()  # what the browser shows now, helpers included
+        self._record = ReplyView()  # what is saved: every step, no helpers
         self._hidden: frozenset[str] = frozenset()
         self._shown_text = ""
         self._segment_tool_index = -1
@@ -73,6 +76,8 @@ class WebTurnLifecycle(TurnLifecycle):
         self.artifacts: tuple[WebArtifactRef, ...] = ()
         # What the turn cost, with the markup, set before it finishes; None while unknown.
         self.cost_usd: Decimal | None = None
+        # Whether part of `cost_usd` is not known yet.
+        self.cost_estimated = False
         # The requests `cost_usd` sums, which price it again when the reply is read.
         self.usage_refs: list[dict[str, str]] = []
         self.finished = False
@@ -82,7 +87,7 @@ class WebTurnLifecycle(TurnLifecycle):
     def elapsed_ms(self) -> int:
         return int((self._clock() - self._started) * 1000)
 
-    def _current(self) -> ReplyView:
+    def _current(self, helpers: tuple[HelperLine, ...]) -> ReplyView:
         now = self._clock()
         for block in self._state.content:
             if isinstance(block, ToolUseBlock):
@@ -98,20 +103,22 @@ class WebTurnLifecycle(TurnLifecycle):
                 if last_tool_index(self._state.content) == self._segment_tool_index
                 else ""
             ),
+            helpers=helpers,
         )
 
     async def _publish_changes(self) -> None:
-        view = self._current()
+        view = self._current(turn_helpers())
         for event in events_between(self._view, view):
             await self.stream.publish(event)
         self._view = view
+        self._record = self._current(())
 
     async def on_render(self, state: TurnState) -> None:
         self._state = state
         await self._publish_changes()
         if self._clock() - self._saved_at >= CHECKPOINT_S:
             self._saved_at = self._clock()
-            await self._save(self.reply_id, self._view, "running", self.raised, None, (), None)
+            await self._save(self.reply_id, self._record, "running", self.raised, None, (), None)
 
     async def on_terminal_success(self, state: TurnState) -> None:
         self._state = state
@@ -125,7 +132,7 @@ class WebTurnLifecycle(TurnLifecycle):
         before = self.notices
         self.notices = (*before, text)
         try:
-            await self._save(self.reply_id, self._view, "running", self.raised, None, (), None)
+            await self._save(self.reply_id, self._record, "running", self.raised, None, (), None)
         except BaseException:
             self.notices = before
             raise
@@ -140,7 +147,7 @@ class WebTurnLifecycle(TurnLifecycle):
         await self._publish_changes()
         await self.stream.publish({"type": "card", "card": card.model_dump(mode="json")})
         row = await self._save(
-            self.reply_id, self._view, "done", card, self.elapsed_ms, (), self.cost_usd
+            self.reply_id, self._record, "done", card, self.elapsed_ms, (), self.cost_usd
         )
         self.stream.waiting = True
         await self.stream.publish({"type": "done", "message": message_json(row)})
@@ -152,7 +159,7 @@ class WebTurnLifecycle(TurnLifecycle):
         self._hidden = frozenset(i for i in finished if i in self._took_ms)
         self._shown_text = extract_final_response(self._state.content)
         self._segment_tool_index = last_tool_index(self._state.content)
-        self._view = ReplyView()  # the new reply starts empty in the browser
+        self._view = self._record = ReplyView()  # the new reply starts empty
         self.reply_id = self.stream.reply_id = uuid.uuid4()
         self.stream.waiting = False
 
@@ -161,7 +168,7 @@ class WebTurnLifecycle(TurnLifecycle):
     ) -> WebMessageRow:
         """Save the reply as it ended and tell the browser; `text` replaces an empty answer."""
         await self._publish_changes()
-        view = self._view
+        view = self._record
         if status != "done":
             # A step cut off by a stop never finished.
             view = ReplyView(

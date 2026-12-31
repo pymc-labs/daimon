@@ -53,6 +53,7 @@ from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, Reconnec
 from daimon.core.turn.notices import RefusalNouns, render_termination_notice
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.provider_events import ProviderDraft
+from daimon.core.turn.side_costs import shown_cost
 from daimon.core.turn.state import (
     ToolUseBlock,
     TurnState,
@@ -562,6 +563,9 @@ class TeamsTurnLifecycle(OutputGate):
             if cost is not None:
                 # What the tenant is debited, markup included, so `used` matches `left`.
                 cost = float(debit_amount(cost, markup=self._markup))
+        cost, estimated = shown_cost(
+            cost, markup=self._markup, estimated=estimated, show=self._show_late_debit
+        )
         self._summary_at = (named_above, self._clock() - self._state.started_at)
         return format_summary(
             agent_name=None if named_above else self._agent_name,
@@ -587,10 +591,11 @@ class TeamsTurnLifecycle(OutputGate):
         if self._summary_at is None or not await self._footer_shown():
             return False
         named_above, elapsed = self._summary_at
+        shown, estimated = shown_cost(debit, markup=self._markup, estimated=estimated)
         summary = format_summary(
             agent_name=None if named_above else self._agent_name,
             elapsed_seconds=elapsed,
-            cost=format_cost(debit, estimated=estimated),
+            cost=format_cost(shown, estimated=estimated),
             left=await self._balance(),
         )
         applied = False

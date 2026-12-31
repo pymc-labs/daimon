@@ -346,6 +346,7 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "start_long_job": "Start a long job",
     "start_turn": "Ask an agent",
     "step_context": "Read the workflow step's brief",
+    "stop_helper": "Stop another agent's work",
     "support_channel_get": "Check where support requests go",
     "support_channel_set": "Choose where support requests go",
     "support_limit_clear": "Remove a support limit",

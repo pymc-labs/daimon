@@ -6,10 +6,12 @@ from collections.abc import Mapping
 from typing import Literal
 
 import pytest
+from daimon.core.stores.domain import HelperAskStatus
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.tool_titles import DAIMON_TOOL_TITLES, TITLE_MAX_CHARS
-from daimon.core.turn.outcomes import TurnObservation, current_outcome
-from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock
+from daimon.core.turn.card_state import activity_lines
+from daimon.core.turn.outcomes import HelperLine, TurnObservation, current_outcome
+from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import (
     CARD_SECTIONS,
     DRAFT_LOG_LINES,
@@ -18,6 +20,7 @@ from daimon.core.turn.status_lines import (
     format_draft,
     format_duration,
     format_headline,
+    format_helper_lines,
     format_plan_lines,
     format_status,
     format_summary,
@@ -506,10 +509,121 @@ def test_a_plan_update_leaves_the_tool_lines_only_when_the_plan_is_shown() -> No
     ), "with progress plans off the call is an ordinary tool line"
 
 
-def test_the_card_reads_updates_then_plan_then_tool_lines() -> None:
-    assert CARD_SECTIONS == ("updates", "plan", "tools"), "the latest updates lead the card"
-    drawn = in_card_order({"tools": "T", "plan": None, "updates": "U"})
-    assert drawn == ["U", "T"], "sections follow CARD_SECTIONS and an empty one drops out"
+def test_the_card_reads_updates_then_plan_then_helpers_then_tool_lines() -> None:
+    assert CARD_SECTIONS == ("updates", "plan", "helpers", "tools"), "the latest updates lead"
+    drawn = in_card_order({"tools": "T", "helpers": "H", "plan": None, "updates": "U"})
+    assert drawn == ["U", "H", "T"], "sections follow CARD_SECTIONS and an empty one drops out"
+
+
+def _helper(name: str, status: HelperAskStatus, title: str | None = None) -> HelperLine:
+    return HelperLine(name, title, status)
+
+
+def test_a_helper_line_is_its_icon_its_name_and_its_title() -> None:
+    lines = format_helper_lines(
+        [
+            _helper("Astra", "done", "second opinion on pricing"),
+            _helper("DeepSeek", "running", "second opinion on pricing"),
+            _helper("Data agent", "queued", "last month's numbers"),
+            _helper("Copy", "failed"),
+            _helper("Other", "stopped", "  "),
+        ]
+    )
+    assert lines == (
+        "☑️ Astra: second opinion on pricing",
+        "⏳ DeepSeek: second opinion on pricing",
+        "☐ Data agent: last month's numbers",
+        "🚫 Copy",
+        "⏹️ Other",
+    ), "a name alone when there is no title; a stopped helper has a calmer sign than a failed one"
+
+
+def test_helper_lines_that_would_read_the_same_are_numbered_in_the_order_asked() -> None:
+    asked = [
+        _helper("Copy", "running"),
+        _helper("Copy", "queued"),
+        _helper("Astra", "running", "pricing"),
+        _helper("Astra", "running", "naming"),
+        _helper("Copy", "queued", "pricing"),
+        _helper("Copy", "done", "pricing"),
+    ]
+    expected = (
+        "⏳ Copy 1",
+        "☐ Copy 2",
+        "⏳ Astra: pricing",
+        "⏳ Astra: naming",
+        "☐ Copy 1: pricing",
+        "☑️ Copy 2: pricing",
+    )
+    assert format_helper_lines(asked) == expected, "only lines that read the same get a number"
+    done = [_helper(h.name, "done", h.title) for h in asked]
+    assert [line.split(" ", 1)[1] for line in format_helper_lines(done)] == [
+        line.split(" ", 1)[1] for line in expected
+    ], "a number does not move when the statuses change"
+
+
+def test_a_helper_name_and_title_are_one_short_printable_line() -> None:
+    line = format_helper_lines(
+        [_helper("A\nB\u202eC`" + "n" * 40, "done", "x\ry\u200bz`" + "t" * 100)]
+    )[0]
+    assert "\n" not in line and "\u202e" not in line and "\u200b" not in line and "`" not in line
+    assert len(line) <= len("☑️ ") + 24 + 1 + len(": ") + 60 + 1, "cut like a plan step"
+    assert line.endswith("…"), "a cut title ends in an ellipsis"
+
+
+def test_too_many_helpers_keep_the_running_ones_in_view() -> None:
+    helpers = [_helper(f"H{i}", "done") for i in range(6)]
+    helpers += [_helper("Late", "running"), _helper("Queued", "queued")]
+    lines = format_helper_lines(helpers)
+    assert lines == (
+        "☑️ H0",
+        "☑️ H1",
+        "☑️ H2",
+        "⏳ Late",
+        "☐ Queued",
+        "+3 more",
+    ), "running and queued stay, the oldest finished fill the rest, in the order asked"
+
+
+def test_the_helper_tools_get_no_tool_line_only_while_the_helpers_are_drawn() -> None:
+    def daimon(name: str, status: Literal["pending", "complete", "failed"]) -> ToolUseBlock:
+        return _call(name, status, type="agent.mcp_tool_use", server=DAIMON_SERVER_NAME)
+
+    via_search = _call(
+        "call_tool",
+        "failed",
+        type="agent.mcp_tool_use",
+        server=DAIMON_SERVER_NAME,
+        input={"name": "stop_helper", "arguments": {}},
+    )
+    content: list[ContentBlock] = [
+        daimon("ask_helper", "complete"),
+        daimon("wait_for_helpers", "pending"),
+        daimon("list_helpers", "failed"),
+        via_search,
+        _call("ask_helper"),  # a tool of that name that is not Daimon's
+        _call("bash"),
+        _call("delegate", "complete"),  # a self-hosted agent's own copies
+    ]
+    assert format_tool_lines(content, helpers_shown=True) == (
+        "⏳ Ask helper",
+        "⏳ Running a command",
+    ), "only a call to Daimon's own helper tools goes"
+    assert len(format_tool_lines(content)) == 7, "with no helper there is no change"
+
+
+def test_the_card_reads_the_helpers_from_the_running_turn_each_time() -> None:
+    observation = TurnObservation(sessionmaker=None, tenant_id=None, platform="discord")  # type: ignore[arg-type]
+    ask = _call("ask_helper", "complete", type="agent.mcp_tool_use", server=DAIMON_SERVER_NAME)
+    turn = TurnState(content=[ask])
+    assert activity_lines(turn).helpers == (), "no observation, no helpers"
+    with observation.activate():
+        assert activity_lines(turn).helpers == () and len(activity_lines(turn).tools) == 1
+        observation.helpers = (_helper("Astra", "running", "pricing"),)
+        assert activity_lines(turn).helpers == ("⏳ Astra: pricing",)
+        assert activity_lines(turn).tools == (), "the asking call is the section's"
+        observation.helpers = (_helper("Astra", "done", "pricing"),)
+        assert activity_lines(turn).helpers == ("☑️ Astra: pricing",), "no event, still redrawn"
 
 
 def _observing(titles: Mapping[str, Mapping[str, str]]) -> TurnObservation:

@@ -1,10 +1,10 @@
 """Gemini interactions: the real `GeminiManagedAgents` and `GeminiTurnIO` over a scripted
 interactions transport.
 
-Gemini's stream carries only status events; the answer is the interaction's saved
-steps, which a read returns once the interaction leaves `in_progress`. So a
-connection's `deliver` count is status updates (each one a read), and every stamp
-the script describes is on the interaction object a read returns.
+Gemini's stream carries status events and what the run used so far; the answer is the
+interaction's saved steps, which a read returns, with its usage, once the interaction
+leaves `in_progress`. So a connection's `deliver` count is status updates (each one a
+read), and every stamp the script describes is on the interaction object a read returns.
 """
 
 from __future__ import annotations
@@ -61,24 +61,30 @@ class InteractionsWire(FakeTransport):
             if status == "completed"
             else []
         )
-        return {
+        raw: Object = {
             "id": INTERACTION,
             "status": status,
             "created": created,
             "updated": stamp,
             "environment_id": "workspace",
             "steps": steps,
-            "usage": {
-                "total_input_tokens": 64,
-                "total_cached_tokens": 16,
-                "total_output_tokens": 8 if status == "completed" else 1,
-                "total_thought_tokens": 3,
-            },
+        }
+        # A read tells no tokens while the run goes on, its stream does (observed 2026-12-28).
+        return raw if status == "in_progress" else {**raw, "usage": self.used(status)}
+
+    @staticmethod
+    def used(status: str) -> Object:
+        return {
+            "total_input_tokens": 64,
+            "total_cached_tokens": 16,
+            "total_output_tokens": 8 if status == "completed" else 1,
+            "total_thought_tokens": 3,
         }
 
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
         self.requests.append(deepcopy(dict(request)))
         self.sends += 1
+        await self.progress.reply_to_send()
         return self.interaction(read=False)
 
     async def get(self, interaction_id: str) -> Object:
@@ -90,6 +96,7 @@ class InteractionsWire(FakeTransport):
         return self.interaction(read=True)
 
     async def cancel(self, interaction_id: str) -> Object:
+        self.refuse_stop(interaction_id)
         self.cancelled.append(interaction_id)
         self.progress.interrupted()
         return self.interaction(read=True)
@@ -99,10 +106,16 @@ class InteractionsWire(FakeTransport):
     ) -> AsyncIterator[Object]:
         conn, _ = self.progress.connect()
         updates = conn.deliver
+        self.attached.add(interaction_id)
+        used = {"usage": self.used("in_progress")}
 
         async def events() -> AsyncIterator[Object]:
             for n in range(updates):
-                yield {"event_type": "interaction.status_update", "event_id": f"s{n}"}
+                yield {
+                    "event_type": "interaction.status_update",
+                    "event_id": f"s{n}",
+                    "metadata": used,
+                }
             await asyncio.sleep(0)
             if conn.end == "terminal" and self.progress.ended:
                 yield {"event_type": "interaction.completed", "event_id": "done"}
@@ -119,6 +132,7 @@ class InteractionsWire(FakeTransport):
 
         async def close() -> None:
             self.stream_closed = True
+            self.attached.discard(interaction_id)
 
         return OwnedStream(events(), close)
 

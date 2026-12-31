@@ -1,25 +1,37 @@
 {
   "description": [
-    "Ask another agent (`list_helpers`) to do part of this turn's work, on its own model, and get its reply.",
+    "Ask another agent to do part of this turn's work, and get its reply.",
     "",
-    "It works for the same person in this conversation, with its own tools, keys and",
-    "rules; nothing it writes is posted, and a write skips its approval card only when",
-    "both your Approvals setting and its own allow writes. Asking the same agent again",
-    "continues its conversation in this thread. `self`, when listed, is a fresh copy of you each time:",
-    "ask it several times without waiting to work in parallel. To ask a copy of yourself",
-    "on another model, make it with `fork_agent(as_helper=true)` and ask that copy. While",
-    "`status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`.",
-    "Helpers stop when your turn ends, so wait for their replies before you answer.",
+    "`helper` is a name from `list_helpers`, `self` for a copy of you (each ask starts a",
+    "new one), or `new` for a temporary helper. A temporary helper needs a `title`, and",
+    "nothing of it is saved. Name a `model` only when the person did, and `tools` only",
+    "for what the job needs, never more than you have. When the person wants another",
+    "model's answer or a second opinion (\"ask Astra\"), use `new` on that model, never an",
+    "agent made for another purpose, and never create or copy one.",
     "",
-    "A helper other than `self` runs one ask at a time; more asks to it wait until it",
-    "finishes. Send each helper one job, and never ask the helper that built something",
-    "to review it.",
+    "The helper works for the same person. Its reply comes back to you, not to the",
+    "person. A write that needs the person's approval asks them on a card that names the",
+    "helper. Send each helper one job, and never ask the helper that built something to",
+    "review it.",
     "",
-    "To pass it files: for each, call `create_file_upload_url`, PUT the file with the",
-    "curl it returns, and pass the handle id in `files`. Files the helper sends back",
-    "are in the answer's `files`: download one with `curl -sS -o <name> \"<url>\"`, or",
-    "pass its `id` to another helper's `files`. Deliver one to the person as you would",
-    "a file you made. The links expire an hour after the ask."
+    "To work in parallel, ask each helper with `wait=false`, then call `wait_for_helpers`",
+    "(`first=true` to take replies as they finish). A message to a helper that is still",
+    "working waits until its reply ends. To redirect it now, call `stop_helper`, then ask",
+    "again with its `ask_id` as `helper`: it goes on in the same conversation, with the",
+    "same model and tools. Copies, temporary helpers and agents made in this turn share",
+    "one spending limit, and stop when it is used up.",
+    "An agent made in this turn can use only what its maker has, until the person's next",
+    "message.",
+    "",
+    "You and your helpers share one folder for this message; `list_helpers` gives its",
+    "commands. Put files in it and list their paths in `files` to show them to a helper.",
+    "A handle id from `create_file_upload_url` works too: the file is copied in once, under",
+    "its name, numbered (`data-2.csv`) when another file has that name. What a helper",
+    "writes in the folder comes back in the answer's `files` (`path`, `size`, `url`):",
+    "download one with `curl -sS -o <name> \"<url>\"`, or follow `folder_note` when it has no",
+    "`url`. Send one to the person as you would a file you made.",
+    "",
+    "Helpers and the folder end with your turn: wait for replies before you answer."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -37,23 +49,62 @@
           }
         ],
         "default": null,
-        "description": "Handle ids of files to pass to the helper (see below)."
+        "description": "Paths in the shared folder to show the helper (see below)."
       },
       "helper": {
-        "description": "A helper's name or agent id from list_helpers.",
+        "description": "A helper's name or agent id from list_helpers, `new` for a temporary helper, or the ask_id of an earlier ask to message that helper again.",
         "type": "string"
       },
       "message": {
-        "description": "Everything the helper needs: the task, the facts and what to send back. It can't see this conversation's history or files you don't pass.",
+        "description": "Everything the helper needs: the task, the facts and what to send back. It can't see this conversation or files you don't share.",
         "maxLength": 20000,
         "type": "string"
+      },
+      "model": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only with `new`: the model the person named, in their words."
       },
       "origin_context_id": {
         "type": "string"
       },
+      "title": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "What this helper is doing, in a few words, for the person; required with `new`. Cut at 60 characters."
+      },
+      "tools": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only with `new`: what the job needs of `web_search`, `web_fetch`, your connected servers by name, and `daimon-mcp`."
+      },
       "wait": {
         "default": true,
-        "description": "False to start it and ask other helpers before waiting.",
+        "description": "False to start it and go on, then call wait_for_helpers.",
         "type": "boolean"
       }
     },

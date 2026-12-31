@@ -64,3 +64,37 @@ class ProviderDraft:
             self._parts.clear()
             self._sequences.clear()
         return True
+
+
+class UnsavedText:
+    """What a reply has written that its state does not hold yet, above all the message it is
+    writing: kept so that a reply cut short does not lose it."""
+
+    def __init__(self) -> None:
+        self._runs: dict[str, list[str]] = {}
+        self._last: dict[str, int] = {}
+        self._heard: set[str] = set()
+
+    def hear(self, event: Event) -> None:
+        payload = event.typed_payload()
+        if isinstance(payload, AgentMessagePayload):
+            # In place of its pieces: a stop can still drop it on its way to the state.
+            text = "".join(part.text for part in payload.content if isinstance(part, TextPart))
+            self._runs, self._last = {payload.item_id: [text]}, {}
+        elif isinstance(payload, AgentMessageDeltaPayload) and event.id not in self._heard:
+            self._heard.add(event.id)  # A reconnect can send a piece again.
+            item, sequence = payload.item_id, payload.preview_sequence
+            runs = self._runs.setdefault(item, [])
+            if sequence <= self._last.get(item, sequence):
+                runs.append("")  # A new connection counts from its start: some may be missing.
+            runs[-1] += payload.text
+            self._last[item] = sequence
+
+    def texts(self, said: str) -> list[str]:
+        """Each message that is not in `said`, all the state holds. One that came back through
+        a reconnect's replay is there, though it was never heard as a saved message."""
+        return [
+            " […] ".join(runs)
+            for runs in self._runs.values()
+            if any(run.strip() not in said for run in runs)
+        ]

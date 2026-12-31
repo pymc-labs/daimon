@@ -22,15 +22,18 @@ from daimon.core.turn import driver
 from daimon.core.turn.gemini import PROFILE, GeminiTurnIO, GeminiUsageRuntime, gemini_backend
 from daimon.core.turn.io import TurnConnectionLost, TurnIO
 from daimon.core.turn.outcomes import drain_outcomes
+from daimon.core.turn.persistence import LEASE_RENEW_INTERVAL_S
 from daimon.core.turn.run import prepared_billing
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_billing import ObservationBilled
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.ids import Page, PageRequest, Provider, ResourceRef, Scope
 from mux.contracts.usage import UsageObservation
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.drivers.gemini.storage import Records
+from mux.drivers.gemini.transport import Object
 from mux.errors import ProviderError, ProviderErrorCategory
 from mux.testing.conformance.budget import (
     ActualSpend,
@@ -254,6 +257,58 @@ async def test_access_lost_returns_the_prepared_failure_and_keeps_unknown_usage(
     assert pending.observation.completeness == "unknown"
     assert pending.observation.turn_id and not pending.observation.final
     assert await balance(native_host) == 0
+
+
+@pytest.mark.parametrize(
+    ("cut", "expected"),
+    [
+        ("stopped", TerminationReason.INTERRUPTED),
+        ("out of time", TerminationReason.CEILING),
+        ("access lost", TerminationReason.UPSTREAM),
+    ],
+)
+async def test_a_reply_that_is_cut_off_is_billed_what_its_stream_told(
+    native_host: NativeHost, cut: str, expected: TerminationReason
+) -> None:
+    """A read tells no usage while a run goes on, and none here after its end either."""
+    wire, cancel, heard = native_host.wire, asyncio.Event(), asyncio.Event()
+    wire.status, wire.silent_stream = "in_progress", cut != "access lost"
+    if cut == "access lost":
+        wire.usage = {}
+    used: Object = {
+        "total_input_tokens": 1000,
+        "total_cached_tokens": 0,
+        "total_output_tokens": 400,
+        "total_thought_tokens": 100,
+    }
+    wire.said = ({"event_type": "step.stop", "index": 0, "metadata": {"usage": used}},)
+
+    def then() -> None:
+        heard.set()
+        if cut == "stopped":
+            cancel.set()
+        elif cut == "access lost":
+            wire.get_status, wire.repeat_get_error = 403, True
+
+    wire.heard = then
+    with stopped_clock() as clock:
+        # Before the lease is first renewed, which would share this database's one connection.
+        time_s = LEASE_RENEW_INTERVAL_S - 5
+        deadline = datetime.now(UTC) + timedelta(seconds=time_s)
+        turn = asyncio.create_task(run(native_host, cancel=cancel, deadline=deadline))
+        await clock.finish(heard.wait())
+        if cut == "out of time":
+            await clock.advance(time_s)
+        outcome = await clock.finish(turn)
+    assert outcome.termination == expected
+    [raw] = wire.saved.values()
+    assert raw["status"] == ("in_progress" if cut == "access lost" else "cancelled")
+    # 1,000 tokens at $0.75 and 500 at $3.75 a million.
+    assert await balance(native_host) == Decimal("-0.002625")
+    async with native_host.deps.sessionmaker() as db:
+        [row] = await usage_events.list_for_tenant(db, tenant_id=TENANT)
+        assert await db.scalar(text("SELECT estimated FROM usage_events")) is True
+    assert (row.input_tokens, row.output_tokens) == (1000, 500)
 
 
 async def test_single_429_followed_by_measured_get_charges_once(native_host: NativeHost) -> None:

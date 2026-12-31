@@ -375,6 +375,7 @@ class HostCallGate:
             title, note, values = plan_card.title, plan_card.note, False
         async with self._runtime.session_factory() as session:
             own = await own_turn(session, origin, now=now)
+            helper = await host_calls.helper_reference(session, origin)
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
         async with self._runtime.session_factory.begin() as session:
             created = await cards.create_card(
@@ -410,6 +411,7 @@ class HostCallGate:
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     host_calls.OWN_TURN: own,
+                    **helper,
                     host_calls.ASKED_AT: now.isoformat(),
                     # The confirmed call's credential answers for the same eval item.
                     "eval_item": str(identity.eval_item_id) if identity.eval_item_id else None,

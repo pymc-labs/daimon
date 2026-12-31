@@ -14,7 +14,12 @@ import re
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
-from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.confirmation import (
+    AskedBy,
+    ConfirmationAnswer,
+    ConfirmationPrompt,
+    asked_by_line,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -71,6 +76,7 @@ class ConfirmationCard(BaseModel):
     answered_by_platform_user_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    asked_by: AskedBy | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def confirmation_custom_id(token: str, choice: ConfirmationChoice) -> str:
@@ -146,6 +152,7 @@ def build_confirmation_card(
         token=token,
         allow_always=allow_always,
         answered_by_platform_user_id=answered_by_platform_user_id if how is not None else None,
+        asked_by=prompt.asked_by,
     )
 
 
@@ -208,6 +215,8 @@ def build_confirmation_blocks(
     blocks: list[dict[str, Any]] = [
         {"type": "header", "text": {"type": "plain_text", "text": card.headline[:150]}},
     ]
+    if line := asked_by_line(card.asked_by):
+        blocks.append({"type": "context", "elements": [{"type": "plain_text", "text": line}]})
     if card.body:
         blocks.append({"type": "section", "text": {"type": "plain_text", "text": card.body}})
     if card.consequence:
@@ -262,4 +271,8 @@ def build_confirmation_blocks(
 
 def confirmation_card_text(card: ConfirmationCard) -> str:
     """Plain-text fallback with one card fact per line and no private details."""
-    return "\n".join(part for part in (card.headline, card.body, card.consequence) if part)
+    return "\n".join(
+        part
+        for part in (card.headline, asked_by_line(card.asked_by), card.body, card.consequence)
+        if part
+    )

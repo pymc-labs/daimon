@@ -81,6 +81,8 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from packages.core.tests.child_thread_support import FANOUT, FIRST, LEAD_MODEL, FanoutMA, recorded
+
 from .chat_support import (
     SESSION_ID,
     STREAM,
@@ -956,6 +958,35 @@ async def test_a_turn_that_ends_in_an_error_is_recorded_as_failed(
     assert await _reasons(db_session_factory, ws.tenant_id) == [TerminationReason.UPSTREAM], (
         "the turn is recorded as an upstream failure, not a quiet success"
     )
+
+
+@pytest.mark.parametrize("later", [True, False], ids=["read after the turn", "never read"])
+async def test_a_reply_whose_copies_could_not_be_read_in_time_keeps_the_right_cost(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, later: bool
+) -> None:
+    """The recorded turn: six calls of the agent, and three of each of its two copies."""
+    ws = await funded_workspace(db_session_factory)
+    ma = FanoutMA()
+    ma.state.stream_scripts[FANOUT] = [sse_response(recorded("fanout"))]
+    ma.fail = ma.until_listed_again(FIRST) if later else lambda path: FIRST in path
+    router = build_turn_router(str(ws.tenant_id), model_id=LEAD_MODEL)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return (ma.handle if FANOUT in request.url.path else router.dispatch)(request)
+
+    turns = build_turns(db_session_factory, router, tmp_path, handler)
+    with one_session(FANOUT):
+        thread, _ = await _run(turns, db_session_factory, ws)
+
+    async with db_session_factory() as session:
+        [_, saved] = await chat_store.list_messages(session, thread_id=thread.id)
+        [read] = await chat_store.priced(session, [saved], markup=Decimal(1))
+    assert saved.cost_usd, "the reply shows a cost"
+    assert (read.cost_usd, read.cost_estimated) == (saved.cost_usd, not later), (
+        "read again, it never shows less without saying that a part is missing"
+    )
+    if later:
+        assert len(saved.usage_refs) == 12, "every call is in the reply's cost"
 
 
 @pytest.mark.parametrize("answering", [False, True], ids=["before the reply", "during it"])

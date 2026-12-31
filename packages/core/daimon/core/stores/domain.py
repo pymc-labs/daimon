@@ -1393,13 +1393,16 @@ class ThreadAgentBindingRow(BaseModel):
     updated_at: datetime
 
 
-def helper_thread_key(thread_id: str, helper_agent_id: str) -> str:
+def helper_thread_key(thread_id: str, conversation: str, *, turn: uuid.UUID | None = None) -> str:
     """The key of a helper's own conversation in a thread: its session and provider slot.
 
-    One per helper and thread (and, as for any thread, per person), so asking the
-    same helper again in the same thread continues where it left off. Pure.
+    One per helper (`HelperAskRow.conversation`) and thread (and, as for any thread, per
+    person), so asking a saved agent again in the same thread continues where it left off.
+    A copy or a temporary helper lives for one asking `turn` (its origin's id), so its key
+    names that too: every provider carries a slot's old conversation into its next. Pure.
     """
-    return f"{thread_id}~helper~{helper_agent_id}"
+    key = f"{thread_id}~helper~{conversation}"
+    return key if turn is None else f"{key}~{turn.hex}"
 
 
 @dataclass(frozen=True)
@@ -1446,6 +1449,8 @@ class TurnOriginRow(BaseModel):
     serves_helpers: bool = False
     self_helpers: bool = False
     helper_key: str | None = None
+    helper_folder_token: str | None = Field(default=None, repr=False)
+    helper_folder_blocked: bool = False
     own_dm_reach: bool = False
     reach_read: bool = False
     public_thread: bool = False
@@ -1477,6 +1482,18 @@ class UploadedFile(BaseModel):
     size: int
 
 
+class HelperSetup(BaseModel):
+    """How the asking agent set up a temporary helper (`ask_helper(helper="new")`)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str | None = None
+    """The model asked for, as a thread's model pick names it; None for the asking agent's own."""
+    tools: tuple[str, ...] = ()
+    """What it gets of the asking agent's tools: `web_search`, `web_fetch` or the names of its
+    connected servers. None by default: a sandbox and the shared folder only."""
+
+
 class HelperAskRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -1485,14 +1502,54 @@ class HelperAskRow(BaseModel):
     origin_id: uuid.UUID
     helper_agent_id: str
     helper_name: str
+    lane: str | None = None
+    title: str | None = None
+    setup: HelperSetup | None = None
     message: str
     status: HelperAskStatus
+    stop_requested: bool = False
     reply: str | None
     created_at: datetime
     finished_at: datetime | None
     files: list[UploadedFile] = []
     reply_files: list[UploadedFile] = []
     files_token: str | None = None
+
+    @property
+    def conversation(self) -> str:
+        """Whose conversation this ask belongs to: a helper runs one of its asks at a time."""
+        return self.lane or self.helper_agent_id
+
+
+class HelperAskState(BaseModel):
+    """An ask as the progress card and the desk's poll see it: no message, reply or files."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    id: uuid.UUID
+    helper_agent_id: str
+    helper_name: str
+    lane: str | None = None
+    title: str | None = None
+    status: HelperAskStatus
+    stop_requested: bool = False
+    created_at: datetime
+
+    @property
+    def conversation(self) -> str:
+        return self.lane or self.helper_agent_id
+
+
+class HelperFolderFileRow(BaseModel):
+    """A file in the folder a turn shares with its helpers, without its bytes."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    path: str
+    size: int
+    sha256: str
+    ask_id: uuid.UUID | None
+    updated_at: datetime
 
 
 class _Facts(BaseModel):
@@ -2224,6 +2281,8 @@ class WebApprovalCard(BaseModel):
     always_allowed: bool = False
     # What the two buttons say, yes first, where not the usual words.
     buttons: tuple[str, str] | None = None
+    # Who asked, when a helper's tool call raised it.
+    note: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class WebRefusalCard(BaseModel):
@@ -2273,6 +2332,8 @@ class WebMessageBlocks(BaseModel):
     notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
+    # Part of the cost was not known when the reply ended (`web_chat.priced` prices it again).
+    cost_estimated: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 WebMessageStatus = Literal["running", "done", "stopped", "interrupted"]

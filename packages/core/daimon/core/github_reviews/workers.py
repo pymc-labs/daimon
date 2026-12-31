@@ -25,7 +25,13 @@ from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_p
 from daimon.core.stores.github_asks import RunCost, Step
 from mux.contracts.completions import CompletionResult, Completions
 from mux.contracts.ids import Scope
-from mux.drivers.gemini import BASE_AGENT, OUTCOMES, EnvironmentTransport, Transport
+from mux.drivers.gemini import (
+    BASE_AGENT,
+    OUTCOMES,
+    EnvironmentTransport,
+    Transport,
+    running_usage,
+)
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE
 from pydantic import JsonValue
@@ -553,11 +559,7 @@ class NeonWorker:
             while True:
                 try:
                     async for event in await _bounded(transport.open_stream(run_id, after=after)):
-                        inner = event.get("interaction")
-                        usage = event.get("usage") or (
-                            inner.get("usage") if isinstance(inner, dict) else None
-                        )
-                        if isinstance(usage, dict):
+                        if (usage := running_usage(event)) is not None:
                             await saw_usage(usage)
                         if isinstance(event.get("event_id"), str):
                             after = cast(str, event["event_id"])

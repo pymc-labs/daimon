@@ -122,6 +122,8 @@ class FakeTransport:
         # Runs whose stream stays open after its last event, as while a run works.
         self.held_streams: set[str] = set()
         self.attached: set[str] = set()
+        # How many more stops of a run are refused once its stream is closed.
+        self.still_refused: dict[str, int] = {}
         # Each environment's workspace folder as the agent left it, or what reading it raises.
         self.workspaces: dict[str, dict[str, FakeFile] | ProviderError] = {}
         self.listed: list[str] = []
@@ -283,15 +285,26 @@ class FakeTransport:
         if self.saved.pop(interaction_id, None) is None:
             raise ProviderError("not_found", retryable=False)
 
+    def refuse_stop(self, interaction_id: str) -> None:
+        """As Gemini does while a stream is attached to the run, and for some seconds after
+        it closed (observed 2026-12-28)."""
+        if interaction_id not in self.attached:
+            left = self.still_refused.get(interaction_id, 0)
+            if not left:
+                return
+            self.still_refused[interaction_id] = left - 1
+        raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
+
     async def cancel(self, interaction_id: str) -> Object:
-        if interaction_id in self.attached:  # observed 2026-12-25
-            raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
+        self.refuse_stop(interaction_id)
         self.cancelled.append(interaction_id)
         return await self.get(interaction_id)
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None
     ) -> AsyncIterator[Object]:
+        self.attached.add(interaction_id)
+
         async def events() -> AsyncIterator[Object]:
             try:
                 skipping = after is not None
@@ -302,7 +315,6 @@ class FakeTransport:
                         continue
                     yield deepcopy(raw)
                 if interaction_id in self.held_streams:
-                    self.attached.add(interaction_id)
                     await asyncio.Event().wait()
             finally:
                 self.stream_closed = True
@@ -310,5 +322,6 @@ class FakeTransport:
 
         async def close() -> None:
             self.stream_closed = True
+            self.attached.discard(interaction_id)
 
         return OwnedStream(events(), close)

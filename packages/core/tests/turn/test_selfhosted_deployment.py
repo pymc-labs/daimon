@@ -34,6 +34,7 @@ def facts(**turn):
             agent=SimpleNamespace(id="sh_agent_test"),
             environment=SimpleNamespace(id="sh_env_test"),
             selfhosted_harness_id="sh_agent_test",
+            limits=None,
         ),
         scope=SCOPE,
         platform="slack",

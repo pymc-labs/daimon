@@ -22,11 +22,12 @@ import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from decimal import Decimal
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING
 
 import structlog
 from daimon.core.pricing import ProviderPrice, provider_cost_of
 from mux.contracts.ids import ModelRef, Provider
+from mux.contracts.receipts import StopObservation
 from mux.contracts.usage import UsageObservation
 from mux.profiles.openai import PERSISTENT_WORKSPACE
 
@@ -39,6 +40,7 @@ __all__ = [
     "SpendLimitPassed",
     "priced_cents",
     "spend_cap_notifier",
+    "spend_hearer",
 ]
 
 log = structlog.get_logger(__name__)
@@ -122,30 +124,36 @@ def _cents(
 
 class SpendGuard:
     """Says when a turn's priced usage passes `limit_cents`, asking the meter at most every
-    `interval_s`. A meter that cannot be read keeps the last known total and warns; it
-    never ends a turn on its own. A request that cannot be priced keeps its last known
+    `interval_s` (`POLL_INTERVAL_S`). A meter that cannot be read keeps the last known total
+    and warns; it never ends a turn on its own. A request that cannot be priced keeps its last known
     cost (none at first) and warns, while the others count on. A request started but not
     yet measured, or stopped before it was, is held at the dearest one measured so far,
     without a warning, so requests running side by side stop the turn before they all
-    land. `infrastructure_usd` is counted once per request, as it is billed."""
+    land. `infrastructure_usd` is counted once per request, as it is billed.
+
+    `hear` is told each new total, in US dollars, without what is only held. With no
+    `limit_cents` it stops nothing and only tells."""
 
     def __init__(
         self,
         *,
-        limit_cents: int,
+        limit_cents: int | None,
         price: ProviderPrice,
         notify: Callable[[], Awaitable[None]],
         provider: Provider = PERSISTENT_WORKSPACE.provider,
         infrastructure_usd: Decimal = Decimal(0),
         clock: Callable[[], float] = time.monotonic,
-        interval_s: float = POLL_INTERVAL_S,
+        interval_s: float | None = None,
+        hear: Callable[[Decimal], None] | None = None,
     ) -> None:
-        if limit_cents <= 0:
+        if limit_cents is not None and limit_cents <= 0:
             raise ValueError("a spend limit must be positive")
-        self._limit, self._price, self.notify = Decimal(limit_cents), price, notify
+        self._limit = None if limit_cents is None else Decimal(limit_cents)
+        self._price, self.notify, self._hear = price, notify, hear
         self._provider: Provider = provider
         self._infrastructure = infrastructure_usd
-        self._clock, self._interval = clock, interval_s
+        self._clock = clock
+        self._interval = POLL_INTERVAL_S if interval_s is None else interval_s
         self._next = float("-inf")
         self._spent, self._held, self._misses = Decimal(0), Decimal(0), 0
         self._counted: dict[str, Decimal] = {}
@@ -168,18 +176,27 @@ class SpendGuard:
                 unpriced += 1
             else:
                 self._counted[key] = max(self._counted.get(key, Decimal(0)), cents)
-        self._spent = max(self._spent, sum(self._counted.values(), Decimal(0)))
+        known, self._spent = self._spent, max(self._spent, sum(self._counted.values(), Decimal(0)))
         self._held = started * max(self._counted.values(), default=Decimal(0))
+        if self._hear is not None and self._spent != known:
+            self._hear(self._spent / 100)
         if unpriced:
             return self._missed("unpriced")
         self._misses = 0
-        return self._spent + self._held > self._limit
+        return self._over()
 
-    async def stop(self, interrupt: Callable[..., Awaitable[object]]) -> NoReturn:
-        """Cancel the reply that passed the limit and end it, saying why."""
+    def _over(self) -> bool:
+        return self._limit is not None and self._spent + self._held > self._limit
+
+    async def stop(self, interrupt: Callable[..., Awaitable[StopObservation]]) -> None:
+        """Cancel the reply that passed the limit and end it, saying why. One that had
+        finished by then goes on: its answer is paid for."""
         from daimon.core.turn.driver import InterruptedDuringRecovery
 
-        await interrupt(timeout_s=30.0)
+        assert self._limit is not None, "only a limit stops a reply"
+        if (await interrupt(timeout_s=30.0)).outcome == "completed":
+            self._limit = None
+            return
         await self.notify()
         raise InterruptedDuringRecovery(phase="replay") from SpendLimitPassed(self._limit)
 
@@ -195,7 +212,7 @@ class SpendGuard:
             misses=self._misses,
             spent_cents=str(self._spent),
         )
-        return self._spent + self._held > self._limit
+        return self._over()
 
 
 def spend_cap_notifier(request: ProviderPreparationRequest) -> Callable[[], Awaitable[None]]:
@@ -215,3 +232,9 @@ def spend_cap_notifier(request: ProviderPreparationRequest) -> Callable[[], Awai
             )
 
     return notify
+
+
+def spend_hearer(request: ProviderPreparationRequest) -> Callable[[Decimal], None] | None:
+    """Who counts this reply's cost while it runs (`TurnObservation.on_spend`), if anyone."""
+    observation = request.admission.observation
+    return None if observation is None else observation.on_spend

@@ -14,10 +14,13 @@ from dataclasses import replace
 import httpx
 import pytest
 import yaml
+from daimon.core.features.registry import BUILTIN_TOOLS
 from daimon.core.finer_drops import kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import PINNED_HOST_TOOLS
 from daimon.core.stores.domain import SkillSizeRow
+from daimon.core.temporary_helpers import HelperLimits, HelperRefused
 from daimon.core.turn.openai_environment import environment_name, operation_key, tenant_environment
+from daimon.core.turn.runtime_manifest import prepare_source, represented_source
 from daimon.core.turn.session_skills import environment_inline_bytes, fitting_skills
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import Scope, SkillRef
@@ -287,6 +290,46 @@ async def test_openai_thread_when_made_on_the_bare_environment_then_it_moves_onc
     used = [post["environment"]["environment_template_id"] for post in wire.posts]
     assert used == ["native-template", "native-template-2"], "replaced once, then reused"
     assert environments.specs[1].packages, "the new session's environment is set up"
+
+
+@pytest.mark.parametrize(
+    "switched_request", [dict(OPENAI_PARAMS, environment=LIMITED_ENVIRONMENT)], indirect=True
+)
+@pytest.mark.parametrize(
+    "openai_template,ours",
+    [({}, False), ({"code_default": True}, True)],
+    ids=["operator's", "ours"],
+    indirect=["openai_template"],
+)
+async def test_a_helpers_network_limit_never_rests_on_a_sandbox_the_operator_set_up(
+    openai_template,  # noqa: F811
+    ours,
+):
+    """An operator's own OpenAI environment serves as it is, whatever its network. Only an agent
+    that answers there itself has no limit to pass on."""
+    request, *_ = openai_template
+
+    async def prepared(asked_on: str):
+        limits = HelperLimits(
+            servers=frozenset({"daimon-mcp"}),
+            builtins=frozenset(BUILTIN_TOOLS),
+            bare=False,
+            environment=_spec(network=LIMITED),
+            asked_on=asked_on,
+        )
+        return await prepare_source(
+            replace(request, admission=replace(request.admission, limits=limits))
+        )
+
+    await prepared("openai")
+    if not ours:
+        with pytest.raises(HelperRefused, match="limits the network"):
+            await prepared("anthropic")
+        return
+    held = await prepared("anthropic")
+    represented = represented_source(held.source, held.target_spec)
+    assert represented is not None and represented.environment is not None
+    assert represented.environment.network == LIMITED
 
 
 async def _bind(request, *, reuse: bool):

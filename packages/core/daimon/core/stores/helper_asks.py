@@ -6,10 +6,16 @@ import secrets
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 
-from daimon.core._models import FileUpload, HelperAsk
-from daimon.core.stores.domain import HelperAskRow, HelperAskStatus, UploadedFile
+from daimon.core._models import FileUpload, HelperAsk, TurnOrigin
+from daimon.core.stores.domain import (
+    HelperAskRow,
+    HelperAskState,
+    HelperAskStatus,
+    HelperSetup,
+    UploadedFile,
+)
 from sqlalchemy import BigInteger, CursorResult, delete, func, select, true, type_coerce, update
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects.postgresql import JSONB
@@ -18,10 +24,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 OPEN: tuple[HelperAskStatus, ...] = ("queued", "running")
 #: How long an ask's file links work, from the ask: past any turn that can use them.
 FILES_TTL = timedelta(hours=1)
+#: Asks one turn may make, so a looping agent cannot run up the person's bill.
+MAX_ASKS = 20
 #: Most files one ask carries each way.
 MAX_FILES = 10
 #: Most bytes of files a helper may send back on one ask, in all.
 MAX_REPLY_BYTES = 50_000_000
+
+
+class AskLimitReachedError(Exception):
+    """The turn already made `MAX_ASKS` asks."""
 
 
 async def create_ask(
@@ -34,13 +46,31 @@ async def create_ask(
     message: str,
     now: datetime,
     files: Sequence[UploadedFile] = (),
+    lane: str | None = None,
+    lane_kind: Literal["self", "new"] | None = None,
+    title: str | None = None,
+    setup: HelperSetup | None = None,
 ) -> HelperAskRow:
+    """Record an ask. `lane` continues a copy's or temporary helper's conversation; `lane_kind`
+    starts one, named for this ask's number in the turn (`self~3`), so stored thread keys stay
+    bounded. Counting and adding run under a lock on the origin's row, so parallel calls
+    cannot pass `MAX_ASKS`. Raises `AskLimitReachedError` at the cap."""
+    # NO KEY UPDATE: waits for other writers of the origin, never for the folder's rows.
+    await session.execute(
+        select(TurnOrigin.id).where(TurnOrigin.id == origin_id).with_for_update(key_share=True)
+    )
+    number = await count_asks(session, origin_id=origin_id) + 1
+    if number > MAX_ASKS:
+        raise AskLimitReachedError
     ask = HelperAsk(
         id=uuid.uuid4(),
         tenant_id=tenant_id,
         origin_id=origin_id,
         helper_agent_id=helper_agent_id,
         helper_name=helper_name,
+        lane=f"{lane_kind}~{number}" if lane_kind is not None else lane,
+        title=title,
+        setup=None if setup is None else setup.model_dump(mode="json"),
         message=message,
         status="queued",
         created_at=now,
@@ -78,20 +108,44 @@ async def list_asks(
     return [HelperAskRow.model_validate(row) for row in rows]
 
 
+async def list_states(session: AsyncSession, *, origin_id: uuid.UUID) -> list[HelperAskState]:
+    """Where each of this turn's asks stands, oldest first, without their text."""
+    rows = await session.execute(
+        select(
+            HelperAsk.id,
+            HelperAsk.helper_agent_id,
+            HelperAsk.helper_name,
+            HelperAsk.lane,
+            HelperAsk.title,
+            HelperAsk.status,
+            HelperAsk.stop_requested,
+            HelperAsk.created_at,
+        )
+        .where(HelperAsk.origin_id == origin_id)
+        .order_by(HelperAsk.created_at, HelperAsk.id)
+    )
+    return [HelperAskState.model_validate(row, from_attributes=True) for row in rows]
+
+
+async def asker_agent(session: AsyncSession, *, origin_id: uuid.UUID) -> str | None:
+    """The agent whose turn made the asks of `origin_id`."""
+    return await session.scalar(
+        select(TurnOrigin.responder_ma_agent_id).where(TurnOrigin.id == origin_id)
+    )
+
+
 async def claim_queued(
     session: AsyncSession,
     *,
     origin_id: uuid.UUID,
-    skip_helpers: Collection[str],
+    skip_conversations: Collection[str],
     limit: int,
-    parallel_helper: str | None = None,
 ) -> list[HelperAskRow]:
-    """Mark up to `limit` queued asks running, oldest first, one per helper.
+    """Mark up to `limit` queued asks running, oldest first, one per conversation.
 
-    A helper not in `skip_helpers` (those already running an ask) gets its oldest
-    queued ask; its later ones wait, so a helper's conversation stays in order.
-    Asks to `parallel_helper` (the asking agent's own copies, each a fresh
-    conversation) all run at once.
+    A conversation not in `skip_conversations` (those already running an ask) gets its
+    oldest queued ask; its later ones wait, so a conversation stays in order. Every copy
+    has its own conversation, so copies run side by side.
     """
     if limit <= 0:
         return []
@@ -102,16 +156,14 @@ async def claim_queued(
         .with_for_update(skip_locked=True)
     )
     claimed: list[HelperAsk] = []
-    busy = set(skip_helpers)
+    busy = set(skip_conversations)
     for ask in queued:
         if len(claimed) == limit:
             break
-        if ask.helper_agent_id == parallel_helper:
-            claimed.append(ask)
+        conversation = ask.lane or ask.helper_agent_id
+        if conversation in busy:
             continue
-        if ask.helper_agent_id in busy:
-            continue
-        busy.add(ask.helper_agent_id)
+        busy.add(conversation)
         claimed.append(ask)
     if claimed:
         await session.execute(
@@ -139,8 +191,38 @@ async def finish_ask(
     )
 
 
+async def request_stop(
+    session: AsyncSession, *, origin_id: uuid.UUID, conversation: str, now: datetime
+) -> uuid.UUID | None:
+    """Stop a conversation: its queued asks end here, and its running one once the desk has
+    stopped its turn, with what it had written. The ask that was stopped: the running one, or
+    the oldest queued one; None when none was open."""
+    mine = (
+        HelperAsk.origin_id == origin_id,
+        func.coalesce(HelperAsk.lane, HelperAsk.helper_agent_id) == conversation,
+    )
+    # Queued first: one claimed meanwhile is running by the second statement.
+    queued = await session.execute(
+        update(HelperAsk)
+        .where(*mine, HelperAsk.status == "queued")
+        .values(
+            status="stopped",
+            reply=HelperAsk.helper_name + " was stopped before it started.",
+            finished_at=now,
+        )
+        .returning(HelperAsk.created_at, HelperAsk.id)
+    )
+    running = await session.scalar(
+        update(HelperAsk)
+        .where(*mine, HelperAsk.status == "running")
+        .values(stop_requested=True)
+        .returning(HelperAsk.id)
+    )
+    return running or min((tuple(row) for row in queued), default=(now, None))[1]
+
+
 async def stop_open_asks(session: AsyncSession, *, origin_id: uuid.UUID, now: datetime) -> None:
-    """End every ask still open for this turn: the turn that asked is over."""
+    """End the asks still open when their turn ends."""
     await session.execute(
         update(HelperAsk)
         .where(HelperAsk.origin_id == origin_id, HelperAsk.status.in_(OPEN))

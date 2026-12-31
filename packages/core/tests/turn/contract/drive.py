@@ -110,7 +110,7 @@ async def drive(
                 session_id=session_id,
                 user_message="question",
                 lifecycle=lifecycle,
-                cancel=asyncio.Event(),
+                cancel=progress.stop,
                 billing=ObservationBilled(progress.record_usage)
                 if progress.script.metered
                 else BillingExempt(reason="headless-unrecorded"),

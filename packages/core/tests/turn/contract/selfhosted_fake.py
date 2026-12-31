@@ -25,7 +25,7 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from .drive import SCOPE, Result, drive
 from .openai_fake import Persistence
 from .script import EARLIER, Clock, End, Script, piece
-from .wire import Progress
+from .wire import Progress, transport
 
 PROFILE = "selfhosted.loop"
 
@@ -210,7 +210,7 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
         created_at=datetime.now(UTC),
         spec=EnvironmentSpec(name="contract", execution="self_hosted"),
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(wire.handle)) as client:
+    async with httpx.AsyncClient(transport=transport(wire)) as client:
         backend = SelfHostedDriver(
             DirectTransport(client, base_url="https://harness", token="offline"),
             account_scope_id="tenant",

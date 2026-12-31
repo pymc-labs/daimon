@@ -108,6 +108,7 @@ from daimon.core.turn.outcomes import (
 )
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.side_costs import shown_cost, shown_refs
 from daimon.core.turn.slots import holding, release_turn_slot, wait_for_slot
 from daimon.core.turn.state import ToolUseBlock
 from daimon.core.turn_origin import PageOrigin, render_turn_origin, turn_origin
@@ -123,6 +124,8 @@ from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+
+_MICRO = Decimal("0.000001")
 
 _BIND_REFUSALS = (SessionPreparationFailed, SessionBusyError, SessionAgentMismatch)
 #: What a queued turn hands back to its dispatcher, which retries or settles the wake.
@@ -295,6 +298,7 @@ class WebTurns:
                 card=card,
                 artifacts=lifecycle.artifacts,
                 notices=lifecycle.notices,
+                cost_estimated=lifecycle.cost_estimated,
             )
             async with self.sessionmaker.begin() as session:
                 row = await chat_store.upsert_assistant_message(
@@ -707,8 +711,12 @@ class WebTurns:
                 active_turn_message_id=str(lifecycle.reply_id),
             )
         if (observation := current_outcome.get()) is not None:
-            lifecycle.cost_usd = observation.billed_cost(deps.markup)
-            lifecycle.usage_refs = observation.usage_refs()
+            own = observation.billed_cost(deps.markup)
+            cost, lifecycle.cost_estimated = shown_cost(
+                None if own is None else float(own), markup=deps.markup
+            )
+            lifecycle.cost_usd = None if cost is None else Decimal(str(cost)).quantize(_MICRO)
+            lifecycle.usage_refs = shown_refs(observation)
         if self._cancels.get(thread.id, cancel).is_set():
             await lifecycle.finish("stopped")
         elif outcome.state.error is not None:

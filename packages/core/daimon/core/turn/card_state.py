@@ -5,16 +5,18 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from daimon.core.turn.progress_plans import progress_plans_shown
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.status_lines import (
     format_draft,
+    format_helper_lines,
     format_plan_lines,
     format_tool_lines,
     has_running_tool,
     roll_draft,
+    turn_helpers,
 )
 
 
@@ -64,6 +66,8 @@ class CardState:
     tool_lines: tuple[str, ...] = ()
     plan_lines: tuple[str, ...] = ()
     """The agent's latest progress plan as a checklist; empty unless progress plans are on."""
+    helper_lines: tuple[str, ...] = ()
+    """The helpers the agent asked, a line each; empty when it asked none."""
     agent_name: str = ""
     header_customized: bool = False
     started_at: float = 0.0
@@ -112,6 +116,32 @@ def update(state: CardState, event: CardEvent) -> CardState:
     return dataclasses.replace(state, phase=TurnPhase.ERROR, error_reason=event.label or "error")
 
 
+class ActivityLines(NamedTuple):
+    """The lines a card draws from the running turn, each section's own."""
+
+    tools: tuple[str, ...]
+    plan: tuple[str, ...]
+    helpers: tuple[str, ...]
+
+
+def activity_lines(turn: TurnState) -> ActivityLines:
+    """The tool, plan and helper lines of the turn as it stands now, for every chat card.
+
+    Plan updates are the plan, and the helper tools the Helpers section, so neither
+    has a tool line. The helpers are read from the running turn's observation, not from
+    its events: a turn waiting on them sends none.
+    """
+    plan_shown = progress_plans_shown()
+    helpers = format_helper_lines(turn_helpers())
+    tools = format_tool_lines(
+        turn.content,
+        finished_ids=turn.finished_tool_ids,
+        plan_shown=plan_shown,
+        helpers_shown=bool(helpers),
+    )
+    return ActivityLines(tools, format_plan_lines(turn.content) if plan_shown else (), helpers)
+
+
 def update_activity(state: CardState, turn: TurnState) -> CardState:
     """Fold the turn's tool calls into the card: Working while one runs, else Thinking.
 
@@ -122,15 +152,12 @@ def update_activity(state: CardState, turn: TurnState) -> CardState:
     if state.phase in _TERMINAL_PHASES:
         return state
     phase = TurnPhase.TOOL_RUNNING if has_running_tool(turn.content) else TurnPhase.THINKING
-    plan_shown = progress_plans_shown()
-    lines = format_tool_lines(
-        turn.content, finished_ids=turn.finished_tool_ids, plan_shown=plan_shown
-    )
-    plan = format_plan_lines(turn.content) if plan_shown else ()
+    lines = activity_lines(turn)
     return dataclasses.replace(
         state,
         phase=phase,
-        tool_lines=lines,
-        plan_lines=plan,
+        tool_lines=lines.tools,
+        plan_lines=lines.plan,
+        helper_lines=lines.helpers,
         waiting=turn.rate_limit_wait,
     )

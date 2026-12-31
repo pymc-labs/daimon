@@ -1746,6 +1746,7 @@ async def test_owner_dm_fire_origin_is_bound_inside_the_provider_turn(
             account_id="<account>",
             created_at="<frozen-now>",
             expires_at="<frozen-now-plus-two-hours>",
+            helper_folder_token="<random-token>",
         )
         # Captured under merged main d4ffa033d9, verified under 266ea6b29c; all columns participate.
         baseline = (

@@ -138,6 +138,24 @@ MAX_VISIBLE_LINES = 8
 MAX_VISIBLE_LINE_LENGTH = 120
 
 
+class AskedBy(BaseModel):
+    """The helper that raised a tool call, worded as its progress line is: the name is
+    absent for a temporary helper with no model named."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str | None = None
+    title: str | None = None
+
+
+def asked_by_line(helper: AskedBy | None) -> str | None:
+    """The line on an approval card that a helper's tool call raised, on every platform."""
+    if helper is None:
+        return None
+    line = "Asked by a helper" + (f", {helper.name}" if helper.name else "")
+    return f"{line}: {helper.title}" if helper.title else line
+
+
 class ConfirmationPrompt(BaseModel):
     """What a confirmation card shows, platform-neutral.
 
@@ -177,6 +195,8 @@ class ConfirmationPrompt(BaseModel):
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
     # What the two buttons say, yes first, where not the usual words.
     buttons: tuple[str, str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The helper whose tool call raised this, as the progress card shows it.
+    asked_by: AskedBy | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def answers(self) -> tuple[str, str]:

@@ -725,6 +725,63 @@ async def test_files_delete_unmounts_when_flag_set() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Child threads
+# ---------------------------------------------------------------------------
+
+
+async def test_child_threads_are_listed_answered_stopped_and_archived() -> None:
+    state = FakeSessionsState(ma=FakeMAState())
+    client = _client(state)
+    agent_id = await _make_agent(client)
+    session = await client.beta.sessions.create(agent=agent_id, environment_id="env_test")
+    agent = session.agent.model_dump(mode="json", exclude={"multiagent"})
+    at = datetime.now(UTC).isoformat()
+    state.threads[session.id] = [
+        {
+            "id": thread_id,
+            "type": "session_thread",
+            "session_id": session.id,
+            "parent_thread_id": parent,
+            "agent": agent,
+            "status": "running",
+            "archived_at": None,
+            "created_at": at,
+            "updated_at": at,
+        }
+        for thread_id, parent in (("sthr_lead", None), ("sthr_child", "sthr_lead"))
+    ]
+    state.events[session.id] = [{"id": "evt_ask", "session_thread_id": "sthr_child"}]
+    threads, events = client.beta.sessions.threads, client.beta.sessions.events
+
+    answer: dict[str, Any] = {"type": "user.tool_confirmation", "tool_use_id": "evt_ask"}
+    with pytest.raises(anthropic.BadRequestError):
+        await events.send(
+            session.id, events=[cast(Any, {**answer, "result": "allow", "deny_message": "no"})]
+        )
+    await events.send(session.id, events=[cast(Any, {**answer, "result": "allow"})])
+    with pytest.raises(anthropic.BadRequestError):
+        await threads.archive("sthr_child", session_id=session.id)
+    await events.send(session.id, events=[{"type": "user.interrupt"}])
+
+    own = [e.type async for e in threads.events.list("sthr_child", session_id=session.id)]
+    assert own == ["user.tool_confirmation", "session.thread_status_idle"], (
+        "the answer and the stop both reached the child"
+    )
+    archived = await threads.archive("sthr_child", session_id=session.id)
+    assert archived.archived_at is not None, "an idle one can be archived"
+    listed = {t.id: t.status async for t in threads.list(session.id)}
+    assert listed == {"sthr_lead": "running", "sthr_child": "terminated"}, "and stays listed"
+    for late in (
+        {**answer, "result": "deny"},
+        {"type": "user.interrupt", "session_thread_id": "sthr_child"},
+    ):
+        with pytest.raises(anthropic.BadRequestError):
+            await events.send(session.id, events=[cast(Any, late)])
+    with pytest.raises(anthropic.NotFoundError):
+        await threads.archive("sthr_gone", session_id=session.id)
+
+
+# ---------------------------------------------------------------------------
 # combine_handlers composition / NotHandled contract
 # ---------------------------------------------------------------------------
 

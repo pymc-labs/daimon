@@ -80,6 +80,9 @@ UNMARKED_RECORDS = {
     "packages/core/daimon/core/usage_sweep.py:BacklogTotal": (
         "the operator's sweep totals: not marked on purpose"
     ),
+    "packages/core/daimon/core/usage_sweep.py:ChildThreadSpend": (
+        "the usage Claude reported at list price, or None: never an estimate"
+    ),
 }
 
 

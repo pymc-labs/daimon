@@ -174,6 +174,12 @@ class SessionToolset:
     off_capabilities: frozenset[str] = frozenset()
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
+    servers: frozenset[str] | None = None
+    """The only connected servers this session keeps, by name; None keeps them all."""
+    repositories: bool = True
+    """The agent's GitHub repositories and their access reach this session."""
+    own_memory: bool = True
+    """Where Daimon runs the tools, the agent's memory tools are offered."""
 
     @classmethod
     def of(
@@ -225,6 +231,9 @@ class SessionToolset:
             or not self.web_app
             or not self.self_knowledge
             or bool(self.off_capabilities)
+            or self.servers is not None
+            or not self.repositories
+            or not self.own_memory
         )
 
     @property
@@ -234,7 +243,7 @@ class SessionToolset:
         from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
         connections = ISOLATED_AGENT_TOOLS if self.connections else frozenset[str]()
-        return connections | {*HOST_MEMORY_TOOLS}
+        return connections | {*(HOST_MEMORY_TOOLS if self.own_memory else ())}
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:
         """`names` (already limited to a set-up deployment) while native memory is on here."""
@@ -247,6 +256,17 @@ class SessionToolset:
         web = () if self.web_app else ("web_awareness",)
         knows = () if self.self_knowledge else ("self_knowledge",)
         return gated_tools((*self.off_capabilities, *memory, *web, *knows))
+
+    @property
+    def hidden_host_tools(self) -> frozenset[str]:
+        """`hidden_daimon_tools`, and of the tools Daimon runs only for providers without
+        their own: `web_fetch` where it is off, and the memory tools a session goes without."""
+        from daimon.core.host_memory import HOST_MEMORY_TOOLS
+        from daimon.core.host_web_fetch import WEB_FETCH_TOOL
+
+        fetch = {WEB_FETCH_TOOL} if self.builtins.get(WEB_FETCH_TOOL) is False else set[str]()
+        memory = () if self.own_memory else HOST_MEMORY_TOOLS
+        return self.hidden_daimon_tools | fetch | {*memory}
 
     def apply_builtins(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`tools` with the overrides applied; turning off a tool the agent lacks adds nothing."""

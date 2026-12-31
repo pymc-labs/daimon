@@ -177,6 +177,7 @@ class SessionUpdateConfig(NativeConfig):
 
     agent: SessionAgentUpdate | None = None
     metadata: dict[str, str] | None = None
+    budget: SessionBudget | None = None
 
 
 class FileMount(NativeConfig):
@@ -680,9 +681,13 @@ class AnthropicSessions:
             checked = _config(extension, "anthropic.session_update", SessionUpdateConfig)
             check_record(scope, plan.session.id, checked.metadata)
             # Keep the closed-schema-checked original key order at the SDK.
+            fields = dict(extension.value)
+            budget = fields.pop("budget", None)
             await provider_call(
                 self._client.beta.sessions.update(
-                    plan.session.id, **cast(SessionUpdateParams, dict(extension.value))
+                    plan.session.id,
+                    **cast(SessionUpdateParams, fields),
+                    extra_body=None if budget is None else {"budget": budget},
                 )
             )
         elif plan.operations or plan.extensions:

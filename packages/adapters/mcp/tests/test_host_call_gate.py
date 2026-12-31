@@ -64,11 +64,17 @@ from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.repo_memory import new_entry
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_seal import SEAL_CLAIM
-from daimon.core.stores import agent_tool_rules, web_people
+from daimon.core.stores import agent_tool_rules, helper_asks, web_people
 from daimon.core.stores import artifact_pages as pages
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
-from daimon.core.stores.domain import AccountRow, ArtifactRow, Role, TenantRow
+from daimon.core.stores.domain import (
+    AccountRow,
+    ArtifactRow,
+    Role,
+    TenantRow,
+    helper_thread_key,
+)
 from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.github_access import stage_grant
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
@@ -310,6 +316,8 @@ async def _turn(
     started_by: str = "chat",
     attended: bool = True,
     helper_of: uuid.UUID | None = None,
+    helper_key: str | None = None,
+    agent: str = _MA_AGENT,
 ) -> Turn:
     """A live turn, stamped as the turn runner stamps one that `started_by` admitted."""
     grant = f"grant-{uuid.uuid4()}"
@@ -322,7 +330,7 @@ async def _turn(
             platform=platform,
             parent_channel_id=channel_id,
             thread_id=thread_id,
-            responder_ma_agent_id=_MA_AGENT,
+            responder_ma_agent_id=agent,
             responder_name="Researcher",
             configuration_target_ma_agent_id=None,
             configuration_target_name=None,
@@ -333,6 +341,7 @@ async def _turn(
             shared_channel=False,
             attended=attended,
             helper_of=helper_of,
+            helper_key=helper_key,
         )
         await bind_origin_session(
             session,
@@ -515,8 +524,56 @@ async def test_ask_records_and_cards_a_gated_tool_when_called_by_name_or_proxy(
     assert card.tool_name == "delete_allowance", "gated by the inner tool's name, not call_tool"
     assert card.status == "pending", "the call waits for the person"
     assert card.message_id == _MESSAGE, "the posted card is the one the press must match"
+    assert "Asked by" not in "".join(host_calls.requested_call_card(card).facts), "an agent's own"
     assert len(rig.posted) == 1, "one Approve card is posted"
     assert rig.ran == [], "the tool body does not run before the press"
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "line"),
+    [
+        (None, "Researcher", "Asked by a helper, Researcher: Check the sums"),
+        ("self", "Researcher", "Asked by a helper, Copy: Check the sums"),
+        ("new", "Helper", "Asked by a helper: Check the sums"),
+    ],
+    ids=["saved agent", "copy", "temporary helper"],
+)
+async def test_a_card_a_helper_asks_for_says_which_helper_asked(
+    rig: Rig, kind: Literal["self", "new"] | None, name: str, line: str
+) -> None:
+    """On a provider's turn the gate posts it; the card names the helper like its progress line."""
+    _attach(rig)
+    agent = _MA_AGENT if kind else "ag_data"  # a saved agent is another one than the asker
+    async with rig.sessions.begin() as session:
+        ask = await helper_asks.create_ask(
+            session,
+            tenant_id=rig.tenant_id,
+            origin_id=rig.turn.id,
+            helper_agent_id=agent,
+            helper_name=name,
+            message="Do the job",
+            now=dt.datetime.now(dt.UTC),
+            lane_kind=kind,
+            title="Check the sums",
+        )
+    key = None if ask.lane is None else helper_thread_key(_THREAD, ask.lane, turn=rig.turn.id)
+    helper = await _turn(
+        rig.sessions,
+        rig.tenant_id,
+        rig.account_id,
+        helper_of=rig.turn.id,
+        helper_key=key,
+        agent=agent,
+    )
+    identity = rig.identity(
+        chat_session_id=helper.grant,
+        chat_agent_id=derive_agent_uuid(tenant_id=rig.tenant_id, ma_agent_id=agent),
+    )
+
+    await _call(rig, identity, "delete_allowance", _ARGS)
+
+    [card] = await _cards(rig)
+    assert host_calls.requested_call_card(card).facts[0] == line
 
 
 @pytest.mark.parametrize(
