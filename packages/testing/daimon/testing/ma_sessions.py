@@ -492,9 +492,22 @@ def _handle_session_create(state: FakeSessionsState, request: httpx.Request) -> 
     ):
         return _error_response(400, "agent.tools: skills require the read tool; keep read enabled.")
 
+    raw_resources = cast("list[dict[str, Any]]", body.get("resources") or [])
+    # Observed 2026-12-31 on session create: a session whose tools leave out the
+    # read tool refuses a file resource. An agent with no tools was not probed.
+    if (
+        agent.tools
+        and any(raw.get("type") == "file" for raw in raw_resources)
+        and not read_tool_enabled([tool.model_dump(mode="json") for tool in agent.tools])
+    ):
+        return _error_response(
+            400,
+            "Missing required tool: file resources require the `read` tool. "
+            "Enable it in the agent toolset and do not deny it.",
+        )
+
     session_id = ma_id("session")
     resources_out: list[SessionResource] = []
-    raw_resources = cast("list[dict[str, Any]]", body.get("resources") or [])
     for raw_resource in raw_resources:
         result = _materialize_resource(state, session_id, raw_resource, allow_all_types=True)
         if isinstance(result, httpx.Response):

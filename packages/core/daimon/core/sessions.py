@@ -1645,7 +1645,9 @@ async def create_session(
                     environment_id=environment.id,
                     metadata=metadata if metadata else None,
                     vault_ids=mounted_vault_ids or None,
-                    resources=resources if resources else None,
+                    # The closed mail session offers no read tool, and the provider
+                    # refuses a file resource without one, so it mounts nothing.
+                    resources=resources if resources and not mail_deciding else None,
                 )
             except anthropic_pkg.APIError as error:
                 unresolved = unresolved_skill_id(error)
