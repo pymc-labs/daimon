@@ -85,7 +85,6 @@ from daimon.core.stores.routines import (
     complete_claim,
     create_routine,
     lock_unfinished_claim,
-    private_job_save_allowed,
 )
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -215,9 +214,10 @@ async def _check_then_write(
     actual = ma_agent(tenant_id=tenant.id, name=name, id=source_id)
     environment = ma_environment(tenant_id=tenant.id, name="Workspace")
     router = _agent_router(actual, environment)
+    readonly = read_only_session_factory(sessions)
     async with build_fake_anthropic(router.dispatch) as client:
-        admitted = await load_backend_agent(client, sessions, tenant_id=tenant.id, agent_name=name)
-        async with sessions() as session:
+        admitted = await load_backend_agent(client, readonly, tenant_id=tenant.id, agent_name=name)
+        async with readonly() as session:
             proposed = await service.plan_revision(session, agent, target, expected, "set")
             items = await check_backend(
                 session,
@@ -230,7 +230,7 @@ async def _check_then_write(
                     planned=proposed,
                     settings=settings,
                     anthropic=client,
-                    sessionmaker=sessions,
+                    sessionmaker=readonly,
                     loaded_agent=admitted,
                 ),
                 tenant_id=tenant.id,
@@ -332,10 +332,10 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         "routine pin kept": "unknown",
         "refused destination with pin": "listed",
         "refused destination without pin": "listed",
-        "DM binding allowed": "unknown",
-        "DM binding": "unknown",
+        "DM binding allowed": "listed",
+        "DM binding": "breaks",
         "saved private job": "breaks",
-        "saved private job allowed": "unknown",
+        "saved private job allowed": "listed",
         "timer wake allowed": "listed",
         "timer wake in kept thread": "unknown",
     }
@@ -406,10 +406,9 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         running_chat_id: uuid.UUID | None = None
         idle_chat_id: uuid.UUID | None = None
         if state.job_route is not None:
-            if state.job_route in ("kept", "dm", "private"):
-                principal = await make_platform_principal(
-                    db_session, tenant=tenant, platform=tenant.platform, external_id="1001"
-                )
+            principal = await make_platform_principal(
+                db_session, tenant=tenant, platform=tenant.platform, external_id="1001"
+            )
             routine = await create_routine(
                 db_session,
                 tenant_id=tenant.id,
@@ -435,8 +434,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 ),
                 channel_id=None if state.job_route == "refused" else "room",
                 private=state.job_route == "private",
-                source_channel_id="room" if state.job_route == "private" else None,
-                source_provenance_known=True if state.job_route == "private" else None,
+                source_channel_id="room" if state.job_route in ("dm", "private") else None,
+                source_provenance_known=True if state.job_route in ("dm", "private") else None,
             )
             if state.job_route == "kept":
                 await mux_state.put_binding(
@@ -784,11 +783,6 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                     after_provider = await routine_fire_provider(
                         session, subject, platform=tenant.platform, home=subject.home_channel_id
                     )
-                    private_allowed = (
-                        await private_job_save_allowed(session, routine)
-                        if routine.private
-                        else True
-                    )
                 if (
                     job.verdict != "unknown"
                     and state.job_route != "private"
@@ -797,10 +791,6 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 ):
                     mismatches.append(
                         f"{state.label}: job provider row {job.reason}, live {after_provider}"
-                    )
-                if (job.verdict == "breaks") != (not private_allowed) and routine.private:
-                    mismatches.append(
-                        f"{state.label}: saved private job {job.verdict}, live {private_allowed}"
                     )
                 expected_job = expected_jobs[state.label]
                 if job.verdict != expected_job:

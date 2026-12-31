@@ -603,6 +603,7 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
     from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
     from daimon.core.stores.domain import BackendAgent, FeatureTarget, SandboxPin, pin_json
     from daimon.core.stores.feature_values import get_feature_value, set_feature_value
+    from daimon.core.stores.identity import get_or_create_platform_principal
     from daimon.core.stores.routines import create_routine, get_routine
     from daimon.core.stores.tenants import get_tenant
     from daimon.testing.factories import make_ledger_entry, make_tenant_config
@@ -778,6 +779,13 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
             environment_name=request.admission.config.environment_name,
         )
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+        if destination != "dm":
+            await get_or_create_platform_principal(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                external_id=request.external_user_id,
+            )
         if destination == "dm":
             await set_dm_enabled(session, tenant_id=tenant_id, enabled=True)
             await set_dm_agent_name(
@@ -1072,7 +1080,7 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
         if destination == "thread":
             assert "saved conversation information" in shown.reason
         elif destination == "dm":
-            assert "private conversation" in shown.reason
+            assert "The owner has no saved account here." in shown.reason
         else:
             assert opt_in and "could not be confirmed" in shown.reason
 

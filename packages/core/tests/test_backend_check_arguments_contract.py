@@ -90,7 +90,10 @@ READ_PRODUCERS = frozenset(
         "pinned_opt_in",
         "provider_pin_allows_tools",
         "builtins_allowed",
-        "job_admission_facts",
+        "gather_job_admission",
+        "admission_backend_channel",
+        "fresh_dm_fire_scope",
+        "read_agent_for_fire",
         "read_cached_job_facts",
         "shell_always_on",
         "routine_sandbox_profile",
@@ -365,8 +368,6 @@ def test_check_decision_arguments_are_read_values() -> None:
     assert argument_violations(cli_source, function="agents_backend_check_command") == []
     assert sum(name == "agent_may_hold_private_job" for name, _ in decision_calls(core_source)) == 1
     assert {"builtins_allowed": frozenset({"session_factory"})} == BUILT_INPUTS
-    assert "provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)" in core_source
-    assert "routine_sandbox_profile(selected)" in core_source
     assert "preview.setting_revision" in cli_source
     assert "preview.target_model" in cli_source
     assert "channel_backend.SET_BACKEND_OPERATION" in cli_source
@@ -380,13 +381,17 @@ def test_check_decision_arguments_are_read_values() -> None:
 def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> None:
     source = (ROOT / "packages/core/daimon/core/backend_check.py").read_text()
     calls = decision_calls(source)
-    sandbox = [call for name, call in calls if name == "require_routine_sandbox"]
     shared = [call for name, call in calls if name == "require_agent_shared_thread"]
-    assert len(sandbox) == len(shared) == 1
-    assert [ast.unparse(arg) for arg in sandbox[0].args] == ["profile"]
-    assert {kw.arg: ast.unparse(kw.value) for kw in sandbox[0].keywords} == {"opted_in": "opted_in"}
-    assert "provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)" in source
-    assert "if opted_in and shell_always_on(profile):" in source
+    assert len(shared) == 1
+    assert not {name for name, _ in calls} & {
+        "private_job_save_allowed",
+        "require_routine_sandbox",
+        "shell_always_on",
+    }
+    job_decision = {"decide_job": ("facts",)}
+    assert decision_calls(source, decisions=job_decision, function="gather_job_admission")
+    fire = (ROOT / "packages/core/daimon/core/fire/run.py").read_text()
+    assert decision_calls(fire, decisions=job_decision, function="fire_turn")
     assert [ast.unparse(arg) for arg in shared[0].args] == ["profile"]
     assert shared[0].keywords == []
     assert "selection = revision_selection(proposed)" in source
@@ -397,6 +402,28 @@ def test_admission_calls_use_saved_profiles_and_the_live_kind_arguments() -> Non
         in live
     )
     assert "require_agent_shared_thread(profile)" in live
+
+
+def test_job_preflight_leaves_provider_independent_gates_in_the_fire() -> None:
+    # These gates stay in the live path because each does not depend on the provider.
+    gates = {
+        "owner_dm_open",
+        "resolve_subject",
+        "authorize",
+        "_bot_locked_out",
+        "blocked",
+        "spend_block",
+        "_refused_over_channel_budget",
+    }
+    decisions = dict.fromkeys(gates, ())
+    core = ROOT / "packages/core/daimon/core"
+    live = [
+        *decision_calls((core / "fire/admit.py").read_text(), decisions=decisions),
+        *decision_calls((core / "fire/run.py").read_text(), decisions=decisions),
+    ]
+    assert {name for name, _ in live} == gates
+    preview = (core / "backend_check.py").read_text()
+    assert decision_calls(preview, decisions=decisions, function="gather_job_admission") == []
 
 
 def test_argument_scan_rejects_built_values_and_missing_defaults() -> None:

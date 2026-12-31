@@ -42,6 +42,7 @@ from daimon.core.stores.domain import (
     pin_json,
 )
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.routines import claim_due_fireable, release_unstarted_slot
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -304,7 +305,7 @@ async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(
 @pytest.mark.parametrize(
     ("backend", "channel_choices", "enabled", "expected_job", "expected_creation"),
     [
-        ("openai", True, True, "breaks", "breaks"),
+        ("openai", True, True, "unknown", "breaks"),
         ("openai", False, True, "unknown", "breaks"),
         ("anthropic", True, True, "unknown", "listed"),
         ("anthropic", False, True, "unknown", "listed"),
@@ -314,7 +315,7 @@ async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(
         ("anthropic", False, False, "listed", "listed"),
     ],
 )
-async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
+async def test_private_job_without_owner_account_is_unknown_and_cannot_be_accepted(
     db_session: AsyncSession,
     backend: str,
     channel_choices: bool,
@@ -375,10 +376,16 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     assert "can save a private job" in creation.reason
     if not enabled:
         assert "this private job is switched off." in saved.reason
-    if expected_job == "breaks":
-        assert "starts a new private conversation" in saved.reason
+    if expected_job == "unknown":
+        assert "The owner has no saved account here." in saved.reason
         assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
         assert check_blocks([saved])
+        assert (
+            await find_platform_principal(
+                db_session, tenant_id=tenant.id, platform=tenant.platform, external_id="owner-1"
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])

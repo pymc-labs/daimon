@@ -14,22 +14,48 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Literal, Protocol
 
-from anthropic import AsyncAnthropic
+from anthropic import APIError, AsyncAnthropic
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     BackendUnsupported,
-    channel_ref,
     decide_turn_backend,
     load_backend_agent,
     revision_selection,
     stored_revision_selection,
 )
 from daimon.core.config import Settings
+from daimon.core.connections.definitions import outside_servers
 from daimon.core.continuity.timers import timer_dispatch_scope
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.direct_messages import fresh_dm_fire_scope
+from daimon.core.fire.decision import (
+    DefaultAgent,
+    DmHold,
+    FireRoute,
+    JobDecision,
+    JobDeliveryRefused,
+    JobRefused,
+    JobRuns,
+    JobUnknown,
+    PrivateProvider,
+    ProviderProfile,
+    RecordBackend,
+    Sandbox,
+    Unreadable,
+    decide_job,
+)
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import (
+    ResolverCache,
+    new_resolver_cache,
+    read_agent_for_fire,
+    retrieve_agent_cached,
+)
+from daimon.core.private_job import PRIVATE_PROVIDER_REFUSAL
 from daimon.core.provider_routine import (
-    require_routine_sandbox,
+    SHELL_NEEDS_SANDBOX,
     routine_sandbox_profile,
     routine_scope_channel,
 )
@@ -47,11 +73,12 @@ from daimon.core.routine_provider import (
 from daimon.core.routine_sandbox import (
     builtins_allowed,
     opted_in_by_many,
-    pinned_opt_in,
     provider_pin_allows_tools,
     provider_pin_matches_run_agent,
+    read_routine_sandbox_choice,
 )
 from daimon.core.rule_views import is_routine_parent_unknown
+from daimon.core.stores.access_policy import configured_providers
 from daimon.core.stores.agent_backends import revision_view
 from daimon.core.stores.backend_check import (
     count_other_agent_chats,
@@ -62,16 +89,17 @@ from daimon.core.stores.backend_check import (
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
     AgentBackendRevision,
+    AnySandboxPin,
     BackendAgent,
     RoutineRow,
     stored_pin,
 )
 from daimon.core.stores.feature_values import list_feature_values
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.mux_state import list_agent_binding_facts, list_channel_pin_facts
 from daimon.core.stores.routines import (
     agent_may_hold_private_job,
     list_routines_for_tenant,
-    private_job_save_allowed,
 )
 from daimon.core.stores.task_continuations import list_agent_switch_wakes
 from daimon.core.stores.tenants import get_tenant
@@ -80,22 +108,25 @@ from daimon.core.stores.thread_sessions import list_recent_live_sessions_for_age
 from daimon.core.stores.watches import count_tenant_watches_for_check, list_tenant_watches
 from daimon.core.stores.workflows import get_version, list_workflows
 from daimon.core.turn.admission import (
+    _backend_refusal,  # pyright: ignore[reportPrivateUsage]
     _require_backend_origin,  # pyright: ignore[reportPrivateUsage]
+    admission_backend_channel,
     admission_channel_pin,
+    read_admission_host_rule,
+    validate_admission_pin,
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtimes import require_agent_shared_thread
-from daimon.core.turn.unattended import is_provider_profile, shell_always_on
+from daimon.core.turn.unattended import is_provider_profile
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import (
     DEFAULT_BACKEND,
     ResolvedBackend,
-    resolve_default,
 )
 from mux.contracts.ids import Provider
-from mux.errors import InvalidConfig, UnsupportedCapability
+from mux.errors import InvalidConfig, ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -121,7 +152,7 @@ SECTIONS: tuple[Section, ...] = (
     Section(
         "jobs",
         "routines, routine_fire_resolution, admission_channel_pin, decide_turn_backend",
-        "private_job_save_allowed / provider_dm_binding_enabled / require_routine_sandbox",
+        "shared job decision / provider_dm_binding_enabled",
     ),
     Section("private_job_creation", "stored agent identity", "agent_may_hold_private_job"),
     Section("opt_ins", "feature values and opted_in_by_many", "provider_pin_matches_run_agent"),
@@ -312,113 +343,216 @@ class CheckContext:
 
 @dataclass(frozen=True)
 class JobAdmissionFacts:
-    provider: Provider | None
-    agent_id: str | None
-    selection: ResolvedBackend | None
-    unreadable: str | None = None
+    decision: JobDecision
+    provider: Provider | None = None
+    agent_id: str | None = None
     routed_provider: Provider | None = None
+    sandbox_pin: AnySandboxPin | None = None
+    kept_state: bool = False
 
 
 def read_cached_job_facts(
-    facts: dict[uuid.UUID, JobAdmissionFacts | None], routine_id: uuid.UUID
+    facts: dict[uuid.UUID, JobAdmissionFacts], routine_id: uuid.UUID
 ) -> JobAdmissionFacts | None:
-    """Reuse a job read for its sandbox rows without another admission read."""
+    """Reuse the facts from preflight when describing saved sandbox choices."""
     return facts.get(routine_id)
 
 
-async def read_job_admitted_agent(
-    context: CheckContext,
-    *,
-    tenant_id: uuid.UUID,
-    name: str,
-    admitted_by_name: dict[str, BackendAgent],
-) -> BackendAgent:
-    """Use admission's loader once for each routing name in this inventory."""
-    if name not in admitted_by_name:
-        if name == context.identity.routing_name and context.loaded_agent is not None:
-            admitted_by_name[name] = context.loaded_agent
-        else:
-            assert context.anthropic is not None and context.sessionmaker is not None
-            admitted_by_name[name] = await load_backend_agent(
-                context.anthropic, context.sessionmaker, tenant_id=tenant_id, agent_name=name
-            )
-    return admitted_by_name[name]
-
-
-async def job_admission_facts(
+async def gather_job_admission(
     session: AsyncSession,
     context: CheckContext,
     routine: RoutineRow,
-    admitted_by_name: dict[str, BackendAgent],
+    cache: ResolverCache,
     *,
     tenant_id: uuid.UUID,
     platform: str,
 ) -> JobAdmissionFacts:
-    """Compose the scheduler route and the same stored reads used by admission.
-
-    A DM has a fresh scope, and a retained thread needs admission's caller slot.
-    Neither can be reconstructed from a saved routine row.
-    """
+    """Read the fire's provider facts without creating principals, defaults, or sessions."""
     subject = routine_subject(routine)
-    if routine_uses_dm_fire(subject):
-        return JobAdmissionFacts(
-            None,
-            None,
-            None,
-            "This job starts a new private conversation; its choice cannot be read here.",
-        )
+    settings = context.settings
+    owner = subject.created_by_user_id
+    unreadable = decide_job(Unreadable("How this job will start could not be read."))
+    facts = JobAdmissionFacts(unreadable)
+    if settings is None or owner is None:
+        return facts
     thread_id = routine_thread_id(subject, platform=platform)
     if thread_id is not None and await has_thread_kept_state(
         session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
     ):
-        return JobAdmissionFacts(
-            None, None, None, "This thread has saved conversation information; rehearse on staging."
+        return replace(
+            facts,
+            kept_state=True,
+            decision=decide_job(
+                Unreadable("This thread has saved conversation information; rehearse on staging.")
+            ),
         )
-    route = await routine_fire_resolution(
+    routed = await routine_fire_resolution(
         session, subject, platform=platform, home=subject.home_channel_id
     )
-    # The scheduler makes this choice before provider admission. A default-route
-    # job never enters the provider routine sandbox gate.
-    if route.provider == DEFAULT_BACKEND:
-        return JobAdmissionFacts(DEFAULT_BACKEND, None, None, routed_provider=route.provider)
-    if context.settings is None or context.anthropic is None or context.sessionmaker is None:
-        return JobAdmissionFacts(None, None, None, "How this job will start could not be read.")
-    admitted = await read_job_admitted_agent(
-        context,
-        tenant_id=tenant_id,
-        name=subject.agent_name,
-        admitted_by_name=admitted_by_name,
+    route_facts = FireRoute(routine_uses_dm_fire(subject), routed.provider != DEFAULT_BACKEND)
+    route = decide_job(route_facts)
+    assert isinstance(route, JobRuns)
+    facts = replace(facts, routed_provider=routed.provider)
+    principal = await find_platform_principal(
+        session, tenant_id=tenant_id, platform=platform, external_id=owner
     )
-    if admitted.source is None:
-        return JobAdmissionFacts(None, None, None, "The agent this job will use could not be read.")
-    own_id = admitted.source.ref.id
-    if not context.settings.turn.channel_backends:
-        return JobAdmissionFacts(
-            DEFAULT_BACKEND, own_id, resolve_default(None), routed_provider=route.provider
+    if principal is None:
+        return replace(
+            facts, decision=decide_job(Unreadable("The owner has no saved account here."))
         )
-    place = channel_ref(tenant_id, platform, routine_scope_channel(subject))
-    pin, _ = await admission_channel_pin(
-        session,
-        place,
-        selection_enabled=context.settings.turn.channel_backends,
-    )
-    if pin is not None:
-        return JobAdmissionFacts(pin.backend, own_id, pin, routed_provider=route.provider)
-    decided = await decide_turn_backend(
-        session,
-        place,
-        admitted,
-        validate_origin=partial(
-            _require_backend_origin, agent_backends=context.settings.turn.agent_backends
-        ),
-    )
-    if decided.revision is not None:
-        selection = decided.revision
-    elif decided.selection is not None:
-        selection = decided.selection
-    else:
-        selection = resolve_default(None)
-    return JobAdmissionFacts(selection.backend, own_id, selection, routed_provider=route.provider)
+    in_dm = route.route == "dm"
+    if in_dm:
+        hold = DmHold(
+            subject.private,
+            subject.destination_kind,
+            subject.destination_id,
+            owner,
+            subject.source_provenance_known,
+        )
+        decision = decide_job(hold)
+        if isinstance(decision, JobDeliveryRefused):
+            return replace(facts, decision=decision)
+    if context.anthropic is None or context.sessionmaker is None or not subject.agent_name:
+        return facts
+
+    try:
+        # The default route keeps the saved id as a liveness hint. Chat admission
+        # deliberately passes no id: it starts from the routine's agent name.
+        default_route = route.route == "default"
+        selection: ResolvedBackend | None = None
+        place = None
+        if not default_route:
+            channel_id = fresh_dm_fire_scope() if in_dm else routine_scope_channel(subject)
+            place = admission_backend_channel(
+                tenant_id, platform, channel_id, enabled=settings.turn.channel_backends
+            )
+            pin, _ = await admission_channel_pin(
+                session, place, selection_enabled=settings.turn.channel_backends
+            )
+            if pin is not None:
+                facts = replace(facts, provider=pin.backend)
+                providers = await configured_providers(session, tenant_id=tenant_id)
+                validate_admission_pin(pin, "channel", providers)
+                selection = pin
+
+        agent_id = await read_agent_for_fire(
+            context.anthropic,
+            tenant_id=tenant_id,
+            daimon_tag=subject.agent_name,
+            cached_id=subject.agent_id if default_route else None,
+            cache=cache,
+            records=context.sessionmaker,
+        )
+        if agent_id is None:
+            return replace(
+                facts,
+                decision=decide_job(
+                    Unreadable(
+                        "The agent this job will use could not be read without setting it up."
+                    )
+                ),
+            )
+        facts = replace(facts, agent_id=agent_id)
+        if default_route:
+            decision = decide_job(DefaultAgent(agent_id, subject.agent_name))
+            facts = replace(facts, provider=DEFAULT_BACKEND, decision=decision)
+            if not isinstance(decision, JobRuns):
+                return facts
+        else:
+            agent = await retrieve_agent_cached(
+                context.anthropic, cache, tenant_id, agent_id, records=context.sessionmaker
+            )
+            if agent.archived_at is not None or outside_servers(agent, tenant_id, settings):
+                return replace(
+                    facts,
+                    decision=decide_job(
+                        Unreadable(
+                            "This job needs its agent prepared before its settings can be read."
+                        )
+                    ),
+                )
+            if place is not None and selection is None:
+                source = await load_backend_agent(
+                    context.anthropic,
+                    context.sessionmaker,
+                    tenant_id=tenant_id,
+                    agent_name=(agent.metadata or {}).get(MA_METADATA_KEY_NAME, subject.agent_name)
+                    or "",
+                    actual_agent=agent,
+                )
+                try:
+                    selected = await decide_turn_backend(
+                        session,
+                        place,
+                        source,
+                        validate_origin=partial(
+                            _require_backend_origin, agent_backends=settings.turn.agent_backends
+                        ),
+                    )
+                except (AgentBackendRefused, BackendUnsupported) as error:
+                    raise _backend_refusal(None, "agent", None, error) from error
+                if selected.revision is not None:
+                    selection = selected.revision
+                else:
+                    selection = selected.selection
+            provider = selection.backend if selection is not None else DEFAULT_BACKEND
+            facts = replace(facts, provider=provider)
+            record_facts = RecordBackend(agent_id.startswith(DAIMON_ID_PREFIXES), provider)
+            decision = decide_job(record_facts)
+            if not isinstance(decision, JobRuns):
+                return replace(facts, decision=decision)
+            hosts = await read_admission_host_rule(session, tenant_id, agent_id, provider)
+            decision = decide_job(hosts)
+            if not isinstance(decision, JobRuns):
+                return replace(facts, decision=decision)
+            profile = None
+            if selection is not None:
+                profile = selection.profile
+            if in_dm and routine.private:
+                private_facts = PrivateProvider(
+                    profile is not None and is_provider_profile(profile)
+                )
+                decision = decide_job(private_facts)
+            elif not in_dm:
+                profile_facts = ProviderProfile(profile)
+                decision = decide_job(profile_facts)
+            if not isinstance(decision, JobRuns):
+                return replace(facts, decision=decision)
+
+        saved_choice = await read_routine_sandbox_choice(session, settings, subject, platform)
+        sandbox_pin = None
+        if saved_choice is not None:
+            sandbox_pin = stored_pin(saved_choice)
+        facts = replace(facts, sandbox_pin=sandbox_pin)
+        if selection is None or not is_provider_profile(selection.profile):
+            return replace(facts, decision=JobRuns())
+        opted_in: bool | None = False
+        if sandbox_pin is not None and provider_pin_matches_run_agent(
+            sandbox_pin, selection.backend, agent_id
+        ):
+            guardrail = await builtins_allowed(
+                None, settings, tenant_id, platform, agent_id, session=session
+            )
+            if provider_pin_allows_tools(sandbox_pin, selection.backend, agent_id, guardrail):
+                # Live also matches the agent and environment the provider actually prepared.
+                opted_in = None
+        sandbox_facts = Sandbox(routine_sandbox_profile(selection), opted_in, SHELL_NEEDS_SANDBOX)
+        return replace(facts, decision=decide_job(sandbox_facts))
+    except AdmissionDenied as error:
+        return replace(
+            facts, decision=JobRefused(error.reason, error.detail, error.cause, error.provider)
+        )
+    except (
+        APIError,
+        AgentBackendRefused,
+        ProviderError,
+        ScopeViolation,
+        ValueError,
+        KeyError,
+        InvalidConfig,
+        UnsupportedCapability,
+    ):
+        return replace(facts, decision=unreadable)
 
 
 def row(section: str, kind: str, ref: str, word: Word, reason: str) -> CheckItem:
@@ -549,7 +683,7 @@ async def check_backend(
 ) -> list[CheckItem]:
     """Read one snapshot of the closed section list without predicting a live run."""
     identity = context.identity
-    admitted_by_name: dict[str, BackendAgent] = {}
+    job_resolver_cache = new_resolver_cache()
     now = context.now or datetime.now(UTC)
     proposed = context.planned
     selection = revision_selection(proposed)
@@ -603,7 +737,7 @@ async def check_backend(
     ]
     jobs: list[CheckItem] = []
     parent_unknown: set[uuid.UUID] = set()
-    job_facts: dict[uuid.UUID, JobAdmissionFacts | None] = {}
+    job_facts: dict[uuid.UUID, JobAdmissionFacts] = {}
     workspace = await get_tenant(session, tenant_id)
     tiers = (
         await opted_in_by_many(session, all_routines, workspace.platform)
@@ -663,24 +797,14 @@ async def check_backend(
                 )
                 continue
             async with revision_view(session, proposed):
-                saved_private_allowed = (
-                    await private_job_save_allowed(session, routine)
-                    if routine.private
-                    and context.settings is not None
-                    and context.settings.turn.channel_backends
-                    else None
+                admission_facts = await gather_job_admission(
+                    session,
+                    context,
+                    routine,
+                    job_resolver_cache,
+                    tenant_id=tenant_id,
+                    platform=workspace.platform,
                 )
-                admission_facts = None
-                if not routine.private:
-                    admission_facts = await job_admission_facts(
-                        session,
-                        context,
-                        routine,
-                        admitted_by_name,
-                        tenant_id=tenant_id,
-                        platform=workspace.platform,
-                    )
-                job_facts[routine.id] = admission_facts
         except (ValueError, KeyError, AgentBackendRefused, BackendUnsupported):
             jobs.append(
                 row(
@@ -692,151 +816,48 @@ async def check_backend(
                 )
             )
             continue
-        if routine.private:
-            jobs.append(
-                row(
-                    "jobs",
-                    "private_job" if saved_private_allowed is False else "routine",
-                    str(routine.id),
-                    "breaks" if saved_private_allowed is False else "unknown",
-                    f"{routine.name}; {place}; model provider now {before}; "
-                    "this job starts a new private conversation whose choice cannot be read here.",
-                )
-            )
-            continue
-        assert admission_facts is not None
-        if admission_facts.unreadable is not None:
-            if admission_facts.unreadable.startswith(
-                "This thread has saved conversation information"
-            ):
-                kept_state_count += 1
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "unknown",
-                    f"{routine.name}; {place}; model provider now {before}; "
-                    f"{admission_facts.unreadable}",
-                )
-            )
-            continue
-        if admission_facts.routed_provider == DEFAULT_BACKEND:
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "listed",
-                    f"{routine.name}; {place}; model provider after the change "
-                    f"{DEFAULT_BACKEND}; this job uses the default model provider.",
-                )
-            )
-            continue
+        job_facts[routine.id] = admission_facts
+        if admission_facts.kept_state:
+            kept_state_count += 1
+        decision = admission_facts.decision
         after = admission_facts.provider
-        admitted_id = admission_facts.agent_id
-        selected = admission_facts.selection
-        if after is None or admitted_id is None or selected is None:
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "unknown",
-                    "How this job will start could not be read.",
-                )
+        if after is None:
+            provider_after = ""
+        elif admission_facts.routed_provider != after and routine.destination_kind != "dm":
+            provider_after = (
+                f"the job is sent to {admission_facts.routed_provider}, but starts with {after}. "
             )
-            continue
-        profile = routine_sandbox_profile(selected)
-        if not is_provider_profile(profile):
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "breaks",
-                    f"{routine.name}; {place}; this provider job cannot run with the "
-                    "admitted agent (backend_unsupported).",
+        else:
+            provider_after = f"model provider after the change {after}. "
+        description = f"{routine.name}; {place}; model provider now {before}; {provider_after}"
+        kind = "routine"
+        verdict: Word
+        if isinstance(decision, JobUnknown):
+            verdict, note = "unknown", decision.reason
+        elif isinstance(decision, JobDeliveryRefused):
+            verdict, note = "breaks", "This job cannot send its result to the saved destination."
+        elif isinstance(decision, JobRefused):
+            verdict = "breaks"
+            if routine.private and decision.reason == "backend_unsupported":
+                kind, note = "private_job", PRIVATE_PROVIDER_REFUSAL
+            elif decision.detail == SHELL_NEEDS_SANDBOX:
+                note = f"This job needs its tools turned on ({decision.reason})."
+            elif decision.cause == "provider_not_configured":
+                note = f"The model provider is not configured here ({decision.reason})."
+            elif decision.cause == "host_rule":
+                note = f"This job cannot use the allowed hosts ({decision.reason})."
+            else:
+                note = (
+                    decision.detail
+                    or f"This job cannot use the selected model provider ({decision.reason})."
                 )
+        else:
+            verdict = "listed"
+            note = (
+                "This result covers the provider choice and sandbox setting. "
+                "It does not say this job will start."
             )
-            continue
-        provider_after = (
-            f"the job is sent to {admission_facts.routed_provider}, but starts with {after}"
-            if admission_facts.routed_provider != after
-            else f"model provider after the change {after}"
-        )
-        facts = (
-            f"{routine.name}; {place}; switched on {'yes' if routine.enabled else 'no'}; "
-            f"private {'yes' if routine.private else 'no'}; "
-            f"model provider now {before}; {provider_after}. "
-            "This result is about the sandbox setting only; "
-            "it does not say this job will start."
-        )
-        if not routine.enabled:
-            jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
-            continue
-        pin = None
-        guardrail_on = None
-        if tiers.get(routine.id) is not None:
-            deciding = await pinned_opt_in(session, routine, workspace.platform)
-            if deciding is None or (pin := stored_pin(deciding)) is None:
-                jobs.append(
-                    row(
-                        "jobs",
-                        "routine",
-                        str(routine.id),
-                        "unknown",
-                        "The saved sandbox choice could not be read.",
-                    )
-                )
-                continue
-            if provider_pin_matches_run_agent(pin, after, admitted_id):
-                if context.settings is None:
-                    jobs.append(
-                        row(
-                            "jobs",
-                            "routine",
-                            str(routine.id),
-                            "unknown",
-                            "The tool setting for this job could not be read.",
-                        )
-                    )
-                    continue
-                guardrail_on = await builtins_allowed(
-                    None,
-                    context.settings,
-                    tenant_id,
-                    workspace.platform,
-                    admitted_id,
-                    session=session,
-                )
-        opted_in = provider_pin_allows_tools(pin, after, admitted_id, guardrail_on)
-        try:
-            require_routine_sandbox(profile, opted_in=opted_in)
-        except AdmissionDenied as error:
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "breaks",
-                    f"This job needs its tools turned on ({error.reason}); {facts}",
-                )
-            )
-            continue
-        if opted_in and shell_always_on(profile):
-            jobs.append(
-                row(
-                    "jobs",
-                    "routine",
-                    str(routine.id),
-                    "unknown",
-                    "The saved sandbox choice matches, but its tools could not be confirmed; "
-                    "rehearse on staging.",
-                )
-            )
-            continue
-        jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
+        jobs.append(row("jobs", kind, str(routine.id), verdict, description + note))
     if kept_state_count:
         jobs.append(
             row(
@@ -1064,20 +1085,7 @@ async def check_backend(
             continue
         job_provider_after = job_read.provider
         admitted_id = job_read.agent_id
-        assert workspace is not None
-        deciding = await pinned_opt_in(session, routine, workspace.platform)
-        if deciding is None:
-            opt_ins.append(
-                row(
-                    "opt_ins",
-                    "job_opt_in",
-                    str(routine.id),
-                    "unknown",
-                    "The saved sandbox choice this job will use could not be read.",
-                )
-            )
-            continue
-        deciding_pin = stored_pin(deciding)
+        deciding_pin = job_read.sandbox_pin
         if deciding_pin is None:
             opt_ins.append(
                 row(
