@@ -12,7 +12,7 @@ import pytest
 import uvicorn
 from daimon.testing.asgi import asgi_lifespan
 from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
-from mux.drivers.gemini.step_surface import PROVIDER_STEP_SURFACE, outside
+from mux.drivers.gemini.step_surface import PROVIDER_STEP_SURFACE, Outside, outside
 from mux.drivers.gemini.transport import API_REVISION, NO_TOOLS_FUNCTION
 from pydantic import JsonValue
 from starlette.types import ASGIApp
@@ -207,6 +207,10 @@ def test_outside_step_surface(
     steps: list[dict[str, JsonValue]], expected: tuple[tuple[str, ...], tuple[str, ...]]
 ) -> None:
     assert outside(steps, frozenset({"granted_tool"})) == expected
+
+
+def test_the_callers_own_input_is_a_known_step() -> None:
+    assert outside([{"type": "user_input"}], frozenset()) == Outside((), ())
 
 
 def test_outside_ignores_missing_and_empty_results() -> None:

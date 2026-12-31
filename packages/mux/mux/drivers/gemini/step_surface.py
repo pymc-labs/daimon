@@ -23,6 +23,7 @@ PROVIDER_STEP_SURFACE = ProviderStepSurface(
             "mcp_server_tool_result",
             "model_output",
             "thought",
+            "user_input",
         }
     ),
     file_tools=frozenset(
