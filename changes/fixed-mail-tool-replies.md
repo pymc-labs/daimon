@@ -1,0 +1,1 @@
+- **Mail-deciding steps keep their tools' instructions.** Fixed refusal sentences and refusal codes of the mail tools pass the content-free cut; anything else is still withheld.
