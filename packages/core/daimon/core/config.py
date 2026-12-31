@@ -4333,6 +4333,9 @@ class SelfKnowledgeSettings(BaseModel):
     )
 
 
+_OWNER_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9_.-]{1,100}")
+
+
 class RepoMemorySettings(BaseModel):
     enabled: bool = Field(
         default=False,
@@ -4350,6 +4353,31 @@ class RepoMemorySettings(BaseModel):
             "Set these before cutover so the agent sees one memory source."
         ),
     )
+    reviewed_repositories: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "GitHub repositories (`owner/name`, any capitals) whose reference notes are "
+            "reviewed in Git: saving a `reference` memory for one is refused and the agent is "
+            "told to open a pull request. Directives are saved as usual. A JSON array."
+        ),
+    )
+
+    @field_validator("reviewed_repositories")
+    @classmethod
+    def _reviewed_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(name.strip() for name in names)
+        for name in cleaned:
+            repository = name.rpartition("/")[2]
+            if (
+                not _OWNER_NAME.fullmatch(name)
+                or repository in (".", "..")
+                or repository.casefold().endswith(".git")
+            ):
+                raise ValueError(
+                    "Each reviewed repository must be written owner/name, "
+                    "for example acme/notes: no URL, no .git ending."
+                )
+        return cleaned
 
     @field_validator("legacy_mcp_server_names")
     @classmethod

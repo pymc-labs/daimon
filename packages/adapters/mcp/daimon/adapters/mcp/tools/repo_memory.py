@@ -12,6 +12,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import load_channel_policy
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
+from daimon.core.config import get_repo_memory_settings
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, resolve_features
 from daimon.core.github_app_session import REQUESTER_CACHE, effective_app_grant_view
 from daimon.core.github_requester_access import linked_permissions
@@ -162,6 +163,9 @@ async def repo_memory_impl(
                     body=body,
                     kind=kind,
                     scope=scope,
+                    reviewed_repositories=get_repo_memory_settings(
+                        runtime.settings
+                    ).reviewed_repositories,
                 )
                 previous = await save_entry(session, entry=entry)
             except ValueError as exc:
@@ -230,7 +234,9 @@ def register_repo_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Save only at the person's request. References appear in a catalog;
         directives are standing rules included in turns, within a size budget.
         Personal preferences use kind=directive, scope=user. Other people cannot
-        see them. Shared entries can be updated by anyone using this repo.
+        see them. Shared entries can be updated by anyone using this repo. Some
+        repos keep references in Git: saving a reference there is refused; open
+        a PR instead.
         Titles become slugs (64 characters); re-saving a slug replaces content
         and cannot change scope. Restricted conversations and routines refuse.
         Use this reply's origin_context_id. Do not put repo memories in MA files.
