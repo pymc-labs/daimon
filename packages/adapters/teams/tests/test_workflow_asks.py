@@ -27,7 +27,7 @@ from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
 
 HOME = "19:home@thread.tacv2"
-ROSTER = {"aad-1": "29:owner", "aad-2": "29:derick"}
+ROSTER = {"aad-1": "29:owner", "aad-2": "29:teammate"}
 
 
 class RosterChats(SdkDirectChats):
@@ -39,7 +39,7 @@ class RosterChats(SdkDirectChats):
         return ROSTER.get(aad_object_id)
 
     async def open_chat(self, member_id: str) -> str:
-        assert member_id == "29:derick", "the DM goes to the person asked"
+        assert member_id == "29:teammate", "the DM goes to the person asked"
         return HOME
 
 
@@ -52,13 +52,13 @@ async def _world(db_session: AsyncSession, ask: dict[str, Any]) -> tuple[World, 
     tenant = await tenants.get_tenant(db_session, world.tenant_id)
     owner = await accounts.get_account(db_session, world.owner)
     assert tenant is not None and owner is not None
-    derick = await make_account(db_session, tenant=tenant)
-    for user, account in (("aad-1", owner), ("aad-2", derick)):
+    teammate = await make_account(db_session, tenant=tenant)
+    for user, account in (("aad-1", owner), ("aad-2", teammate)):
         await make_platform_principal(
             db_session, platform="teams", external_id=user, tenant=tenant, account=account
         )
     await db_session.commit()
-    return world, derick.id
+    return world, teammate.id
 
 
 async def _deliver(world: World, recorder: SurfaceRecorder) -> None:
@@ -122,12 +122,12 @@ def _reply(user: str, thread: str, text: str) -> TeamsInbound:
     )
 
 
-async def test_ask_derick_by_dm_resolves_by_its_button_and_closes_the_card(
+async def test_ask_a_teammate_by_dm_resolves_by_its_button_and_closes_the_card(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    world, teammate = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
     recorder = _recorder()
-    run = await world.run(inputs={"who": str(derick)})
+    run = await world.run(inputs={"who": str(teammate)})
     wait_id = await world.park(run.id, "ok")
     await _deliver(world, recorder)
     [ask] = recorder.surviving_messages()
@@ -137,7 +137,7 @@ async def test_ask_derick_by_dm_resolves_by_its_button_and_closes_the_card(
     assert (post.message_id, post.thread_id, post.addressee_account_id) == (
         ask.message_id,
         None,
-        derick,
+        teammate,
     ), post
 
     approve = f"wfa:{wait_id}:approve"

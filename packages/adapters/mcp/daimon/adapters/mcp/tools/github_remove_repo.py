@@ -110,7 +110,7 @@ async def remove_repo_impl(
             raise ToolError("That repo is not on this agent's list.")
         if repo_id != locked_repo_id:
             raise ToolError("The agent's repos changed. Ask again.")
-        # A clear ask is enough (Derick, 2026-10-10): no separate "say yes" turn.
+        # A clear ask is enough (2026-10-10): no separate "say yes" turn.
         removed = await remove_agent_repo(
             session,
             tenant_id=auth.tenant_id,

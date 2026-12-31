@@ -382,7 +382,7 @@ async def _github_connect_impl(
             requested_repo = repo_name.strip()
             if requested_repo.count("/") != 1 or any(c.isspace() for c in requested_repo):
                 raise ToolError("Name one repo as owner/repo.")
-            # A clear ask is enough (Derick, 2026-10-10): no separate "say yes" turn.
+            # A clear ask is enough (2026-10-10): no separate "say yes" turn.
             repo = await _active_repo_named(
                 session, tenant_id=auth.tenant_id, agent_id=agent_id, name=requested_repo
             )

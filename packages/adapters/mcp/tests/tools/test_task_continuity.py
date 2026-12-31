@@ -1329,7 +1329,7 @@ async def test_a_policy_refused_handoff_is_audited_as_an_authz_denial(
     ), "the refusal is audited as the policy's denial, not a tool error"
 
 
-_SUMMARY = "Carlos asked for a copy on Argon; we agreed to keep the same prompt and skills."
+_SUMMARY = "Sam asked for a copy on Argon; we agreed to keep the same prompt and skills."
 
 
 async def _unsealed(db_session: AsyncSession, ma_session_id: str) -> None:
@@ -1989,7 +1989,7 @@ def test_a_summary_carries_no_turn_ids_or_credentials_and_isnt_a_stub() -> None:
     from daimon.adapters.mcp.tools.task_continuity import _clean_summary
 
     cleaned = _clean_summary(
-        "Carlos wants a copy on Argon. Key sk-ant-api03-abcdefghijklmnopqrstuv was set; "
+        "Sam wants a copy on Argon. Key sk-ant-api03-abcdefghijklmnopqrstuv was set; "
         "token ghp_abcdefghijklmnopqrstuvwxyz0123 and Bearer eyJabcdefghijk.lmnopqrstuv.wx "
         "and AKIAABCDEFGHIJKLMNOP.\n\n\n\nOpen: confirm the switch."
     )

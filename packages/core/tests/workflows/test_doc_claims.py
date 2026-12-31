@@ -347,7 +347,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test URL": _W
     + "test_ingress.py::test_a_listening_test_url_captures_one_delivery_as_a_test_run",
     "step asks people": (
-        _ASKS.format("slack") + "test_ask_derick_by_dm_resolves_in_the_thread_under_it",
+        _ASKS.format("slack") + "test_ask_a_teammate_by_dm_resolves_in_the_thread_under_it",
         *_STRANGERS,
     ),
     "The web app's inbox shows the same asks.": _INBOX,
@@ -365,9 +365,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_delivered",
     ),
     "On Discord, the person answers by reply": (
-        _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
-        _ASKS.format("slack") + "test_ask_derick_by_dm_resolves_in_the_thread_under_it",
-        _ASKS.format("teams") + "test_ask_derick_by_dm_resolves_by_its_button_and_closes_the_card",
+        _ASKS.format("discord") + "test_ask_a_teammate_by_dm_resolves_by_reply_and_closes_the_ask",
+        _ASKS.format("slack") + "test_ask_a_teammate_by_dm_resolves_in_the_thread_under_it",
+        _ASKS.format("teams")
+        + "test_ask_a_teammate_by_dm_resolves_by_its_button_and_closes_the_card",
     ),
     "someone who was not asked is refused": _STRANGERS,
     "names no option goes to the step's `otherwise`": _W

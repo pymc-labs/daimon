@@ -2504,3 +2504,69 @@ def test_a_file_edit_needs_the_map() -> None:
     with pytest.raises(ValidationError, match="invalid door from_apps"):
         _app_door([["report", "read"], ["note_add", "write"]], {})
     assert "from_apps" not in _app_door([["report", "read"]], {}).model_dump(mode="json")["door"]
+
+
+def test_reviewed_memory_repositories_default_empty_and_read_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.delenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", raising=False)
+    assert load_settings(_env_file=None).repo_memory.reviewed_repositories == ()
+    monkeypatch.setenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", '["acme/notes"]')
+    assert load_settings(_env_file=None).repo_memory.reviewed_repositories == ("acme/notes",)
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [
+        ('["acme/notes"]', ("acme/notes",)),
+        ('[" Acme/Notes "]', ("Acme/Notes",)),
+        ('["a-b/c.d_e-f", "x/y"]', ("a-b/c.d_e-f", "x/y")),
+        ('["mona-cat_octo/' + "n" * 100 + '"]', ("mona-cat_octo/" + "n" * 100,)),
+        ("[]", ()),
+    ],
+)
+def test_reviewed_memory_repositories_accept_owner_name(
+    monkeypatch: pytest.MonkeyPatch, given: str, kept: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.setenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", given)
+    assert load_settings(_env_file=None).repo_memory.reviewed_repositories == kept
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "notes",
+        "https://github.com/acme/notes",
+        "github.com/acme/notes",
+        "acme/notes.git",
+        "acme/Notes.GIT",
+        "acme/",
+        "/notes",
+        "acme/no tes",
+        "acme/notes/",
+        "",
+        "  ",
+        "acme/.",
+        "acme/..",
+        "-/notes",
+        "acme./notes",
+        "github.com/acme",
+        "acme/" + "n" * 101,
+        "a" * 101 + "/notes",
+    ],
+)
+def test_reviewed_memory_repositories_refuse_what_can_never_match(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.setenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", json.dumps([entry]))
+    with pytest.raises(ValidationError) as refused:
+        load_settings(_env_file=None)
+    errors = refused.value.errors()
+    assert [error["loc"] for error in errors] == [("repo_memory", "reviewed_repositories")]
+    assert "must be written owner/name" in errors[0]["msg"]
