@@ -154,8 +154,8 @@ copy of a rule that was left behind. Before you change a behaviour:
    `tests/parity/test_teams_deliberate_gaps.py`.
 7. A check, preview or dry run calls the function the real action uses. It
    does not decide again.
-8. Before an action that cannot be undone, read again the fact it depends on,
-   after the last wait.
+8. Before an action that cannot be undone, read the fact it depends on after
+   the last wait.
 
 ## Fix the cause
 
