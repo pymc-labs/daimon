@@ -12,13 +12,16 @@ import pytest
 import uvicorn
 from daimon.testing.asgi import asgi_lifespan
 from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
-from mux.drivers.gemini.transport import API_REVISION
+from mux.drivers.gemini.step_surface import PROVIDER_STEP_SURFACE, outside
+from mux.drivers.gemini.transport import API_REVISION, NO_TOOLS_FUNCTION
+from pydantic import JsonValue
 from starlette.types import ASGIApp
 
 from probes.manual import gemini_mail_session_surface as probe
 
 
 def test_only_receipt_runs_supply_the_recorded_gate() -> None:
+    assert probe.PROVIDER_STEP_SURFACE is PROVIDER_STEP_SURFACE
     record = json.loads(probe.EXPECTED.read_text())
     gate_runs = [run for run in record["runs"] if "gate_facts" in run]
     assert len(gate_runs) == 1
@@ -141,6 +144,72 @@ async def test_serve_accepts_sample_receipt_once(monkeypatch: pytest.MonkeyPatch
         assert (await call("mail_call_count", {}, other_bearer))["structuredContent"][
             "saved_server_answered"
         ] == 1
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        pytest.param(
+            [
+                {"type": "thought"},
+                {"type": "model_output"},
+                {"type": "function_call", "name": "view_file"},
+                {"type": "function_call", "name": "write_to_file"},
+                {"type": "function_call", "name": "replace_file_content"},
+                {"type": "function_call", "name": "list_dir"},
+                {"type": "function_call", "name": "find_by_name"},
+                {"type": "function_result"},
+                {"type": "function_call", "name": NO_TOOLS_FUNCTION},
+                {"type": "mcp_server_tool_call", "name": "granted_tool"},
+                {"type": "mcp_server_tool_result"},
+            ],
+            ((), ()),
+            id="known-surface",
+        ),
+        pytest.param(
+            [{"type": "extra_call"}] * 3,
+            (("extra_call",), ()),
+            id="repeated-unknown-kind",
+        ),
+        pytest.param(
+            [{"type": "function_call", "name": "tools/extra-tool_2.v1"}],
+            ((), ("tools/extra-tool_2.v1",)),
+            id="ungranted-tool",
+        ),
+        pytest.param(
+            [
+                {"type": "function_call", "name": "private text"},
+                {"type": "function_call", "name": "x" * 129},
+                {"type": "function_call", "name": ["private-value"]},
+                {"type": "private text"},
+            ],
+            (("other",), ("other",)),
+            id="non-identifiers",
+        ),
+        pytest.param(
+            [
+                {"type": "z_extra", "name": "z_tool", "arguments": {"name": "argument-marker"}},
+                {"type": "a_extra", "name": "a_tool", "text": "text-marker"},
+                {"type": "function_result", "content": [{"name": "result-marker"}]},
+                {"type": "function_result", "result": {"name": "another-result-marker"}},
+            ],
+            (("a_extra", "z_extra"), ("a_tool", "z_tool")),
+            id="sorted-without-content",
+        ),
+    ],
+)
+def test_outside_step_surface(
+    steps: list[dict[str, JsonValue]], expected: tuple[tuple[str, ...], tuple[str, ...]]
+) -> None:
+    assert outside(steps, frozenset({"granted_tool"})) == expected
+
+
+def test_outside_ignores_missing_and_empty_results() -> None:
+    steps: list[dict[str, JsonValue]] = [
+        {"type": "function_call", "name": "list_dir", "id": "call-without-result"},
+        {"type": "function_result", "content": []},
+    ]
+    assert outside(steps, frozenset()) == ((), ())
 
 
 def _sample() -> probe.Sample:
