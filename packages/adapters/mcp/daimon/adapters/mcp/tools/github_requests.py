@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import functools
+import inspect
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Literal, cast
 
 import discord
@@ -36,6 +36,7 @@ from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_person_answers import reach_for_request
 from daimon.core.github_person_decisions import PersonState, decide_request, settled_card_text
 from daimon.core.github_request_cards import (
+    NO_ADMIN_TEXT,
     RequestCard,
     admin_step,
     dm_admin_step_card,
@@ -208,9 +209,7 @@ async def request_github_access_impl(
 
 async def _main_request_facts(
     session: AsyncSession, *, origin: TurnOriginRow, agent_id: uuid.UUID, repo_name: str
-) -> tuple[
-    AuthorizedRepo | None, AgentGrant | None, str | None, bool, Literal["off", "shadow", "on"]
-]:
+) -> tuple[AuthorizedRepo | None, AgentGrant | None, str | None, Literal["off", "shadow", "on"]]:
     """Gather the facts main's request path uses, for its read and commit check."""
     known_repos = await list_authorized_repos(
         session, tenant_id=origin.tenant_id, agent_id=agent_id
@@ -249,9 +248,24 @@ async def _main_request_facts(
             None,
         )
     linked_login = await account_link_status(session, account_id=origin.account_id)
-    broken_link = await account_link_is_broken(session, account_id=origin.account_id)
     mode = await github_person_mode(session, origin.tenant_id, agent_id)
-    return connected, grant, linked_login, broken_link, mode
+    return connected, grant, linked_login, mode
+
+
+async def _earlier_requests(session: AsyncSession, origin: TurnOriginRow) -> list[AccessRequest]:
+    """The asker's waits before this request ends them, for the cards they have already.
+
+    Only those cards need the list, so a failed read takes back its own savepoint, not the
+    request that is saved around it."""
+
+    async def step() -> list[AccessRequest]:
+        async with session.begin_nested():
+            return await list_asker_requests(
+                session, tenant_id=origin.tenant_id, account_id=origin.account_id
+            )
+
+    found = await as_notice(step, call="github_request.earlier_cards")
+    return [] if isinstance(found, NotShown) else found
 
 
 async def _request_as_main(
@@ -266,7 +280,7 @@ async def _request_as_main(
 ) -> GitHubRequestResult | None:
     assert origin.platform in ("discord", "slack") and auth.platform_user_id is not None
     async with runtime.session_factory() as session:
-        connected, grant, linked_login, broken_link, mode = await _main_request_facts(
+        connected, grant, linked_login, mode = await _main_request_facts(
             session, origin=origin, agent_id=agent_id, repo_name=repo_name
         )
     if mode != expected_mode:
@@ -297,7 +311,7 @@ async def _request_as_main(
                     fresh = await _main_request_facts(
                         session, origin=origin, agent_id=agent_id, repo_name=repo_name
                     )
-                    if fresh != (connected, grant, linked_login, broken_link, mode):
+                    if fresh != (connected, grant, linked_login, mode):
                         return None
                     # Saved while personal access was on. This turn does that work now.
                     answered = next(
@@ -352,11 +366,9 @@ async def _request_as_main(
             fresh = await _main_request_facts(
                 session, origin=origin, agent_id=agent_id, repo_name=repo_name
             )
-            if fresh != (connected, grant, linked_login, broken_link, mode):
+            if fresh != (connected, grant, linked_login, mode):
                 return None
-            earlier = await list_asker_requests(
-                session, tenant_id=origin.tenant_id, account_id=origin.account_id
-            )
+            earlier = await _earlier_requests(session, origin)
             request = await request_access(
                 session,
                 tenant_id=origin.tenant_id,
@@ -410,7 +422,9 @@ async def _request_as_main(
         if runtime.settings.mcp.app_root_url is None:
             raise ToolError("GitHub linking is unavailable here.")
 
-        def link_card() -> RequestCard:
+        async def link_card() -> RequestCard:
+            async with runtime.session_factory() as session:
+                broken_link = await account_link_is_broken(session, account_id=origin.account_id)
             return (
                 RequestCard(
                     settled_card_text("refused"),
@@ -542,34 +556,40 @@ async def _deliver_saved_admin_wait(
         updated = await get_request(session, tenant_id=origin.tenant_id, request_id=request.id)
     if updated is None:
         raise ToolError("GitHub request disappeared.")
-    status_card = functools.partial(
-        requester_card,
-        updated,
-        connected_names=(),
-        asker_is_admin=False,
-        ability=ability,
-        admin_status=(
-            "unseen"
-            if not seen
-            else "recent"
-            if posted and updated.admin_notified_at is None
-            else None
-        ),
-    )
+    said = NO_ADMIN_TEXT
+
+    def status_card() -> RequestCard:
+        nonlocal said
+        card = requester_card(
+            updated,
+            connected_names=(),
+            asker_is_admin=False,
+            ability=ability,
+            admin_status=(
+                "unseen"
+                if not seen
+                else "recent"
+                if posted and updated.admin_notified_at is None
+                else None
+            ),
+        )
+        said = card.text
+        return card
+
     await show(status_card)
     if updated.admin_notified_at is not None:
         return GitHubRequestResult(
             status="waiting", message="I've asked an admin.", request_id=request.id
         )
-    # No admin was told of this request: the card's own words say why.
-    return GitHubRequestResult(status="no_admin", message=status_card().text, request_id=request.id)
+    # No admin was told of this request: the card's own words say why, if it could be built.
+    return GitHubRequestResult(status="no_admin", message=said, request_id=request.id)
 
 
 async def _show_asker_card(
     runtime: McpRuntime,
     auth: AuthIdentity,
     origin: TurnOriginRow,
-    card: Callable[[], RequestCard],
+    card: Callable[[], RequestCard | Awaitable[RequestCard]],
     *,
     on: uuid.UUID,
     link: bool = False,
@@ -582,6 +602,7 @@ async def _show_asker_card(
 
     async def step() -> bool:
         assert auth.platform_user_id is not None
+        built = card()
         return await deliver_private_request_card(
             runtime,
             tenant_id=origin.tenant_id,
@@ -590,7 +611,7 @@ async def _show_asker_card(
             request_id=on,
             recipient_account_id=origin.account_id,
             platform_user_id=auth.platform_user_id,
-            card=card(),
+            card=await built if inspect.isawaitable(built) else built,
             link_url=await _sign_in_link(runtime, auth, origin) if link else None,
             poster=(auth, turn_origin_place(origin)) if new else None,
         )
@@ -736,9 +757,7 @@ async def _request_as_person(
             )
             if current_facts != facts:
                 return None
-            earlier = await list_asker_requests(
-                session, tenant_id=origin.tenant_id, account_id=origin.account_id
-            )
+            earlier = await _earlier_requests(session, origin)
             if outcome in ("ready", "limit", "refused"):
                 ended = await retire_open_request(
                     session,

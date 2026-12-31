@@ -15,6 +15,10 @@ _HEADED_SERVER: Final = re.compile(r"### .*\nServer: (.+)")
 _FOOTER_SERVER: Final = re.compile(r"-# Server: (.+)")
 
 
+#: What an asker reads when no admin was told of the request and no other reason is known.
+NO_ADMIN_TEXT: Final = "No admin is available. Ask an admin to run /github."
+
+
 @dataclass(frozen=True)
 class RequestCard:
     text: str
@@ -161,7 +165,7 @@ def requester_card(
             )
         if request.admin_notified_at is None:
             return RequestCard(
-                "No admin is available. Ask an admin to run /github.",
+                NO_ADMIN_TEXT,
                 None,
                 ("Cancel request",),
             )

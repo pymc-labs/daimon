@@ -20,7 +20,7 @@ from daimon.adapters.mcp.branded_pages import branded_page
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
-from daimon.core.card_step import as_notice
+from daimon.core.card_step import NotShown, as_notice
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.github_connect_views import host_cookie
@@ -241,8 +241,16 @@ def build_personal_link_routes(
                 link_url=link_url,
             )
 
-        async with sessionmaker() as session:
-            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
+        async def waits() -> list[AccessRequest]:
+            async with sessionmaker() as session:
+                return await list_asker_requests(
+                    session, tenant_id=tenant_id, account_id=account_id
+                )
+
+        # Only the cards need the list; the page that follows does not.
+        pending = await as_notice(waits, call="github_sign_in.failed_cards")
+        if isinstance(pending, NotShown):
+            return
         for waiting in pending:
             await as_notice(functools.partial(show, waiting), call="github_sign_in.failed_card")
 
