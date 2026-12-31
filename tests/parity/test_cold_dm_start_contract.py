@@ -41,17 +41,26 @@ CONVERSATION_READERS = {
 BURST_SETTLEMENTS = Counter(
     {
         f"{DISCORD}:DirectMessageCog.on_message:self._bursts.end(burst)": 2,
+        f"{DISCORD}:DirectMessageCog._finish_picker:burst.claim_pick(outcome)": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker:self._bursts.end(burst)": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker:self._bursts.detach(burst)": 1,
+        f"{DISCORD}:DirectMessageCog._finish_picker:detached.close()": 1,
         f"{DISCORD}:DirectMessageCog._settle_lost_start:self._bursts.detach(burst)": 1,
         f"{DISCORD}:DirectMessageCog._settle_lost_start:detached.close()": 1,
         f"{SLACK}:handle_direct_message:bursts.end(burst)": 2,
         f"{SLACK}:_answer_burst:runtime.dm_bursts.end(burst)": 2,
-        f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach_card(card, burst)": 1,
         f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach(burst)": 1,
         f"{SLACK}:_tell_lost_cold_start:detached.close()": 1,
-        f"{SLACK}:_pick:runtime.dm_bursts.end(burst)": 1,
-        f"{SLACK}:handle_dm_agent_pick:runtime.dm_bursts.refuse_card(card, held)": 2,
+        f"{SLACK}:_finish_picker:bursts.claim_card(card, burst, outcome)": 1,
+        f"{SLACK}:_finish_picker:bursts.end(burst)": 1,
+        f"{SLACK}:_finish_picker:bursts.detach(burst)": 1,
+        f"{SLACK}:_finish_picker:detached.close()": 1,
         f"{TEAMS}:TeamsApp._answer_burst:self._dm_bursts.end(burst)": 2,
-        f"{TEAMS}:TeamsApp.refuse_dm_pick:self._dm_bursts.refuse_card((chat, pick_id), burst)": 1,
+        f"{TEAMS}:TeamsApp.finish_dm_pick:self._dm_bursts.claim_card(card, burst, outcome)": 1,
+        f"{TEAMS}:TeamsApp.finish_dm_pick:self._dm_bursts.refuse(burst)": 1,
+        f"{TEAMS_PICK}:route_personal_chat:bursts.claim_card(card, burst, outcome)": 1,
+        f"{TEAMS_PICK}:route_personal_chat:burst.end()": 1,
+        f"{DEBOUNCE}:DmBursts.claim_card:burst.claim_pick(outcome)": 1,
         f"{DEBOUNCE}:DmBursts.end:burst.close()": 1,
         f"{DEBOUNCE}:DmBursts.refuse:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBursts.detach:burst.refuse()": 1,
@@ -67,21 +76,15 @@ BURST_SETTLEMENTS = Counter(
 # the exact picker card. The settlement inventory above counts its call sites.
 SETTLEMENT_ORIGINS = {
     f"{DISCORD}:DirectMessageCog.on_message": ("burst = self._bursts.open(burst_key, message)",),
+    f"{DISCORD}:DirectMessageCog._finish_picker": ("burst = pending.burst",),
     f"{DISCORD}:DirectMessageCog._settle_lost_start": ("self._bursts.detach(burst)",),
     f"{SLACK}:handle_direct_message": ("burst = bursts.open(key, event)",),
     f"{SLACK}:_answer_burst": ("burst: DmBurst",),
-    f"{SLACK}:_tell_lost_cold_start": (
-        "runtime.dm_bursts.detach_card(card, burst)",
-        "runtime.dm_bursts.detach(burst)",
-    ),
-    f"{SLACK}:_pick": ("burst: DmBurst",),
-    f"{SLACK}:handle_dm_agent_pick": (
-        "card = (team_id, channel_id, user_id, message_ts)",
-        "held = runtime.dm_bursts.card_burst(card)",
-        "runtime.dm_bursts.refuse_card(card, held)",
-    ),
+    f"{SLACK}:_tell_lost_cold_start": ("runtime.dm_bursts.detach(burst)",),
+    f"{SLACK}:_finish_picker": ("bursts.claim_card(card, burst, outcome)",),
     f"{TEAMS}:TeamsApp._answer_burst": ("burst = self._dm_bursts.open(key, held[0])",),
-    f"{TEAMS}:TeamsApp.refuse_dm_pick": ("self._dm_bursts.refuse_card((chat, pick_id), burst)",),
+    f"{TEAMS}:TeamsApp.finish_dm_pick": ("card = (chat, pick_id)",),
+    f"{TEAMS_PICK}:route_personal_chat": ("card = (chat, pick_id)",),
 }
 
 
@@ -95,13 +98,10 @@ def _flow(owner: str, target: str, source: str, path: str = DISCORD) -> str:
 BURST_FORWARDING = Counter(
     {
         _flow("DirectMessageCog._discover", "DirectMessageCog._offer", "burst"): 1,
-        _flow(
-            "DirectMessageCog._settle", "DirectMessageCog._settle_lost_start", "pending.burst"
-        ): 1,
         _flow("DirectMessageCog._make_move", "DirectMessageCog._settle_lost_start", "burst"): 1,
         _flow("DirectMessageCog.on_message", "DirectMessageCog._open", "burst"): 1,
         _flow("DirectMessageCog.on_message.answer", "DirectMessageCog._answer", "burst"): 1,
-        _flow("DirectMessageCog.on_message", "DirectMessageCog._settle_lost_start", "burst"): 2,
+        _flow("DirectMessageCog.on_message", "DirectMessageCog._settle_lost_start", "burst"): 1,
         _flow("DirectMessageCog._open", "DirectMessageCog._discover", "burst"): 1,
         _flow("DirectMessageCog._answer", "DirectMessageCog._reply", "burst"): 1,
         _flow("DirectMessageCog._reply", "DirectMessageCog._settle_lost_start", "burst"): 2,
@@ -110,7 +110,9 @@ BURST_FORWARDING = Counter(
         _flow("handle_direct_message", "_answer_burst", "burst", SLACK): 1,
         _flow("_answer_burst", "_pick", "burst", SLACK): 1,
         _flow("_answer_burst", "_tell_lost_cold_start", "burst", SLACK): 1,
-        _flow("handle_dm_agent_pick", "_tell_lost_cold_start", "held", SLACK): 1,
+        _flow("_pick", "_finish_picker", "burst", SLACK): 3,
+        _flow("handle_dm_agent_pick", "_finish_picker", "held", SLACK): 5,
+        _flow("TeamsDmPick._on_action", "TeamsDmPick._ending", "burst", TEAMS_PICK): 2,
         f"{TEAMS}:TeamsApp._answer_burst->{TEAMS_PICK}:route_personal_chat:burst": 1,
     }
 )
@@ -119,6 +121,8 @@ OMITTED_BURST_ARGUMENTS = {
     (f"{DISCORD}:DirectMessageCog.start_private_answer", f"{DISCORD}:DirectMessageCog._turns"),
 }
 BURST_BINDINGS = {
+    f"{DISCORD}:DirectMessageCog._finish_picker": {"burst = pending.burst"},
+    f"{TEAMS_PICK}:TeamsDmPick._on_action": {"burst = self._held(chat, pick_id)"},
     f"{DISCORD}:DirectMessageCog.on_message": {
         "burst := self._bursts.join(burst_key, message)",
         "burst = self._bursts.open(burst_key, message)",
@@ -382,14 +386,14 @@ def _end_for(key: str, funcs: Mapping[str, ast.AST], calls: list[Call], wrappers
     if key in wrappers and key != f"{CORE}:start_cold_dm":
         return "passes loss onward; waiting messages released, person told once, loss logged at the end"
     if any(
-        target.endswith("._settle_lost_start") or target.endswith(":_tell_lost_cold_start")
+        target.endswith(("._settle_lost_start", ":_tell_lost_cold_start", ":_finish_picker"))
         for target in targets
     ):
         if key.endswith("._offer.start_pick"):
             return "passes lost to the picker settlement; releases, tells once, logs"
         return "releases waiting messages, tells once, logs"
     if key.endswith("._offer.start_pick"):
-        # The nested choose() settles this pick through _settle_lost_start.
+        # The nested choose() settles this pick through the picker ending.
         prefix = key.rsplit(".", 1)[0]
         if any(
             call.owner == f"{prefix}.choose" and call.target.endswith("._settle") for call in calls
@@ -477,19 +481,20 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
             "refuse_card",
             "detach_card",
             "refuse_and_end",
+            "claim_card",
         }
-        direct = object_call and func.attr in {"end", "close", "refuse"}
+        direct = object_call and func.attr in {"end", "close", "refuse", "claim_pick"}
         if not (settling or direct):
             continue
         if settling:
             card = func.attr.endswith("_card")
-            assert len(call.node.args) == (2 if card else 1)
-            held = call.node.args[-1]
+            assert len(call.node.args) == (3 if func.attr == "claim_card" else 2 if card else 1)
+            held = call.node.args[1 if card else 0]
             assert isinstance(held, ast.Name) and held.id in {"burst", "held"}, (
                 f"burst settlement must carry its object: {call.owner}:{call.node.lineno}"
             )
         else:
-            assert not call.node.args
+            assert len(call.node.args) == (1 if func.attr == "claim_pick" else 0)
         actual[f"{call.owner}:{ast.unparse(call.node)}"] += 1
     return actual
 
@@ -569,7 +574,9 @@ def _assert_burst_flow(funcs: Mapping[str, ast.AST], calls: list[Call]) -> None:
         for edge in OMITTED_BURST_ARGUMENTS
         if edge[0].split(":", 1)[0] in {path.split(":", 1)[0] for path in funcs}
     }
-    owners = {edge.split("->", 1)[0] for edge in actual}
+    owners = {edge.split("->", 1)[0] for edge in actual} | (
+        funcs.keys() & SETTLEMENT_ORIGINS.keys()
+    )
     for owner in owners:
         assert _burst_assignments(funcs[owner]) == BURST_BINDINGS.get(owner, set()), owner
     # A pick's pending object is built from the offered burst and is the same
@@ -601,16 +608,15 @@ def test_every_burst_settlement_holds_its_own_object() -> None:
     assert "_answer_burst(runtime, client, burst, key" in slack_handler
     assert "_pick(runtime, client, burst, key" in slack_answer
     assert "runtime.dm_bursts.remember_card(card, burst)" in slack_pick
-    assert "runtime.dm_bursts.forget_card(card, burst)" in slack_pick
     _assert_slack_card_origin(funcs[f"{SLACK}:handle_dm_agent_pick"])
 
     discord_offer = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._offer"])
     discord_settle = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._settle"])
     assert "burst=burst" in discord_offer
-    assert "burst=pending.burst" in discord_settle
+    assert "self._finish_picker(pending," in discord_settle
     teams_pick = ast.unparse(funcs[f"{TEAMS_PICK}:TeamsDmPick._on_action"])
     assert "burst = self._held(chat, pick_id)" in teams_pick
-    assert "self._refuse(chat, pick_id, burst)" in teams_pick
+    assert "self._ending(chat, pick_id, burst," in teams_pick
     teams_getter = ast.unparse(funcs[f"{TEAMS}:TeamsApp.held_dm_pick"])
     assert "self._dm_bursts.card_burst((chat, pick_id))" in teams_getter
     teams_offer = ast.unparse(funcs[f"{TEAMS_PICK}:route_personal_chat"])
@@ -624,7 +630,7 @@ def _assert_slack_card_origin(handler: ast.AST) -> None:
     code = ast.unparse(handler)
     assert "card = (team_id, channel_id, user_id, message_ts)" in code
     assert "held = runtime.dm_bursts.card_burst(card)" in code
-    assert "runtime.dm_bursts.refuse_card(card, held)" in code
+    assert "_finish_picker(runtime, client, card, held," in code
 
 
 def test_a_by_person_slack_pick_lookup_fails_the_source_scan() -> None:
@@ -639,12 +645,18 @@ def test_a_by_person_slack_pick_lookup_fails_the_source_scan() -> None:
         _assert_slack_card_origin(funcs[f"{SLACK}:handle_dm_agent_pick"])
 
 
-@pytest.mark.parametrize("forwarder", ["_reply", "_answer"])
+@pytest.mark.parametrize("forwarder", ["_reply", "_answer", "_settle_lost_start"])
 def test_a_discord_registry_lookup_cannot_replace_the_forwarded_burst(forwarder: str) -> None:
     source = (ROOT / DISCORD).read_text(encoding="utf-8")
     if forwarder == "_reply":
         old = "burst=burst,\n                )\n                return expected_scope_id, tenant_id"
         new = "burst=self._bursts._open.get((message.author.id, message.channel.id)),\n                )\n                return expected_scope_id, tenant_id"
+    elif forwarder == "_settle_lost_start":
+        old = "detached = self._bursts.detach(burst) if burst is not None else None"
+        new = (
+            "burst = self._bursts._open.get((message.author.id, message.channel.id))\n        "
+            + old
+        )
     else:
         old = "burst=burst,\n                follow=follow,"
         new = "burst=self._bursts._open.get((first.author.id, first.channel.id)),\n                follow=follow,"
@@ -736,8 +748,6 @@ def test_lost_settlers_detach_every_index_before_awaiting() -> None:
             call.target for call in calls if call.owner == key and call.node.lineno < first_await
         }
         assert any(target.endswith(".detach") for target in targets), key
-        if key.startswith(DISCORD):
-            assert any(target.endswith("._drop") for target in targets), key
 
 
 def test_lost_paths_only_use_the_shared_settlers() -> None:
@@ -746,14 +756,9 @@ def test_lost_paths_only_use_the_shared_settlers() -> None:
     # happen in that helper, before the first await.
     for key, marker, helper in (
         (f"{DISCORD}:DirectMessageCog.on_message", "lost_start is not None", "_settle_lost_start"),
-        (
-            f"{DISCORD}:DirectMessageCog.on_message",
-            "pending is not None and pending.consumed",
-            "_settle_lost_start",
-        ),
         (f"{DISCORD}:DirectMessageCog._make_move", "lost or failed", "_settle_lost_start"),
         (f"{SLACK}:_answer_burst", "conversation is None", "_tell_lost_cold_start"),
-        (f"{SLACK}:handle_dm_agent_pick", "started is None", "_tell_lost_cold_start"),
+        (f"{SLACK}:handle_dm_agent_pick", "started is None", "_finish_picker"),
     ):
         branches = [
             item
@@ -771,13 +776,17 @@ def test_lost_paths_only_use_the_shared_settlers() -> None:
             assert helper in names, key
             assert not ({"_drop", "_tell_dropped", "detach"} & set(names)), key
 
-    settle = funcs[f"{DISCORD}:DirectMessageCog._settle"]
-    assert isinstance(settle, ast.AsyncFunctionDef)
-    ending = settle.body[-1]
-    assert isinstance(ending, ast.Expr) and isinstance(ending.value, ast.Await)
-    assert isinstance(ending.value.value, ast.Call)
-    assert isinstance(ending.value.value.func, ast.Attribute)
-    assert ending.value.value.func.attr == "_settle_lost_start"
+    for key, claim in (
+        (f"{DISCORD}:DirectMessageCog._finish_picker", "burst.claim_pick"),
+        (f"{SLACK}:_finish_picker", "bursts.claim_card"),
+    ):
+        node = funcs[key]
+        first_await = min(n.lineno for n in _local_nodes(node) if isinstance(n, ast.Await))
+        assert any(
+            ast.unparse(call.node.func) == claim and call.node.lineno < first_await
+            for call in calls
+            if call.owner == key
+        ), key
 
 
 def test_new_transitive_wrapper_needs_an_end_row() -> None:

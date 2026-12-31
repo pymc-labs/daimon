@@ -108,7 +108,7 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     sealed_since,
 )
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, PickOutcome, debounce_seconds
 from daimon.core.dm_failures import DmStage, report_dm_issue
 from daimon.core.dm_reminder import reminder_due
 from daimon.core.dm_routing import DmDecision, DmRefused, DmStart, DmUnchecked
@@ -252,14 +252,12 @@ def _attachments(message: discord.Message | _DmRequest) -> list[discord.Attachme
 class _PendingSelection:
     message: discord.Message | _DmRequest
     expires_at: float
-    burst: DmBurst[discord.Message] | None = None
+    burst: DmBurst[discord.Message]
     picker: AgentPicker | None = None
     consumed: bool = False
     started_scope_id: str | None = None
     started_identity: tuple[str, str] | None = None
     refusal: str | None = None
-    told: bool = False
-    """Whether the question itself says that nothing was answered."""
 
     @property
     def drop_notice(self) -> str:
@@ -791,31 +789,44 @@ class DirectMessageCog(commands.Cog):
         return pending
 
     async def _settle(self, pending: _PendingSelection, row: AgentRow) -> None:
-        """Turn an answered question into the card, or into why nothing was answered."""
-        assert pending.picker is not None and pending.picker.message is not None
+        """Settle a click after its start has finished."""
         if pending.started_scope_id is not None:
-            try:
-                name, server = pending.started_identity or (row.name, row.server)
-                await self._show(pending.picker.message, identity_card(name, server))
-            finally:
-                self._drop(pending)
-            return
-        await self._settle_lost_start(
-            pending.message,
-            reason="pick_failed",
-            tenant_id=None,
-            burst=pending.burst,
-            pending=pending,
-        )
+            name, server = pending.started_identity or (row.name, row.server)
+            await self._finish_picker(pending, PickOutcome.SELECTED, identity_card(name, server))
+        else:
+            await self._finish_picker(
+                pending,
+                PickOutcome.REFUSED if pending.refusal else PickOutcome.LOST,
+                notice_card(pending.drop_notice),
+            )
 
-    async def _expire(self, pending: _PendingSelection) -> None:
-        """Say on a question nobody answered that its message went unanswered."""
-        if pending.consumed or pending.told or pending.picker is None:
+    async def _finish_picker(
+        self, pending: _PendingSelection, outcome: PickOutcome, view: discord.ui.LayoutView
+    ) -> None:
+        burst = pending.burst
+        if not burst.claim_pick(outcome):
             return
-        pending.picker.settled = True
+        picker = pending.picker
+        if picker is not None:
+            picker.settled = True
         self._drop(pending)
-        if pending.picker.message is not None:
-            pending.told = await self._show(pending.picker.message, notice_card(_UNANSWERED_NOTICE))
+        # Release held messages before cleanup or delivery can admit a resend.
+        if outcome is PickOutcome.EXPIRED and not pending.consumed:
+            await self._bursts.end(burst)
+        elif outcome is not PickOutcome.SELECTED:
+            if (detached := self._bursts.detach(burst)) is not None:
+                await detached.close()
+            await self._tell_dropped(
+                pending.message, reason="pick_failed", tenant_id=None, notice=None
+            )
+        if (
+            picker is not None
+            and picker.message is not None
+            and await self._show(picker.message, view)
+        ):
+            return
+        with contextlib.suppress(discord.HTTPException):
+            await self._post(pending.message, view)
 
     def _drop(self, pending: _PendingSelection) -> None:
         key = (pending.message.author.id, pending.message.channel.id)
@@ -823,8 +834,7 @@ class DirectMessageCog(commands.Cog):
             del self._pending[key]
         if pending.picker is not None:
             pending.picker.stop()
-        if pending.burst is not None and not pending.burst.closed:
-            pending.burst.wake()
+        pending.burst.wake()
 
     async def _post(
         self, message: discord.Message | _DmRequest, view: discord.ui.LayoutView
@@ -1928,14 +1938,19 @@ class DirectMessageCog(commands.Cog):
                             else:
                                 found = opened
                 if pending is not None:
-                    try:
-                        selected_scope = await burst.hold(
-                            partial(self._settled, key, pending), self._react, SELECTION_SECONDS
-                        )
-                    finally:
-                        await self._expire(pending)
-                    if burst.stopped:
-                        return  # The drain reports what was held.
+                    selected_scope = await burst.hold(
+                        partial(self._settled, key, pending), self._react, SELECTION_SECONDS
+                    )
+                    if not selected_scope:
+                        if not burst.stopped:
+                            await self._finish_picker(
+                                pending,
+                                PickOutcome.EXPIRED,
+                                notice_card(
+                                    pending.drop_notice if pending.consumed else _UNANSWERED_NOTICE
+                                ),
+                            )
+                        return
                 if found is not None or selected_scope:
                     async with self._lock(key):
                         if pending is not None:
@@ -1979,28 +1994,19 @@ class DirectMessageCog(commands.Cog):
                         burst=burst,
                     )
                     return
-                if pending is not None and pending.consumed and not pending.told:
-                    await self._settle_lost_start(
-                        message,
-                        reason="pick_failed",
-                        tenant_id=None,
-                        burst=burst,
-                        pending=pending,
-                    )
-                    return
                 await self._bursts.end(burst)
             finally:
-                # An error no turn handled, or a cancellation: nothing left goes unheard.
-                if left := await self._bursts.end(burst):
+                # A cancelled or stopped hold has the same delivery path as a click or expiry.
+                if pending is not None and pending.burst.pick_outcome is None:
+                    await self._finish_picker(
+                        pending, PickOutcome.INTERRUPTED, notice_card(pending.drop_notice)
+                    )
+                left = await self._bursts.end(burst)
+                if left and (pending is None or pending.burst.pick_outcome is PickOutcome.SELECTED):
                     await self._tell_dropped(
                         left[0],
                         reason="burst_interrupted",
                         tenant_id=found.tenant_id if found is not None else None,
-                        notice=_DROPPED_NOTICE
-                        if pending is None
-                        else None
-                        if pending.told
-                        else pending.drop_notice,
                     )
 
     async def _open(
@@ -2027,11 +2033,7 @@ class DirectMessageCog(commands.Cog):
 
     def _open_pick(self, key: tuple[int, int]) -> _PendingSelection | None:
         pending = self._pending.get(key)
-        if (
-            pending is not None
-            and pending.burst is not None
-            and (pending.burst.closed or pending.burst.refused)
-        ):
+        if pending is not None and pending.burst.closed:
             return None
         if pending is not None and (pending.consumed or monotonic() < pending.expires_at):
             return pending
@@ -2043,7 +2045,9 @@ class DirectMessageCog(commands.Cog):
         """Return this pick's scope, False on failure, or None while it can still finish."""
         if self._open_pick(key) is pending:
             return None
-        return pending.started_scope_id or False
+        if pending.burst.pick_outcome is PickOutcome.SELECTED:
+            return pending.started_scope_id
+        return False
 
     async def _conversation(self, message: discord.Message | _DmRequest) -> DirectMessageRow | None:
         async with self.bot.runtime.sessionmaker() as session:
@@ -2142,22 +2146,18 @@ class DirectMessageCog(commands.Cog):
         reason: str,
         tenant_id: uuid.UUID | None,
         burst: DmBurst[discord.Message] | None = None,
-        pending: _PendingSelection | None = None,
         move: _Move | None = None,
         notice: str = _DROPPED_NOTICE,
         already_logged: bool = False,
     ) -> None:
         """Detach every index before cleanup or a lost start's notice can admit a resend."""
-        if pending is not None:
-            pending.told = True
-            self._drop(pending)
         detached = self._bursts.detach(burst) if burst is not None else None
         already_settled = burst is not None and detached is None
-        if already_settled and pending is None and move is None:
+        if already_settled and move is None:
             return
         if detached is not None:
             await detached.close()
-        card_notice = pending is not None or move is not None
+        card_notice = move is not None
         if not (already_logged or already_settled):
             await self._tell_dropped(
                 message,
@@ -2165,13 +2165,7 @@ class DirectMessageCog(commands.Cog):
                 tenant_id=tenant_id,
                 notice=None if card_notice else notice,
             )
-        if pending is not None:
-            assert pending.picker is not None and pending.picker.message is not None
-            card = notice_card(pending.drop_notice)
-            if not await self._show(pending.picker.message, card):
-                with contextlib.suppress(discord.HTTPException):
-                    await self._post(pending.message, card)
-        elif move is not None:
+        if move is not None:
             await self._finish(move, change_card(notice))
             if not move.told:
                 with contextlib.suppress(discord.HTTPException):

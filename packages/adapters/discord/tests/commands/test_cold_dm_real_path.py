@@ -669,10 +669,10 @@ async def test_message_arriving_during_a_failed_pick_is_not_sent(real_dm, monkey
     (question,) = opened.channel.screen.said()
     assert question.endswith(module._DROPPED_NOTICE)
     assert real_dm.fetch.await_args.args[1] == target.external_id
-    if cancelled:  # the burst ended first, before the pick could say so
-        assert said == [module._DROPPED_NOTICE] and question.startswith(_not_checked(target))
-    else:
-        assert not said
+    assert not said
+    if cancelled:
+        # The cancellation settled the picker before the click learned why access failed.
+        assert question == "Your message wasn't answered. Send it again."
 
 
 async def moved_chat(real_dm, *context):

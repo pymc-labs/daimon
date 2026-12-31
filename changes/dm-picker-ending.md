@@ -1,0 +1,1 @@
+- **Private-message choices show one result.** Discord and Slack post the result in the chat if they cannot update the choice card. A choice that finishes after the held messages were released leaves their notice in place.

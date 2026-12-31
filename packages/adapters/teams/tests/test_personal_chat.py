@@ -268,12 +268,30 @@ async def _pick(
         return Actor(AAD_OBJECT_ID, TENANT, False, CONVERSATION_ID)
 
     monkeypatch.setattr(personal_chat, "card_actor", actor)
+
+    def finish(
+        chat: str,
+        pick_id: str,
+        burst: DmBurst[TeamsInbound] | None,
+        outcome: dm_debounce.PickOutcome,
+    ) -> bool:
+        card = (chat, pick_id)
+        if bursts is None:
+            return True
+        if not bursts.claim_card(card, burst, outcome):
+            return False
+        if burst is not None:
+            if outcome is dm_debounce.PickOutcome.SELECTED:
+                burst.wake()
+            else:
+                bursts.refuse(burst)
+        return True
+
     picker = TeamsDmPick(
         runtime,
         held=lambda chat, pick_id: bursts.card_burst((chat, pick_id)) if bursts else None,
-        refuse=lambda chat, pick_id, burst: (
-            bursts.refuse_card((chat, pick_id), burst) if bursts else False
-        ),
+        finish=finish,
+        ended=lambda chat, pick_id: bursts.card_ended((chat, pick_id)) if bursts else False,
     )
     return await picker._on_action(  # pyright: ignore[reportPrivateUsage]
         _click(agent, until, pick_id)
@@ -347,7 +365,7 @@ async def test_dm_pick_when_not_made_in_time_then_told_and_a_late_click_refused(
     reply = await _pick(
         runtime, monkeypatch, "alpha", pick_id=_pick_id(posted_card), until=int(time()) - 1
     )
-    assert PICK_EXPIRED.split("\n", 1)[0] in str(reply.value), "a late click is refused"
+    assert reply.value == "", "a late click leaves the expiry notice in place"
     assert await _bound(db_session_factory) is None, "nothing pinned"
 
 
@@ -395,7 +413,10 @@ async def test_dm_pick_when_a_lock_names_another_agent_then_refused_and_the_hold
     assert await _bound(db_session_factory) is None, "nothing pinned"
 
     newer = bursts.open(CONVERSATION_ID, make_inbound("new request"))
-    await _pick(runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts)
+    late_reply = await _pick(
+        runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts
+    )
+    assert late_reply.value == ""
     assert not newer.refused and not newer.closed, "an old card cannot refuse a newer request"
 
 

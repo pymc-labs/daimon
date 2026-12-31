@@ -129,7 +129,7 @@ from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
 from daimon.core.dm_access import private_chat_over
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
+from daimon.core.dm_debounce import DmBurst, DmBursts, PickOutcome, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import FULL_HISTORY, HistoryDepth
@@ -1606,7 +1606,7 @@ class TeamsApp:
                 mark=mark,
             )
             if not routed:
-                if not burst.stopped:  # one notice speaks for the whole burst
+                if burst.refused or not burst.stopped:  # one notice speaks for the whole burst
                     await self._finish(await self._dm_bursts.end(burst))
                 return
             seconds = await debounce_seconds(
@@ -1622,9 +1622,22 @@ class TeamsApp:
         """Return only the burst that posted this pick card on this process."""
         return self._dm_bursts.card_burst((chat, pick_id))
 
-    def refuse_dm_pick(self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound]) -> bool:
-        """Refuse the card's burst only while it is still waiting for that card."""
-        return self._dm_bursts.refuse_card((chat, pick_id), burst)
+    def dm_pick_ended(self, chat: str, pick_id: str) -> bool:
+        return self._dm_bursts.card_ended((chat, pick_id))
+
+    def finish_dm_pick(
+        self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound] | None, outcome: PickOutcome
+    ) -> bool:
+        """Claim this card before returning a replacement to the Teams client."""
+        card = (chat, pick_id)
+        if not self._dm_bursts.claim_card(card, burst, outcome):
+            return False
+        if burst is not None:
+            if outcome is PickOutcome.SELECTED:
+                burst.wake()
+            else:
+                self._dm_bursts.refuse(burst)
+        return True
 
     def _burst_mark(self, tenant_id: uuid.UUID) -> BurstMark[TeamsInbound]:
         """A burst's 👀, only where admission would let the message start a turn."""

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import discord
 import pytest
@@ -609,13 +610,13 @@ async def test_lost_switch_releases_burst_before_its_card_edit(real_dm, dropped)
 async def test_lost_picker_edit_failure_uses_one_fallback_notice(real_dm, fallback_fails):
     first = _typed("first question", 101)
     key = (999, 555)
-    pending = module._PendingSelection(first, 9999999999)
+    burst = real_dm.cog._bursts.open(key, first)
+    pending = module._PendingSelection(first, 9999999999, burst=burst)
+    real_dm.cog._bursts.rekey(key, pending, burst)
     pending.picker = SimpleNamespace(
         message=first.channel.get_partial_message(888), stop=lambda: None
     )
     real_dm.cog._pending[key] = pending
-    burst = real_dm.cog._bursts.open(pending, first)
-    pending.burst = burst
     refused = discord.HTTPException(SimpleNamespace(status=404, reason="Not Found"), "gone")
     first.channel.screen.refuse = refused
     if fallback_fails:
@@ -658,3 +659,81 @@ async def test_lost_switch_card_edit_failure_posts_one_fallback_notice(real_dm):
         module._DROPPED_NOTICE
     ]
     assert len([row for row in logs if row.get("event") == "discord.dm.dropped"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("ending", "start", "edit_fails", "expected"),
+    [
+        (
+            "expiry",
+            None,
+            True,
+            "No agent chosen, so your message wasn't answered. Send it again to choose.",
+        ),
+        ("expiry", "success", False, "Your message wasn't answered. Send it again."),
+        ("expiry", "loss", True, "Your message wasn't answered. Send it again."),
+        ("drain", "success", False, "Your message wasn't answered. Send it again."),
+    ],
+)
+async def test_picker_has_one_visible_ending(
+    real_dm: SimpleNamespace, ending: str, start: str | None, edit_fails: bool, expected: str
+) -> None:
+    async with real_dm.factory.begin() as session:
+        await set_dm_enabled(session, tenant_id=real_dm.tenants[1].id, enabled=True)
+    first, second = _typed("first", 101), _typed("second", 102)
+    held, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first.add_reaction.side_effect = lambda _: held.set()
+
+    async def hold_listing():
+        entered.set()
+        await release.wait()
+
+    with stopped_clock(
+        "daimon.core.dm_debounce.monotonic", f"{module.__name__}.monotonic"
+    ) as clock:
+        async with asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(real_dm.cog.on_message(first))
+            await clock.finish(held.wait())
+            await real_dm.cog.on_message(second)
+            pending = real_dm.cog._pending[(999, 555)]
+            burst = pending.burst
+            assert burst.unanswered == [first, second]
+            if edit_fails:
+                first.channel.screen.refuse = discord.NotFound(
+                    MagicMock(status=404, reason="Not Found"), "gone"
+                )
+            picked = None
+            if start is not None:
+                await clock.advance(module.SELECTION_SECONDS - 1)
+                real_dm.provider.on_listing = hold_listing
+                picked = tasks.create_task(
+                    answer_question(selector(first), real_dm.tenants[0], agent="maya")
+                )
+                await clock.finish(entered.wait())
+                assert pending.consumed
+            if ending == "drain":
+                await real_dm.cog.on_drain()
+                assert burst.stopped
+            else:
+                await clock.advance(1 if start else module.SELECTION_SECONDS)
+                assert clock.now() >= pending.expires_at
+            await clock.finish(waiting)
+            assert burst.closed and not burst.unanswered
+            if picked is not None:
+                winner = await _move_from_other_workspace(real_dm) if start == "loss" else None
+                release.set()
+                await clock.finish(picked)
+                conversation = await active(real_dm)
+                assert conversation is not None
+                if winner is None:
+                    assert conversation.scope_id == pending.started_scope_id
+                    assert conversation.claimed_at is None and not conversation.recent_message_ids
+                else:
+                    assert conversation.scope_id == winner.scope_id
+                    assert pending.started_scope_id is None
+
+    assert not real_dm.provider.submissions
+    assert first.channel.screen.said() + [
+        sent_text(call) for call in first.channel.send.await_args_list[1:]
+    ] == [expected]
+    second.channel.send.assert_not_awaited()

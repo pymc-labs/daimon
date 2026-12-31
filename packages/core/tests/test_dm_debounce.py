@@ -7,7 +7,14 @@ import inspect
 
 import pytest
 from daimon.core import dm_debounce
-from daimon.core.dm_debounce import BurstPhase, DmBurst, DmBursts, debounce_seconds, split_approvals
+from daimon.core.dm_debounce import (
+    BurstPhase,
+    DmBurst,
+    DmBursts,
+    PickOutcome,
+    debounce_seconds,
+    split_approvals,
+)
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -21,6 +28,7 @@ BURST_ARGS: dict[str, tuple[object, ...]] = {
     "stop": (),
     "wake": (),
     "refuse": (),
+    "claim_pick": (PickOutcome.REFUSED,),
     "end": (),
     "hold": (),  # supplied with callbacks below
     "mark": (),
@@ -36,6 +44,8 @@ REGISTRY_ARGS: dict[str, tuple[object, ...]] = {
     "rekey": ("key", "other"),
     "remember_card": ("card",),
     "card_burst": ("card",),
+    "card_ended": ("card",),
+    "claim_card": (),
     "forget_card": ("card",),
     "end": (),
     "wake": ("key",),
@@ -111,6 +121,9 @@ async def test_every_burst_method_obeys_its_phase(
     result = getattr(burst, method)(*args)
     if inspect.isawaitable(result):
         await result
+    if method == "claim_pick":
+        assert result is (phase_name == "waiting")
+        assert burst.pick_outcome is (PickOutcome.REFUSED if result else None)
     if phase_name in {"closed", "refused"}:
         assert burst.phase is BurstPhase.ENDED
         assert marks == [] and groups == [] and picks == []
@@ -136,8 +149,7 @@ async def test_every_registry_method_obeys_the_held_phase(
     registry = DmBursts(str)
     burst = registry.open("key", "first")
     registry.remember_card("card", burst)
-    if replaced:
-        registry.open("key", "newer")
+    newer = registry.open("key", "newer") if replaced else None
     if phase_name == "answering":
         assert burst._transition(BurstPhase.ANSWERING)
     elif phase_name == "closed":
@@ -146,6 +158,7 @@ async def test_every_registry_method_obeys_the_held_phase(
         burst.refuse()
     args = {
         "rekey": ("key", "other", burst),
+        "claim_card": ("card", burst, PickOutcome.REFUSED),
         "remember_card": ("card", burst),
         "forget_card": ("card", burst),
         "end": (burst,),
@@ -157,6 +170,12 @@ async def test_every_registry_method_obeys_the_held_phase(
     result = getattr(registry, method)(*args)
     if inspect.isawaitable(result):
         await result
+    if method == "claim_card":
+        assert result is (phase_name == "waiting")
+        assert registry.card_ended("card") is result
+        assert burst.pick_outcome is (PickOutcome.REFUSED if result else None)
+        if newer is not None:
+            assert newer.pick_outcome is None
     if phase_name in {"closed", "refused"}:
         assert burst.phase is BurstPhase.ENDED
         assert registry.card_burst("card") is None

@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Hashable, Sequence
 from enum import Enum
 from time import monotonic
 
+from cachetools import TTLCache
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature
 from daimon.core.stores.pending_skill_adds import is_affirmative
@@ -42,6 +43,14 @@ class BurstPhase(Enum):
     WAITING = "waiting"
     ANSWERING = "answering"
     ENDED = "ended"
+
+
+class PickOutcome(Enum):
+    SELECTED = "selected"
+    EXPIRED = "expired"
+    REFUSED = "refused"
+    LOST = "lost"
+    INTERRUPTED = "interrupted"
 
 
 async def debounce_seconds(
@@ -89,6 +98,7 @@ class DmBurst[T]:
         self._stopped = False
         self._refused = False
         self._picked = False
+        self._pick_outcome: PickOutcome | None = None
         self.seconds: float | None = None
         """The wait, once known; 0 means every message gets its own turn, as with no hold."""
 
@@ -127,6 +137,22 @@ class DmBurst[T]:
             return
         self._refused = True
         self.end()
+
+    @property
+    def pick_outcome(self) -> PickOutcome | None:
+        return self._pick_outcome
+
+    def claim_pick(self, outcome: PickOutcome) -> bool:
+        """Reserve the one visible ending before the handler releases or wakes the burst."""
+        if self._pick_outcome is not None or self.closed:
+            return False
+        if outcome is PickOutcome.SELECTED:
+            if self.stopped:
+                return False
+        elif self.phase is not BurstPhase.WAITING:
+            return False
+        self._pick_outcome = outcome
+        return True
 
     @property
     def phase(self) -> BurstPhase:
@@ -176,12 +202,10 @@ class DmBurst[T]:
         if self.phase is not BurstPhase.WAITING:
             return None
         deadline = monotonic() + seconds
-        while not (self._stopped or self.closed):
-            if self._refused or self.closed:
-                break
+        while not self.closed and (not self.stopped or self.pick_outcome is PickOutcome.SELECTED):
             self._wake.clear()
             found = await picked()
-            if self._refused or self.closed:
+            if self.closed or (self.stopped and self.pick_outcome is not PickOutcome.SELECTED):
                 break
             if found is not None:
                 self._flush = self._picked = True
@@ -324,6 +348,8 @@ class DmBursts[K: Hashable, T]:
     ) -> None:
         self._open: dict[K, DmBurst[T]] = {}
         self._cards: dict[Hashable, DmBurst[T]] = {}
+        # A redelivered press can arrive after the burst and its messages were released.
+        self._ended_cards = TTLCache[Hashable, bool](10_000, PICK_SECONDS)
         self._text_of = text_of
         self._key_of = key_of
         self._stopping = False
@@ -354,7 +380,11 @@ class DmBursts[K: Hashable, T]:
         return True
 
     def _remove(self, burst: DmBurst[T]) -> bool:
-        self._cards = {card: held for card, held in self._cards.items() if held is not burst}
+        for card, held in list(self._cards.items()):
+            if held is burst:
+                if held.seconds is not None:
+                    self._ended_cards[card] = True
+                del self._cards[card]
         for key, current in self._open.items():
             if current is burst:
                 del self._open[key]
@@ -379,6 +409,23 @@ class DmBursts[K: Hashable, T]:
         ):
             return burst
         return None
+
+    def card_ended(self, card: Hashable) -> bool:
+        return card in self._ended_cards
+
+    def claim_card(self, card: Hashable, burst: DmBurst[T] | None, outcome: PickOutcome) -> bool:
+        """Claim only the picker bound to this burst and suppress redelivered presses."""
+        if self.card_ended(card) or self._cards.get(card) is not burst:
+            return False
+        if burst is not None:
+            if outcome is PickOutcome.SELECTED and not any(
+                current is burst for current in self._open.values()
+            ):
+                return False
+            if not burst.claim_pick(outcome):
+                return False
+        self._ended_cards[card] = True
+        return True
 
     def forget_card(self, card: Hashable, burst: DmBurst[T]) -> None:
         if self._cards.get(card) is burst:
