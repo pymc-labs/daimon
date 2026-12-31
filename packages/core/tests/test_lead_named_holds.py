@@ -49,6 +49,7 @@ from daimon.core.stores import workflow_runs
 from daimon.core.stores.lead_intake import (
     IntakeStore,
     PolicyChanged,
+    SettledElsewhere,
     count_named_holds_for_user,
     erase_named_holds_for_user,
 )
@@ -67,7 +68,7 @@ from daimon.testing.migrations import load_migration
 from daimon.testing.workflows import make_world
 from sqlalchemy import Connection, and_, case, delete, event, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.exc import IntegrityError, NoResultFound
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -801,8 +802,9 @@ async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
             )
     else:
         await named()
-        with pytest.raises(NoResultFound):
+        with pytest.raises(SettledElsewhere) as settled:
             await ordinary()
+        assert settled.value.how == "named"
     async with sessions() as session:
         assert (
             await session.scalar(
@@ -928,8 +930,6 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
         assert all(isinstance(result, IntakeRecord) for result in results), results
     else:
         assert results[0] is None
-        from daimon.core.stores.lead_intake import SettledElsewhere
-
         assert isinstance(results[1], SettledElsewhere) and results[1].how == "named", results
     async with sessions() as session:
         assert (
@@ -1046,7 +1046,7 @@ async def test_source_lock_precedes_ledger_lock_without_a_workflow_claim(
         assert all(isinstance(result, IntakeRecord) for result in results), results
     else:
         assert results[0] is None
-        assert isinstance(results[1], NoResultFound), results
+        assert isinstance(results[1], SettledElsewhere) and results[1].how == "named", results
     async with sessions() as session:
         ordinary_count = await session.scalar(
             select(func.count())

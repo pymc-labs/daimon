@@ -2264,6 +2264,78 @@ async def test_step_decisions_need_read_access_before_fetch_or_receipt(
     assert fetched == ["18c2f0a1b2c3d4e5"]
 
 
+@pytest.mark.parametrize(
+    ("case", "expected_access", "expected_passing"),
+    [("tool-error", True, False), ("failed-for-now", False, True)],
+)
+async def test_step_read_failures_are_classified_before_deciding(
+    lead_sessions: async_sessionmaker[AsyncSession],
+    case: str,
+    expected_access: bool,
+    expected_passing: bool,
+) -> None:
+    from daimon.core.lead_intake_workflow import MailboxClaim
+    from daimon.core.stores import workflow_runs
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.workflows import runs, step_tools
+    from daimon.testing.workflows import make_world
+    from fastmcp.exceptions import ToolError
+
+    store, _, ports = await setup(lead_sessions)
+    async with lead_sessions() as session:
+        tenant = await get_tenant(session, store.tenant_id)
+        assert tenant is not None
+        world = await make_world(
+            session,
+            {"decide": {"kind": "agent", "instructions": "Decide."}},
+            "decide",
+            tenant=tenant,
+        )
+    run = await world.run()
+    claimed = await world.claim(run.id, "decide")
+    async with lead_sessions() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+    assert attempt is not None
+    claim = MailboxClaim(claimed.step, attempt.id)
+
+    async def before_decision(session: AsyncSession) -> None:
+        await claim.require(lead_sessions, transaction=session)
+
+    async def deny(target: LeadReadTarget) -> None:
+        if case == "tool-error":
+            raise ToolError("sales_channel_history_required")
+        raise FailedForNow("membership_unavailable")
+
+    decision_store = IntakeStore(
+        lead_sessions,
+        store.fernet,
+        store.tenant_id,
+        before_decision=before_decision,
+    )
+    service = IntakeService(decision_store, ports, noop, authorize_read=deny)
+    classified = draft("needs_person", "18c2f0a1b2c3d4e5")
+    assert classified.source is not None
+    config, _ = await store.configuration()
+    await store.record_discovered(config, ["18c2f0a1b2c3d4e5"], uuid4())
+    with pytest.raises(SubmitRefused) as refused:
+        await service.decide_in_step(classified, "7", None)
+    assert refused.value.access is expected_access
+    assert refused.value.passing is expected_passing
+    assert await store.existing(classified.source) is None
+    async with lead_sessions() as session:
+        current = await workflow_runs.get_step(session, claimed.step.id)
+        assert current is not None and current.status == "running"
+        assert (
+            await step_tools.recorded(
+                session,
+                run_id=run.id,
+                key=runs.key_of(claimed.step),
+                attempt_id=attempt.id,
+            )
+            is None
+        )
+
+
 async def test_decide_stores_a_decision_and_resume_delivers_it(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:

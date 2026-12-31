@@ -291,6 +291,7 @@ _KNOWN_CODES: frozenset[str] = frozenset(
         "source_export_denied",
         "source_guild_mismatch",
         "tenant_mismatch",
+        "unexpired_discovery_required",
         "write_facts_unknown",
     }
 )
@@ -647,7 +648,12 @@ class IntakeService:
                 raise SubmitRefused("message_id_required")
             await self.reauthorize(IntakeAccess(source=source))
             if step:
-                await self.authorize_read(discovery_target(config, self.store.tenant_id))
+                try:
+                    await self.authorize_read(discovery_target(config, self.store.tenant_id))
+                except Exception as exc:
+                    if passing_failure(exc):
+                        raise
+                    raise SubmitRefused(failure_code(exc), access=True) from None
             existing = await self.store.existing(source)
             if existing is not None:
                 return existing

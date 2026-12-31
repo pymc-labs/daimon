@@ -2725,7 +2725,7 @@ async def test_a_failed_private_capture_refuses_a_decision_already_waiting(
             (event.data["result"], event.data["reason"])
             for event in events
             if event.data.get("attempt") == str(attempt.id)
-        ] == [("fail", expected_end)]
+        ] == [("fail", "Mail decision failed.")]
 
 
 @pytest.mark.parametrize("entry", ["step", "attended"])
