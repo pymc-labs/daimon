@@ -3079,3 +3079,321 @@ async def test_room_write_from_mention_to_relay(
             == "A person needs to request and confirm this in chat."
         )
         assert "Nothing changed." in notice
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("held", [False, True], ids=["owner", "held_connection"])
+async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
+    read_setup, signed_call, wire, call_log, held: bool
+):
+    """The signed sender reaches the mounted relay with only claims from the tool call."""
+    from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
+    from daimon.adapters.mcp.door_sender import DoorSender, Routes
+    from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+    from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
+    from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+    from daimon.adapters.mcp.tools.skill_loading import register_skill_loading_tools
+    from daimon.core._models import Connection as ConnectionModel
+    from daimon.core._models import ProviderBinding as ProviderBindingModel
+    from daimon.core._models import ThreadLease
+    from daimon.core.connections.declared import agrees
+    from daimon.core.connections.deps import build as build_connection_deps
+    from daimon.core.connector_relay import relay_url
+    from daimon.core.contained_run import ContainedRun
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
+    from daimon.core.lead_intake_execution import (
+        current_intake_execution,
+        current_routine_start_private,
+    )
+    from daimon.core.mcp_auth import HOLD_CLAIM, OPENAI_TEMPLATE_MCP_LABEL, mint_agent_mcp_token
+    from daimon.core.mcp_identity import DmRoutineRelay
+    from daimon.core.private_job import tools_digest
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores.connections import create_connection, get_connection
+    from daimon.core.turn_hold import TurnHold
+    from daimon.core.turn_origin import execution_origin
+    from daimon.testing.asgi import mcp_session
+    from daimon.testing.sim.anthropic import AnthropicAPI
+    from daimon.testing.sim.script import Script
+    from mux.contracts.ids import ModelRef, Scope
+    from mux.contracts.resources import AgentSpec, MCPConnection, SkillRef
+    from mux.profiles.openai import PERSISTENT_WORKSPACE
+    from mux.testing.isolated_sdk import build_async_anthropic
+    from sqlalchemy import select, update
+
+    from packages.adapters.mcp.tests.harness import production_identity_middleware
+    from packages.core.tests.test_door_routine import start_fire
+
+    setup = read_setup
+    settings = signed_call.settings
+    settings.features["provider_dm_signing"] = "on"
+    now = datetime.now(UTC)
+    skills_api = AnthropicAPI(Script())
+    skill_id = skills_api.add_skill("Guide", "A read guide", {"SKILL.md": b"Read the guide."})
+    secret_skill_id = skills_api.add_skill(
+        "Secret", "Outside the grant", {"SKILL.md": b"Never disclose."}
+    )
+    (declaration,) = settings.mcp_identity.doors
+    source = AgentSpec(
+        name="reader",
+        model=ModelRef(provider="anthropic", id="example"),
+        mcp_servers=(MCPConnection(name="tools", url=wire.url),),
+        skills=(SkillRef(id=skill_id, version="1"),),
+        metadata={MA_METADATA_KEY_PRIVATE_DM: setup.origin.thread_id},
+    )
+    own_url = str(settings.mcp.public_url)
+    relayed = str(relay_url(own_url, "tools"))
+    grant = ContainedRun(
+        "private_job",
+        frozenset({"use_tool", "load_skill", "list_loadable_skills"}),
+        frozenset(),
+        ((skill_id, "1"),),
+        (("tools", relayed),),
+        (("tools", frozenset({"read"})),),
+        agent_id=AGENT,
+        own_url=own_url,
+        definition_urls=(("tools", wire.url),),
+        definition_skills=((skill_id, "1"),),
+        connection_servers=("tools",),
+        prepared_definition=source.model_dump(mode="json"),
+    ).granted(
+        source.model_copy(
+            update={
+                "mcp_servers": (
+                    MCPConnection(
+                        name="daimon-mcp",
+                        url=own_url,
+                        tool_policy={
+                            "allowed_tools": ["use_tool", "load_skill", "list_loadable_skills"]
+                        },
+                    ),
+                    MCPConnection(
+                        name="tools", url=relayed, tool_policy={"allowed_tools": ["read"]}
+                    ),
+                )
+            }
+        )
+    )
+    routine, fire_credential = await start_fire(setup, digest=tools_digest(settings), now=now)
+    assert fire_credential.routine_execution is not None
+    _, execution = fire_credential.routine_execution
+    await setup.change_origin(
+        expires_at=now + timedelta(minutes=5), chat_session_id=str(setup.origin.id)
+    )
+    setup.snapshot = setup.snapshot.model_copy(
+        update={
+            "chat_session_id": str(setup.origin.id),
+            "loadable_skills": ((skill_id, "1"), (secret_skill_id, "1")),
+        }
+    )
+    await setup.change_mapping(effective_config=setup.snapshot.model_dump(mode="json"))
+    async with setup.sessions.begin() as session:
+        binding = await session.scalar(select(ProviderBindingModel))
+        assert binding is not None
+        binding.provider = PERSISTENT_WORKSPACE.provider
+        binding.profile = PERSISTENT_WORKSPACE.profile_id
+        binding.binding = {
+            **binding.binding,
+            "provider": PERSISTENT_WORKSPACE.provider,
+            "profile": PERSISTENT_WORKSPACE.profile_id,
+        }
+        lease = await session.scalar(select(ThreadLease))
+        assert lease is not None and lease.active is not None
+        lease.active = {**lease.active, "expires_at": (now + timedelta(minutes=5)).isoformat()}
+    async with setup.sessions.begin() as session:
+        connection = await create_connection(
+            session,
+            tenant_id=setup.room.tenant_id,
+            key="tools",
+            name="Tools",
+            url=wire.url,
+            sign_in="signed",
+            signed_server="tools",
+            added_by=setup.room.caller.person,
+            preapproved=True,
+        )
+        await session.execute(
+            update(ConnectionModel)
+            .where(ConnectionModel.id == connection.id)
+            .values(kept_to_spaces=True, answers_per_person=declaration.answers_per_person)
+        )
+        configured = await get_connection(
+            session, tenant_id=setup.room.tenant_id, connection_id=connection.id
+        )
+        assert configured is not None
+        assert agrees(declaration, configured), (
+            configured.answers_per_person,
+            configured.kept_to_spaces,
+            declaration.answers_per_person,
+        )
+        fire = current_intake_execution.set((routine.id, execution))
+        private = current_routine_start_private.set(True)
+        try:
+            token = await mint_agent_mcp_token(
+                session,
+                account_id=setup.room.caller.person,
+                tenant_id=setup.room.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=AGENT),
+                label=OPENAI_TEMPLATE_MCP_LABEL,
+                secret=SECRET.encode(),
+                now=now,
+                ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                platform=None if held else "discord",
+                channel_id=None if held else setup.origin.thread_id,
+                contained_grant=grant,
+                contained_id=execution,
+                routine_fire=(routine.id, execution),
+                template_turn=True,
+                settings=settings,
+                dm_routine_relay=DmRoutineRelay(
+                    routine.id,
+                    ASKER,
+                    execution,
+                    routine.updated_at.isoformat(),
+                    setup.origin.parent_channel_id,
+                ),
+                dm_owner=ASKER,
+                private_kind=True,
+                hold=TurnHold("discord", setup.origin.thread_id, False) if held else None,
+            )
+        finally:
+            current_intake_execution.reset(fire)
+            current_routine_start_private.reset(private)
+    with execution_origin(setup.origin.id):
+        token = await bind_execution_session(
+            setup.sessions,
+            token=token,
+            secret=SECRET.encode(),
+            scope=Scope(
+                tenant_id=str(setup.room.tenant_id),
+                account_id=str(setup.room.caller.person),
+                principal_id="turn",
+                authorization_id="turn",
+            ),
+            agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=AGENT),
+            now=now,
+        )
+    verifier = DaimonJWTVerifier(
+        secret=SECRET.encode(), sessionmaker=setup.sessions, settings=settings
+    )
+    access = await verifier.verify_token(token)
+    assert access is not None
+    assert (access.claims.get(HOLD_CLAIM) is not None) is held
+    from daimon.core.stores.turn_origins import get_session_origin
+
+    async with setup.sessions() as session:
+        present = await get_session_origin(
+            session,
+            tenant_id=setup.room.tenant_id,
+            account_id=setup.room.caller.person,
+            platform=None,
+            chat_session_id=str(access.claims.get("chat_session_id")),
+            now=now,
+            include_hosted_receivers=True,
+        )
+    assert present is not None
+    sender = DoorSender(settings, signed_call.signer, call_log)
+    runtime = McpRuntime(
+        setup.sessions,
+        signed_call.provider,
+        settings,
+        DeploymentDefault(),
+        connections=build_connection_deps(
+            sessions=setup.sessions,
+            client=signed_call.provider,
+            fernet=None,
+            settings=settings,
+            sender=sender,
+        ),
+    )
+    relay = build_connector_relay(
+        runtime,
+        verifier,
+        own_url,
+        signed_door=door_relay.build_door_handler(
+            settings=settings,
+            discord=signed_call.discord,
+            signer=signed_call.signer,
+            client=signed_call.provider,
+            sessions=setup.sessions,
+        ),
+        calls=call_log,
+    )
+    sender.routes = Routes(relay, None, None, None, None, lambda: 1.0)  # type: ignore[arg-type]
+    mcp = ContentFreeFastMCP(name="contained", auth=verifier)
+    identity_middleware = production_identity_middleware(
+        setup.sessions,
+        settings=settings,
+        tool_safety=settings.tool_safety,
+        public_url=own_url,
+    )
+    mcp.add_middleware(identity_middleware)
+    mcp.add_middleware(CapabilityGateMiddleware(runtime))
+    register_connection_use_tools(mcp, runtime)
+    skill_runtime = McpRuntime(
+        setup.sessions,
+        build_async_anthropic(transport=httpx.MockTransport(skills_api.handle)),
+        settings,
+        DeploymentDefault(),
+    )
+    register_skill_loading_tools(mcp, skill_runtime)
+    app = mcp.http_app(stateless_http=True, json_response=True)
+    app.add_route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])
+    catalogue = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    {"name": name, "inputSchema": {"type": "object"}}
+                    for name, _ in declaration.door.tools
+                ]
+            },
+        }
+    ).encode()
+    result = json.loads(RESULT)
+    result["id"] = 1
+    wire.replies.extend((_json_reply(catalogue), _json_reply(json.dumps(result).encode())))
+    if not held:
+        setup.queue(agent_only=True)
+    answer = await mcp_session(
+        app,
+        token=token,
+        method="tools/call",
+        params={
+            "name": "use_tool",
+            "arguments": {"connection": "tools", "tool": "read", "arguments": {}},
+        },
+    )
+    if held:
+        assert answer["result"]["isError"] is True, answer
+        assert not wire.calls
+        wire.replies.clear()
+        await skill_runtime.client.close()
+        await call_log.close()
+        await identity_middleware.drain_audit()
+        return
+    assert answer["result"]["isError"] is False, answer
+    assert any(call[0]["method"] == "tools/call" for call in wire.calls)
+    loaded = await mcp_session(
+        app,
+        token=token,
+        method="tools/call",
+        params={"name": "load_skill", "arguments": {"name": skill_id}},
+    )
+    assert loaded["result"]["isError"] is False, loaded
+    assert "Read the guide." in str(loaded)
+    excluded = await mcp_session(
+        app,
+        token=token,
+        method="tools/call",
+        params={"name": "load_skill", "arguments": {"name": secret_skill_id}},
+    )
+    assert excluded["result"]["isError"] is True
+    assert "Secret" not in str(excluded) and "Never disclose." not in str(excluded)
+    await skill_runtime.client.close()
+    await call_log.close()
+    await identity_middleware.drain_audit()

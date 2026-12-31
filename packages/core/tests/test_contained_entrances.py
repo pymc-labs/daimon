@@ -1239,3 +1239,149 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
     open_again = await decide_contained(runtime, identity)
     assert open_again is not None
     assert open_again.tools[DAIMON_SERVER_NAME] == frozenset({"memory_view", "use_tool"})
+
+
+async def test_eval_world_listing_uses_real_contained_grant(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eval branch of the mounted connector relay lists only the frozen read."""
+    from daimon.testing.eval_world import eval_case, make_eval_principal, make_running_item
+
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr(_SECRET.decode()), public_url=HttpUrl("https://x/mcp")
+            ),
+            "mcp_identity": McpIdentitySettings(servers=[]),
+            "tool_safety": ToolSafetyPolicy(enabled=True),
+        }
+    )
+    now = datetime.now(UTC)
+    agent_id = "dm_agent_eval"
+    source_url = "https://records.example.test/mcp"
+    spec = AgentSpec(
+        name="bound",
+        model=ModelRef(provider="selfhosted", id="model"),
+        mcp_servers=(MCPConnection(name="records", url=source_url),),
+    )
+    async with db_session_factory.begin() as session:
+        principal = await make_eval_principal(session)
+        item_id = await make_running_item(
+            session,
+            principal.tenant_id,
+            eval_case(
+                {
+                    "mcp_servers": [
+                        {
+                            "name": "records",
+                            "kind": "relay",
+                            "tools": [
+                                {"name": name, "input_schema": {"type": "object"}}
+                                for name in ("get_lookup", "secret")
+                            ],
+                        }
+                    ]
+                }
+            ),
+        )
+        run_id, channel, origin_id = await _watch_run(
+            session,
+            principal.tenant_id,
+            principal.account_id,
+            "cli",
+            now,
+            "dm",
+            agent_id,
+        )
+        session.add(
+            SelfHostedAgentRecord(
+                id=agent_id,
+                tenant_id=principal.tenant_id,
+                name=spec.name,
+                spec=spec.model_dump(mode="json"),
+                skill_attachments=[],
+                revision=1,
+                created_at=now,
+                updated_at=now,
+                archived_at=None,
+            )
+        )
+        relayed = str(relay_url(str(settings.mcp.public_url), "records"))
+        grant = ContainedRun(
+            "watch_report",
+            frozenset(),
+            frozenset(),
+            (),
+            (("records", relayed),),
+            (("records", frozenset({"get_lookup"})),),
+            agent_id,
+            str(settings.mcp.public_url),
+            definition_urls=(("records", source_url),),
+        ).granted(
+            spec.model_copy(
+                update={
+                    "mcp_servers": (
+                        MCPConnection(
+                            name="records",
+                            url=relayed,
+                            tool_policy={"allowed_tools": ["get_lookup"]},
+                        ),
+                    )
+                }
+            )
+        )
+        derived = derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id=agent_id)
+        token = await mint_agent_mcp_token(
+            session,
+            account_id=principal.account_id,
+            tenant_id=principal.tenant_id,
+            agent_id=derived,
+            label="turn",
+            secret=_SECRET,
+            now=now,
+            ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True,
+            surface="provider_turn",
+            platform="cli",
+            channel_id=channel,
+            eval_item_id=item_id,
+            contained_grant=grant,
+            contained_id=run_id,
+        )
+    with execution_origin(origin_id):
+        token = await bind_execution_session(
+            db_session_factory,
+            token=token,
+            secret=_SECRET,
+            scope=Scope(
+                tenant_id=str(principal.tenant_id),
+                account_id=str(principal.account_id),
+                principal_id="turn",
+                authorization_id="turn",
+            ),
+            agent_id=derived,
+            now=now,
+        )
+    access = await DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory).verify_token(
+        token
+    )
+    assert access is not None and access.claims[CONTAINED_GRANT_KEY] is not None
+    verified = access.claims[CONTAINED_GRANT_KEY]
+    assert isinstance(verified, ContainedGrant)
+    identity = contained_identity_from_claims(access.claims, verified)
+    assert identity is not None
+    runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
+    decision = await decide_contained(runtime, identity)
+    assert decision is not None and decision.tools.get("records", frozenset()) == frozenset()
+    app = create_mcp_app(settings=settings, sessionmaker=db_session_factory, anthropic=no_agents())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://x"
+    ) as client:
+        answer = await client.post(
+            "/mcp/connectors/records",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["result"]["tools"] == []
