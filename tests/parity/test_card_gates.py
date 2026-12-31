@@ -31,6 +31,7 @@ import httpx
 import pytest
 from aioresponses import CallbackResult, aioresponses
 from daimon.adapters.discord.agent_setup import github_requests as discord_cards
+from daimon.adapters.mcp import oauth_github_personal
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -82,6 +83,10 @@ from packages.adapters.mcp.tests.tools.test_own_dm_cards import _Discord, _githu
 ROOT = Path(__file__).resolve().parents[2]
 A = "packages/adapters"
 _HERE = "tests/parity/test_card_gates.py::test_what_comes_after_a_card_still_comes"
+_UNREAD = (
+    "tests/parity/test_card_gates.py"
+    "::test_a_read_that_only_a_card_needs_stops_nothing_when_it_fails"
+)
 _READY = "test_the_queued_work_runs_once_when_its_card_cannot_be_shown"
 #: What each gate's card step is called, and the test of what comes after it.
 GATES = {
@@ -105,7 +110,13 @@ GATES = {
     (f"{A}/mcp/daimon/adapters/mcp/tools/github_requests.py", "github_request.asker_card"): _HERE,
     (f"{A}/mcp/daimon/adapters/mcp/tools/github_requests.py", "github_request.admin_card"): _HERE,
     (f"{A}/mcp/daimon/adapters/mcp/tools/github_requests.py", "github_request.denial_card"): _HERE,
+    (f"{A}/mcp/daimon/adapters/mcp/tools/github_requests.py", "github_request.earlier_cards"): (
+        _UNREAD
+    ),
     (f"{A}/mcp/daimon/adapters/mcp/oauth_github_personal.py", "github_sign_in.failed_card"): _HERE,
+    (f"{A}/mcp/daimon/adapters/mcp/oauth_github_personal.py", "github_sign_in.failed_cards"): (
+        _UNREAD
+    ),
     (f"{A}/mcp/daimon/adapters/mcp/oauth_github_personal.py", "github_sign_in.linked_card"): _HERE,
 }
 
@@ -386,6 +397,15 @@ async def admin_step(w: World) -> None:
     await _saved(w, result)
 
 
+async def no_admin(w: World) -> None:
+    result = await _request(w, room=True)
+    assert (result.status, result.message) == (
+        "no_admin",
+        "No admin is available. Ask an admin to run /github.",
+    )
+    await _saved(w, result)
+
+
 async def person_link(w: World) -> None:
     await _person_mode(w)
     result = await _request(w)
@@ -405,18 +425,36 @@ async def admin_card(w: World) -> None:
     await _saved(w, result)
 
 
+async def main_link(w: World) -> None:
+    """The agent has the repo and Maya has no GitHub link, without personal access."""
+    await _grant(w)
+    result = await _request(w, repo="acme/site")
+    home = "/github" if w.platform == "slack" else "/github home"
+    assert (result.status, result.message) == (
+        "personal_link",
+        f"I couldn't show you the card to link GitHub. Run {home} to link your account. "
+        "I'll go on after that.",
+    )
+    await _saved(w, result)
+
+
+async def _grant(w: World) -> None:
+    async with w.sessions.begin() as session:
+        await stage_grant(
+            session, tenant_id=w.tenant_id, repo_id=701,
+            agent_id=derive_agent_uuid(tenant_id=w.tenant_id, ma_agent_id="agent_x"),
+            baseline_access="none", ceiling_access="write", granted_by_account_id=None,
+        )  # fmt: skip
+
+
 async def denial(w: World) -> None:
     await _person_mode(w)
+    await _grant(w)
     now = datetime.now(UTC)
     async with w.sessions.begin() as session:
         await pair(
             session, tenant_id=w.tenant_id, account_id=w.accounts[MAYA], platform=None,
             platform_user_id=None, github_user_id=42, login="maya", made_by=w.accounts[MAYA],
-        )  # fmt: skip
-        await stage_grant(
-            session, tenant_id=w.tenant_id, repo_id=701,
-            agent_id=derive_agent_uuid(tenant_id=w.tenant_id, ma_agent_id="agent_x"),
-            baseline_access="none", ceiling_access="write", granted_by_account_id=None,
         )  # fmt: skip
         await make_github_repo_facts(session, tenant_id=w.tenant_id, repo_id=701, checked_at=now)
         await make_github_account_access(
@@ -497,8 +535,14 @@ async def failed_cards(w: World) -> None:
     assert "GitHub wasn't linked." in second and "Try again" in second
 
 
+async def failed_page(w: World) -> None:
+    page = await _sign_in(w, cancelled=True)
+    assert page.status_code == 200, page.text
+    assert "GitHub wasn&#x27;t linked" in page.text and "Try again" in page.text
+
+
 def _cases() -> Iterator[Any]:
-    tool = (admin_step, person_link, admin_card, denial)
+    tool = (admin_step, person_link, main_link, admin_card, denial)
     for platform, places, failures in (
         ("discord", (*tool, linked_cards, failed_cards), list(FAILURES)),
         ("slack", tool, list(FAILURES)[:3]),
@@ -549,6 +593,54 @@ async def test_a_card_that_cannot_be_built_stops_nothing_after_it(
     )
     await _saved(world, result)
     assert await world.status(waits) == "ready"
+
+
+@pytest.mark.parametrize("world", ["discord", "slack"], indirect=True)
+@pytest.mark.parametrize(
+    ("builder", "place"), [("requester_card", no_admin), ("dm_admin_step_card", admin_step)]
+)
+async def test_the_tool_answers_when_the_card_of_an_admin_wait_cannot_be_built(
+    world: World, monkeypatch: pytest.MonkeyPatch, builder: str, place: Place
+) -> None:
+    world.bad = FAILURES["timeout"]
+    build = MagicMock(side_effect=ZeroDivisionError("a bug of ours"))
+    monkeypatch.setattr(  # patch-ok: a bug in building the card; the replacement only raises
+        github_requests, builder, build
+    )
+    await place(world)
+    assert build.call_count == 1, "the card is built once"
+
+
+def _unread() -> Iterator[Any]:
+    asker, link = "list_asker_requests", "account_link_is_broken"
+    for platform in ("discord", "slack"):
+        for place, module, read in (
+            (admin_step, github_requests, asker),
+            (person_link, github_requests, asker),
+            (denial, github_requests, asker),
+            (main_link, github_requests, link),
+        ):
+            yield pytest.param(platform, place, module, read, id=f"{platform}-{place.__name__}")
+    # Only Discord's sign-in runs here, as above.
+    yield pytest.param(
+        "discord", failed_page, oauth_github_personal, asker, id="discord-failed_page"
+    )
+
+
+@pytest.mark.parametrize(("world", "place", "module", "read"), _unread(), indirect=["world"])
+async def test_a_read_that_only_a_card_needs_stops_nothing_when_it_fails(
+    world: World, monkeypatch: pytest.MonkeyPatch, place: Place, module: Any, read: str
+) -> None:
+    """PostgreSQL refuses the read, which also ends the transaction it runs in."""
+    world.bad, failed = FAILURES["timeout"], list[str]()
+
+    async def refused(session: AsyncSession, **_: object) -> None:
+        failed.append(read)
+        await session.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(module, read, refused)  # patch-ok: the replacement only raises
+    await place(world)
+    assert failed == [read]
 
 
 @pytest.mark.parametrize("world", ["discord"], indirect=True)
