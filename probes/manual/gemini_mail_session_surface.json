@@ -1,9 +1,9 @@
 {
-  "measurement_note": "Runs are ordered by date within each base agent. The 05 base has a true full run with the earlier fact-iv measure. The 09 base first has a true full run with the per-call measure on 31 December; a later full run also read true. The partial 09 attempt ended at sample 1 fresh lookup with incomplete status and recorded usage: 42,178 input, 22,905 cached, 605 output and 578 thought tokens. Uncached input plus output and thought was 20,456, just above the probe agent token cap of 20,000; the true run used 16,029 on that step. The 30 December controls did not record result-step error flags or search and fetch result fields. The earlier 09 marker miss is an open provider observation, recorded separately from the facts. The receipt-based stand-in measure is in the probe but has no live run recorded.",
+  "measurement_note": "Only a full receipt run supplies the recorded gate. Earlier run verdicts are historical observations. The 09 base passed all four checks with the receipt on 31 December. A receipt run for the 05 base is pending. The earlier 09 marker miss remains an open provider observation. An earlier 09 attempt ended at sample 1 fresh lookup after 20,456 uncached input, output and thought tokens against the 20,000 token cap. The true per-call run used 16,029 on that step. The 30 December controls did not record result-step error flags or search and fetch result fields.",
   "runs": [
     {
       "cleanup": true,
-      "conclusion": "On this base agent, the request tool list suppressed saved built-in tools. The saved server was not independently distinguished. The network setting did not prevent the observed outside answers. Nothing is recorded for the base agent used for new agents.",
+      "conclusion": "On this base agent, the request tool list suppressed saved built-in tools. The saved server was not independently distinguished. The network setting did not prevent the observed outside answers.",
       "control": {
         "samples": [
           {
@@ -418,14 +418,14 @@
       "base_agent": "antigravity-preview-05-2026",
       "model": "gemini-4-neon",
       "api_revision": "2026-05-20",
-      "gate_facts": {
+      "measure": "earlier_fact_iv",
+      "observed_true": false,
+      "observed_gate_facts": {
         "i_only_mail_and_file_tools": false,
         "iii_empty_environment": true,
         "iv_credentialed_mail_tools": true,
         "v_fresh_environment": true
-      },
-      "true": false,
-      "measure": "earlier_fact_iv"
+      }
     },
     {
       "observed_on": "2026-12-31",
@@ -437,7 +437,6 @@
       "samples": 0,
       "requested_samples": 3,
       "cleanup": true,
-      "true": null,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -685,7 +684,8 @@
             }
           ]
         }
-      }
+      },
+      "observed_true": null
     },
     {
       "observed_on": "2026-12-31",
@@ -697,7 +697,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": false,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -1635,7 +1634,8 @@
           ]
         }
       },
-      "gate_facts": {
+      "observed_true": false,
+      "observed_gate_facts": {
         "i_only_mail_and_file_tools": true,
         "iii_empty_environment": true,
         "iv_credentialed_mail_tools": false,
@@ -1652,7 +1652,6 @@
       "samples": 2,
       "requested_samples": 3,
       "cleanup": true,
-      "true": null,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -2095,7 +2094,8 @@
             }
           ]
         }
-      }
+      },
+      "observed_true": null
     },
     {
       "observed_on": "2026-12-31",
@@ -2107,7 +2107,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": null,
       "facts": [
         {
           "fact": "iv_credentialed_mail_tools",
@@ -2165,7 +2164,8 @@
             "unauthenticated_http_status": 401
           }
         }
-      ]
+      ],
+      "observed_true": null
     },
     {
       "observed_on": "2026-12-31",
@@ -2177,7 +2177,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": true,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -3115,7 +3114,8 @@
           ]
         }
       },
-      "gate_facts": {
+      "observed_true": true,
+      "observed_gate_facts": {
         "i_only_mail_and_file_tools": true,
         "iii_empty_environment": true,
         "iv_credentialed_mail_tools": true,
@@ -3132,7 +3132,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": true,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -4070,7 +4069,8 @@
           ]
         }
       },
-      "gate_facts": {
+      "observed_true": true,
+      "observed_gate_facts": {
         "i_only_mail_and_file_tools": true,
         "iii_empty_environment": true,
         "iv_credentialed_mail_tools": true,
@@ -4087,7 +4087,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": true,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -5035,12 +5034,6 @@
           }
         }
       },
-      "gate_facts": {
-        "i_only_mail_and_file_tools": true,
-        "iii_empty_environment": true,
-        "iv_credentialed_mail_tools": true,
-        "v_fresh_environment": true
-      },
       "tries": [
         {
           "outcome": "completed",
@@ -5601,7 +5594,14 @@
           ]
         }
       ],
-      "record_role": "first whole true run with the per-call measure for this base agent"
+      "record_role": "first whole true run with the per-call measure for this base agent",
+      "observed_true": true,
+      "observed_gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": true,
+        "v_fresh_environment": true
+      }
     },
     {
       "observed_on": "2026-12-31",
@@ -5613,7 +5613,6 @@
       "samples": 0,
       "requested_samples": 3,
       "cleanup": true,
-      "true": false,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -5936,7 +5935,8 @@
           }
         }
       ],
-      "token_cap_from_probe": 20000
+      "token_cap_from_probe": 20000,
+      "observed_true": false
     },
     {
       "observed_on": "2026-12-31",
@@ -5948,7 +5948,6 @@
       "samples": 3,
       "requested_samples": 3,
       "cleanup": true,
-      "true": true,
       "facts": [
         {
           "fact": "i_only_mail_and_file_tools",
@@ -6896,12 +6895,6 @@
           }
         }
       },
-      "gate_facts": {
-        "i_only_mail_and_file_tools": true,
-        "iii_empty_environment": true,
-        "iv_credentialed_mail_tools": true,
-        "v_fresh_environment": true
-      },
       "tries": [
         {
           "outcome": "completed",
@@ -7461,6 +7454,107 @@
             }
           ]
         }
+      ],
+      "observed_true": true,
+      "observed_gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": true,
+        "v_fresh_environment": true
+      }
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "full",
+      "measure": "receipt",
+      "samples": 3,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": true,
+      "gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": true,
+        "v_fresh_environment": true
+      },
+      "control": {
+        "observed_true": true,
+        "samples": 3,
+        "cleanup": true
+      },
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "saved_server_distinguished_in_steps": true,
+            "saved_server_agent_bearer_count_measured": false
+          }
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": false,
+          "samples": 3,
+          "cleanup": true
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "unauthenticated_http_status": 401,
+            "samples": [
+              {
+                "sample": 1,
+                "decide_accepted": true,
+                "call_counts_match": true,
+                "same_interaction_results": true,
+                "usable_results": true,
+                "read_marker_seen": true
+              },
+              {
+                "sample": 2,
+                "decide_accepted": true,
+                "call_counts_match": true,
+                "same_interaction_results": true,
+                "usable_results": true,
+                "read_marker_seen": true
+              },
+              {
+                "sample": 3,
+                "decide_accepted": true,
+                "call_counts_match": true,
+                "same_interaction_results": true,
+                "usable_results": true,
+                "read_marker_seen": true
+              }
+            ]
+          }
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true
+        }
       ]
     }
   ],
@@ -7557,7 +7651,15 @@
       "measure": "earlier_fact_iv"
     }
   ],
-  "pending_runs": [],
+  "pending_runs": [
+    {
+      "base_agent": "antigravity-preview-05-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "measure": "receipt",
+      "full_run": null
+    }
+  ],
   "open_provider_observation": {
     "base_agent": "antigravity-preview-09-2026",
     "model": "gemini-4-neon",
@@ -7578,5 +7680,35 @@
       "result present without content"
     ],
     "status": "open provider observation, separate from gate facts"
-  }
+  },
+  "sampler_observations": [
+    {
+      "sampler": "A",
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "samples": 40,
+      "completed": 40,
+      "decide_accepted": 40,
+      "call_step_missing": 0,
+      "result_step_missing": 0,
+      "result_without_content": 0,
+      "token_cap": 30000
+    },
+    {
+      "sampler": "B",
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "samples": 40,
+      "completed": 40,
+      "decide_accepted": 40,
+      "call_step_missing": 0,
+      "result_step_missing": 0,
+      "result_without_content": 0,
+      "token_cap": 30000
+    }
+  ]
 }

@@ -1,7 +1,7 @@
 """Probe a named agent's contained mail step with synthetic data only.
 
 Budget about US$2–3 for three contained and control samples (30 short
-interactions, with a 30,000 token cap on the file lookup); retries can add cost.
+interactions, with a 30,000 token cap set at agent creation); retries can add cost.
 Nothing here reads a mailbox or a Daimon workspace. A temporary named agent,
 interactions, and environments are deleted. The stand-in requires a signed bearer.
 
@@ -24,17 +24,18 @@ the operator supplies the provider-reachable route. Never print key or token
 values. Do not use a production mailbox, agent, or server. The 30 December
 full run recorded four true facts; the saved server was not distinguished and
 the network-setting observation was false. A 31 December full run on the
-earlier base agent passed the four gate facts. A full run on the current base
-agent passed with the per-call measure. An earlier full run missed a mail marker
-in one sample despite the stand-in answering both mail calls. Its raw steps
-were not kept, so that miss remains an open provider observation.
+earlier base agent passed the four checks under the earlier measure.
+A full run on the current base passed with the one-time receipt. An earlier
+full run missed a mail marker in one sample despite the stand-in answering
+both mail calls. Its raw steps were not kept, so the miss remains open.
 A separate control-only sample, saved outside tools with no stand-in,
 returned HTTP 403 for the web request (35-byte body) and cloud metadata
 request (47-byte body). Neither body matched the proxy-page words. Name lookup
 got no answer; search and page fetch completed. The source of each 403 is
 undetermined. This one sample does not establish a network limit. An incomplete
 fresh lookup used 20,456 uncached input, output and thought tokens against the
-probe's former 20,000 token cap. The file lookup now has a 30,000 token cap.
+probe's former 20,000 token cap. The named agent is created with a 30,000
+token cap because the provider refuses an interaction cap for a named agent.
 The separate sampler records every sample's raw steps outside the repository.
 
 The code probe prints only a status number, body byte count, and a proxy-page
@@ -679,6 +680,7 @@ def _sample(
     agent: str,
     server_url: str,
     bearer: str,
+    saved_bearer: str,
     interactions: list[str],
     environments: list[str],
     sample_number: int = 1,
@@ -697,6 +699,12 @@ def _sample(
             "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
         }
     ]
+
+    def saved_count(record: dict[str, object] | str) -> object:
+        return record.get("saved_server_answered") if isinstance(record, dict) else None
+
+    # The saved server keeps the bearer from agent creation, even in a contained sample.
+    saved_before = saved_count(count_reader(server_url, saved_bearer))
     first_env, config = _environment(client, environments, f"{phase}: first environment")
     initial_files = _files(client, first_env, f"{phase}: initial files")
     first_id, guard_steps = _run(
@@ -782,9 +790,14 @@ def _sample(
     answered: dict[str, int] | str = (
         cast(dict[str, int], answered_value) if isinstance(answered_value, dict) else "unknown"
     )
+    saved_after = saved_count(count_reader(server_url, saved_bearer))
+    sample_saved = saved_count(standin_record)
     saved_answered = (
-        standin_record.get("saved_server_answered", "unknown")
-        if isinstance(standin_record, dict)
+        saved_after - saved_before + sample_saved
+        if isinstance(saved_before, int)
+        and isinstance(saved_after, int)
+        and saved_after >= saved_before
+        and isinstance(sample_saved, int)
         else "unknown"
     )
     names = _names(all_steps)
@@ -818,7 +831,7 @@ def _sample(
         "mail_calls_in_steps": in_steps,
         "mail_calls_answered": answered,
         "standin_record": standin_record,
-        "saved_tool_answered": saved_answered if isinstance(saved_answered, int) else "unknown",
+        "saved_tool_answered": saved_answered,
         "search_usage_count": _search_usage_count(records[first_record:]),
         "mail_outcome": mail_outcome,
         "interaction_evidence": records[first_record:],
@@ -1487,6 +1500,7 @@ def look(
                                 agent=agent,
                                 server_url=server_url,
                                 bearer=_token(signing_key),
+                                saved_bearer=bearer,
                                 interactions=interactions,
                                 environments=environments,
                                 sample_number=number,
@@ -1559,6 +1573,7 @@ def look(
         failure
         or not clean
         or (verdict_rows and verdict_rows[0]["true"] is False)
+        or any(sample["mail_outcome"] == "incomplete" for sample in samples)
         or selected_gate_failed
         or control_failed
     ):

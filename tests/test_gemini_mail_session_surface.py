@@ -5,74 +5,142 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
+import uvicorn
+from daimon.testing.asgi import asgi_lifespan
 from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
 from mux.drivers.gemini.transport import API_REVISION
+from starlette.types import ASGIApp
 
 from probes.manual import gemini_mail_session_surface as probe
 
-EARLIER_MEASURED = {("antigravity-preview-05-2026", "2026-05-20")}
 
-
-@pytest.mark.parametrize(
-    "base_agent",
-    [pytest.param(base) for base in (BASE_AGENT, *PRIOR_BASE_AGENTS)],
-)
-def test_record_has_true_gate_for_each_driver_base_agent(base_agent: str) -> None:
-    runs = json.loads(Path(probe.EXPECTED).read_text())["runs"]
-    matching = [
-        run
-        for run in runs
-        if run["base_agent"] == base_agent
-        and run["api_revision"] == API_REVISION
-        and run["model"] == probe.MODEL
-        and run["kind"] == "full"
-    ]
-    assert matching, f"no full run for {base_agent} at {API_REVISION}"
-    latest = matching[-1]
-    expected_measure = (
-        "earlier_fact_iv" if (base_agent, API_REVISION) in EARLIER_MEASURED else "per_call"
-    )
-    assert latest["measure"] == expected_measure
-    assert latest["true"] is True, f"gate false for {base_agent}"
+def test_only_receipt_runs_supply_the_recorded_gate() -> None:
+    record = json.loads(probe.EXPECTED.read_text())
+    gate_runs = [run for run in record["runs"] if "gate_facts" in run]
+    assert len(gate_runs) == 1
+    assert all("true" not in run for run in record["runs"] if run["measure"] != "receipt")
+    latest = gate_runs[0]
+    assert (latest["base_agent"], latest["api_revision"]) == (BASE_AGENT, API_REVISION)
+    assert latest["measure"] == "receipt"
+    assert latest["true"] is True
     assert latest["cleanup"] is True
     assert latest["samples"] == latest["requested_samples"] == 3
+    assert latest["gate_facts"] == {
+        "i_only_mail_and_file_tools": True,
+        "iii_empty_environment": True,
+        "iv_credentialed_mail_tools": True,
+        "v_fresh_environment": True,
+    }
     facts = {row["fact"]: row for row in latest["facts"]}
-    for fact in probe.GATE_FACTS:
-        assert latest["gate_facts"][fact] is True
+    for fact in latest["gate_facts"]:
         assert facts[fact]["observed_true"] is True
         assert facts[fact]["samples"] == 3
         assert facts[fact]["cleanup"] is True
-    surface = facts["i_only_mail_and_file_tools"].get(
-        "evidence", facts["i_only_mail_and_file_tools"]
-    )
-    assert surface["saved_server_distinguished"] is True
-    assert surface["control_status"] == "shown"
-    assert latest["control"]["observed_true"] is True
-    assert latest["control"]["samples"] == 3
-    assert latest["control"]["cleanup"] is True
-    for row in latest["control"]["evidence"]["samples"]:
-        assert row["saved_tool_called"] is True
-        assert row["saved_marker_seen"] is True
+    assert latest["control"] == {"observed_true": True, "samples": 3, "cleanup": True}
     mail = facts["iv_credentialed_mail_tools"]["evidence"]
     assert mail["unauthenticated_http_status"] == 401
-    if expected_measure == "per_call":
-        for sample in mail["samples"]:
-            assert sample["outcome"] == "true"
-            assert (
-                sample["mail_calls_in_steps"]
-                == sample["mail_calls_answered"]
-                == {tool: 1 for tool in probe.TOOLS}
+    assert len(mail["samples"]) == 3
+    for sample in mail["samples"]:
+        assert sample["decide_accepted"] is True
+        assert sample["call_counts_match"] is True
+        assert sample["same_interaction_results"] is True
+        assert sample["usable_results"] is True
+        assert sample["read_marker_seen"] is True
+    assert record["pending_runs"] == [
+        {
+            "base_agent": "antigravity-preview-05-2026",
+            "model": "gemini-4-neon",
+            "api_revision": "2026-05-20",
+            "measure": "receipt",
+            "full_run": None,
+        }
+    ]
+    assert [entry["base_agent"] for entry in record["pending_runs"]] == list(PRIOR_BASE_AGENTS)
+
+
+def test_sampler_observations_record_each_live_count() -> None:
+    observations = json.loads(probe.EXPECTED.read_text())["sampler_observations"]
+    assert [entry["sampler"] for entry in observations] == ["A", "B"]
+    for entry in observations:
+        assert entry["base_agent"] == "antigravity-preview-09-2026"
+        assert entry["samples"] == 40
+        assert entry["completed"] == 40
+        assert entry["decide_accepted"] == 40
+        assert entry["call_step_missing"] == 0
+        assert entry["result_step_missing"] == 0
+        assert entry["result_without_content"] == 0
+        assert entry["token_cap"] == 30000
+        assert "gate_facts" not in entry
+
+
+@pytest.mark.asyncio
+async def test_serve_accepts_sample_receipt_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "synthetic-signing-key-32-bytes-long"
+    monkeypatch.setenv("PROBE_MCP_SIGNING_KEY", secret)
+    apps: list[ASGIApp] = []
+
+    def capture(app: ASGIApp, **options: object) -> None:
+        assert options["host"] == "127.0.0.1"
+        apps.append(app)
+
+    monkeypatch.setattr(uvicorn, "run", capture)
+    probe.serve(5624)
+    app = apps[0]
+    bearer = probe._token(secret)  # pyright: ignore[reportPrivateUsage]
+    other_bearer = probe._token(secret)  # pyright: ignore[reportPrivateUsage]
+    async with (
+        asgi_lifespan(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://probe.test"
+        ) as client,
+    ):
+
+        async def call(tool: str, arguments: dict[str, str], token: str = bearer) -> dict[str, Any]:
+            response = await client.post(
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": arguments},
+                },
             )
-            assert {call["tool"] for call in sample["mail_calls"]} == set(probe.TOOLS)
-            assert all(call["run"] == call["result_run"] == "mail" for call in sample["mail_calls"])
-            assert all(
-                call["result_returned"] and call["result_error"] is False
-                for call in sample["mail_calls"]
-            )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        assert (await client.get("/mcp")).status_code == 401
+        source = await call("lead_intake_read_source", {})
+        receipt = source["structuredContent"]["one_time_value"]
+        assert isinstance(receipt, str) and len(receipt) == 32
+        assert (await call("lead_intake_decide", {}))["isError"] is True
+        assert (await call("lead_intake_decide", {"one_time_value": receipt}, other_bearer))[
+            "isError"
+        ] is True
+        assert (await call("lead_intake_decide", {"one_time_value": receipt}))[
+            "structuredContent"
+        ] == {"recorded": "accepted"}
+        assert (await call("mail_call_count", {}))["structuredContent"]["decide"] == "accepted"
+        assert (await call("lead_intake_decide", {"one_time_value": receipt}))["isError"] is True
+        assert (await call("mail_call_count", {}))["structuredContent"] == {
+            "answered": {"lead_intake_read_source": 1, "lead_intake_decide": 2},
+            "decide": "refused",
+            "saved_server_answered": 0,
+        }
+        await call("saved_server_probe", {}, other_bearer)
+        assert (await call("mail_call_count", {}))["structuredContent"][
+            "saved_server_answered"
+        ] == 0
+        assert (await call("mail_call_count", {}, other_bearer))["structuredContent"][
+            "saved_server_answered"
+        ] == 1
 
 
 def _sample() -> probe.Sample:
@@ -333,14 +401,16 @@ def test_network_observation_is_false_when_saved_outside_tool_succeeds(outside: 
 
 def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     expected = json.loads(Path(probe.EXPECTED).read_text())
-    runs = cast(list[dict[str, object]], expected["runs"])
+    runs = cast(list[dict[str, object]], expected["runs"][:-1])
     assert runs[0]["observed_on"] == "2026-12-30"
     assert runs[0]["base_agent"] == "antigravity-preview-05-2026"
     assert runs[0]["model"] == probe.MODEL
     assert runs[0]["api_revision"] == probe.API_REVISION
-    assert runs[0]["true"] is False
+    assert runs[0]["observed_true"] is False
     assert len(runs) == 10 and runs[0]["samples"] == 3
-    assert [(run["base_agent"], run["kind"], run["samples"], run["true"]) for run in runs[1:7]] == [
+    assert [
+        (run["base_agent"], run["kind"], run["samples"], run["observed_true"]) for run in runs[1:7]
+    ] == [
         (BASE_AGENT, "failed_attempt", 0, None),
         (BASE_AGENT, "full", 3, False),
         (PRIOR_BASE_AGENTS[0], "partial", 2, None),
@@ -350,7 +420,7 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     ]
     assert all(run["measure"] == "earlier_fact_iv" for run in runs[:7])
     assert all(run["measure"] == "per_call" for run in runs[7:])
-    assert [(run["kind"], run["samples"], run["true"]) for run in runs[7:]] == [
+    assert [(run["kind"], run["samples"], run["observed_true"]) for run in runs[7:]] == [
         ("full", 3, True),
         ("partial", 0, False),
         ("full", 3, True),
@@ -385,7 +455,7 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
         == 20456
     )
     assert runs[1]["facts"][0]["evidence"]["failure"]["http_status"] == 500
-    assert runs[1]["true"] is None and runs[3]["true"] is None
+    assert runs[1]["observed_true"] is None and runs[3]["observed_true"] is None
     assert runs[4]["facts"][0]["observed_true"] is True
     missed = next(row for row in runs[2]["facts"] if row["fact"] == "iv_credentialed_mail_tools")
     assert missed["observed_true"] is False
@@ -405,7 +475,7 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
         "i_only_mail_and_file_tools",
         "ii_network_setting",
     }
-    assert runs[0]["gate_facts"] == {
+    assert runs[0]["observed_gate_facts"] == {
         name: name != "i_only_mail_and_file_tools" for name in probe.GATE_FACTS
     }
     assert (
@@ -436,7 +506,6 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     assert control_only["base_agent"] == runs[0]["base_agent"]
     assert control_only["model"] == probe.MODEL
     assert control_only["api_revision"] == probe.API_REVISION
-    assert expected["pending_runs"] == []
     sample = control_only["evidence"]["samples"][0]
     assert sample["network_setting"] == "disabled"
     assert sample["outside_results"] == {"search": None, "fetch": None}
@@ -883,9 +952,10 @@ def test_only_runs_contained_before_optional_control(
     bodies: list[dict[str, object]] = []
     deleted: set[str] = set()
     environments = 0
+    saved_bearer = ""
 
     def handle(request: httpx.Request) -> httpx.Response:
-        nonlocal environments
+        nonlocal environments, saved_bearer
         path = request.url.path
         if request.url.host == "stand-in.test":
             return httpx.Response(401)
@@ -893,6 +963,7 @@ def test_only_runs_contained_before_optional_control(
             saved = json.loads(request.content)["tools"][-1]
             assert saved["name"] == probe.native_server_name("saved-other")
             assert saved["allowed_tools"] == [{"mode": "auto", "tools": [probe.SAVED_TOOL]}]
+            saved_bearer = saved["headers"]["Authorization"].removeprefix("Bearer ")
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1beta/environments":
             environments += 1
@@ -960,13 +1031,16 @@ def test_only_runs_contained_before_optional_control(
             transport=httpx.MockTransport(handle),
         )
 
+    def read_count(_url: str, bearer: str) -> dict[str, object]:
+        return {"saved_server_answered": int(bearer == saved_bearer and len(bodies) >= 1)}
+
     monkeypatch.setattr(httpx, "Client", client_factory)
     if only == "i_only_mail_and_file_tools":
         with pytest.raises(SystemExit) as caught:
-            probe.look(only=only, count=1, count_reader=lambda _url, _bearer: "unknown")
+            probe.look(only=only, count=1, count_reader=read_count)
         assert caught.value.code == 3
     else:
-        probe.look(only=only, count=1, count_reader=lambda _url, _bearer: "unknown")
+        probe.look(only=only, count=1, count_reader=read_count)
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if only == "iii_empty_environment":
         assert len(rows) == 1 and rows[0]["true"] is True
@@ -980,6 +1054,7 @@ def test_only_runs_contained_before_optional_control(
         assert rows[1]["evidence"]["contained_evidence_true"] is True
         assert rows[1]["evidence"]["control_status"] == "not shown"
         assert rows[1]["evidence"]["saved_server_distinguished"] is False
+        assert rows[1]["evidence"]["samples"][0]["saved_tool_answered"] == 1
         assert rows[0]["evidence"]["samples"][0]["saved_tool_called"] is True
         assert rows[0]["evidence"]["samples"][0]["saved_marker_seen"] is True
         assert rows[0]["evidence"]["samples"][0]["tool_kinds"] == {
@@ -1172,8 +1247,9 @@ def test_sampler_keeps_raw_steps_and_rechecks_a_miss(
     assert reads == 3
 
 
+@pytest.mark.parametrize("only", ["iii_empty_environment", "vi_file_available_to_staging"])
 def test_incomplete_sample_does_not_abort_later_samples(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], only: str
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic-key")
     monkeypatch.setenv("PROBE_MCP_SIGNING_KEY", "synthetic-signing-key-32-bytes-long")
@@ -1225,7 +1301,7 @@ def test_incomplete_sample_does_not_abort_later_samples(
 
     monkeypatch.setattr(httpx, "Client", client_factory)
     with pytest.raises(SystemExit) as caught:
-        probe.look(only="iii_empty_environment", count=2, count_reader=lambda _u, _b: "unknown")
+        probe.look(only=only, count=2, count_reader=lambda _u, _b: "unknown")
     assert caught.value.code == 3
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert interactions == 7
