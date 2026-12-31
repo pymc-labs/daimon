@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -386,9 +387,31 @@ async def test_a_held_person_learns_nothing_from_the_agent_they_name(office: Any
         assert await here.saved() == []
         row = await here.seed()
         path = f"/api/routines/{row.id}"
-        edits = [await here.client.patch(path, json={"agent_id": agent}) for agent in (W, X)]
+        edits = [
+            await here.client.patch(path, json={"agent_id": agent}) for agent in (W, X, "ag_none")
+        ]
     assert [refused(res) for res in named] == [(422, held)] * 4
-    assert [refused(res) for res in edits] == [(422, held)] * 2
+    assert [refused(res) for res in edits] == [(422, held)] * 3
+
+
+@pytest.mark.parametrize("who", ["member", "owner"])
+async def test_a_held_person_is_refused_before_any_agent_is_listed(office: Any, who: str) -> None:
+    """So the refusal is the same when the agents cannot be listed just now."""
+    asked: list[str] = []
+
+    def down(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(503)
+
+    async with office(who) as here:
+        await here.hold("9002")
+        row = await here.seed()
+        here.router.routes.clear()
+        here.router.add("GET", r"/v1/agents", down)
+        made = await here.create(**IN_DM, agent_id=W)
+        changed = await here.client.patch(f"/api/routines/{row.id}", json={"agent_id": X})
+    assert [refused(made), refused(changed)] == [(422, HELD)] * 2
+    assert asked == []
 
 
 async def test_an_admin_picks_and_changes_the_agent(office: Any) -> None:
