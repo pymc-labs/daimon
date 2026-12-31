@@ -272,7 +272,7 @@ promise a running conversation will switch responders or continue automatically.
 `hand_off_task(origin_context_id, agent_id, continuation)` makes another agent
 answer in this conversation from the next message. The conversation, decisions
 and working files move with the person who asked; the destination uses its own
-keys, connections and memory. `continuation` is null unless they explicitly
+keys and connections. `continuation` is null unless they explicitly
 asked the destination to continue or finish NAMED work ("let it finish the
 chart", "have it continue the analysis"), in their own words. "Take over",
 "take over this task", and "answer here from now on" name no work — pass null.
