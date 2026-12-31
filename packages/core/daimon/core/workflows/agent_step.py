@@ -135,12 +135,10 @@ from daimon.core.workflows.runs import (
     lane_of,
     maker_of,
     maybe_changed,
-    must_hold,
     over_step_budget,
     running_action_work,
     running_agent_node,
     running_agent_work,
-    still_held,
 )
 from daimon.core.workflows.spec import ActionNode, AgentNode, OtherTools, WriteScope, parse_duration
 from daimon.core.workflows.step_calls import (
@@ -818,8 +816,6 @@ def proposer(
         if url is None:
             return _deny(f"Refused {call.key}: the agent does not connect it.")
         async with sm.begin() as s:
-            if not await still_held(s, work.step):
-                return _deny(f"Refused {call.key}: {step_tools.GONE}")
             added = await workflow_proposals.add_proposal(
                 s,
                 tenant_id=work.run.tenant_id,
@@ -848,8 +844,6 @@ def other_asker(sm: Sessions, work: StepWork, attempt_id: uuid.UUID) -> Propose:
     async def ask(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
         now = datetime.now(UTC)
         async with sm.begin() as s:
-            if not await still_held(s, work.step):
-                return _deny(f"Refused {call.key}: {step_tools.GONE}")
             if await step_tools.recorded(
                 s, run_id=work.run.id, key=_key(work), attempt_id=attempt_id
             ):  # a yes could no longer change it
@@ -925,10 +919,9 @@ async def work_decider(
         data: dict[str, JsonValue] = {"attempt": str(attempt_id), "tool": tool}
         event = NewEvent(STEP_STOPPED, key_of(work.step), data)
         async with sm.begin() as s:
-            if await still_held(s, work.step):
-                await append_events(
-                    s, run_id=work.run.id, events=[event], actor=ENGINE, at=datetime.now(UTC)
-                )
+            await append_events(
+                s, run_id=work.run.id, events=[event], actor=ENGINE, at=datetime.now(UTC)
+            )
 
     async def record(tool: str) -> None:
         assert waiver is not None
@@ -1114,8 +1107,6 @@ class _Activity:
             return
         work = self.work
         async with self.sm.begin() as s:
-            if not await still_held(s, work.step):
-                return
             for _, call, outcome in calls:
                 await workflow_runs.save_call(
                     s,
@@ -1226,10 +1217,9 @@ class AgentStepExecutor:
         key = _key(work)
         attempt_left = DECIDING_ATTEMPT_LEFT if is_decide_step(node) else WORKER_STOPPED
         async with self.sm.begin() as s:
-            held = await still_held(s, work.step)
             attempt = await workflow_runs.running_attempt(s, work.step.id)
-            if not held or attempt is None:
-                # This claim was lost, whether or not another took the step since.
+            if attempt is None or attempt.number != work.attempt:
+                # This claim was lost, whether or not another opened an attempt since.
                 return engine.Failed("retryable", attempt_left, "restarted")
             await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
@@ -1280,10 +1270,7 @@ class AgentStepExecutor:
         message = brief if asked is None else await self._answered(work, key, attempt.id, asked)
 
         async def on_session(sid: str) -> None:
-            nonlocal session_id
-            session_id = sid
             async with self.sm.begin() as s:
-                await must_hold(s, work.step, attempt_left)
                 saved = await workflow_runs.set_attempt_session(
                     s,
                     attempt_id=attempt.id,
@@ -1388,7 +1375,6 @@ class AgentStepExecutor:
             if refused is not None:
                 return refused
             async with self.sm.begin() as s:
-                await must_hold(s, work.step)
                 await self._event(s, work, key, "step.nudged", {"attempt": str(attempt.id)})
                 lane_session = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             nudge = replace(step, resume=False)
@@ -1454,7 +1440,6 @@ class AgentStepExecutor:
 
         async def take(keys: frozenset[str]) -> None:
             async with self.sm.begin() as s:
-                await must_hold(s, work.step)
                 await workflow_runs.save_files_before(s, step_id=work.step.id, keys=keys)
 
         return LaneFiles(held, take)
@@ -1583,7 +1568,6 @@ class AgentStepExecutor:
         else:
             message = waits.answer_message(asked, attempt_id)
         async with self.sm.begin() as s:
-            await must_hold(s, work.step)
             data: dict[str, JsonValue] = {"attempt": str(attempt_id), "answer": str(asked.id)}
             await self._event(s, work, key, step_tools.BRIEF_SENT, data)
         return message
@@ -1594,14 +1578,12 @@ class AgentStepExecutor:
         by = asked.decided_by_account_id
         if asked.decision != waits.ALWAYS or by is None or self.always is None:
             return
-        async with self.sm.begin() as s:
-            await must_hold(s, work.step)
+        async with self.sm() as s:
             picked = set((asked.shown or {}).get("selected") or [])
             found = await workflow_proposals.proposals_of(s, work.step.id)
         tools = tuple(dict.fromkeys(p.tool for p in found if str(p.id) in picked))
         done = await self.always(work, tools, by)
         async with self.sm.begin() as s:
-            await must_hold(s, work.step)
             await asks.queue_updates(s, asked, done)
 
     async def _recorded(self, work: StepWork, attempt_id: uuid.UUID) -> step_tools.Recorded | None:
@@ -1611,11 +1593,8 @@ class AgentStepExecutor:
             )
 
     async def _close_lane(self, work: StepWork, lane: str) -> None:
-        """The lane's next step starts afresh, unless another claim runs this one by now."""
         assert isinstance(work.node, AgentNode)
         async with self.sm.begin() as s:
-            if not await still_held(s, work.step):
-                return
             await workflow_runs.put_lane(
                 s,
                 tenant_id=work.run.tenant_id,

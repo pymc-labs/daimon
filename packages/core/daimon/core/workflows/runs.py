@@ -88,7 +88,7 @@ from daimon.core.workflows.spec import (
     private_steps,
 )
 from daimon.core.workflows.state import STATE_LIMIT, merged, reads_of
-from daimon.core.workflows.step_errors import Restart, classify_step_error
+from daimon.core.workflows.step_errors import classify_step_error
 from daimon.core.workflows.taint import Catalog, SkillPin, action_policy, catalog_of
 from daimon.core.workflows.unattended import CHANGE_FAILED, CHANGE_SENT, may_run_again
 from pydantic import JsonValue
@@ -1751,20 +1751,6 @@ async def _locked_step(
     if generation is not None and step.generation != generation:
         return None
     return run, step
-
-
-async def still_held(session: AsyncSession, step: StepRow) -> bool:
-    """Whether the claim that returned `step` still runs it. A step can be claimed again, on
-    the same attempt too, and only its latest claim may write what other workers read: a
-    worker asks this first, in the transaction of the write, which then holds the run and
-    the step locked."""
-    return await _locked_step(session, step.id, step.generation, "running") is not None
-
-
-async def must_hold(session: AsyncSession, step: StepRow, left: str = WORKER_STOPPED) -> None:
-    """`still_held`, or `Restart` saying `left`."""
-    if not await still_held(session, step):
-        raise Restart(left)
 
 
 @dataclass(frozen=True)

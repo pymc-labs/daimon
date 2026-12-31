@@ -18,16 +18,7 @@ from daimon.core.tool_safety import classify_tool
 from daimon.core.workflows import asks, engine, gate, people
 from daimon.core.workflows.access import Who, rights_of
 from daimon.core.workflows.expressions import ExpressionError, render
-from daimon.core.workflows.runs import (
-    ENGINE,
-    Park,
-    Sessions,
-    StepWork,
-    key_of,
-    maker_of,
-    must_hold,
-    still_held,
-)
+from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of, maker_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.step_calls import call_text
 from daimon.core.workflows.taint import NOT_CONNECTED, action_policy
@@ -373,7 +364,6 @@ async def review_proposals(
         return None
     if outcome is not None and node.review == "auto" and not exposed(work):
         async with sm.begin() as s:
-            await must_hold(s, work.step)
             await workflow_proposals.decide_proposals(
                 s, work.step.id, approved=[p.id for p in pending], by=None, now=now
             )
@@ -549,8 +539,7 @@ async def send_approved(
 ) -> tuple[int, int, int]:
     """Send the step's approved proposals, each once, under the agent's tool rules at
     `channel`: how many went out, failed, or may have gone out (claimed by a worker lost
-    mid-send, or cut off once `tools/call` started: settled `unknown`, never sent twice).
-    Only the step's current claim starts a send; how one it started went is always kept."""
+    mid-send, or cut off once `tools/call` started: settled `unknown`, never sent twice)."""
     async with sm() as s:
         approved = [
             p
@@ -561,7 +550,6 @@ async def send_approved(
     for proposal in approved:
         if proposal.sent_at is not None:
             async with sm.begin() as s:
-                await must_hold(s, work.step)
                 await workflow_proposals.settle_proposal(
                     s, proposal.id, status="unknown", result={"error": LOST_SEND}, now=now
                 )
@@ -580,8 +568,6 @@ async def send_approved(
             async def claim(proposal_id: uuid.UUID = proposal.id) -> bool:
                 nonlocal claimed
                 async with sm.begin() as s:
-                    if not await still_held(s, work.step):
-                        return False
                     if not await workflow_proposals.claim_send(s, proposal_id, now=now):
                         return False
                     await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
@@ -608,8 +594,6 @@ async def send_approved(
                 status = "unknown" if err.sent else "failed"
                 result = {"error": str(err) if err.sent else f"{err} {err.step}".strip()}
         async with sm.begin() as s:
-            if not claimed:
-                await must_hold(s, work.step)
             await workflow_proposals.settle_proposal(
                 s, proposal.id, status=status, result=result, now=now, claimed=claimed
             )

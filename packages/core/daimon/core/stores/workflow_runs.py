@@ -782,11 +782,12 @@ async def set_attempt_session(
     now: datetime,
     first_only: bool = False,
 ) -> bool:
-    """Saved before the first send, so a lost worker's successor can reattach. Only a running
-    attempt takes one, and with `first_only` only its first; whether it was saved."""
-    wanted = [WorkflowAttempt.id == attempt_id, WorkflowAttempt.status == "running"]
+    """Saved before the first send, so a lost worker's successor can reattach. A deciding
+    attempt (`first_only`) takes one only while it runs and only its first; whether it was
+    saved."""
+    wanted = [WorkflowAttempt.id == attempt_id]
     if first_only:
-        wanted.append(WorkflowAttempt.session_id.is_(None))
+        wanted += [WorkflowAttempt.status == "running", WorkflowAttempt.session_id.is_(None)]
     result = await session.execute(
         update(WorkflowAttempt).where(*wanted).values(session_id=session_id, send_intent_at=now)
     )

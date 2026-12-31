@@ -5,14 +5,28 @@ from __future__ import annotations
 import json
 import subprocess
 import uuid
+from collections.abc import Sequence
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from anthropic.types.beta import FileMetadata
+from anthropic.types.beta.beta_managed_agents_file_resource_params import (
+    BetaManagedAgentsFileResourceParams,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
+    BetaManagedAgentsSpanModelRequestEndEvent,
+)
+from daimon.core import usage_recording
+from daimon.core._models import WorkflowAttempt
 from daimon.core.config import Settings
+from daimon.core.long_job_models import LongJob
+from daimon.core.long_jobs import WorkerVanished
+from daimon.core.long_jobs_ma import ManagedLongJobPort
+from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.code_step import (
@@ -21,6 +35,7 @@ from daimon.core.workflows.code_step import (
     CodeJob,
     CodeResult,
     CodeStepExecutor,
+    CodeWorkerFailed,
     code_command,
     input_name,
     read_result,
@@ -38,8 +53,9 @@ from mux.testing.drivers.anthropic.ma import (
     json_body,
     list_response,
 )
-from mux.testing.drivers.anthropic.ma_models import ma_session
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_fan_out import spend_caller, spent_caller
@@ -235,6 +251,82 @@ async def test_a_lost_worker_with_no_saved_session_keeps_its_attempt(
     async with world.sm() as s:
         attempts = await workflow_runs.list_attempts(s, again.step.id)
     assert first is not None and [a.id for a in attempts] == [first.id], attempts
+
+
+async def test_a_code_step_cancelled_before_its_session_is_saved_keeps_its_spend(
+    db_session: AsyncSession,
+) -> None:
+    """Its worker already runs, so what that costs still belongs to the attempt and the step."""
+    nodes = {"c": {"kind": "code", "source": "print(1)", "next": "f"}, "f": {"kind": "finish"}}
+    world = await make_world(db_session, nodes, "c")
+    world.settings = code_on(world.settings)
+    run = await world.run()
+    claimed = await world.claim(run.id, "c")
+    async with world.sm() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+        spec = await runs.spec_of(s, run)
+    assert attempt is not None
+
+    class Port(ManagedLongJobPort):
+        async def create_or_find(
+            self, job: LongJob, mounts: Sequence[BetaManagedAgentsFileResourceParams] = ()
+        ) -> str:
+            await runs.cancel_run(
+                world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW
+            )
+            return "ses_code"
+
+        async def has_started(self, job: LongJob) -> bool:
+            return False
+
+        async def drive(self, job: LongJob, **_: object) -> None:
+            await usage_recording.record_turn_usage(
+                sessionmaker=world.sm,
+                tenant_id=world.tenant_id,
+                platform_user_id=None,
+                managed_session_id=job.worker_session_id,
+                model_id="claude-opus-4-7",
+                event=BetaManagedAgentsSpanModelRequestEndEvent(
+                    id="evt_1",
+                    is_error=False,
+                    model_request_start_id="start",
+                    model_usage=ma_model_usage(input_tokens=1000, output_tokens=100),
+                    processed_at=NOW + timedelta(seconds=30),
+                    type="span.model_request_end",
+                ),
+                pricing=MODEL_PRICING["claude-opus-4-7"],
+                workflow_run_id=run.id,
+            )
+            raise WorkerVanished
+
+        async def settle(self, job: LongJob) -> None: ...
+
+        async def archive(self, job: LongJob) -> None: ...
+
+    class Worker(ManagedCodeWorker):
+        def port(self) -> ManagedLongJobPort:
+            return Port(self.client, self.sm, self.settings)
+
+    async def targets(_work: runs.StepWork) -> tuple[str, str]:
+        return "agent_1", "env_1"
+
+    router = MARouter()
+    router.add_agent(ma_agent(id="agent_1", version=3))
+    router.add_environment(ma_environment(id="env_1"))
+    client = build_fake_anthropic(router.dispatch)
+    work = runs.StepWork(run, claimed.step, spec.nodes["c"], spec, 1, {})
+    job = CodeJob(run.id, claimed.step.id, attempt.id, "true", "n", 60, False)
+    try:
+        with pytest.raises(CodeWorkerFailed):
+            await Worker(client, world.sm, world.settings, targets, clock=lambda: NOW)(work, job)
+    finally:
+        await client.close()
+    async with world.sm() as s:
+        spent = await s.scalar(
+            select(WorkflowAttempt.cost_usd).where(WorkflowAttempt.id == attempt.id)
+        )
+    step = (await world.steps(run.id))["c"]
+    assert (step.cost_usd, spent) == (Decimal("0.0075"), Decimal("0.0075"))
 
 
 async def test_the_worker_is_stamped_for_the_run_step_and_person(
