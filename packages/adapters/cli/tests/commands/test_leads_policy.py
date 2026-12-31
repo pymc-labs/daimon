@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -36,8 +36,9 @@ class _Store:
     async def policy(self) -> IntakePolicy:
         return _Store.stored
 
-    async def set_policy(self, policy: IntakePolicy) -> None:
-        _Store.stored = policy
+    async def update_policy(self, change: Callable[[IntakePolicy], IntakePolicy]) -> IntakePolicy:
+        _Store.stored = change(_Store.stored)
+        return _Store.stored
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +90,55 @@ def test_options_merge_and_clear_stands_alone() -> None:
     assert _Store.stored == IntakePolicy()
 
 
+def test_held_owners_can_be_set_displayed_preserved_and_cleared() -> None:
+    tenant = str(uuid.uuid4())
+    run = CliRunner().invoke
+    args = ["policy", tenant]
+    added = run(leads.leads_app, [*args, "--held-owner", "legal=42,43"])
+    assert added.exit_code == 0, added.output
+    assert "Held legal: 42, 43" in added.output
+    for extra in (
+        [],
+        ["--owner", "400", "--inbox-sender", "github.com", "--deals-from-posts"],
+        ["--route", "course=77"],
+        ["--no-route", "course", "--own-deals"],
+    ):
+        shown = run(leads.leads_app, [*args, *extra])
+        assert shown.exit_code == 0, shown.output
+        assert "Held legal: 42, 43" in shown.output
+        assert _Store.stored.model_dump()["held_user_ids"] == {"legal": ("42", "43")}
+    repeated = run(leads.leads_app, [*args, "--held-owner", "legal=42", "--held-owner", "legal=43"])
+    assert repeated.exit_code == 2, repeated.output
+    assert "Give each kind once: legal=ID,ID names several people." in repeated.output
+    assert _Store.stored.held_user_ids == {"legal": ("42", "43")}
+    for bad_id in ("0", "042", "٤٢", "18446744073709551616", "42,,43", "abc"):
+        refused = run(leads.leads_app, [*args, "--held-owner", f"legal={bad_id}", "--owner", "500"])
+        assert refused.exit_code == 2, refused.output
+        assert "Use valid Discord user IDs for held mail recipients." in refused.output
+        assert _Store.stored.model_dump()["held_user_ids"] == {"legal": ("42", "43")}
+        assert _Store.stored.owner_user_ids == ("400",)
+    cleared = run(leads.leads_app, [*args, "--held-owner", "legal="])
+    assert cleared.exit_code == 0, cleared.output
+    assert "Held legal: the usual recipients" in cleared.output
+    assert _Store.stored.model_dump()["held_user_ids"] == {}
+
+
+@pytest.mark.parametrize("first", ["owner", "held-owner"])
+def test_policy_keeps_both_kinds_of_recipients(first: str) -> None:
+    tenant = str(uuid.uuid4())
+    run = CliRunner().invoke
+    options = {
+        "owner": ["--owner", "400"],
+        "held-owner": ["--held-owner", "legal=42"],
+    }
+    second = "held-owner" if first == "owner" else "owner"
+    for option in (first, second):
+        result = run(leads.leads_app, ["policy", tenant, *options[option]])
+        assert result.exit_code == 0, result.output
+    assert _Store.stored.owner_user_ids == ("400",)
+    assert _Store.stored.held_user_ids == {"legal": ("42",)}
+
+
 def test_failed_delivery_command_prints_populated_and_empty_lists(
     db_nullpool_engine: AsyncEngine, db_clean: None, _offline: dict[str, Any]
 ) -> None:
@@ -118,7 +168,8 @@ def test_failed_delivery_command_prints_populated_and_empty_lists(
         source = LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-message-id"
         )
-        await store.capture_named_hold(config, source, "legal", ("8",))
+        await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+        await store.capture_named_hold(config, source, "legal")
         now = datetime.now(UTC)
         item = await claim(sessions, tenant.id, store.digest_of(source), "8", now)
         assert item is not None

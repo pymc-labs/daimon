@@ -197,14 +197,23 @@ async def wait_for_pg_blocker[T](
     work: asyncio.Future[T] | None = None,
     boundary: str,
     waiter: int | None = None,
+    count: int = 1,
 ) -> None:
-    """See a live lock wait; fail if a supplied worker ends without one."""
+    """See distinct backends waiting on the holder, including its lock queue."""
     statement = (
         text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
         if waiter is not None
-        else text(
-            "SELECT count(*) FROM pg_stat_activity WHERE :blocker = ANY(pg_blocking_pids(pid))"
-        )
+        else text("""
+            WITH RECURSIVE blocked(pid) AS (
+                SELECT CAST(:blocker AS integer)
+                UNION
+                SELECT activity.pid
+                FROM pg_stat_activity AS activity
+                JOIN blocked ON blocked.pid = ANY(pg_blocking_pids(activity.pid))
+                WHERE activity.wait_event_type = 'Lock'
+            )
+            SELECT count(*) - 1 FROM blocked
+        """)
     )
     params = {"blocker": blocker, "waiter": waiter}
     async with hang_limit(boundary):
@@ -216,6 +225,7 @@ async def wait_for_pg_blocker[T](
             # pg_stat_activity is fixed at a transaction's first read. Each poll must
             # close its transaction so a backend that connected later can appear.
             async with sessions() as watcher:
-                if await watcher.scalar(statement, params):
+                blocked = await watcher.scalar(statement, params)
+                if blocked is not None and blocked >= count:
                     return
             await asyncio.sleep(0.01)
