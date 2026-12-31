@@ -52,6 +52,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_thread_session,
 )
+from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -301,10 +302,12 @@ async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(
 
 
 @pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])
+@pytest.mark.parametrize("channel_choices", [True, False])
 async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     db_session: AsyncSession,
     backend: str,
     allowed: bool,
+    channel_choices: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
@@ -332,6 +335,10 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
         previous_local=None,
         created_at=datetime.now(UTC),
     )
+    settings = bare_settings()
+    settings = settings.model_copy(
+        update={"turn": settings.turn.model_copy(update={"channel_backends": channel_choices})}
+    )
     items = await check_backend(
         db_session,
         CheckContext(
@@ -340,6 +347,7 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
                 tenant.id, routing_name="Agent One", agent_id="agent-1", names=("Agent One",)
             ),
             planned=proposed,
+            settings=settings,
         ),
         tenant_id=tenant.id,
         target=backend,
@@ -349,9 +357,9 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     saved = saved_rows[0]
     creation = next(item for item in items if item.section == "private_job_creation")
     assert creation.verdict == ("listed" if allowed else "breaks")
-    assert saved.verdict == ("unknown" if allowed else "breaks")
+    assert saved.verdict == ("breaks" if not allowed and channel_choices else "unknown")
     assert "can save a private job" in creation.reason
-    if not allowed:
+    if not allowed and channel_choices:
         assert "starts a new private conversation" in saved.reason
         assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
         assert check_blocks([saved])

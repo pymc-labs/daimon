@@ -653,7 +653,11 @@ async def check_backend(
                 continue
             async with revision_view(session, proposed):
                 saved_private_allowed = (
-                    await private_job_save_allowed(session, routine) if routine.private else True
+                    await private_job_save_allowed(session, routine)
+                    if routine.private
+                    and context.settings is not None
+                    and context.settings.turn.channel_backends
+                    else None
                 )
                 admission_facts = None
                 if not routine.private:
@@ -681,9 +685,9 @@ async def check_backend(
             jobs.append(
                 row(
                     "jobs",
-                    "private_job" if not saved_private_allowed else "routine",
+                    "private_job" if saved_private_allowed is False else "routine",
                     str(routine.id),
-                    "breaks" if not saved_private_allowed else "unknown",
+                    "breaks" if saved_private_allowed is False else "unknown",
                     f"{routine.name}; {place}; model provider now {before}; "
                     "this job starts a new private conversation whose choice cannot be read here.",
                 )

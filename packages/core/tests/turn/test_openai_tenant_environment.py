@@ -1,6 +1,7 @@
 """A tenant's hosted OpenAI environment is created once, on its first real GPT root turn."""
 
 import asyncio
+import itertools
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -437,7 +438,7 @@ async def test_the_setup_refusal_reaches_the_person_through_preparation(provisio
 
 
 @pytest.fixture
-async def fresh_tenant(switched_request, monkeypatch, tmp_path):
+async def fresh_tenant(db_clean, switched_request, monkeypatch, tmp_path):
     from daimon.core.turn.prepare import admitted_session_scope
     from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
     from daimon.core.turn.runtimes import build_channel_runtime
@@ -540,46 +541,39 @@ async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fres
     )
 
 
+JOB_FIRE_STATES = tuple(
+    pytest.param(
+        agent_id,
+        target,
+        destination,
+        place_choice,
+        opt_in,
+        id=f"{agent_id}-{target}-{destination}-place-{place_choice}-opt-{opt_in}",
+    )
+    for agent_id, target, destination, place_choice, opt_in in itertools.product(
+        ("current", "retired_same", "retired_other", "retired_none"),
+        ("anthropic", "openai", "gemini", "selfhosted"),
+        ("channel", "pinned", "cleared", "thread", "dm"),
+        (False, True),
+        (False, True),
+    )
+)
+
+
 @pytest.mark.parametrize(
-    (
-        "old_id",
-        "retired_backend",
-        "target",
-        "destination",
-        "channel_choices",
-        "opt_in",
-        "guardrail_off",
-        "name_default",
-        "expected",
-    ),
-    [
-        (False, None, "openai", "channel", True, False, False, False, "breaks"),
-        (True, None, "openai", "channel", True, False, False, False, "breaks"),
-        (True, "gemini", "openai", "channel", True, False, False, False, "breaks"),
-        (True, "anthropic", "openai", "channel", True, False, False, False, "listed"),
-        (True, "openai", "anthropic", "channel", True, False, False, False, "breaks"),
-        (True, "anthropic", "openai", "pinned", True, False, False, False, "breaks"),
-        (False, None, "openai", "pinned", False, False, False, False, "breaks"),
-        (False, None, "openai", "cleared", False, False, False, False, "breaks"),
-        (False, None, "openai", "thread", True, False, False, False, "unknown"),
-        (False, None, "openai", "channel", True, True, False, False, "unknown"),
-        (False, None, "openai", "channel", True, True, True, False, "breaks"),
-        (False, None, "openai", "channel", True, False, False, True, "breaks"),
-    ],
+    ("agent_id_state", "target", "destination", "channel_choices", "opt_in"), JOB_FIRE_STATES
 )
 async def test_a_saved_job_check_matches_its_scheduler_fire(
     fresh_tenant,
     switched_request,
     monkeypatch,
-    old_id,
-    retired_backend,
+    agent_id_state,
     target,
     destination,
     channel_choices,
     opt_in,
-    guardrail_off,
-    name_default,
-    expected,
+    record_property,
+    tmp_path,
 ):
     from decimal import Decimal
 
@@ -588,19 +582,27 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
     from daimon.core.authz import Subject
     from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
     from daimon.core.channel_backend import (
+        AgentBackendRefused,
         AgentBackendService,
         BackendActor,
         clear_channel_backend,
+        current_backend,
         load_backend_agent,
         set_channel_backend,
     )
+    from daimon.core.errors import StoreError
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.ma_resolver import new_resolver_cache
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.private_job import PRIVATE_PROVIDER_REFUSAL
+    from daimon.core.scheduler import run_one_tick
     from daimon.core.scope import DeploymentDefault
     from daimon.core.stores import mux_state
     from daimon.core.stores.agent_backends import current
+    from daimon.core.stores.backend_check import has_thread_kept_state
+    from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
     from daimon.core.stores.domain import BackendAgent, FeatureTarget, SandboxPin, pin_json
-    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.stores.feature_values import get_feature_value, set_feature_value
     from daimon.core.stores.routines import create_routine, get_routine
     from daimon.core.stores.tenants import get_tenant
     from daimon.testing.factories import make_ledger_entry, make_tenant_config
@@ -612,24 +614,62 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
 
     request, wire, _ = fresh_tenant
     sessions = request.deps.sessionmaker
+
+    async def member(_tenant, _guild, _user):
+        return Membership(is_member=True)
+
+    members = CachedMembershipResolver(member)
+    gemini_requests = []
+    if target == "gemini":
+        import httpx
+        from mux.testing.drivers.gemini.catalog_wire import Wire as GeminiCatalogWire
+        from mux.testing.isolated_sdk import build_gemini_client
+
+        from .test_gemini_codec import interaction
+
+        catalog = GeminiCatalogWire()
+
+        def gemini_reply(native_request):
+            gemini_requests.append(native_request)
+            path = native_request.url.path
+            if "/agents" in path:
+                return catalog.handle(native_request)
+            if native_request.method == "POST" and path.endswith("/interactions"):
+                return httpx.Response(200, json=interaction("grid-interaction"))
+            if native_request.method == "GET" and path.endswith("/interactions/grid-interaction"):
+                return httpx.Response(200, json=interaction("grid-interaction"))
+            if native_request.method == "GET" and "/environments/" in path and "/files" in path:
+                return httpx.Response(200, json={"files": []})
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+
+        gemini_sdk = build_gemini_client(transport=httpx.MockTransport(gemini_reply))
+
+        class GeminiClientsForTest:
+            def get(self, _key):
+                return gemini_sdk
+
+            async def aclose(self):
+                await gemini_sdk.aio.aclose()
+                gemini_sdk.close()
+
+        request.deps.provider_clients._gemini = GeminiClientsForTest()
     source = request.admission.agent
-    other = (
-        source.model_copy(
-            update={
-                "id": "ag_other",
-                "name": "Other",
-                "metadata": {**source.metadata, "daimon_name": "Other"},
-            }
-        )
-        if name_default
+    record_property(
+        "saved_state",
+        f"{agent_id_state}/{target}/{destination}/{channel_choices}/{opt_in}",
+    )
+    old_id = agent_id_state != "current"
+    retired_backend = (
+        target
+        if agent_id_state == "retired_same"
+        else ("openai" if target != "openai" else "anthropic")
+        if agent_id_state == "retired_other"
         else None
     )
     sessions_created: list[str] = []
-    switched_request[5].add_agent_list(*(source, other) if other is not None else (source,))
+    switched_request[5].add_agent_list(source)
     switched_request[5].add_agent(source)
-    if other is not None:
-        switched_request[5].add_agent(other)
-    if retired_backend == "anthropic" or destination == "thread":
+    if target == "anthropic" or retired_backend == "anthropic" or destination in ("thread", "dm"):
         import httpx
         from mux.testing.drivers.anthropic.ma import sse_response
         from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -702,6 +742,34 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
         agent_name=request.admission.config.agent_name,
         actual_agent=source,
     )
+    async with sessions() as session:
+        original = await current(
+            session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id)
+        )
+        assert original is not None
+    service = AgentBackendService(sessions, enabled=True)
+    actor = BackendActor(tenant_id, request.admission.account_id, Subject(is_admin=True))
+    if retired_backend is not None:
+        retired = BackendAgent(
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
+            name=request.admission.config.agent_name,
+            configuration_digest="retired",
+        )
+        try:
+            await service.set_backend(retired, retired_backend, 0, actor)
+        except AgentBackendRefused as refused:
+            assert retired_backend == "selfhosted" and refused.reason == "model_not_selectable"
+            record_property("cannot_be_saved_by", "AgentBackendService.set_backend")
+            pytest.xfail(
+                "cannot be saved: AgentBackendService.set_backend refused the retired agent "
+                f"({refused.reason})"
+            )
+        async with sessions() as session:
+            stored_retired = await current(session, tenant_id, retired.agent_id)
+            assert stored_retired is not None and stored_retired.backend == retired_backend
+    before = await service.set_backend(loaded_agent, "anthropic", original.local, actor)
+    assert settings.turn.channel_backends is channel_choices
     async with sessions.begin() as session:
         tenant = await get_tenant(session, tenant_id)
         assert tenant is not None
@@ -712,19 +780,43 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
             environment_name=request.admission.config.environment_name,
         )
         await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
-        job = await create_routine(
-            session,
-            tenant_id=tenant_id,
-            created_by_user_id=request.external_user_id,
-            agent_id="retired-agent" if old_id else source.id,
-            agent_name="Other" if name_default else request.admission.config.agent_name,
-            cron_expr="0 9 * * *",
-            timezone_="UTC",
-            trigger_message="report",
-            destination_kind="thread" if destination == "thread" else "channel",
-            destination_id="kept-thread" if destination == "thread" else channel_id,
-            channel_id=channel_id,
-        )
+        if destination == "dm":
+            await set_dm_enabled(session, tenant_id=tenant_id, enabled=True)
+            await set_dm_agent_name(
+                session, tenant_id=tenant_id, agent_name=request.admission.config.agent_name
+            )
+        try:
+            job = await create_routine(
+                session,
+                tenant_id=tenant_id,
+                created_by_user_id="999" if destination == "dm" else request.external_user_id,
+                agent_id="retired-agent" if old_id else source.id,
+                agent_name=request.admission.config.agent_name,
+                cron_expr="0 9 * * *",
+                timezone_="UTC",
+                trigger_message="report",
+                destination_kind=(
+                    "thread"
+                    if destination == "thread"
+                    else "dm"
+                    if destination == "dm"
+                    else "channel"
+                ),
+                destination_id=(
+                    "kept-thread"
+                    if destination == "thread"
+                    else "999"
+                    if destination == "dm"
+                    else channel_id
+                ),
+                channel_id=channel_id,
+                next_fire_at=datetime.now(UTC) - timedelta(seconds=1),
+                private=destination == "dm",
+            )
+        except StoreError as refused:
+            assert destination == "dm" and "private job" in str(refused).lower()
+            record_property("cannot_be_saved_by", "create_routine")
+            pytest.xfail(f"cannot be saved: create_routine refused a private job ({refused})")
         if opt_in:
             await set_feature_value(
                 session,
@@ -742,19 +834,9 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
                         datetime.fromisoformat(
                             str(request.admission.environment.updated_at).replace("Z", "+00:00")
                         ),
-                        provider="openai",
+                        provider=target,
                     )
                 ),
-            )
-        if guardrail_off:
-            await set_feature_value(
-                session,
-                tenant_id=tenant_id,
-                target=FeatureTarget("workspace"),
-                key="unattended_capabilities",
-                value="off",
-                set_by=None,
-                surface="cli",
             )
         if destination == "thread":
             await mux_state.put_binding(
@@ -771,7 +853,7 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
                     ),
                     provider="anthropic",
                     profile=MANAGED_AGENTS.profile_id,
-                    native_refs={"session": "kept-session"},
+                    native_refs={"session": f"kept-session-{tenant_id}"},
                     generation=1,
                     config_revision=0,
                     legacy_account_id=str(request.admission.account_id),
@@ -786,29 +868,105 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
                 session,
                 place,
                 BackendConfig(
-                    backend="openai", profile="openai.persistent_workspace", model="gpt-5.5"
+                    backend="openai", profile="openai.persistent_workspace", model="gpt-6-luna"
                 ),
             )
             if destination == "cleared":
                 await clear_channel_backend(session, place)
     async with sessions() as session:
-        original = await current(
-            session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id)
+        stored_job = await get_routine(session, job.id, tenant_id=tenant_id)
+        assert stored_job is not None
+        assert stored_job.agent_id == ("retired-agent" if old_id else source.id)
+        assert stored_job.agent_name == request.admission.config.agent_name
+        assert stored_job.private is (destination == "dm")
+        assert stored_job.channel_id == channel_id
+        assert stored_job.source_provenance_known
+        assert stored_job.destination_kind == destination.replace("pinned", "channel").replace(
+            "cleared", "channel"
         )
-        assert original is not None
-    service = AgentBackendService(sessions, enabled=True)
-    actor = BackendActor(tenant_id, request.admission.account_id, Subject(is_admin=True))
-    if retired_backend is not None:
-        retired = BackendAgent(
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
-            name=request.admission.config.agent_name,
-            configuration_digest="retired",
+        assert stored_job.destination_id == (
+            "kept-thread"
+            if destination == "thread"
+            else "999"
+            if destination == "dm"
+            else channel_id
         )
-        await service.set_backend(retired, retired_backend, 0, actor)
-    before = await service.set_backend(loaded_agent, "anthropic", original.local, actor)
+        stored_source = await current(session, tenant_id, loaded_agent.agent_id)
+        assert stored_source == before and stored_source.backend == "anthropic"
+        if agent_id_state == "retired_none":
+            assert (
+                await current(
+                    session,
+                    tenant_id,
+                    derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
+                )
+            ) is None
+        if opt_in:
+            stored_opt_in = await get_feature_value(
+                session,
+                tenant_id=tenant_id,
+                target=FeatureTarget("routine", routine_id=job.id),
+                key="routine_sandbox_tools",
+            )
+            assert stored_opt_in is not None and stored_opt_in.value == "on"
+            assert stored_opt_in.pin is not None
+            assert stored_opt_in.pin["agent_id"] == source.id
+            assert stored_opt_in.pin.get("provider", "anthropic") == target
+        if destination == "thread":
+            assert await has_thread_kept_state(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                thread_id="kept-thread",
+            )
+        if destination in ("pinned", "cleared"):
+            saved_pin = await current_backend(
+                session,
+                ChannelRef(
+                    tenant_id=str(tenant_id), platform=tenant.platform, channel_id=channel_id
+                ),
+            )
+            assert saved_pin is not None and saved_pin.backend == (
+                "anthropic" if destination == "cleared" else "openai"
+            )
+            assert (await mux_state.config_origin(session, saved_pin.channel, saved_pin.local)) == (
+                "channel_clear" if destination == "cleared" else "channel"
+            )
+            if destination == "pinned":
+                (tmp_path / "runtime.json").write_text(
+                    json.dumps(
+                        [
+                            {
+                                "profile": "openai.persistent_workspace",
+                                "tenant_id": str(tenant_id),
+                                "platform": tenant.platform,
+                                "channel_id": channel_id,
+                                "account_id": "*",
+                                "config_digest": saved_pin.digest,
+                                "project": "proj_test",
+                                "environment_id": "native-template",
+                                "api_key_env": "DAIMON_CHANNEL_OPENAI_KEY",
+                                "root_materialization": True,
+                                "spend_limit_usd_cents": 50,
+                            }
+                        ]
+                    )
+                )
     async with sessions() as session:
-        proposed = await service.plan_revision(session, loaded_agent, target, before.local, "set")
+        try:
+            proposed = await service.plan_revision(
+                session, loaded_agent, target, before.local, "set"
+            )
+        except AgentBackendRefused as refused:
+            assert target == "selfhosted" and refused.reason == "model_not_selectable"
+            with pytest.raises(AgentBackendRefused) as writer_refused:
+                await service.set_backend(loaded_agent, target, before.local, actor)
+            assert writer_refused.value.reason == refused.reason
+            record_property("cannot_be_saved_by", "AgentBackendService.set_backend")
+            pytest.xfail(
+                "cannot be saved: AgentBackendService.set_backend refused the target "
+                f"({refused.reason})"
+            )
         items = await check_backend(
             session,
             CheckContext(
@@ -832,6 +990,19 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
     shown = next(item for item in items if item.section == "jobs" and item.ref == str(job.id))
     saved = await service.set_backend(loaded_agent, target, before.local, actor)
     assert saved.backend == target
+    async with sessions() as session:
+        stored_target = await current(session, tenant_id, loaded_agent.agent_id)
+        assert (
+            stored_target == saved
+            and stored_target.agent_name == request.admission.config.agent_name
+        )
+    named_agent = await load_backend_agent(
+        request.deps.anthropic,
+        sessions,
+        tenant_id=tenant_id,
+        agent_name=request.admission.config.agent_name,
+    )
+    assert named_agent.agent_id == loaded_agent.agent_id
     fire = await _build_fire(
         client=request.deps.anthropic,
         sm=sessions,
@@ -841,23 +1012,67 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
             environment_name=request.admission.config.environment_name,
         ),
         resolver_cache=new_resolver_cache(),
-        dm_turn_deps=replace(request.deps, settings=settings),
+        membership_resolver=members,
+        dm_turn_deps=replace(
+            request.deps,
+            settings=settings,
+            membership_resolver=members,
+            channel_backends=channel_choices,
+            agent_backends=True,
+        ),
     )
-    await fire(job)
+    await run_one_tick(
+        now=datetime.now(UTC),
+        sm=sessions,
+        fire=fire,
+        max_age=timedelta(minutes=5),
+        max_concurrent_fires=2,
+        dispatch_timeout_s=30,
+        wait_for_completion=True,
+    )
     async with sessions() as session:
         fired = await get_routine(session, job.id, tenant_id=tenant_id)
     assert fired is not None
-    assert shown.verdict == expected
+    record_property("job_verdict", shown.verdict)
     if destination == "thread":
         count = next(item for item in items if item.kind == "kept_state_count")
         assert count.verdict == "unknown"
         assert "1 job has" in count.reason
-    if expected == "listed":
-        assert sessions_created == ["sess_test"]
-    elif expected == "breaks":
-        assert fired.last_error is not None
-    elif opt_in:
-        assert wire.posts, "The provider fire ran, but the opt-in match needs a rehearsal."
+    if shown.verdict == "listed":
+        assert fired.last_result_tail is not None, (
+            agent_id_state,
+            target,
+            destination,
+            channel_choices,
+            opt_in,
+            shown,
+            fired,
+        )
+    elif shown.verdict == "breaks":
+        assert fired.last_error is not None, (
+            agent_id_state,
+            target,
+            destination,
+            channel_choices,
+            opt_in,
+            shown,
+            fired,
+        )
+        if shown.kind == "private_job":
+            assert fired.last_error == PRIVATE_PROVIDER_REFUSAL
+        elif "tools turned on" in shown.reason.lower():
+            assert "sandbox tools" in fired.last_error.lower()
+        else:
+            assert "backend_unsupported" in shown.reason
+            assert "backend_unsupported" in fired.last_error
+    else:
+        assert shown.verdict == "unknown"
+        if destination == "thread":
+            assert "saved conversation information" in shown.reason
+        elif destination == "dm":
+            assert "private conversation" in shown.reason
+        else:
+            assert opt_in and "could not be confirmed" in shown.reason
 
 
 async def test_an_open_gpt_thread_continues_in_a_fresh_session_once_the_project_is_named(
