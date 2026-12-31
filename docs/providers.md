@@ -17,8 +17,7 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
-| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, in Daimon's own database |
-| Memory and web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
+| Web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | Where the gateway has a search tool, as the model list shows; Daimon runs none; unattended, only in routines with sandbox tools |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
@@ -54,7 +53,6 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   OpenAI's size limit cannot hold (said once), or whose tool names clash with
   Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
-- **Without an Anthropic key:** memory, except on self-hosted.
 
 ## Route channels to a backend
 
@@ -138,15 +136,11 @@ too. With only a [self-hosted harness](self-hosted-harness.md) they live there. 
 replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
-OpenAI and Gemini memory shows as needing setup.
 
 <a id="what-daimon-adds-on-openai-and-gemini"></a>
 
 ## What Daimon adds on other providers
 
-- **Memory.** Daimon's own tools read and write the agent's shared, personal
-  and channel memory, under the same rules as on Claude. The stores live on
-  Anthropic, but a self-hosted agent's live in Daimon's own database.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
