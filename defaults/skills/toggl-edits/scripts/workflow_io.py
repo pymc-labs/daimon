@@ -12,7 +12,6 @@ import sys
 import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 # Where reply files are collected: Claude's outputs mount, else the workspace's (OpenAI, Gemini).
@@ -96,11 +95,6 @@ def fetch(method, url, headers, body=None):
             require(len(data) <= MAX_BYTES, "Response exceeds size limit")
             return data
     except HTTPError as exc:
-        if exc.code == 403 and urlsplit(url).hostname == "api.track.toggl.com":
-            raise Failure(
-                "Toggl 403: shared token owner needs workspace administrator role "
-                "and access to the entry/project; check plan and locked-entry rules"
-            ) from None
         raise Failure(
             f"Provider HTTP {exc.code}; check identity, scopes and resource access; "
             "reconcile target before retrying a write"
