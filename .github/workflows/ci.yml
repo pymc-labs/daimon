@@ -183,6 +183,9 @@ jobs:
       - name: lint test anti-patterns
         run: bash scripts/lint_anti_patterns.sh
 
+      - name: ratchet shortened test deadlines
+        run: python3 scripts/check_short_deadlines.py
+
       - name: advise on new test sleeps and short wait limits
         if: github.event_name == 'pull_request'
         # Remove this guard when --blocking is added after the advisory rollout.
