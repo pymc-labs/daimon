@@ -150,7 +150,7 @@ A claim spends an attempt even if sending stops. Retries reuse the delivery iden
 daimon leads held-issues TENANT_UUID
 ```
 
-Ordinary notice owners need channel access and [Direct messages](direct-messages.md). Workflows send one card per failing streak. Check the run and intake health before retrying.
+Ordinary owners need channel access; all notices need [Direct messages](direct-messages.md). Workflows send one card per failing streak. Check the run and intake health before retrying.
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
