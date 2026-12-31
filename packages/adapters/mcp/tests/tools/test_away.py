@@ -257,7 +257,7 @@ async def test_only_a_running_action_step_or_an_operator_token_reaches_the_tool(
                 agent_id=uuid.uuid4(),
                 label="k",
                 secret=SECRET.encode(),
-                now=dt.datetime.now(dt.UTC),
+                now=NOW,
                 ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
                 chat_execution=step,
                 surface="provider_turn" if step else None,

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.github_access_requests import AccessRequest
+
+_HEADED_SERVER: Final = re.compile(r"### .*\nServer: (.+)")
+_FOOTER_SERVER: Final = re.compile(r"-# Server: (.+)")
 
 
 @dataclass(frozen=True)
@@ -17,13 +22,56 @@ class RequestCard:
     names_repos: bool = False
 
 
-def dm_card_parts(text: str, *, server: str | None, repo_names: list[str]) -> tuple[str, str]:
+@dataclass(frozen=True)
+class ShownServer:
+    """A server's name as a posted card writes it, escapes and all: put back as it is."""
+
+    text: str
+
+
+def server_line(server: str | ShownServer | None, *, escape: Callable[[str], str] = str) -> str:
+    """`Server: Acme`, or nothing when no name is known. The whole line is escaped, not the name
+    alone, so that every card writes one name the same way."""
+    if isinstance(server, ShownServer):
+        return f"Server: {server.text}"
+    return escape(fact_lines(("Server", server)))
+
+
+def dm_card_parts(
+    text: str,
+    *,
+    server: str | ShownServer | None,
+    repo_names: list[str],
+    escape: Callable[[str], str] = str,
+) -> tuple[str, str]:
     """A card's title and body in its asker's own direct message, which say the server and the
-    repo it is about: its one reader asked for that repo."""
+    repo it is about: its one reader asked for that repo. `escape` keeps the words literal."""
     title, _, detail = text.partition("\n")
     repos = ", ".join(repo_names)
-    facts = fact_lines(("Server", server), ("Repo", None if repos in text else repos))
-    return title, "\n\n".join(part for part in (facts, detail) if part)
+    repo_line = escape(fact_lines(("Repo", None if repos in text else repos)))
+    facts = "\n".join(line for line in (server_line(server, escape=escape), repo_line) if line)
+    return escape(title), "\n\n".join(part for part in (facts, escape(detail)) if part)
+
+
+def dm_card_repos(text: str) -> list[str]:
+    """The repos `dm_card_parts` put on a card, read back from the posted card's text."""
+    line = next((line for line in text.splitlines() if line.startswith("Repo: ")), "")
+    # Discord cards escape markdown; no repo name holds a backslash.
+    return [name for name in line.removeprefix("Repo: ").replace("\\", "").split(", ") if name]
+
+
+def dm_card_server(blocks: Sequence[str]) -> ShownServer | None:
+    """The server a Discord card in a direct message names, read back from the posted card.
+
+    `blocks` are its text displays in order (`discord_card.component_text`). A request card has
+    the server right below its heading, a sign-in card first in its footer, which is a text
+    display of its own. Any other line may hold an agent's or a person's words."""
+    if not blocks:
+        return None
+    found = _HEADED_SERVER.match(blocks[0]) or (
+        _FOOTER_SERVER.match(blocks[-1]) if len(blocks) > 1 else None
+    )
+    return ShownServer(found[1]) if found else None
 
 
 def admin_step(request: AccessRequest) -> str:

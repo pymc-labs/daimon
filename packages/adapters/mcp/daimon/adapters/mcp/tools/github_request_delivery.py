@@ -227,7 +227,14 @@ async def deliver_personal_denial_card(
                 blocks=_slack_blocks(card, request_id=uuid.UUID(int=0), link_url=link_url),
             )
             return True
-    except (discord.HTTPException, SlackApiError, ToolError, ValueError):
+    except (
+        discord.HTTPException,
+        SlackApiError,
+        ClientError,
+        TimeoutError,
+        ToolError,
+        ValueError,
+    ):
         return False
     return False
 
@@ -376,7 +383,14 @@ async def deliver_shared_admin_card(
                     message_id = raw_message_id
             else:
                 return False
-        except (discord.HTTPException, SlackApiError, ValueError, KeyError):
+        except (
+            discord.HTTPException,
+            SlackApiError,
+            ClientError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+        ):
             return False
         await record_shared_card(session, request=request, message_id=message_id, mentioned=mention)
         return True
@@ -523,7 +537,14 @@ async def deliver_private_request_card(
                 message_id = str(sent.get("message_ts") or sent.get("ts") or uuid.uuid4())
             else:
                 return False
-        except (discord.HTTPException, SlackApiError, ToolError, ValueError):
+        except (
+            discord.HTTPException,
+            SlackApiError,
+            ClientError,
+            TimeoutError,
+            ToolError,
+            ValueError,
+        ):
             return False
         if not message_id:
             return False

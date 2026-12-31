@@ -84,6 +84,7 @@ from daimon.adapters.slack.boot_sweep import (
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
 from daimon.adapters.slack.channel_reads import load_channel_read_policy
+from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
 from daimon.adapters.slack.connection_cards import retire_lapsed_sign_ins
 from daimon.adapters.slack.context import (
     build_channel_context_xml,
@@ -2155,11 +2156,20 @@ class SlackApp:
             return bot_user_id
         auth_resp = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
         bot_user_id = str(auth_resp.get("user_id") or "")
-        if workspace_name := str(auth_resp.get("team") or ""):
+        workspace_name: object = auth_resp.get("team")
+        if isinstance(workspace_name, str) and workspace_name:
             self._workspace_names[team_id] = workspace_name
         if bot_user_id:
             self._bot_user_ids[team_id] = bot_user_id
         return bot_user_id
+
+    async def _workspace_name(self, team_id: str, client: AsyncWebClient) -> str | None:
+        """The workspace's name, or None when Slack does not give it: never its id."""
+        if team_id not in self._workspace_names:
+            # The SDK raises the last two for a 200 that is not a JSON object.
+            with contextlib.suppress(*CLICK_REPLY_ERRORS, AttributeError, ValueError):
+                await self._bot_user_id(team_id, client)
+        return self._workspace_names.get(team_id)
 
     def _history_page_limit(self) -> int:
         slack_settings = self.runtime.settings.slack
@@ -4125,7 +4135,7 @@ class SlackApp:
                 tenant_id=tenant_id,
                 team_id=team_id,
                 scope_id=thread_id,
-                workspace_name=self._workspace_names.get(team_id),
+                workspace_name=functools.partial(self._workspace_name, team_id, web_client),
             )
             async with self.runtime.sessionmaker() as session:
                 over = await private_chat_over(

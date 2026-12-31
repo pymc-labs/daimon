@@ -42,6 +42,7 @@ from daimon.core.stores.feature_values import get_feature_value
 from daimon.core.stores.github_access import AgentRepo
 from daimon.core.stores.github_follow_org import agent_follows
 from daimon.core.stores.github_lock_order import acquire_github_locks
+from daimon.testing.admin_facts import OWNER
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.hang_limit import hang_limit
 from pydantic import SecretStr
@@ -75,9 +76,9 @@ _CHROME = Path(
 
 
 @pytest.fixture(autouse=True)
-def _live_admin(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The platform's own admin check is not what these tests are about."""
-    monkeypatch.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
+def org_proof_on_github() -> None:
+    """Off here: the scripted GitHub of `_editor` answers the signer's org membership, so the
+    real proof runs unless a test sets its own."""
 
 
 def _installation(
@@ -257,9 +258,10 @@ async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
 async def test_follow_org_save_refuses_stored_admin_demoted_during_grants_wait(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
-    async with _editor(committing_sessionmaker, monkeypatch, [_ORG]) as editor:
-        hidden, _ = await editor.page()
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [_ORG], discord_user_id=OWNER
+    ) as editor:
+        hidden, _ = await editor.page(requester_platform_user_id=OWNER)
         async with editor.sessionmaker.begin() as writer:
             await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
             await acquire_github_locks(
@@ -286,9 +288,10 @@ async def test_follow_org_save_refuses_stored_admin_demoted_during_grants_wait(
 async def test_follow_org_demotion_during_confirmation_account_wait_is_refused(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
-    async with _editor(committing_sessionmaker, monkeypatch, [_ORG]) as editor:
-        hidden, _ = await editor.page()
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [_ORG], discord_user_id=OWNER
+    ) as editor:
+        hidden, _ = await editor.page(requester_platform_user_id=OWNER)
         async with editor.sessionmaker.begin() as writer:
             await writer.execute(
                 text("SELECT id FROM accounts WHERE id = :id FOR UPDATE"),
@@ -401,10 +404,9 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
         return httpx.Response(201, json={"token": "issued-token"})
 
     try:
-        monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
         org = _org_for_lock_wait()
-        async with _editor(sessions, monkeypatch, [org]) as editor:
-            initial, _ = await editor.page()
+        async with _editor(sessions, monkeypatch, [org], discord_user_id=OWNER) as editor:
+            initial, _ = await editor.page(requester_platform_user_id=OWNER)
             assert (await editor.save(initial, access="write", repo="101")).status_code == 200
             async with httpx.AsyncClient(transport=httpx.MockTransport(mint)) as github:
                 access = await prepare_app_access(
@@ -419,7 +421,7 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
                     cache=PermissionCache(),
                 )
                 assert access.tokens
-                hidden, page = await editor.page()
+                hidden, page = await editor.page(requester_platform_user_id=OWNER)
                 assert 'name="follow_org"' in page
                 pauses = {
                     "editor": _LockPause("workspace", asyncio.Event(), asyncio.Event()),
@@ -512,10 +514,9 @@ async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write
         )
     )
     try:
-        monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
         org = _org_for_lock_wait()
-        async with _editor(sessions, monkeypatch, [org]) as editor:
-            hidden, _ = await editor.page()
+        async with _editor(sessions, monkeypatch, [org], discord_user_id=OWNER) as editor:
+            hidden, _ = await editor.page(requester_platform_user_id=OWNER)
             pause = _LockPause("workspace", asyncio.Event(), asyncio.Event())
 
             async def save() -> httpx.Response:

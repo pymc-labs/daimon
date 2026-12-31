@@ -39,8 +39,8 @@ from daimon.core.github_connect_cards import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_panel import connect_root, requester_manages_agent
+from daimon.core.github_request_cards import server_line
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.github_access import (
     Asker,
@@ -189,7 +189,7 @@ async def _post_discord_dm_connect_card(
         if found.dm_server is None:
             # Whoever holds the link can use it, so it is never posted where others read.
             raise ToolError("GitHub setup requires the requester's own private chat.")
-        server = fact_lines(("Server", discord.utils.escape_markdown(found.dm_server)))
+        server = server_line(found.dm_server, escape=discord.utils.escape_markdown)
         parts["footer"] = "\n".join(line for line in (server, parts["footer"]) if line)
         await found.send(view=card_view(**parts, controls=card_rows([button])))
 

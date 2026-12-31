@@ -742,27 +742,32 @@ async def go_on_in_private(
     tenant_id: uuid.UUID,
     team_id: str,
     scope_id: str,
-    workspace_name: str | None = None,
+    workspace_name: Callable[[], Awaitable[str | None]],
 ) -> None:
-    """Run the queued work of the private chat `scope_id` that is its next turn."""
+    """Run the queued work of the private chat `scope_id` that is its next turn.
+
+    `workspace_name` is asked only for a card that names the workspace."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
         if row.reason == "github_access_ready":
             async with runtime.sessionmaker() as session:
                 request = await lookup_request(session, request_id=row.idempotency_key)
             if request is not None and request.status == "ready":
-                sentence = continuation_card_text(request)
-                title, body = dm_card_parts(
-                    sentence,
-                    server=workspace_name or team_id,
-                    repo_names=request.repo_names,
-                )
+                sentence, repo_names = continuation_card_text(request), request.repo_names
+
+                async def card_text() -> str:
+                    return "\n\n".join(
+                        dm_card_parts(
+                            sentence, server=await workspace_name(), repo_names=repo_names
+                        )
+                    )
+
                 await update_requester_card(
                     runtime,
                     client,
                     tenant_id=tenant_id,
                     request_id=request.id,
-                    text="\n\n".join((title, body)),
+                    text=card_text,
                     can_cancel=False,
                 )
         user_id = chat.external_user_id

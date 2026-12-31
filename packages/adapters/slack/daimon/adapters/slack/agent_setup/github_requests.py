@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import structlog
 from daimon.adapters.slack.admin import resolve_is_platform_admin
 from daimon.adapters.slack.agent_setup.github_card_ui import github_card_blocks
 from daimon.adapters.slack.agent_setup.github_link import send_link
 from daimon.adapters.slack.blockkit import notice_fields
+from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
 from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -47,8 +50,9 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.identity import find_platform_principal
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
+
+log = structlog.get_logger(__name__)
 
 
 async def _replace_card(
@@ -164,13 +168,17 @@ async def update_requester_card(
     *,
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
-    text: str,
+    text: str | Callable[[], Awaitable[str]],
     can_cancel: bool,
     link_url: str | None = None,
     link_label: str = "Get a new link",
     skip_account_id: uuid.UUID | None = None,
 ) -> bool:
-    """Post an updated ephemeral requester card at the original conversation."""
+    """Post an updated ephemeral requester card at the original conversation. A handled failure
+    to post does not stop the decision or queued work.
+
+    A `text` that has to ask Slack for something is a callable: it is awaited only for a person
+    who has a card, and before the card's lock is taken."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
         if request is None or request.tenant_id != tenant_id:
@@ -185,51 +193,56 @@ async def update_requester_card(
         )
     if delivery is None:
         return False
-    try:
-        buttons: list[dict[str, Any]] = []
-        if can_cancel or link_url:
-            if link_url:
-                buttons.append(
-                    {
-                        "type": "button",
-                        "action_id": "github_personal__open",
-                        "url": link_url,
-                        "text": {"type": "plain_text", "text": link_label},
-                    }
-                )
-            if can_cancel:
-                buttons.append(
-                    {
-                        "type": "button",
-                        "action_id": "github_request__decision",
-                        "value": f"{request_id}:cancel",
-                        "text": {"type": "plain_text", "text": "Cancel request"},
-                    }
-                )
-        blocks = github_card_blocks(text, buttons=buttons)
-        async with runtime.sessionmaker.begin() as session:
-            await lock_delivery_slot(
-                session, request_id=request_id, recipient_account_id=request.requester_account_id
+    if not isinstance(text, str):
+        text = await text()
+    buttons: list[dict[str, Any]] = []
+    if can_cancel or link_url:
+        if link_url:
+            buttons.append(
+                {
+                    "type": "button",
+                    "action_id": "github_personal__open",
+                    "url": link_url,
+                    "text": {"type": "plain_text", "text": link_label},
+                }
             )
+        if can_cancel:
+            buttons.append(
+                {
+                    "type": "button",
+                    "action_id": "github_request__decision",
+                    "value": f"{request_id}:cancel",
+                    "text": {"type": "plain_text", "text": "Cancel request"},
+                }
+            )
+    blocks = github_card_blocks(text, buttons=buttons)
+    thread_ts = real_thread_id(request.thread_id)
+    async with runtime.sessionmaker.begin() as session:
+        await lock_delivery_slot(
+            session, request_id=request_id, recipient_account_id=request.requester_account_id
+        )
+        try:
             sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=request.parent_channel_id,
-                thread_ts=real_thread_id(request.thread_id),
+                thread_ts=thread_ts,
                 user=request.requester_platform_user_id,
                 text=text,
                 blocks=blocks,
             )
             message_id = sent.get("message_ts") or sent.get("ts")
-            if isinstance(message_id, str) and message_id:
-                await record_reposted_requester_card(
-                    session,
-                    tenant_id=tenant_id,
-                    request_id=request_id,
-                    recipient_account_id=request.requester_account_id,
-                    message_id=message_id,
-                )
-        return True
-    except SlackApiError:
-        return False
+        # The SDK raises the last two for a 200 that is not a JSON object.
+        except (*CLICK_REPLY_ERRORS, AttributeError, ValueError) as err:
+            log.info("slack.github_request.card_not_changed", error=str(err))
+            return False
+        if isinstance(message_id, str) and message_id:
+            await record_reposted_requester_card(
+                session,
+                tenant_id=tenant_id,
+                request_id=request_id,
+                recipient_account_id=request.requester_account_id,
+                message_id=message_id,
+            )
+    return True
 
 
 async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:

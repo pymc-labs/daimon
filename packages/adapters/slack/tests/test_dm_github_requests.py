@@ -14,8 +14,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import httpx
 import pytest
+import yarl
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -72,6 +74,23 @@ SITE = "acme/site"
 def private_posts(scene: Scene) -> list[dict[str, Any]]:
     posts: list[Any] = scene.slack.mock.requests.get(("POST", _EPHEMERAL_URL), [])
     return [post.kwargs["json"] for post in posts]
+
+
+def _answer(scene: Scene, method: str, bad: object) -> None:
+    """Every call of `method` fails in transport, or gets this 200; bytes are a file."""
+    if isinstance(bad, Exception):
+        scene.slack.fail(method, bad)
+    elif isinstance(bad, bytes):
+        scene.slack.answer(method, bad.decode(), content_type="application/gzip")
+    else:
+        scene.slack.answer(method, bad)
+
+
+def _name_lookups(scene: Scene) -> int:
+    calls: list[Any] = scene.slack.mock.requests.get(
+        ("POST", yarl.URL("https://slack.com/api/auth.test")), []
+    )
+    return len(calls)
 
 
 def reached(scene: Scene, channel: str) -> list[str]:
@@ -251,6 +270,87 @@ async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(
     card = "\n".join(reached(scene, "D_MEMBER"))
     assert "✓ helper is continuing." in card
     assert "An admin added" not in card and "access is ready" not in card
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), aiohttp.ClientError("connection lost"), ["malformed"], b"malformed"],
+    ids=["timeout", "disconnected", "not_an_object", "binary"],
+)
+async def test_the_queued_work_runs_once_when_its_card_cannot_be_posted(
+    scene: Scene, failure: Exception | list[str] | bytes
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member")
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await ready_and_continue(session, tenant_id=scene.tenant_id, request_id=request.id)
+    _answer(scene, "chat.postEphemeral", failure)
+    said = await chat.poll()
+    assert len(private_posts(scene)) == 1, "the card was tried"
+    async with scene.runtime.sessionmaker() as session:
+        wake = await get_continuation(session, idempotency_key=request.id)
+    assert wake is not None
+    assert (len(said), wake.status, wake.skip_reason, wake.attempts) == (1, "delivered", None, 1)
+    assert ANSWER in said[0]
+    assert await chat.poll() == []
+
+
+@pytest.mark.parametrize(
+    ("lookup", "card"),
+    [
+        ("Acme", "✓ helper is continuing.\n\nServer: Acme\nRepo: acme/site"),
+        (None, "✓ helper is continuing.\n\nRepo: acme/site"),
+        (TimeoutError(), "✓ helper is continuing.\n\nRepo: acme/site"),
+        (aiohttp.ClientError("connection lost"), "✓ helper is continuing.\n\nRepo: acme/site"),
+        ({"ok": True, "team": ["Acme"]}, "✓ helper is continuing.\n\nRepo: acme/site"),
+        ({"ok": True, "team": {"name": "Acme"}}, "✓ helper is continuing.\n\nRepo: acme/site"),
+        # A 200 that is no JSON object, and one that is a file: the SDK raises neither as its own.
+        (["malformed"], "✓ helper is continuing.\n\nRepo: acme/site"),
+        (b"malformed", "✓ helper is continuing.\n\nRepo: acme/site"),
+    ],
+    ids=[
+        "named",
+        "refused",
+        "timeout",
+        "disconnected",
+        "team_list",
+        "team_object",
+        "not_an_object",
+        "binary",
+    ],
+)
+async def test_a_card_after_a_restart_names_the_workspace_or_leaves_the_line_out(
+    scene: Scene, lookup: str | Exception | dict[str, Any] | list[str] | bytes | None, card: str
+) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member", person_wait=True)
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await ready_and_continue(session, tenant_id=scene.tenant_id, request_id=request.id)
+    assert chat.app._workspace_names == {}, "no event since the start"  # pyright: ignore[reportPrivateUsage]
+    if isinstance(lookup, Exception | dict | list | bytes):
+        _answer(scene, "auth.test", lookup)
+    else:
+        scene.slack.answer(
+            "auth.test",
+            {"ok": True, "team": lookup, "user_id": "UBOT"}
+            if lookup
+            else {"ok": False, "error": "ratelimited"},
+        )
+    assert ANSWER in "\n".join(await chat.poll()), "the queued work ran"
+    [post] = private_posts(scene)
+    assert post["text"] == card
+    assert _name_lookups(scene) == 1
+
+
+async def test_no_name_is_looked_up_when_the_person_has_no_card(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    request = await ask(chat, "member", person_wait=True)
+    async with scene.runtime.sessionmaker.begin() as session:
+        # The first card could not be posted: the request waits without a delivery row.
+        await session.execute(text("DELETE FROM github_access_request_deliveries"))
+        assert await ready_and_continue(session, tenant_id=scene.tenant_id, request_id=request.id)
+    assert ANSWER in "\n".join(await chat.poll()), "the queued work ran"
+    assert private_posts(scene) == [] and _name_lookups(scene) == 0
 
 
 async def test_sign_in_wake_does_not_become_an_admin_action_after_mode_changes(

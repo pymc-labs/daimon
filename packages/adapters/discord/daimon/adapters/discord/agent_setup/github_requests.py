@@ -16,9 +16,11 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
+from daimon.core.github_request_cards import dm_card_parts, dm_card_repos, dm_card_server
 from daimon.core.github_request_decisions import (
     DECLINED,
     WAITING,
@@ -260,10 +262,20 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             async with runtime.sessionmaker() as session:
                 tenant = await get_tenant(session, tenant_id)
             name = server_name(interaction.client, tenant.external_id) if tenant else None
+            # A denial saves no request: only the pressed card knows which repo it was about,
+            # and which server while the bot's own list of servers is still empty.
+            message = interaction.message
+            pressed = component_text(message.components if message else [])
+            title, detail = dm_card_parts(
+                "Link GitHub.\nOpen GitHub to link your account.",
+                server=name or dm_card_server(pressed),
+                repo_names=dm_card_repos("\n".join(pressed)),
+                escape=discord.utils.escape_markdown,
+            )
             await interaction.edit_original_response(
-                view=github_card(
-                    f"Server: {name or 'your server'}\n"
-                    "Link GitHub. Open GitHub to link your account.",
+                view=card_view(
+                    detail,
+                    title=title,
                     controls=card_rows(
                         [
                             discord.ui.Button(

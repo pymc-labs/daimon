@@ -21,6 +21,7 @@ conversations are ended.
 Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
+
 ### What a person sees
 
 When Daimon cannot identify a person's GitHub account, it asks them to link it.

@@ -21,6 +21,7 @@ from typing import Any
 import asyncpg
 import discord.http
 import pytest
+from aiohttp import ClientConnectionError
 from aioresponses import CallbackResult, aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -42,6 +43,7 @@ from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     _thread_lock_key,
+    get_delivery,
     list_asker_requests,
     lookup_request,
     request_access,
@@ -71,6 +73,11 @@ from .test_own_dm_cards import _github_runtime, _turn, _words
 from .test_own_dm_cards import chat as chat
 
 SITE = "acme/site"
+#: The platform never answered: neither error is the platform's own refusal.
+UNREACHABLE = [
+    pytest.param(TimeoutError(), id="timeout"),
+    pytest.param(ClientConnectionError("gone"), id="disconnected"),
+]
 STEP = (
     "Ask an admin of this server to run /github connect there and add acme/site to Researcher. "
     "Researcher goes on here by itself once it is added."
@@ -139,6 +146,21 @@ def _capture_dm(
     sent: dict[str, Any] = {}
     chat.handler = handler
     return made
+
+
+async def _saved_with_card(dm: Dm, result: GitHubRequestResult, message_id: str | None) -> None:
+    """The request waits, and only a card that was posted has a delivery row."""
+    assert result.request_id is not None
+    async with dm.runtime.session_factory() as session:
+        saved = await lookup_request(session, request_id=result.request_id)
+        delivery = await get_delivery(
+            session,
+            tenant_id=dm.auth.tenant_id,
+            request_id=result.request_id,
+            recipient_account_id=dm.auth.account_id,
+        )
+    assert saved is not None and saved.status == "open"
+    assert (delivery.message_id if delivery else None) == message_id
 
 
 def admin(dm: Dm) -> None:
@@ -261,16 +283,22 @@ async def test_on_room_admin_mention_cap_does_not_claim_an_admin_was_asked(
     assert dm.words("9102") == "### The request was posted without notifying an admin."
 
 
+@pytest.mark.parametrize("post_error", [pytest.param(None, id="refused"), *UNREACHABLE])
 async def test_on_room_failed_admin_card_does_not_claim_an_admin_was_asked(
-    person_dm: Dm, chat: Any
+    person_dm: Dm, chat: Any, post_error: Exception | None
 ) -> None:
     dm = person_dm
     await _room_with_visible_admin(dm, chat)
-    chat.fail_posts = 1
+    chat.fail_posts, chat.post_error = 1, post_error
     result = await dm.ask()
     assert chat.fail_posts == 0
     assert result.status == "no_admin"
     assert result.message == "No admin is available. Ask an admin to run /github."
+    assert result.request_id is not None
+    async with dm.runtime.session_factory() as session:
+        saved = await lookup_request(session, request_id=result.request_id)
+    assert saved is not None and saved.status == "open"
+    assert (saved.admin_card_message_id, saved.admin_notified_at) == (None, None)
 
 
 @pytest.mark.parametrize("room", [False, True])
@@ -322,9 +350,22 @@ async def test_on_dm_admin_wait_daily_cap_and_confirmation_reask(person_dm: Dm) 
         ("refused", "This GitHub account doesn't have access", ("Use another GitHub account",)),
     ],
 )
-@pytest.mark.parametrize("can_post", [True, False])
+@pytest.mark.parametrize(
+    ("can_post", "post_error"),
+    [
+        pytest.param(True, None, id="posted"),
+        pytest.param(False, None, id="refused"),
+        *(pytest.param(False, *error.values, id=error.id) for error in UNREACHABLE),
+    ],
+)
 async def test_person_rows_use_the_own_dm_card_and_keep_the_tool_answer(
-    person_dm: Dm, chat: Any, case: str, sentence: str, buttons: tuple[str, ...], can_post: bool
+    person_dm: Dm,
+    chat: Any,
+    case: str,
+    sentence: str,
+    buttons: tuple[str, ...],
+    can_post: bool,
+    post_error: Exception | None,
 ) -> None:
     dm = person_dm
     await person_mode(dm)
@@ -359,7 +400,9 @@ async def test_person_rows_use_the_own_dm_card_and_keep_the_tool_answer(
                     repo_id=701, level="read", checked_at=now,
                     fresh_until=now + timedelta(hours=1),
                 )  # fmt: skip
-    if not can_post:
+    if post_error is not None:
+        chat.fail_posts, chat.post_error = 1, post_error
+    elif not can_post:
         chat.member = 10007
     result = await dm.ask()
     if can_post:
@@ -383,6 +426,9 @@ async def test_person_rows_use_the_own_dm_card_and_keep_the_tool_answer(
     assert result.message == expected_message, (
         "a failed post must still give the agent the row's sentence"
     )
+    assert chat.fail_posts == 0
+    if case != "refused":
+        await _saved_with_card(dm, result, "9101" if can_post else None)
     if case == "refused":
         assert "doesn't have the access" in result.message
         async with dm.runtime.session_factory() as session:
@@ -925,13 +971,21 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
         ("refused", "This GitHub account doesn't have access", {"Use another GitHub account"}),
     ],
 )
-@pytest.mark.parametrize("can_post", [True, False])
+@pytest.mark.parametrize(
+    ("can_post", "post_error"),
+    [
+        pytest.param(True, None, id="posted"),
+        pytest.param(False, None, id="refused"),
+        *(pytest.param(False, *error.values, id=error.id) for error in UNREACHABLE),
+    ],
+)
 async def test_slack_person_rows_reach_a_direct_message(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     case: str,
     sentence: str,
     expected_buttons: set[str],
     can_post: bool,
+    post_error: Exception | None,
 ) -> None:
     initial_case, _, settled_outcome = case.partition("_then_")
     in_thread = case == "no_tie_thread"
@@ -1023,6 +1077,8 @@ async def test_slack_person_rows_reach_a_direct_message(
 
     def posted(_url: object, **kwargs: Any) -> CallbackResult:
         posts.append(kwargs["json"])
+        if post_error is not None:
+            raise post_error
         return CallbackResult(
             payload={"ok": True, "message_ts": "5.1"}
             if can_post
@@ -1097,7 +1153,8 @@ async def test_slack_person_rows_reach_a_direct_message(
                 == []
             )
     else:
-        assert result.status == "waiting" and result.request_id is not None
+        assert result.status == "waiting"
+        await _saved_with_card(Dm(runtime, auth, origin), result, "5.1" if can_post else None)
     if settled_outcome and can_post:
         async with committing_sessionmaker.begin() as session:
             await make_github_account_access(

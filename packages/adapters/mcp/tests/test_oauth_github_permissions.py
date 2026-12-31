@@ -10,7 +10,6 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -57,8 +56,10 @@ from daimon.testing.factories import (
     set_github_installation_snapshot,
 )
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.sim.discord import DiscordAPI
 from daimon.testing.sim.network import ProviderNetwork
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -280,12 +281,8 @@ async def _editor(
                 )
         raise AssertionError(path)
 
-    async def find_agent(
-        _client: object, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, records: object = None
-    ) -> object:
-        return SimpleNamespace(name="Editor", metadata={})
-
-    monkeypatch.setattr(github_connect_flow, "find_agent_by_derived_uuid", find_agent)
+    agents = MARouter()
+    agents.add_agent_list(ma_agent(id="ag_editor", name="Editor", tenant_id=tenant_id))
     monkeypatch.setattr(github_connect_flow, "build_app_jwt", lambda *_args, **_kwargs: "app-jwt")
     key = Fernet.generate_key().decode()
     settings = _settings(key)
@@ -299,7 +296,7 @@ async def _editor(
         fernet=build_multifernet((key,)),
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(github_handler)),
         deployment_default=DeploymentDefault(),
-        anthropic=object(),  # type: ignore[arg-type]
+        anthropic=build_fake_anthropic(agents.dispatch),
     )
     app = Starlette(
         routes=[
@@ -899,8 +896,10 @@ async def test_attested_platform_admin_with_stored_user_role_saves_agent_editor(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(committing_sessionmaker, monkeypatch, [org], requester="member") as editor:
-        hidden, _ = await editor.page()
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], requester="member", discord_user_id=OWNER
+    ) as editor:
+        hidden, _ = await editor.page(requester_platform_user_id=OWNER)
         saved = await editor.save(hidden, repo="101")
         assert saved.status_code == 200, saved.text[:300]
         assert await editor.grants() == {101: "write"}

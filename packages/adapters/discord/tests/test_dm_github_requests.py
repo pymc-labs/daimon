@@ -27,10 +27,15 @@ from daimon.adapters.discord.agent_setup.github_requests import handle_request_c
 from daimon.adapters.discord.card import card_rows, card_view
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.github_request_delivery import (
+    _discord_person_denial_card,
+    person_denial_card,
+)
 from daimon.adapters.mcp.tools.github_requests import request_github_access_impl
 from daimon.core.config import CryptoSettings, GithubAppSettings
 from daimon.core.discord_card import component_text
 from daimon.core.github_connect_delivery import poll_once
+from daimon.core.github_request_cards import dm_card_parts
 from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -83,8 +88,23 @@ from .test_own_dm_cards import dm as dm
 SITE = "acme/site"
 
 
-@pytest.mark.parametrize("presser", [MAYA, OTHER])
-async def test_personal_denial_recovery_button_in_direct_message(dm: Dm, presser: int) -> None:
+@pytest.mark.parametrize(
+    ("presser", "repo", "named", "server", "line", "cached"),
+    [
+        (MAYA, "acme/site", "acme/site", "Acme", "Server: Acme\n", True),
+        (MAYA, "acme/my_site_2", r"acme/my\_site\_2", "Acme", "Server: Acme\n", True),
+        (MAYA, "acme/site", "acme/site", "Acme", "Server: Acme\n", False),
+        (MAYA, "acme/site", "acme/site", "Acme_Corp*", "Server: Acme\\_Corp\\*\n", False),
+        (MAYA, "acme/site", "acme/site", r"A\_b", "Server: A\\\\\\_b\n", False),
+        (MAYA, "acme/site", "acme/site", None, "", False),
+        (OTHER, "acme/site", "acme/site", "Acme", "Server: Acme\n", True),
+    ],
+)
+async def test_personal_denial_recovery_button_in_direct_message(
+    dm: Dm, presser: int, repo: str, named: str, server: str | None, line: str, cached: bool
+) -> None:
+    if not cached:
+        dm.bot._connection._guilds = {}  # pyright: ignore[reportPrivateUsage]
     settings = dm.bot.runtime.settings
     dm.bot.runtime = replace(
         dm.bot.runtime,
@@ -94,23 +114,33 @@ async def test_personal_denial_recovery_button_in_direct_message(dm: Dm, presser
             }
         ),
     )
-    view = github_card("Use another GitHub account.")
-    interaction = dm.interaction(presser, view)
-    interaction.data = {"custom_id": f"github_person_link:{dm.chat.account_id}"}
-    assert await handle_request_card(interaction, dm.bot.runtime)
-    shown = "\n".join(dm.edits)
+    denial = _discord_person_denial_card(
+        account_id=dm.chat.account_id,
+        dm_parts=dm_card_parts(person_denial_card().text, server=server, repo_names=[repo]),
+    )
+    shown = "\n".join(component_text(denial.to_components()))
+    assert shown.endswith(f"\n{line}Repo: {named}")
+
+    async def press(view: discord.ui.LayoutView, label: str) -> discord.ui.LayoutView:
+        interaction = dm.interaction(presser, view)
+        [button] = [
+            item
+            for item in view.walk_children()
+            if isinstance(item, discord.ui.Button) and item.label == label
+        ]
+        interaction.data = {"custom_id": button.custom_id}
+        assert await handle_request_card(interaction, dm.bot.runtime)
+        return interaction.edit_original_response.call_args.kwargs["view"]
+
+    changed = await press(denial, "Use another GitHub account")
     if presser == MAYA:
-        assert "Server: Acme" in shown and "Link GitHub" in shown
-        assert shown.count("Link GitHub.") == 1, shown
-        changed = interaction.edit_original_response.call_args.kwargs["view"]
-        assert "Get a new link" in {
-            button.label
-            for button in changed.walk_children()
-            if isinstance(button, discord.ui.Button)
-        }
+        await press(changed, "Get a new link")
+        card = f"### Link GitHub.\n{line}Repo: {named}\n\nOpen GitHub to link your account."
+        assert dm.edits == [card, card]
     else:
-        assert "This link is unavailable." in shown
-        assert "Link GitHub" not in shown
+        [refused] = dm.edits
+        assert "This link is unavailable." in refused
+        assert "Link GitHub" not in refused
 
 
 async def test_personal_denial_press_is_acknowledged_before_membership_lookup(dm: Dm) -> None:
@@ -233,6 +263,8 @@ async def ask(
     linked: bool = True,
     person_wait: bool = False,
     server: uuid.UUID | None = None,
+    server_name: str = "Acme",
+    agent_name: str = "helper",
 ) -> Chat:
     """Maya's agent asked for `SITE`, and its card is in her direct message."""
     key = Fernet.generate_key().decode()
@@ -281,7 +313,7 @@ async def ask(
             thread_id=dm.chat.scope_id,
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
             ma_agent_id=AGENT,
-            agent_name="helper",
+            agent_name=agent_name,
             repo_name=SITE,
             requested_work="fix the footer",
             is_admin=admin,
@@ -299,7 +331,13 @@ async def ask(
         discord.ui.Button[Any](label=label, custom_id=f"github_request:{request.id}:{action}")
         for label, action in (*buttons, ("Cancel request", "cancel"))
     ]
-    view = card_view("The question", controls=card_rows(controls))
+    title, facts = (
+        discord.utils.escape_markdown(part)
+        for part in dm_card_parts(
+            "The question\nServer: Wrong", server=server_name, repo_names=[SITE]
+        )
+    )
+    view = card_view(facts, title=title, controls=card_rows(controls))
     chat = Chat(dm, request, view.to_components())
 
     async def edited(channel: int, message: int, *, params: Any) -> dict[str, Any]:
@@ -374,26 +412,79 @@ async def test_an_admin_adds_a_connected_repo_and_the_agent_goes_on(dm: Dm) -> N
     assert ADDED in chat.text and not chat.posted and not dm.notices
 
 
+@pytest.fixture(params=[True, False], ids=["server_cached", "after_a_restart"])
+def servers(dm: Dm, request: pytest.FixtureRequest) -> None:
+    """Right after a restart the bot's own list of servers is empty; its cards name one."""
+    if not request.param:
+        dm.bot._connection._guilds = {}  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("servers")
 async def test_an_admin_connects_a_repo_on_the_same_card_and_the_agent_goes_on(dm: Dm) -> None:
     chat = await ask(dm, ("Connect and add", "connect"))
     await chat.press("Connect and add")
     assert list(chat.buttons) == ["Connect GitHub", "Cancel request"]
-    assert "Server: Acme" in chat.text and SITE in chat.text, chat.text
+    assert chat.text.endswith("\n-# Server: Acme") and SITE in chat.text, chat.text
     assert not await chat.granted(), "GitHub has not confirmed anything yet"
 
     await confirm(dm, chat.buttons["Connect GitHub"], SITE)
     assert await chat.granted()
     assert await chat.goes_on() == [ANSWER]
-    assert READY in chat.text and not chat.buttons, chat.text
+    assert chat.text == f"### {READY}\nServer: Acme\nRepo: {SITE}" and not chat.buttons
     assert set(chat.edited) == {(CHANNEL, MESSAGE)} and not chat.posted and not dm.notices
 
 
+@pytest.mark.parametrize(
+    ("server", "agent", "shown"),
+    [
+        ("Acme", "Server: Other", "Acme"),
+        ("#Acme", "helper", "#Acme"),
+        ("- Acme", "helper", "- Acme"),
+        ("> Acme", "helper", "> Acme"),
+        ("Acme_Corp*", "helper", r"Acme\_Corp\*"),
+        (r"\#A\_b", "helper", r"\\#A\\\_b"),
+        (r"[A\_B](x)", "helper", r"\[A\_B](x)"),
+    ],
+)
+@pytest.mark.parametrize("cached", [True, False])
+async def test_every_card_writes_the_servers_name_the_same_way(
+    dm: Dm, server: str, agent: str, shown: str, cached: bool
+) -> None:
+    """`shown` is the name as the first card writes it. After a restart the bot has no other
+    source for it; before one, it writes the name anew."""
+    if cached:
+        dm.bot._connection._guilds[GUILD].name = server  # pyright: ignore[reportPrivateUsage]
+    else:
+        dm.bot._connection._guilds = {}  # pyright: ignore[reportPrivateUsage]
+    chat = await ask(dm, ("Connect and add", "connect"), server_name=server, agent_name=agent)
+    settings = dm.bot.runtime.settings
+    faces = settings.agent_identity.model_copy(update={"enabled": True})
+    dm.bot.runtime = replace(
+        dm.bot.runtime, settings=settings.model_copy(update={"agent_identity": faces})
+    )
+    assert f"\nServer: {shown}\nRepo: {SITE}\n\nServer: Wrong" in chat.text
+
+    await chat.press("Connect and add")
+    heading, footer = component_text(chat.components)
+    assert heading.startswith(f"### Connect GitHub\n-# {agent}\n"), heading
+    assert footer == f"-# Server: {shown}"
+    async with dm.sessions() as session:
+        label = await session.scalar(text("SELECT workspace_label FROM github_connect_invitations"))
+    assert label == (server if cached else "this Discord server")
+
+    await chat.press("Cancel request")
+    assert chat.text == f"### Request cancelled.\nServer: {shown}\nRepo: {SITE}"
+
+
+@pytest.mark.usefixtures("servers")
 async def test_an_admin_who_connected_another_repo_is_asked_again_on_the_card(dm: Dm) -> None:
     chat = await ask(dm, ("Connect and add", "connect"))
     await chat.press("Connect and add")
     await confirm(dm, chat.buttons["Connect GitHub"], "acme/other")
-    assert f"Let helper use {SITE}?" in chat.text, chat.text
-    assert "You connected acme/other only." in chat.text and "Server: Acme" in chat.text
+    assert chat.text == (
+        f"### Let helper use {SITE}?\nServer: Acme\n\nYou connected acme/other only. "
+        "GitHub will ask someone who manages it to confirm.\nThe agent can read and change the repo."
+    )
     assert list(chat.buttons) == ["Connect and add", "Cancel request"]
     assert not await chat.granted() and not chat.posted
 
@@ -726,10 +817,11 @@ async def test_linking_an_account_opens_from_the_card_and_the_link_can_be_renewe
     assert list(chat.buttons) == ["Open GitHub", "Get a new link", "Cancel request"]
 
 
+@pytest.mark.usefixtures("servers")
 async def test_a_cancelled_request_says_so_on_its_card(dm: Dm) -> None:
     chat = await ask(dm, ("Add repo", "approve"))
     await chat.press("Cancel request")
-    assert "Request cancelled." in chat.text and not chat.buttons
+    assert chat.text == f"### Request cancelled.\nServer: Acme\nRepo: {SITE}" and not chat.buttons
     assert (await chat.saved()).status == "cancelled"
 
 
@@ -870,11 +962,13 @@ async def test_no_shared_admin_button_works_in_a_direct_message(dm: Dm) -> None:
 # --- the sign-in card of a connection nobody's request waits for ---
 
 
-@pytest.mark.parametrize("card_is_there", [True, False])
+@pytest.mark.parametrize(("card_is_there", "cached"), [(True, True), (True, False), (False, True)])
 async def test_a_connection_made_from_a_direct_message_says_so_there(
-    dm: Dm, card_is_there: bool
+    dm: Dm, card_is_there: bool, cached: bool
 ) -> None:
     chat = await ask(dm)
+    if not cached:
+        dm.bot._connection._guilds = {}  # pyright: ignore[reportPrivateUsage]
     async with dm.sessions.begin() as session:
         await session.execute(text("DELETE FROM github_access_requests"))
         token = await mint_invitation(
@@ -891,7 +985,9 @@ async def test_a_connection_made_from_a_direct_message_says_so_there(
         )
     url = f"https://daimon.example/oauth/github/connect/{token}"
     button = discord.ui.Button[Any](label="Connect GitHub", url=url)
-    asked = card_view("Connect GitHub", controls=card_rows([button])).to_components()
+    asked = card_view(
+        "Connect GitHub", footer="Server: Acme", controls=card_rows([button])
+    ).to_components()
     if card_is_there:
         chat.components = asked
     await confirm(dm, url, SITE)

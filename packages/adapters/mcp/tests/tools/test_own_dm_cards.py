@@ -91,6 +91,8 @@ class _Discord:
     names: bool = True
     guild_roles: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     fail_posts: int = 0
+    #: What a failed post raises; without one, Discord refuses it.
+    post_error: Exception | None = None
 
     async def handler(self, route: discord.http.Route, kwargs: dict[str, Any]) -> object:
         if route.path == "/guilds/{guild_id}":
@@ -150,6 +152,8 @@ class _Discord:
         if route.path.startswith("/channels/{channel_id}/messages"):
             if route.method == "POST" and self.fail_posts:
                 self.fail_posts -= 1
+                if self.post_error is not None:
+                    raise self.post_error
                 raise discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "blocked")
             (self.posted if route.method == "POST" else self.edited).append(kwargs["json"])
             return {
