@@ -348,8 +348,7 @@ async def test_host_memory_over_its_caps_takes_writes_that_do_not_grow_it_until_
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A store a convert carried over its caps keeps working; once a convert archives it,
-    nothing more is written to it."""
+    """An over-cap store accepts edits that shrink it until it is archived."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     place = _place(tenant.id, daimon_memory=True)
@@ -369,7 +368,9 @@ async def test_host_memory_over_its_caps_takes_writes_that_do_not_grow_it_until_
             session, tenant_id=tenant.id, agent_id=place.agent_id, scope=SHARED_SCOPE
         )
         assert store_id is not None
-        await selfhosted_memory.archive_store(session, tenant_id=tenant.id, store_id=store_id)
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=place.agent_id
+        )
     store = SelfHostedMemoryStore(db_session_factory, tenant.id, store_id)
     with pytest.raises(selfhosted_memory.MemoryWriteRefused, match="moved with its agent"):
         await store.create("/c.md", "x")
