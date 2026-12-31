@@ -95,6 +95,7 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.workflows import make_settings
 from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -503,7 +504,20 @@ async def test_deciding_step_session_keeps_the_ordinary_session_facts(
     )
 
 
-@pytest.mark.parametrize("place", ["held", "isolated", "isolated-no-db", "multiagent", "tool_off"])
+@pytest.mark.parametrize(
+    "place",
+    [
+        "held",
+        "isolated",
+        "isolated-no-db",
+        "multiagent",
+        "tool_off",
+        "default_on_disabled",
+        "duplicate_disables",
+        "no_daimon_toolset",
+        "lead_intake_off",
+    ],
+)
 async def test_deciding_step_is_refused_where_its_tools_would_be(
     run_turn: RunTurn,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -540,6 +554,28 @@ async def test_deciding_step_is_refused_where_its_tools_would_be(
                 ],
             }
         ]
+    allow = {"type": "always_allow"}
+    disabled = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "default_config": {"enabled": True, "permission_policy": allow},
+        "configs": [{"name": "lead_intake_decide", "enabled": False, "permission_policy": allow}],
+    }
+    if place == "default_on_disabled":
+        data["tools"] = [disabled]
+    if place == "duplicate_disables":
+        data["tools"].append(disabled)
+    if place == "no_daimon_toolset":
+        data["tools"] = [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "other",
+                "default_config": {"enabled": True, "permission_policy": allow},
+                "configs": [],
+            }
+        ]
+        data["mcp_servers"] = [{"type": "url", "name": "other", "url": "https://other/mcp"}]
+    features = {"lead_intake": "off"} if place == "lead_intake_off" else {}
     agent = BetaManagedAgentsAgent.model_validate(data)
     with pytest.raises(AdmissionDenied) as refused:
         await run_turn(
@@ -557,12 +593,46 @@ async def test_deciding_step_is_refused_where_its_tools_would_be(
                 jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
             ),
             hold=TurnHold("discord", "C1", client=False) if place == "held" else None,
+            feature_settings=make_settings().model_copy(update={"features": features})
+            if features
+            else None,
             step=replace(_resumed_deciding_step(), resume=False),
         )
     assert refused.value.reason == "backend_unsupported"
     assert sent == []
     assert [path for _, path in requests if path.startswith("/v1/vaults")] == []
     assert ("POST", "/v1/sessions") not in requests
+
+
+async def test_a_step_whose_session_is_not_saved_sends_nothing(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+) -> None:
+    from daimon.core.workflows.step_errors import Restart
+
+    sent: list[dict[str, Any]] = []
+    agent = _skilled_mail_agent()
+    on_session = AsyncMock(side_effect=Restart("left"))
+    with pytest.raises(Restart):
+        await run_turn(
+            anthropic=_build_client(
+                _idle_events(), send_capture=sent, agent=agent, echo_session_create=True
+            ),
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message="Decide the mail",
+            session_factory=db_session_factory,
+            agent_uuid=derive_agent_uuid(
+                tenant_id=headless_identity.tenant_id, ma_agent_id=agent.id
+            ),
+            mcp_settings=McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+            ),
+            step=replace(_resumed_deciding_step(), resume=False, on_session=on_session),
+        )
+    on_session.assert_awaited_once_with(_SESSION_ID)
+    assert sent == []
 
 
 @pytest.mark.parametrize("resume", [True, False], ids=["resume", "no_resume"])
@@ -2388,13 +2458,16 @@ async def test_repository_memory_only_prefixes_an_ordinary_step(
     prefix = AsyncMock(return_value="MEMORY_MARKER_41c7")
     monkeypatch.setattr(memory, "turn_memory_prefix", prefix)
     sent: list[dict[str, Any]] = []
+    agent = _skilled_mail_agent()
     step = replace(_resumed_deciding_step(), resume=False)
     if not deciding:
         step = replace(step, session_terms=None)
     await run_turn(
-        anthropic=_build_client(_idle_events(), send_capture=sent, echo_session_create=deciding),
-        agent_id="agent_x",
-        agent_uuid=derive_agent_uuid(tenant_id=headless_identity.tenant_id, ma_agent_id="agent_x"),
+        anthropic=_build_client(
+            _idle_events(), send_capture=sent, agent=agent, echo_session_create=deciding
+        ),
+        agent_id=agent.id,
+        agent_uuid=derive_agent_uuid(tenant_id=headless_identity.tenant_id, ma_agent_id=agent.id),
         environment_id="env_x",
         origin="routine",
         trigger_message="Read the brief",

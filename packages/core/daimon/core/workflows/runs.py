@@ -49,6 +49,7 @@ from daimon.core.workflows import (
     engine,
     mail_step_storage,
     run_views,
+    step_record,
 )
 from daimon.core.workflows.asks import Ask
 from daimon.core.workflows.clock import add_duration, run_times
@@ -1603,6 +1604,21 @@ async def _take_lane(session: AsyncSession, run: RunRow, step: StepRow, lane: st
     return lane
 
 
+async def _decided(
+    session: AsyncSession, run: RunRow, step: StepRow, node: AnyNode
+) -> Outcome | None:
+    """The result a deciding step's running attempt already recorded, as its outcome."""
+    if not is_decide_step(node):
+        return None
+    attempt = await workflow_runs.running_attempt(session, step.id)
+    if attempt is None:
+        return None
+    left = await step_record.recorded(
+        session, run_id=run.id, key=key_of(step), attempt_id=attempt.id
+    )
+    return None if left is None else step_record.outcome(left)
+
+
 async def execute(
     sm: Sessions,
     settings: Settings,
@@ -1627,18 +1643,26 @@ async def _execute(
     async with sm() as session:
         loaded = await _load(session, settings, claimed.run, clock())
         budget, spent = await workflow_runs.chain_budget(session, loaded.run)
-    node = node_of(loaded.spec, claimed.step)
-    refusal = await check(
-        sm,
-        settings,
-        loaded.place(),
-        now=clock(),
-        budget_usd=budget,
-        cost_usd=spent,
-        node_id=claimed.step.node_id,
+        node = node_of(loaded.spec, claimed.step)
+        left = await _decided(session, loaded.run, claimed.step, node)
+    # A decided step starts nothing more, so nothing may refuse it.
+    refusal = (
+        await check(
+            sm,
+            settings,
+            loaded.place(),
+            now=clock(),
+            budget_usd=budget,
+            cost_usd=spent,
+            node_id=claimed.step.node_id,
+        )
+        if left is None
+        else None
     )
     outcome: Outcome | Park | Parked | Posted
-    if isinstance(refusal, Refusal):
+    if left is not None:
+        outcome = left
+    elif isinstance(refusal, Refusal):
         _log_refused("workflow.step.refused", claimed.run, refusal.reason, step=claimed.step)
         if refusal.gate:
             await _block(
@@ -1689,6 +1713,10 @@ async def _execute(
             )
             if claimed.content_free:
                 capture_exception_with_scope(err)
+    if isinstance(outcome, engine.Failed | engine.Unknown):
+        # The turn failed after its decision was recorded: the decision stands, never blocked.
+        async with sm() as session:
+            outcome = await _decided(session, loaded.run, claimed.step, node) or outcome
     if isinstance(outcome, engine.Succeeded | engine.Failed | engine.Unknown):
         outcome = mail_step_storage.outcome(node, outcome)
     if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
@@ -1798,6 +1826,9 @@ async def settle(
             return False
         run, step = held
         node = node_of(await spec_of(session, run), step)
+        if isinstance(outcome, engine.Failed | engine.Unknown):
+            # Under the lock a decision is recorded under: one made just before this wins.
+            outcome = await _decided(session, run, step, node) or outcome
         outcome = mail_step_storage.outcome(node, outcome)
         cap = settings.workflows.run_output_max_bytes
         if isinstance(outcome, engine.Succeeded) and outcome.output is not None:

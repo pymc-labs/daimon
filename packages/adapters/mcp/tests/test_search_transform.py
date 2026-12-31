@@ -313,10 +313,13 @@ async def test_a_failed_step_lookup_fails_the_listing() -> None:
 
 async def test_a_step_lists_no_named_tool_its_allowlisting_agent_leaves_off() -> None:
     without = frozenset(_NAMES_ALL - {"lead_intake_decide"})
-    assert await _listed(_step(without), _DECIDE) == {
-        "lead_intake_read_source",
-        "lead_intake_decide",
-    }
+    assert await _listed(_step(without), _DECIDE) == {"lead_intake_read_source"}
+    # The creator that marks a credential asked the agent's own definition already.
+    for recorded in (without, frozenset({"where_am_i"})):
+        assert await _listed(_step(recorded, content_free=True), _DECIDE) == {
+            "lead_intake_read_source",
+            "lead_intake_decide",
+        }
     ordinary = StepTools(
         tool_allowlist=frozenset({ServerTool("daimon-mcp", "list_agents")}),
         own_tools=OWN_TOOLS,

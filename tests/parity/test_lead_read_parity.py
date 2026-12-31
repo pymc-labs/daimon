@@ -1048,17 +1048,22 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
         assert terms is not None
         assert current_intake_execution.get() is None
         async with sessions() as session:
-            token, _, _ = await mint_chat_mcp_token(
-                session,
-                account_id=owner,
-                agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
-                secret=SECRET,
-                chat_session_id=str(uuid.uuid4()),
-                now=dt.datetime.now(dt.UTC),
-                workflow_execution=terms.execution,
-                content_free=True,
-            )
+            # The second is what the creator before these terms signs: it carries no mark.
+            (token, _, _), (unmarked, _, _) = [
+                await mint_chat_mcp_token(
+                    session,
+                    account_id=owner,
+                    agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                    secret=SECRET,
+                    chat_session_id=str(uuid.uuid4()),
+                    now=dt.datetime.now(dt.UTC),
+                    workflow_execution=terms.execution,
+                    content_free=marked,
+                )
+                for marked in (True, False)
+            ]
             await session.commit()
+        assert "content_free" not in jwt.decode(unmarked, SECRET, algorithms=["HS256"])
 
         claims = jwt.decode(token, SECRET, algorithms=["HS256"])
         assert claims["content_free"] is True
@@ -1087,8 +1092,14 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
             "lead_intake_read_source",
             "lead_intake_decide",
         }
-        refused, text = await world.mcp("terms", "where_am_i")
-        assert refused, text
+        # An unmarked credential keeps the listing and the calls it had.
+        world.tokens["unmarked"] = unmarked
+        listing = await mcp_session(world.app, token=unmarked, method="tools/list", params={})
+        assert cast("dict[str, list[dict[str, str]]]", listing["result"])["tools"] == []
+        refused, text = await world.mcp("unmarked", "now")
+        assert not refused, text
+        for tool in ("now", "where_am_i"):
+            assert await world.mcp("terms", tool) == (True, "Tool call failed (ToolError).")
 
         args = {"mail": digest, "step": str(attempt.id)}
         refused, text = await world.mcp("terms", "lead_intake_read_source", **args)
@@ -2143,8 +2154,9 @@ async def test_a_mail_decision_gets_one_model_message(
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.core.workflows import mail_step_storage, runs, step_tools
     from daimon.core.workflows.agent_step import AgentStepExecutor
+    from daimon.testing.ma_models import ma_agent
     from daimon.testing.mcp_sign_ins import SignInVaults
-    from daimon.testing.turn_router import MODEL_ID, build_turn_router
+    from daimon.testing.turn_router import AGENT_ID, MODEL_ID, build_turn_router
     from daimon.testing.workflows import make_world
     from mux.testing.drivers.anthropic.ma import build_fake_anthropic
     from mux.testing.drivers.anthropic.ma_models import (
@@ -2211,6 +2223,26 @@ async def test_a_mail_decision_gets_one_model_message(
             provider = ProviderLaneTurn(hosted.deps)
         else:
             vaults = SignInVaults()
+            allow = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+            agent = ma_agent(
+                id=AGENT_ID,
+                model=MODEL_ID,
+                tenant_id=str(world.tenant_id),
+                tools=[
+                    {
+                        "type": "mcp_toolset",
+                        "mcp_server_name": "daimon-mcp",
+                        "default_config": allow,
+                        "configs": [],
+                    }
+                ],
+                mcp_servers=[
+                    {"type": "url", "name": "daimon-mcp", "url": "https://daimon.example/mcp"}
+                ],
+            ).model_dump(mode="json")
+            vaults.router.add(
+                "GET", r"/v1/agents/[^/]+", lambda _r, _m: httpx.Response(200, json=agent)
+            )
             build_turn_router(
                 str(world.tenant_id),
                 agent_text=marker,
@@ -2335,6 +2367,105 @@ async def test_a_mail_decision_gets_one_model_message(
     assert "Decide this mail." in messages[0]
     assert not any(event.type == "step.nudged" for event in events)
     assert marker not in str(events) and marker not in item.model_dump_json()
+
+
+async def test_a_lost_deciding_session_response_is_posted_once_and_leaves_the_mail_waiting(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import anthropic
+    from daimon.core.constants import MA_MAX_RETRIES
+    from daimon.core.headless_runner import run_turn
+    from daimon.core.stores import workflow_runs
+    from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+    from daimon.core.workflows import runs
+    from daimon.core.workflows.agent_step import AgentStepExecutor
+    from daimon.core.workflows.place import StepPlace
+    from daimon.testing.ma_models import ma_agent
+    from daimon.testing.sim.vaults import Vaults
+    from daimon.testing.workflows import make_settings
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+    from mux.testing.drivers.anthropic.ma_models import ma_environment
+
+    # A retry would come at once, so a second POST shows without its wait.
+    monkeypatch.setattr(anthropic.AsyncAnthropic, "_calculate_retry_timeout", lambda *_a, **_k: 0.0)
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    mail = world.store.source_digest(config, "m-own")
+    await world.store.record_discovered(config, ["m-own"], uuid.uuid4())
+    allow = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    agent = ma_agent(
+        id="agent_x",
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": allow,
+                "configs": [],
+            }
+        ],
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://daimon.example/mcp"}],
+    )
+    router = MARouter()
+    for method, path, handler in Vaults().routes():
+        router.add(method, path, handler)
+    for path, found in (("agents", agent), ("environments", ma_environment(id="env_x"))):
+        body = found.model_dump(mode="json")
+        router.add(
+            "GET", rf"/v1/{path}/[^/]+", lambda _r, _m, body=body: httpx.Response(200, json=body)
+        )
+    posts: list[str] = []
+
+    def lose(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/sessions"):
+            posts.append(f"{request.method} {request.url.path}")
+            raise httpx.ReadError("the response was lost", request=request)
+        return router.dispatch(request)
+
+    client = build_fake_anthropic(lose).copy(max_retries=MA_MAX_RETRIES)
+
+    class Turn:
+        async def admit(self, work: Any) -> StepPlace:
+            return StepPlace()
+
+        async def __call__(self, work: Any, *, message: str, step: Any, **_: Any) -> Any:
+            return await run_turn(
+                anthropic=client,
+                agent_id=agent.id,
+                environment_id="env_x",
+                trigger_message=message,
+                step=step,
+                tenant_id=world.tenant_id,
+                account_id=owner,
+                agent_uuid=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=agent.id),
+                session_factory=sessions,
+                mcp_settings=McpSettings(
+                    public_url=HttpUrl("https://daimon.example/mcp"),
+                    jwt_secret=SecretStr(SECRET.decode()),
+                ),
+                tool_safety=OPEN_TOOL_SAFETY,
+            )
+
+    async with _running_step(world, flow_id, owner, None, {"mails": [{"mail": mail}]}) as (
+        _,
+        claimed,
+        attempt,
+    ):
+        settings = make_settings()
+        executor = AgentStepExecutor(sessions, settings, Turn())
+        await runs.execute(sessions, settings, {"agent": executor}, claimed)
+    assert client.max_retries == MA_MAX_RETRIES == 8
+    assert posts == ["POST /v1/sessions"]
+    async with sessions() as session:
+        step = await workflow_runs.get_step(session, claimed.step.id)
+        [ended] = await workflow_runs.list_attempts(session, claimed.step.id)
+    assert step is not None
+    assert (step.status, step.error_message) == ("failed", "Mail decision failed.")
+    assert (ended.id, ended.status, ended.error_class) == (attempt.id, "failed", "fatal")
+    assert ended.session_id is None
+    assert await world.store.is_discovered(config, "m-own")
+    assert await world.store.decided(mail) is None
 
 
 async def _publish_intake_workflow(world: World, owner: uuid.UUID) -> uuid.UUID:

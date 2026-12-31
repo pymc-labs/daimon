@@ -98,6 +98,14 @@ async def test_create_session_calls_ma_api_and_returns_sdk_type() -> None:
     assert result.id == "sess_1", "session id must match MA-minted id"
 
 
+_DAIMON_TOOLSET: dict[str, Any] = {
+    "type": "mcp_toolset",
+    "mcp_server_name": "daimon-mcp",
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    "configs": [],
+}
+
+
 async def test_mail_decision_session_does_not_mount_an_unrelated_resource(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -146,8 +154,12 @@ async def test_mail_decision_session_does_not_mount_an_unrelated_resource(
                     }
                 ],
             },
+            _DAIMON_TOOLSET,
         ],
-        mcp_servers=[{"type": "url", "name": "other", "url": "https://other.example/mcp"}],
+        mcp_servers=[
+            {"type": "url", "name": "other", "url": "https://other.example/mcp"},
+            {"type": "url", "name": "daimon-mcp", "url": "https://mcp.example.com/mcp"},
+        ],
         skills=[{"type": "custom", "skill_id": "skill_attached", "version": "1"}],
     )
     bodies: list[dict[str, Any]] = []

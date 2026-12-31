@@ -36,7 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from stripe._http_client import HTTPClient as StripeHTTPClient
 
-from .harness import registered_account_token, seed_server_admin
+from .harness import exact_answer, marked_twin, registered_account_token, seed_server_admin
 
 _VALID_TOKEN = "bearer-test-token"
 _TENANT_ID: uuid.UUID = uuid.uuid4()
@@ -150,7 +150,10 @@ def _build_app(
     sessionmaker: async_sessionmaker[AsyncSession],
     stripe_http_client: _FakeStripeHTTPClient | None = None,
     verified_claims: dict[str, Any] | None = None,
+    *,
+    signed: bool = False,
 ) -> Starlette:
+    """`signed` checks real tokens; without it only `_VALID_TOKEN` is known."""
     return create_mcp_app(
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
@@ -158,7 +161,9 @@ def _build_app(
             mcp=McpSettings(jwt_secret=SecretStr("a" * 32), public_url=HttpUrl("https://x/mcp")),
         ),
         sessionmaker=sessionmaker,
-        auth=StaticTokenVerifier(
+        auth=None
+        if signed
+        else StaticTokenVerifier(
             tokens={
                 _VALID_TOKEN: {
                     "client_id": "test",
@@ -263,6 +268,31 @@ async def test_forged_bearer_token_checkout_returns_401_or_403(
     assert r.status_code in (401, 403), (
         f"invalid bearer token must return 401 or 403, got {r.status_code}"
     )
+
+
+async def test_a_content_free_credential_cannot_buy_credit(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The mail-deciding step's mark makes a valid token as good as a forged one here."""
+    stripe = _FakeStripeHTTPClient(_CANNED_SESSION)
+    app = _build_app(sessionmaker, stripe, signed=True)
+    token = await registered_account_token(sessionmaker, account_id=_ACCOUNT_ID)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        async def buy(bearer: str) -> httpx.Response:
+            return await client.post(
+                "/billing/checkout",
+                json={"amount": 10},
+                headers={"Authorization": f"Bearer {bearer}"},
+            )
+
+        marked, invalid = await buy(marked_twin(token, b"a" * 32)), await buy("not-a-token")
+        assert stripe.last_post_data is None, "no refused request reaches Stripe"
+        unmarked = await buy(token)
+    assert exact_answer(marked) == exact_answer(invalid) == (401, [(b"content-length", b"0")], b"")
+    assert (unmarked.status_code, unmarked.json()) == (200, {"url": _CANNED_SESSION["url"]})
 
 
 async def test_success_cancel_pages_are_public(

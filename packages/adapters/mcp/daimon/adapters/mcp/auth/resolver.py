@@ -121,6 +121,9 @@ class AuthIdentity:
     action_step: bool = False
     # An isolated agent's: its claim (`mcp_auth.ISOLATED_CLAIM`), or the agent as it is now.
     isolated: bool = False
+    # A mail-deciding step's credential (`mcp_auth.CONTENT_FREE_CLAIM`): it is listed what its
+    # step's terms name and calls only the two mail tools (`capability_gate.step_refusal`).
+    content_free: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (

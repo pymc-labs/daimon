@@ -234,9 +234,11 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         )
         if step is None:
             return None
-        # A deciding step's session is built from its terms whatever its agent's recorded list
-        # says (`step_session_terms`); its creator already asked the agent's own definition.
-        offered = None if step.tool_allowlist == _DECIDING else auth.daimon_tools
+        # A marked credential's deciding step is built from its terms whatever its agent's
+        # recorded list says (`step_session_terms`); the creator that marks it asked the agent's
+        # own definition.
+        deciding = auth.content_free and step.tool_allowlist == _DECIDING
+        offered = None if deciding else auth.daimon_tools
         return step_daimon_names(step, recorded_offers(offered))
 
     async def _enabled_by_name(self, tools: Sequence[Tool], names: frozenset[str]) -> list[Tool]:

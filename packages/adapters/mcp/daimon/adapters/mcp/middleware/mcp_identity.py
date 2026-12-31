@@ -67,6 +67,7 @@ from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import (
     ACTION_STEP_CLAIM,
+    CONTENT_FREE_CLAIM,
     HOST_BUILTINS_CLAIM,
     ISOLATED_CLAIM,
     ROUTINE_STARTED_PRIVATE_CLAIM,
@@ -670,6 +671,7 @@ class IdentityMiddleware(Middleware):
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
             action_step=action_step,
+            content_free=(_token is not None and _token.claims.get(CONTENT_FREE_CLAIM) is True),
             isolated=agent_id is None
             and not action_step
             and await self._is_isolated(

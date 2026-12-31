@@ -141,7 +141,7 @@ from daimon.core.skills.unresolved import (
 )
 from daimon.core.stores import agent_files, agent_memory_stores, github_router_sessions
 from daimon.core.stores import agent_mcp_credentials as credential_store
-from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools, record_enabled_daimon_tools
+from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.channel_skills import list_skill_channel_rules
 from daimon.core.stores.domain import BackendAgent
 from daimon.core.stores.github_access import (
@@ -156,7 +156,11 @@ from daimon.core.turn_hold import TurnHold
 from daimon.core.workflows.step_session_terms import StepSessionTerms, require_issued
 from mux.contracts.ids import Scope
 from mux.contracts.resources import ResourceBinding, WorkspaceSource
-from mux.drivers.anthropic import UNCLASSIFIED_SOURCE_NAMESPACE, agent_record
+from mux.drivers.anthropic import (
+    UNCLASSIFIED_SOURCE_NAMESPACE,
+    agent_record,
+    single_attempt_mutation,
+)
 from mux.errors import ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -817,9 +821,11 @@ async def _mail_decision_session(
 ) -> BetaManagedAgentsSession:
     """Build a deciding session from an empty surface and one signed credential."""
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.unattended_capabilities import daimon_offers
 
     if terms.skills or terms.builtins:
         raise ValueError("mail decision session requires no skills or built-in tools")
+    own = [tool.model_dump(mode="json") for tool in agent.tools]
     if (
         hold is not None
         or not toolset.daimon_tools
@@ -832,11 +838,8 @@ async def _mail_decision_session(
         or mcp_settings.public_url is None
         or mcp_settings.jwt_secret is None
         or agent.multiagent is not None
-        or (
-            (names := enabled_daimon_tools([tool.model_dump(mode="json") for tool in agent.tools]))
-            is not None
-            and not terms.tool_names <= names
-        )
+        or not all(daimon_offers(own, name) for name in terms.tool_names)
+        or terms.tool_names & toolset.hidden_daimon_tools
     ):
         raise AdmissionDenied(reason="backend_unsupported")
     scope = session_scope(
@@ -908,15 +911,17 @@ async def _mail_decision_session(
         origin_thread_id=origin_thread_id,
         origin_seal_ids=origin_seal_ids,
     )
-    created = await create_session_record(
-        anthropic,
-        scope=scope,
-        agent=overrides,
-        environment_id=environment.id,
-        metadata=metadata,
-        resources=(),
-        vault_ids=(vault_id,),
-    )
+    # A repeated POST after a lost response could open a second conversation.
+    with single_attempt_mutation():
+        created = await create_session_record(
+            anthropic,
+            scope=scope,
+            agent=overrides,
+            environment_id=environment.id,
+            metadata=metadata,
+            resources=(),
+            vault_ids=(vault_id,),
+        )
     validate_mail_decision_session(created, terms=terms, grant=grant, url=url, vault_id=vault_id)
     return created
 

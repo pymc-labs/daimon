@@ -148,7 +148,7 @@ from daimon.core.workflows.step_calls import (
     outcome_of,
     recorded_text,
 )
-from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
+from daimon.core.workflows.step_errors import SESSION_LOST, Restart, classify_step_error
 from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
 from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
 from daimon.core.workflows.unattended import (
@@ -1217,6 +1217,9 @@ class AgentStepExecutor:
         async with self.sm.begin() as s:
             attempt = await workflow_runs.running_attempt(s, work.step.id)
             assert attempt is not None, "a claimed step has a running attempt"
+            if attempt.number != work.attempt:
+                # This claim was lost and another opened the running attempt: not this worker's.
+                return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
             await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
             session_id = attempt.session_id
@@ -1225,10 +1228,7 @@ class AgentStepExecutor:
             before = await self._before(s, work, attempt.session_id is not None)
         if terms is not None and attempt.session_id is not None:
             # A deciding attempt has one conversation. Finding it saved means its worker was
-            # lost: settle what the attempt recorded, or leave the mail to the next attempt.
-            left = await self._recorded(work, attempt.id)
-            if left is not None:
-                return step_tools.outcome(left)
+            # lost with nothing recorded (`runs` settles what was): the next attempt starts afresh.
             return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
         try:
             inputs = step_inputs(node, work.context, self.clock())
@@ -1272,9 +1272,15 @@ class AgentStepExecutor:
             nonlocal session_id
             session_id = sid
             async with self.sm.begin() as s:
-                await workflow_runs.set_attempt_session(
-                    s, attempt_id=attempt.id, session_id=sid, now=self.clock()
+                saved = await workflow_runs.set_attempt_session(
+                    s,
+                    attempt_id=attempt.id,
+                    session_id=sid,
+                    now=self.clock(),
+                    first_only=terms is not None,
                 )
+                if terms is not None and not saved:
+                    raise Restart(DECIDING_ATTEMPT_LEFT)
                 if not is_decide_step(node):
                     await workflow_runs.put_lane(
                         s,

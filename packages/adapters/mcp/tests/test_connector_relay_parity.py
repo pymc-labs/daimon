@@ -82,6 +82,7 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
@@ -146,7 +147,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
-from .harness import auth_identity
+from .harness import auth_identity, exact_answer
 
 _SECRET = "s" * 32
 _PUBLIC = "https://daimon.example.com/mcp"
@@ -1895,6 +1896,63 @@ async def test_openai_template_initialize_waits_for_a_turn(
                 await send("tools/call", params={"name": "read", "arguments": {}})
             ).status_code == 401
             assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "ordinary"])
+async def test_a_content_free_credential_reaches_no_connector(rig: Rig, declared: bool) -> None:
+    """A mail-deciding step's credential is answered as an invalid one is, at a declared
+    receiver too, whose own token check does not go through `verify_token`."""
+    rig.receivers = (_receiver("data"),) if declared else ()
+    key = "data" if declared else _KEY
+    relay = rig.relay()
+    relay._auth = DaimonJWTVerifier(secret=_SECRET.encode(), sessionmaker=rig.sessions)
+    now = dt.datetime.now(dt.UTC)
+    bearers: list[str] = []
+    async with rig.sessions.begin() as session:
+        for content_free in (True, False):
+            minted = await mint_agent_mcp_token(
+                session,
+                account_id=rig.account_id,
+                tenant_id=rig.tenant_id,
+                agent_id=rig.agent_id,
+                label=NO_CONFIRMATION_LABEL,
+                secret=_SECRET.encode(),
+                now=now,
+                ttl_days=0.005,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                workflow_execution=WorkflowExecution(uuid.uuid4(), uuid.uuid4()),
+                content_free=content_free,
+                template_turn=True,
+            )
+            claims = jwt.decode(minted, _SECRET, algorithms=["HS256"])
+            bearers.append(
+                jwt.encode({**claims, "chat_session_id": rig.grant}, _SECRET, algorithm="HS256")
+            )
+    marked, unmarked = bearers
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
+    ) as client:
+
+        async def send(bearer: str, method: str) -> httpx.Response:
+            return await client.post(
+                f"/mcp/connectors/{key}",
+                headers={"Authorization": f"Bearer {bearer}"},
+                json={"jsonrpc": "2.0", "id": 9, "method": method}
+                | ({"params": {"name": "read", "arguments": {}}} if "call" in method else {}),
+            )
+
+        for method in ("initialize", "tools/list", "tools/call"):
+            refused, invalid = await send(marked, method), await send("not-a-token", method)
+            assert exact_answer(refused) == exact_answer(invalid)
+        assert exact_answer(refused) == (401, [(b"content-length", b"0")], b"")
+        assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
+        served = await send(unmarked, "tools/list")
+    assert [tool["name"] for tool in _result(served)["tools"]] == (
+        [] if declared else ["read", "write"]
+    )
+    assert rig.loads == [(rig.tenant_id, rig.agent_id)], "the unmarked twin is the agent's turn"
 
 
 @pytest.mark.parametrize(
