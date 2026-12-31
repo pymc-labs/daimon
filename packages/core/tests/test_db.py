@@ -6,7 +6,11 @@ from daimon.core.db import (
     build_engine,
     build_session_factory,
     ensure_database_migrated,
+    read_only_snapshot,
+    take_snapshot,
 )
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -48,3 +52,16 @@ async def test_ensure_database_migrated_when_unreachable_then_leaves_it_to_the_c
         await ensure_database_migrated(build_session_factory(engine, allow_plaintext=True))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize("taken", [True, False], ids=["taken", "only-opened"])
+async def test_a_snapshot_begins_at_the_first_query_not_when_it_is_opened(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], taken: bool
+) -> None:
+    async with read_only_snapshot(committing_sessionmaker) as reader:
+        if taken:
+            await take_snapshot(reader)
+        async with committing_sessionmaker.begin() as other:
+            tenant = await make_tenant(other)
+        seen = await get_tenant(reader, tenant.id)
+    assert (seen is None) is taken

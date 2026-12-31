@@ -31,6 +31,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.turn.admission import (
     AdmissionDenied,
     AdmissionGrant,
+    DmSource,
     reauthorize,
     reauthorize_in_room,
 )
@@ -723,6 +724,84 @@ async def test_deciding_again_judges_every_room_fact_at_one_time(db_session, db_
     assert (decided.origin_seal_ids, decided.hold, space) == (frozenset(), None, "team")
     assert asked == [_NOW]
     assert lookups == ["lookup"], "the lookup inside the snapshot ran, on its resolver's clock"
+
+
+async def _in_open_room(factory, tenant, space, *, fresh_until):
+    """The room in `space` with stored facts that open it to anyone, and the hold On."""
+    await _put_in_space(factory, tenant, space, fresh_until=fresh_until, team_by_mark=True)
+    async with factory.begin() as session:
+        await session.execute(
+            text("UPDATE discord_channel_audience SET team_by_mark = false WHERE tenant_id = :id"),
+            {"id": tenant.id},
+        )
+    await _switch(factory, tenant, "audience_hold", "on")
+
+
+async def test_facts_that_lapse_while_the_snapshot_opens_are_judged_lapsed(
+    db_session, db_committing_engine
+):
+    tenant, _, factory, transport, _, _, _, first, _, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="north"
+    )
+    time = datetime.now(UTC)
+    await _in_open_room(factory, tenant, "north", fresh_until=time + timedelta(hours=1))
+    before, calls = await rows(), len(transport.calls)
+    armed, snapshot, order = [], [], []
+
+    async def arm():
+        armed.append("the next snapshot")
+
+    def record(conn, _cursor, statement, *_rest):
+        if armed and "REPEATABLE READ" in statement:
+            armed.clear()
+            snapshot.append(conn.connection.driver_connection)
+        if conn.connection.driver_connection in snapshot:
+            order.append("SET" if statement.startswith("SET") else "query")
+
+    def now():
+        order.append("clock")
+        return time + timedelta(hours=2) if snapshot else time
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with pytest.raises(SessionBusyError) as busy:
+            await recover(_in_public_thread(first.admission), before_reading=arm, now=now)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert busy.value.pending_reasons == ("seal",)
+    assert order[:3] == ["SET", "query", "clock"] and order.count("clock") == 1
+    assert transport.calls[calls:] == []
+    assert await rows() == before
+    assert before[0].active_turn_message_id == "card-1"
+
+
+async def test_a_dm_from_a_room_is_decided_again_at_the_supplied_time(
+    db_session, db_committing_engine
+):
+    """The source room's facts are fresh at the supplied time and long past for the real clock."""
+    tenant, _, factory, _, deps, admitted, _, _ = await setup(
+        db_session, db_committing_engine, room=_SPACE_ROOM
+    )
+    await _in_open_room(factory, tenant, "team", fresh_until=_NOW + timedelta(minutes=1))
+    admission, asked = _in_dm(admitted()), []
+    source = DmSource(channel_id=_SPACE_ROOM, thread_id=None)
+
+    def now():
+        asked.append(_NOW)
+        return _NOW
+
+    decided, space = await reauthorize_in_room(
+        deps,
+        replace(admission, grant=replace(admission.grant, dm_source=source)),
+        tenant_id=tenant.id,
+        platform="discord",
+        now=now,
+    )
+
+    assert (decided.origin_seal_ids, decided.hold, space) == (frozenset(), None, None)
+    assert asked == [_NOW]
 
 
 async def test_a_space_changed_after_adoption_stops_the_posts_and_the_next_turn_moves(

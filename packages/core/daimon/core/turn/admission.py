@@ -90,7 +90,7 @@ from daimon.core.channel_skills import (
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
-from daimon.core.db import read_only_snapshot
+from daimon.core.db import read_only_snapshot, take_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
@@ -3131,7 +3131,8 @@ async def reauthorize_in_room(
 ) -> tuple[Admission, str | None]:
     """`reauthorize`, and the Space of the turn's room (`room_space_for_turn`; None when it is
     unknown or Spaces is not On). The turn's hold and seals, the Spaces switch and the room's
-    Space are decided from one snapshot at one evaluation time, one call of `now`.
+    Space are decided from one snapshot at one evaluation time, `now` called once after the
+    snapshot is taken.
 
     A membership lookup can still run inside or after the snapshot, on its resolver's own
     time. A change committed after the snapshot is not seen here."""
@@ -3139,7 +3140,7 @@ async def reauthorize_in_room(
 
     asked = room_call(admission, tenant_id=tenant_id, platform=platform)
     if asked is None or not asked.known:
-        return await reauthorize(deps, admission), None
+        return await _decide_again(deps, admission, now=now)
 
     async def space(
         session: AsyncSession, current: Admission, policy: TenantAccessPolicy, at: datetime
@@ -3216,9 +3217,10 @@ async def _decide_again(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> tuple[Admission, str | None]:
     """The one body of `reauthorize` and `reauthorize_in_room`. The policy, the hold and what
-    `space` answers are decided from one snapshot at one evaluation time, `now` called once,
-    both taken after the wait for room facts. `space` is given the snapshot's session, the held
-    turn, the policy and that time. A membership lookup keeps its resolver's own time."""
+    `space` answers are decided from one snapshot, taken after the wait for room facts, at one
+    evaluation time, `now` called once after the snapshot is taken. `space` is given the
+    snapshot's session, the held turn, the policy and that time. A membership lookup keeps its
+    resolver's own time."""
     grant = admission.grant
     if grant is None:
         return admission, None
@@ -3227,8 +3229,9 @@ async def _decide_again(
 
     room_space: str | None = None
     await _wait_for_room_facts(deps, admission, grant)
-    at = now()
     async with read_only_snapshot(own_factory(deps.sessionmaker)) as session:
+        await take_snapshot(session)
+        at = now()
         # The transaction's first policy load: a later one in it reuses these room rules.
         policy = stored = await load_access_policy(session, tenant_id=grant.tenant_id, now=at)
         providers = await configured_providers(session, tenant_id=grant.tenant_id)
