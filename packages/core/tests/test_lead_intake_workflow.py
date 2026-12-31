@@ -2160,6 +2160,7 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
     if case == "provider":
         mail.sender = ("Provider", "no-reply@accounts.google.com")
 
+    config, _ = await store.configuration()
     service = IntakeService(store, mail, noop, authorize_read=readable)
     classified = draft(classification).model_copy(
         update={
@@ -2169,12 +2170,12 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
     assert classified.source is not None
     if classification != "needs_person":
         with pytest.raises(SubmitRefused) as refused:
-            await service.decide_in_step(classified, "7", "legal")
+            await service.decide_in_step(classified, "7", "legal", config)
         assert refused.value.code == "held_kind_invalid"
         assert fetched == []
         assert await store.existing(classified.source) is None
     else:
-        result = await service.decide_in_step(classified, "7", "legal")
+        result = await service.decide_in_step(classified, "7", "legal", config)
         assert isinstance(result, IntakeRecord)
         assert result.submission is not None
         assert (result.status, result.submission.reason, result.submission.needs_person) == (
@@ -2184,7 +2185,7 @@ async def test_only_the_steps_own_hold_classification_can_use_a_kind(
         )
         assert not result.archive_due
     if case == "enquiry":
-        result = await service.decide_in_step(classified, "7", None)
+        result = await service.decide_in_step(classified, "7", None, config)
         assert isinstance(result, IntakeRecord)
         assert result.status == "pending"
         assert result.submission is not None
@@ -2219,7 +2220,9 @@ async def test_decision_rechecks_settlement_when_the_preview_was_stale(
         patch.setattr(
             store, "settled_without_record", stale_settlement
         )  # patch-ok: stale pre-lock read
-        assert isinstance(await service.decide_in_step(classified, "7", None), NamedHoldReceipt)
+        assert isinstance(
+            await service.decide_in_step(classified, "7", None, config), NamedHoldReceipt
+        )
         with pytest.raises(SubmitRefused) as refused:
             await service.decide(classified, "7")
         assert refused.value.code == "mail_already_settled"
@@ -2252,7 +2255,7 @@ async def test_step_decisions_need_read_access_before_fetch_or_receipt(
     service = IntakeService(store, Mailbox(ports.source_text), noop, authorize_read=deny)
     for classified in (discovered, held):
         with pytest.raises(SubmitRefused) as refused:
-            await service.decide_in_step(classified, "7", None)
+            await service.decide_in_step(classified, "7", None, config)
         assert refused.value.access is True
         assert fetched == []
         assert classified.source is not None
@@ -2318,7 +2321,7 @@ async def test_step_read_failures_are_classified_before_deciding(
     config, _ = await store.configuration()
     await store.record_discovered(config, ["18c2f0a1b2c3d4e5"], uuid4())
     with pytest.raises(SubmitRefused) as refused:
-        await service.decide_in_step(classified, "7", None)
+        await service.decide_in_step(classified, "7", None, config)
     assert refused.value.access is expected_access
     assert refused.value.passing is expected_passing
     assert await store.existing(classified.source) is None

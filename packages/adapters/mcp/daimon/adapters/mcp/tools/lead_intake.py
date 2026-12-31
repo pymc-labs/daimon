@@ -287,6 +287,8 @@ class IntakeSession:
 
     service: IntakeService
     reads: Callable[[], AbstractAsyncContextManager[CheckRead]]
+    #: The configuration that admitted this call; a step's decision is stored under no other.
+    config: IntakeConfig
     #: The calling workflow step, when a lead intake workflow's step calls.
     step: WorkflowStep | None = None
     ended: list[str] = field(default_factory=list[str])
@@ -426,8 +428,7 @@ async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
     None once it is decided. Refused for any other mail."""
     if intake.step is None or not mail or intake.step.mail != mail:
         raise ToolError(WORKFLOW_REFUSED)
-    config, _ = await intake.service.store.configuration()
-    return await intake.service.store.discovered_message(config, mail)
+    return await intake.service.store.discovered_message(intake.config, mail)
 
 
 def _ending(code: str, *, access: bool) -> str:
@@ -854,6 +855,7 @@ async def service(
                 store, ports, reauthorize, authorize_read=authorize_read, provenance=provenance
             ),
             reads,
+            config,
             step,
             ended=ended,
         )
@@ -1216,7 +1218,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             if intake.step is None:
                 raise ToolError(WORKFLOW_REFUSED)
             message_id = await _step_mail(intake, mail)
-            config, _ = await intake.service.store.configuration()
+            config = intake.config
             decided = parsed.model_copy(update={"message_id": message_id})
             if message_id is None:
                 # Decided already, by an attempt of this step that did not finish or by an
@@ -1242,7 +1244,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     raise ToolError(READ_FIRST)
                 try:
                     record = await intake.service.decide_in_step(
-                        decided, auth.platform_user_id, held_kind
+                        decided, auth.platform_user_id, held_kind, config
                     )
                 except SubmitRefused as exc:
                     if exc.code in _DRAFT_REFUSALS:

@@ -374,7 +374,15 @@ class IntakeStore:
             settled = await self._settled(session, digest)
             if settled is not None:
                 raise SettledElsewhere(settled)
-            if unnamed_kind is not None and await self._held_people(session, config, unnamed_kind):
+            # A workflow's decision is stored only under the configuration that admitted it.
+            policy = (
+                await self._current(session, config) if run or unnamed_kind is not None else None
+            )
+            if (
+                unnamed_kind is not None
+                and policy is not None
+                and policy.held_user_ids.get(unnamed_kind, ())
+            ):
                 raise PolicyChanged()
             await session.execute(
                 insert(LeadIntakeRecord)

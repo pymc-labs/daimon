@@ -28,6 +28,7 @@ import httpx
 import jwt
 import pytest
 import pytest_asyncio
+import structlog.testing
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.commands.leads import LeadsCog
 from daimon.adapters.discord.tool_confirmation import (
@@ -3126,14 +3127,23 @@ async def test_unreadable_settled_mail_has_one_workflow_refusal(
 
 
 @pytest.mark.parametrize(
-    ("arrival", "reader", "readable"),
+    ("arrival", "reader", "place", "readable"),
     [
-        ("before", A_ONLY, False),
-        ("before", BOTH, True),
-        ("captured", A_ONLY, False),
-        ("captured", BOTH, True),
-        ("accepted", A_ONLY, False),
-        ("accepted", BOTH, True),
+        ("before", A_ONLY, "channel", False),
+        ("before", BOTH, "channel", True),
+        ("before", OUTSIDE_PRIVATE, "thread", False),
+        ("captured", A_ONLY, "channel", False),
+        ("captured", BOTH, "channel", True),
+        ("captured", OUTSIDE_PRIVATE, "thread", False),
+        ("accepted", A_ONLY, "channel", False),
+        ("accepted", BOTH, "channel", True),
+        ("accepted", OUTSIDE_PRIVATE, "thread", False),
+        ("accepted", A_ONLY, "thread", True),
+        ("accepted", OUTSIDE_PRIVATE, "starter", False),
+        ("accepted", A_ONLY, "starter", True),
+        ("accepted", OUTSIDE_PRIVATE, "uncertain", False),
+        ("accepted", OUTSIDE_PRIVATE, "follow_up", False),
+        ("accepted", A_ONLY, "follow_up", True),
     ],
 )
 async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
@@ -3142,6 +3152,7 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
     monkeypatch: pytest.MonkeyPatch,
     arrival: str,
     reader: str,
+    place: str,
     readable: bool,
 ) -> None:
     from daimon.core.lead_intake import CapturedRoute, IntakePolicy, LeadClassification
@@ -3159,9 +3170,13 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
     digest = world.store.source_digest(config, message)
     stored: list[IntakeRecord] = []
+    earlier = world.records["private"]
 
-    async def store_routed() -> None:
-        """Another decision sends the mail to channel B, which A_ONLY may not see."""
+    async def store_other() -> None:
+        """Another decision sends the mail to channel B, which A_ONLY may not see, or to
+        channel A, where only effects tell of the private thread OUTSIDE_PRIVATE is not in:
+        its own ("thread"), one whose creation only its starter's id names ("starter") or
+        nothing does ("uncertain"), or its earlier lead's ("follow_up")."""
         if stored:
             return
         stored.append(
@@ -3174,12 +3189,22 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
                     opportunity_description="Training",
                     thread_title="Training",
                     thread_content="Training",
+                    follow_up_of=earlier if place == "follow_up" else None,
                 ),
                 BOTH,
-                route=CapturedRoute(name="training"),
-                channel_id=B,
+                route=CapturedRoute(name="training") if place == "channel" else None,
+                channel_id=B if place == "channel" else A,
             )
         )
+        if place == "channel":
+            return
+        posted = earlier if place == "follow_up" else stored[0].id
+        if place == "starter":
+            await world.store.intent(posted, "starter", "starter-key")
+            await world.store.finish(posted, "starter", PRIVATE)
+        await world.store.intent(posted, "thread", "thread-key")
+        if place in ("thread", "follow_up"):
+            await world.store.finish(posted, "thread", PRIVATE)
 
     async with _running_step(world, flow_id, owner, "decision", {"mails": [{"mail": digest}]}) as (
         run,
@@ -3194,7 +3219,7 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
             existing = IntakeStore.existing
 
             async def settled_first(store: IntakeStore, mail: LeadSource) -> IntakeRecord | None:
-                await store_routed()
+                await store_other()
                 return await existing(store, mail)
 
             monkeypatch.setattr(IntakeStore, "existing", settled_first)
@@ -3202,7 +3227,7 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
 
             async def settle(path: str) -> None:
                 if path == f"messages/{message}":
-                    await store_routed()
+                    await store_other()
 
             edge.before = settle
         reply = await world.mcp(
@@ -3319,3 +3344,69 @@ async def test_a_marked_step_reads_each_hold_refusal_and_its_log_keeps_the_code(
     assert [
         line["code"] for line in lines if line.get("event") == "lead_intake.submit_refused"
     ] == [code]
+
+
+@pytest.mark.parametrize("changed", ["workflow", "unbound", "channel"])
+async def test_a_step_decides_only_under_the_configuration_that_admitted_it(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+) -> None:
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, credentials = await world.store.configuration()
+    message = "18c2f0a1b2c3d4e5"
+    edge.messages[message] = NEWSLETTER
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
+    digest = world.store.source_digest(config, message)
+    replacement = config.model_copy(
+        update={
+            "revision": config.revision + 1,
+            **{
+                "workflow": {"workflow_id": uuid.uuid4()},
+                "unbound": {"workflow_id": None},
+                "channel": {"channel_id": B},
+            }[changed],
+        }
+    )
+    discovered = IntakeStore.discovered_message
+
+    async def replace_after_admission(
+        store: IntakeStore, current: IntakeConfig, mail: str
+    ) -> str | None:
+        await world.store.configure(replacement, credentials)
+        return await discovered(store, current, mail)
+
+    async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": digest}]}) as (
+        _,
+        _,
+        attempt,
+    ):
+        call = {"mail": digest, "step": str(attempt.id)}
+        refused, text = await world.mcp("step", "lead_intake_read_source", **call)
+        assert not refused, text
+        call["read"] = json.loads(text)["read"]
+        with monkeypatch.context() as patch, structlog.testing.capture_logs() as logs:
+            patch.setattr(IntakeStore, "discovered_message", replace_after_admission)
+            assert await world.mcp("step", "lead_intake_decide", **call, draft=NOT_A_LEAD) == (
+                True,
+                "The decision could not be stored just now. Call lead_intake_decide again in"
+                " a moment.",
+            )
+        assert await world.store.existing(source) is None
+        assert await world.store.waiting(replacement, [digest]) == {digest}
+        assert [
+            entry["code"] for entry in logs if entry["event"] == "lead_intake.submit_refused"
+        ] == ["policy_changed"]
+        refused, text = await world.mcp("step", "lead_intake_decide", **call, draft=NOT_A_LEAD)
+    record = await world.store.existing(source)
+    if changed != "channel":
+        assert (refused, text) == (True, refusal_words("workflow_not_authorized"))
+        assert record is None
+    else:
+        assert not refused, text
+        assert record is not None and record.destination is not None
+        assert record.destination.channel_id == B

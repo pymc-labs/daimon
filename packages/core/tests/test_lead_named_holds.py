@@ -36,6 +36,7 @@ from daimon.core.lead_intake import (
     NamedHoldReceipt,
 )
 from daimon.core.lead_intake_access import LeadReadTarget
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import due_lead_notices
 from daimon.core.lead_intake_service import (
     IntakeAccess,
@@ -1767,7 +1768,7 @@ async def test_policy_changes_while_a_workflow_decision_waits(
 
         async def decide() -> IntakeRecord | NamedHoldReceipt | SubmitRefused:
             try:
-                return await service.decide_in_step(draft, "7", "legal")
+                return await service.decide_in_step(draft, "7", "legal", config)
             except SubmitRefused as exc:
                 return exc
 
@@ -1795,7 +1796,7 @@ async def test_policy_changes_while_a_workflow_decision_waits(
         assert holds == []
         assert disposition == "discovered"
         assert await store.health() == before
-        retried = await service.decide_in_step(draft, "7", "legal")
+        retried = await service.decide_in_step(draft, "7", "legal", config)
         if initial:
             assert isinstance(retried, IntakeRecord)
             assert retried.submission is not None and retried.submission.needs_person is True
@@ -1868,9 +1869,14 @@ async def test_accept_without_replay_names_the_record_another_call_stored(
     assert (await store.accept(config, submission, "8")).id == first.id
 
 
-@pytest.mark.parametrize("people", [("42",), ()], ids=["named", "unnamed"])
+@pytest.mark.parametrize("moment", ["before_service", "before_store"])
+@pytest.mark.parametrize(
+    ("people", "kind"),
+    [(("42",), "legal"), ((), "legal"), ((), None)],
+    ids=["named", "unnamed", "ordinary"],
+)
 async def test_a_replaced_configuration_refuses_a_waiting_step_decision_for_now(
-    decision_store: IntakeStore, people: tuple[str, ...]
+    decision_store: IntakeStore, people: tuple[str, ...], kind: str | None, moment: str
 ) -> None:
     store = decision_store
     config, credentials = await store.configuration()
@@ -1880,24 +1886,31 @@ async def test_a_replaced_configuration_refuses_a_waiting_step_decision_for_now(
     )
     await _main_record_discovered(store, config, source.message_id)
 
-    async def replace_configuration(_: AsyncSession) -> None:
-        # The decision holds its old configuration here, before its first lock.
+    async def replace_configuration(_: AsyncSession | None = None) -> None:
+        # The mailbox stays: only the workflow the configuration admits is another.
         await store.configure(
-            config.model_copy(
-                update={"gmail_mailbox": "new@example.test", "revision": config.revision + 1}
-            ),
+            config.model_copy(update={"workflow_id": uuid4(), "revision": config.revision + 1}),
             credentials,
         )
 
+    if moment == "before_service":
+        await replace_configuration()
     guarded = IntakeStore(
-        store.sessions, store.fernet, store.tenant_id, before_decision=replace_configuration
+        store.sessions,
+        store.fernet,
+        store.tenant_id,
+        before_decision=replace_configuration if moment == "before_store" else None,
     )
     service = IntakeService(
-        guarded, cast(IntakePorts, _DecisionPorts()), _allow_decision, authorize_read=_allow_read
+        guarded,
+        cast(IntakePorts, _DecisionPorts()),
+        _allow_decision,
+        authorize_read=_allow_read,
+        provenance=WorkflowExecution(uuid4(), uuid4()),
     )
     with pytest.raises(SubmitRefused) as refused:
         await service.decide_in_step(
-            LeadDraft(source=source, classification="needs_person"), "7", "legal"
+            LeadDraft(source=source, classification="needs_person"), "7", kind, config
         )
     assert refused.value.code == "policy_changed" and refused.value.passing is True
     assert await store.existing(source) is None
@@ -1937,7 +1950,7 @@ async def test_named_decision_waits_for_a_policy_write(decision_store: IntakeSto
         )
         holder = await session.scalar(text("SELECT pg_backend_pid()"))
         assert holder is not None
-        task = group.create_task(service.decide_in_step(draft, "7", "legal"))
+        task = group.create_task(service.decide_in_step(draft, "7", "legal", config))
         await wait_for_pg_blocker(
             store.sessions,
             blocker=holder,

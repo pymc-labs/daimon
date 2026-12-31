@@ -139,6 +139,8 @@ Routine submissions use the ordinary hold path.
 
 Switch this on in this order. 1. Every worker and server runs a release with this option: an older one ignores the list. 2. Name the recipients. 3. Republish the lead intake workflow when convenient.
 
+Name recipients for a held kind only on a release that builds the deciding step's session from its terms and signs its credential as content-free. Until then leave the recipients empty: the kind is stored as an ordinary held record and no private link is sent.
+
 The decide tool itself tells each deciding step when a hold is legal, so a run of any workflow version, a redriven run included, reads that rule from the running server. A published workflow keeps the skill text it was published with; republishing gives it the updated skill, which repeats the tool's rule beside its other guidance. The deciding agent chooses the kind, as it chooses lead or not: a legal review it records without the kind is an ordinary hold that readers of the configured channel can see.
 
 Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.

@@ -20,7 +20,7 @@ from daimon.core.erasure import (
 )
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.tenants import live_tenant_ids
-from sqlalchemy import select
+from sqlalchemy import literal, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -213,7 +213,10 @@ async def enter_send(
             )
             if row is None:
                 return False
-            # The last database wait before the send is over: read the workspace switch now.
+            # The last database wait before the send is over: read the workspace and its
+            # switch now. The query above judged the workspace before it waited.
+            if not await session.scalar(select(literal(item.tenant_id).in_(live_tenant_ids()))):
+                return False
             if not await dm_enabled(session, tenant_id=item.tenant_id):
                 return False
             delivery = row.deliveries.get(item.recipient, {})

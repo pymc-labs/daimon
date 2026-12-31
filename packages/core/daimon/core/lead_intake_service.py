@@ -658,24 +658,45 @@ class IntakeService:
         return result
 
     async def decide_in_step(
-        self, draft: LeadDraft, actor_id: str | None, held_kind: object | None
+        self,
+        draft: LeadDraft,
+        actor_id: str | None,
+        held_kind: object | None,
+        config: IntakeConfig,
     ) -> IntakeRecord | NamedHoldReceipt:
-        return await self._decide_mail(draft, actor_id, step=True, held_kind=held_kind)
+        """Decide a workflow step's mail under `config`, the configuration that admitted it."""
+        return await self._decide_mail(
+            draft, actor_id, step=True, held_kind=held_kind, config=config
+        )
 
     async def _standing(self, record: IntakeRecord) -> IntakeRecord:
-        """A stored decision this call did not make reaches only a caller who may read it."""
+        """A stored decision this call did not make reaches only a caller who may read it, as
+        it is stored now: its thread's readers are known only from its effects."""
         try:
-            await self.authorize_read(read_target(record))
+            full = await self.store.get(record.id)
+        except ValueError as exc:
+            if str(exc) != "intake_not_found":
+                raise
+            raise SubmitRefused("mail_already_settled", recorded=False) from None
+        try:
+            await self.authorize_read(read_target(full))
         except Exception as exc:
             if passing_failure(exc):
                 raise
             raise SubmitRefused("mail_already_settled", recorded=False) from None
-        return record
+        return full
 
     async def _decide_mail(
-        self, draft: LeadDraft, actor_id: str | None, *, step: bool, held_kind: object | None
+        self,
+        draft: LeadDraft,
+        actor_id: str | None,
+        *,
+        step: bool,
+        held_kind: object | None,
+        config: IntakeConfig | None = None,
     ) -> IntakeRecord | NamedHoldReceipt:
-        config, _ = await self.store.configuration()
+        if config is None:
+            config, _ = await self.store.configuration()
         source: LeadSource | None = None
         try:
             try:

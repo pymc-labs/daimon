@@ -41,9 +41,11 @@ from daimon.testing.discord_surface import OfflineDiscordGateway
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .conftest import wait_for_pg_blocker
 
 
 def _prepare(send):
@@ -1065,8 +1067,14 @@ async def test_stopping_worker_releases_claim_without_retry_wait(
 
 
 @pytest.mark.parametrize(
-    ("spent_before", "stopping", "dms_off"),
-    [(0, True, False), (4, True, False), (0, False, False), (0, False, True)],
+    ("spent_before", "stopping", "lost"),
+    [
+        (0, True, None),
+        (4, True, None),
+        (0, False, None),
+        (0, False, "messages"),
+        (0, False, "workspace"),
+    ],
 )
 async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     db_nullpool_engine: AsyncEngine,
@@ -1074,15 +1082,17 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     monkeypatch: pytest.MonkeyPatch,
     spent_before: int,
     stopping: bool,
-    dms_off: bool,
+    lost: str | None,
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(
         db_nullpool_engine, "hold-sibling-lock", ("8", "9")
     )
     normal_lock_timeout = hold_data.PURGE_LOCK_TIMEOUT
     normal_attempts = hold_data.PURGE_ATTEMPTS
-    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
-    monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
+    # Each lock retry judges the workspace again, so its loss must land within one wait.
+    if lost != "workspace":
+        monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+        monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         row = await session.scalar(select(LeadNamedHold).with_for_update())
@@ -1107,6 +1117,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     claimed: list[tuple[int, str]] = []
     entered_after_lock: list[str] = []
     locker = sessions()
+    locker_pid: list[int] = []
 
     def server_of(guild_id: str) -> None:
         # The adapter calls this only after enter_send has committed.
@@ -1114,6 +1125,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
 
     async def open_dm(_guild: int, _user: int) -> Any:
         await locker.begin()
+        locker_pid.append((await locker.execute(select(func.pg_backend_pid()))).scalar_one())
         row = await locker.scalar(select(LeadNamedHold).with_for_update())
         assert row is not None
         delivery = row.deliveries["8"]
@@ -1143,22 +1155,39 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
             async def entry_waited() -> bool:
                 return any(entry["event"] == "lead_named_hold.enter_lock_retry" for entry in logs)
 
+            async def locked() -> bool:
+                return bool(claimed)
+
             async with hang_limit("send entry waits for the sibling's row lock"):
-                assert await eventually(entry_waited)
+                assert await eventually(locked if lost == "workspace" else entry_waited)
+            if lost == "workspace":
+                await wait_for_pg_blocker(
+                    sessions,
+                    blocker=locker_pid[0],
+                    work=worker,
+                    boundary="send entry waits once for the sibling's row lock",
+                )
             stop[0] = stopping
-            if dms_off:
+            if lost is not None:
                 async with sessions() as session, session.begin():
-                    await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+                    if lost == "messages":
+                        await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+                    else:
+                        workspace = await session.get(Tenant, tenant.id)
+                        assert workspace is not None
+                        workspace.archived_at = now
             await locker.commit()
             async with hang_limit("send entry and settlement finish"):
-                assert await worker == (0 if stopping or dms_off else 1)
+                assert await worker == (0 if stopping or lost else 1)
         finally:
             await locker.rollback()
             await locker.close()
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
     monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", normal_attempts)
     assert len(claimed) == 1
-    assert entered_after_lock == ([] if dms_off else ["1"])
+    if lost == "workspace":
+        assert not any(entry["event"] == "lead_named_hold.enter_lock_retry" for entry in logs)
+    assert entered_after_lock == ([] if lost else ["1"])
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
@@ -1166,11 +1195,11 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         assert delivery["attempts"] == claimed[0][0] == spent_before + 1
         assert delivery["nonce"] == claimed[0][1]
         assert delivery["state"] == (
-            "refused" if spent_before == 4 else "retry" if stopping or dms_off else "sent"
+            "refused" if spent_before == 4 else "retry" if stopping or lost else "sent"
         )
-        if (stopping or dms_off) and spent_before == 0:
+        if (stopping or lost) and spent_before == 0:
             assert delivery["at"] == datetime.fromtimestamp(0, UTC).isoformat()
-    assert sends == ([] if stopping or dms_off else [claimed[0][1]])
+    assert sends == ([] if stopping or lost else [claimed[0][1]])
     if stopping and spent_before == 0:
         reclaimed = await claim(
             sessions,
@@ -1532,8 +1561,9 @@ def test_who_is_told_and_the_workspace_switch_are_each_read_under_the_lock() -> 
             isinstance(node, ast.Attribute) and node.attr == "held_user_ids"
             for node in ast.walk(function)
         )
-    } == {"_held_people"}
+    } == {"_held_people", "accept"}
     assert len(calls(intake["_held_people"], "_current")) == 1
+    assert len(calls(intake["accept"], "_current")) == 1
     # `notice_accounts`, outside the store, locks the same row to answer who gets a notice.
     (store,) = (
         node
@@ -1560,7 +1590,10 @@ def test_who_is_told_and_the_workspace_switch_are_each_read_under_the_lock() -> 
     entry = functions("lead_named_holds.py")["write_entry"]
     (lock,) = calls(entry, "with_for_update")
     (switch,) = calls(entry, "dm_enabled")
-    assert lock.end_lineno is not None and switch.lineno > lock.end_lineno
+    # The locking query judges the workspace before it waits; only a later read counts.
+    _, live = sorted(calls(entry, "live_tenant_ids"), key=lambda call: call.lineno)
+    assert lock.end_lineno is not None
+    assert switch.lineno > lock.end_lineno and live.lineno > lock.end_lineno
 
 
 async def test_stopping_worker_does_not_claim_rest_of_batch(
