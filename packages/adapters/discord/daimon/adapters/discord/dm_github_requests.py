@@ -249,7 +249,7 @@ async def show_expired(
 
 
 async def show_ready(
-    client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID, *, reason: str
+    client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID
 ) -> None:
     """The agent goes on: a card that still waits says so. One that already says how it ended
     is left alone, and the work never waits for it."""
@@ -260,7 +260,7 @@ async def show_ready(
     message, server = await _posted(client, runtime, request)
     try:
         if message is not None and _buttons(await message.fetch()):
-            text = continuation_card_text(request, reason=reason)
+            text = continuation_card_text(request)
             view = _card(request, text, server=server)
             await message.edit(**card_edit(view), allowed_mentions=_NONE)
     except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as err:

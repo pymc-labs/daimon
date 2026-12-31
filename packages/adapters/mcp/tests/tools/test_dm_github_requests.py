@@ -255,8 +255,8 @@ async def test_on_room_admin_mention_cap_does_not_claim_an_admin_was_asked(
             )
     result = await dm.ask()
     assert result.status == "no_admin"
-    assert "I've asked an admin" not in result.message
-    assert "recent" in result.message.lower() or "already" in result.message.lower()
+    assert result.message == "The request was posted without notifying an admin."
+    assert dm.words("9102") == "### The request was posted without notifying an admin."
 
 
 async def test_on_room_failed_admin_card_does_not_claim_an_admin_was_asked(

@@ -16,6 +16,7 @@ from daimon.core._models import Base, WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ops_catalog import CATALOG, fingerprint_of
 from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.feature_values import lock_tenant
 from daimon.core.stores.neutral_catalog import library_owner
 from sqlalchemy import (
     Column,
@@ -226,6 +227,8 @@ async def rekey_agent(
     Text columns hold either the provider id or the derived uuid as text, so both
     spellings are mapped.
     """
+    # Conversion moves both the follow setting and its qualifying grants.
+    await lock_tenant(session, tenant_id, key_share_compatible=True)
     old_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=old_id)
     new_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=new_id)
     moved = 0

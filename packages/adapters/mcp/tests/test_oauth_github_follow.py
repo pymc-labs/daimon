@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from collections.abc import Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,7 @@ from daimon.adapters.mcp import oauth_github
 from daimon.adapters.mcp.oauth_github_follow import follow_offers_html
 from daimon.core import github_connect_flow, github_connect_follow
 from daimon.core.config import GithubAppSettings
-from daimon.core.features.service import FeatureActor, change_feature
+from daimon.core.features.service import FeatureActor, change_feature, sync_agent_features
 from daimon.core.features.snapshot import CACHE, FeaturePlace
 from daimon.core.github_app_session import finish_app_delivery, prepare_app_access
 from daimon.core.github_connect_follow import confirmed_offer, follow_offers
@@ -50,8 +51,6 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
 )
-
-from packages.core.tests.test_github_lock_recording import LockEvent, SqlRecorder, _locks
 
 # The harness is defined next to the route tests.
 from .test_oauth_github_permissions import (
@@ -218,6 +217,11 @@ _ORG = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
 _FOLLOW = {"access": "write", "repo": "101", "follow_org": "77"}
 
 
+def _org_for_lock_wait() -> _Org:
+    # The installation advisory lock is database-wide, even across test schemas.
+    return replace(_ORG, installation_id=uuid.uuid4().int & ((1 << 63) - 1))
+
+
 @pytest.mark.asyncio
 async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
@@ -227,14 +231,7 @@ async def test_an_admin_of_the_org_turns_it_on_and_the_gap_is_queued(
         hidden, page = await editor.page()
         assert 'name="follow_org" value="77"' in page, "the whole org is offered"
 
-        engine = editor.sessionmaker.kw["bind"]
-        assert isinstance(engine, AsyncEngine)
-        with SqlRecorder(engine) as recorder:
-            saved = await editor.save(hidden, **_FOLLOW)
-        assert _locks(recorder.events)[:2] == [
-            LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait"),
-            LockEvent(f"tenants:{editor.tenant_id}", "NO KEY UPDATE", "wait"),
-        ]
+        saved = await editor.save(hidden, **_FOLLOW)
 
         assert saved.status_code == 200, saved.text
         assert await editor.grants() == {101: "write"}
@@ -370,7 +367,7 @@ class _PausingGitHubSession(AsyncSession):
             pause is not None
             and pause.at == "workspace"
             and "FROM tenants" in sql
-            and "FOR UPDATE" in sql
+            and ("FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql)
         ):
             _LOCK_PAUSE.set(None)
             pause.entered.set()
@@ -387,7 +384,9 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
 ) -> None:
     """The editor's first workspace lock allows a token delivery's audit key-share."""
     engine = sibling_nullpool_engine(db_committing_engine)
-    sessions = async_sessionmaker(engine, class_=_PausingGitHubSession, expire_on_commit=False)
+    sessions = async_sessionmaker[AsyncSession](
+        engine, class_=_PausingGitHubSession, expire_on_commit=False
+    )
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = key.private_bytes(
         serialization.Encoding.PEM,
@@ -403,7 +402,8 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
 
     try:
         monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
-        async with _editor(sessions, monkeypatch, [_ORG]) as editor:
+        org = _org_for_lock_wait()
+        async with _editor(sessions, monkeypatch, [org]) as editor:
             initial, _ = await editor.page()
             assert (await editor.save(initial, access="write", repo="101")).status_code == 200
             async with httpx.AsyncClient(transport=httpx.MockTransport(mint)) as github:
@@ -429,7 +429,7 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
                 async def save_follow() -> httpx.Response:
                     token = _LOCK_PAUSE.set(pauses["editor"])
                     try:
-                        return await editor.save(hidden, follow_org="77")
+                        return await editor.save(hidden, follow_org=str(org.installation_id))
                     finally:
                         _LOCK_PAUSE.reset(token)
 
@@ -494,14 +494,18 @@ async def test_follow_org_save_and_token_delivery_finish_in_both_orders(
         await engine.dispose()
 
 
+@pytest.mark.parametrize("writer", ["workspace settings", "another agent's sync"])
 async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write(
     db_committing_engine: AsyncEngine,
     db_clean: None,
     db_schema: str,
     monkeypatch: pytest.MonkeyPatch,
+    writer: str,
 ) -> None:
     engine = sibling_nullpool_engine(db_committing_engine)
-    sessions = async_sessionmaker(engine, class_=_PausingGitHubSession, expire_on_commit=False)
+    sessions = async_sessionmaker[AsyncSession](
+        engine, class_=_PausingGitHubSession, expire_on_commit=False
+    )
     watcher = await asyncpg.connect(
         dsn=db_committing_engine.url.set(drivername="postgresql").render_as_string(
             hide_password=False
@@ -509,18 +513,30 @@ async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write
     )
     try:
         monkeypatch.setattr(github_connect_follow, "org_proof", AsyncMock(return_value="org_admin"))
-        async with _editor(sessions, monkeypatch, [_ORG]) as editor:
+        org = _org_for_lock_wait()
+        async with _editor(sessions, monkeypatch, [org]) as editor:
             hidden, _ = await editor.page()
             pause = _LockPause("workspace", asyncio.Event(), asyncio.Event())
 
             async def save() -> httpx.Response:
                 token = _LOCK_PAUSE.set(pause)
                 try:
-                    return await editor.save(hidden, **_FOLLOW)
+                    return await editor.save(
+                        hidden, access="write", repo="101", follow_org=str(org.installation_id)
+                    )
                 finally:
                     _LOCK_PAUSE.reset(token)
 
             async def write_setting() -> None:
+                if writer == "another agent's sync":
+                    await sync_agent_features(
+                        sessions,
+                        tenant_id=editor.tenant_id,
+                        agent_id="ag_other",
+                        values={"github_follow_org": "off"},
+                    )
+                    return
+
                 async def admin_for(_action: object) -> bool:
                     return True
 
@@ -550,7 +566,6 @@ async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write
                     while not await watcher.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
                         "application_name = $1 AND query LIKE '%tenants%' "
-                        "AND query LIKE '%FOR UPDATE%' "
                         "AND cardinality(pg_blocking_pids(pid)) > 0)",
                         db_schema,
                     ):
@@ -572,10 +587,20 @@ async def test_follow_org_save_finishes_before_a_queued_workspace_settings_write
                 value = await get_feature_value(
                     session,
                     tenant_id=editor.tenant_id,
-                    target=FeatureTarget("workspace"),
-                    key="github_user_access",
+                    target=(
+                        FeatureTarget("agent", agent_id="ag_other")
+                        if writer == "another agent's sync"
+                        else FeatureTarget("workspace")
+                    ),
+                    key="github_follow_org"
+                    if writer == "another agent's sync"
+                    else "github_user_access",
                 )
-            assert value is not None and value.value == "on"
+            assert value is not None
+            if writer == "another agent's sync":
+                assert value.value == "off"
+            else:
+                assert value.value == "on"
     finally:
         await watcher.close()
         await engine.dispose()

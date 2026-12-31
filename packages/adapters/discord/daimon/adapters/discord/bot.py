@@ -5090,8 +5090,8 @@ class DaimonBot(commands.Bot):
             )
 
         async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
-            if row.reason in ("github_access_ready", "github_person_continuing"):
-                await show_ready(self, self.runtime, row.idempotency_key, reason=row.reason)
+            if row.reason == "github_access_ready":
+                await show_ready(self, self.runtime, row.idempotency_key)
             confirmed = row.reason == "confirmed_call"
             async with send_prefix(
                 self._confirmed_call_prefix(row.tenant_id, row) if confirmed else None

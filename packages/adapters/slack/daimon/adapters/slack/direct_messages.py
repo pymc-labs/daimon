@@ -747,11 +747,11 @@ async def go_on_in_private(
     """Run the queued work of the private chat `scope_id` that is its next turn."""
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
-        if row.reason in ("github_access_ready", "github_person_continuing"):
+        if row.reason == "github_access_ready":
             async with runtime.sessionmaker() as session:
                 request = await lookup_request(session, request_id=row.idempotency_key)
             if request is not None and request.status == "ready":
-                sentence = continuation_card_text(request, reason=row.reason)
+                sentence = continuation_card_text(request)
                 title, body = dm_card_parts(
                     sentence,
                     server=workspace_name or team_id,

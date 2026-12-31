@@ -31,6 +31,7 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import set_dm_enabled, start_conversation
 from daimon.core.stores.domain import ContinuationReason, FeatureTarget, Role
@@ -168,8 +169,18 @@ async def test_an_admin_adds_the_repo_and_reads_it_in_the_direct_message(scene: 
     assert await grants(chat) == 1
 
 
-@pytest.mark.parametrize("mode", ["on", "off", "shadow"])
-async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "admin_at_approval", "expected"),
+    [
+        ("on", True, "✓ An admin added this repo. helper is continuing."),
+        ("on", False, "✓ This repo was added. helper is continuing."),
+        ("off", True, "✓ GitHub access is ready. helper is continuing."),
+        ("shadow", True, "✓ GitHub access is ready. helper is continuing."),
+    ],
+)
+async def test_granted_dm_wake_card_says_only_what_the_wake_did(
+    scene: Scene, mode: str, admin_at_approval: bool, expected: str
+) -> None:
     chat = await _Private.of(scene)
     if mode != "on":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -207,11 +218,19 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mo
             baseline_access="none", ceiling_access="write",
             granted_by_account_id=scene.accounts[ADMIN],
         )  # fmt: skip
+    if not admin_at_approval:
+        async with scene.runtime.sessionmaker.begin() as session:
+            await set_role(session, scene.accounts[ADMIN], Role.USER)
     async with scene.runtime.sessionmaker.begin() as session:
         assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
+    if not admin_at_approval:
+        async with scene.runtime.sessionmaker.begin() as session:
+            await set_role(session, scene.accounts[ADMIN], Role.ADMIN)
     async with scene.runtime.sessionmaker() as session:
         after = await lookup_request(session, request_id=request.id)
+        wake = await get_continuation(session, idempotency_key=request.id)
     assert after is not None and after.status == "ready", after
+    assert wake is not None and wake.reason == "github_access_ready"
     if mode != "on":
         real_send = httpx.AsyncHTTPTransport.handle_async_request
 
@@ -228,11 +247,6 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mo
         said = await chat.poll()
     assert ANSWER in "\n".join(said), "the continued turn ran"
     card = "\n".join(reached(scene, "D_MEMBER"))
-    expected = (
-        "✓ An admin added this repo. helper is continuing."
-        if mode == "on"
-        else "✓ GitHub access is ready. helper is continuing."
-    )
     assert expected in card
     assert await grants(chat) == 1, "the turn kept the grant"
 

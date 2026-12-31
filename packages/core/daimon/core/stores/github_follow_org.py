@@ -30,6 +30,7 @@ from typing import Final, Literal
 
 import structlog
 from daimon.core._models import (
+    Account,
     AgentGitHubGrant,
     AgentGitHubGrantRemoval,
     GitHubAppInstallation,
@@ -91,7 +92,7 @@ def _limit_reason(error: ValueError) -> LimitReason | None:
 
 
 async def _followers(
-    session: AsyncSession, *, installation_id: int
+    session: AsyncSession, *, installation_id: int, tenant_id: uuid.UUID | None = None
 ) -> dict[uuid.UUID, list[_Follower]]:
     """Agents with the feature on that already hold a repo of this installation.
 
@@ -108,6 +109,8 @@ async def _followers(
     )
     if not tenants:
         return {}
+    if tenant_id is not None:
+        tenants.intersection_update({tenant_id})
     found: dict[uuid.UUID, list[_Follower]] = {}
     for row in await list_agent_rows_with_value(
         session, key=FEATURE_KEY, value="on", tenant_ids=tenants
@@ -196,7 +199,6 @@ async def follow_installation(
                 await _follow_in_tenant(
                     session,
                     tenant_id=tenant_id,
-                    followers=sorted(followers[tenant_id], key=lambda item: str(item.agent_id)),
                     installation_id=installation_id,
                     listed=listed,
                     write_access=writable,
@@ -277,15 +279,57 @@ async def _follow_in_tenant(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    followers: Sequence[_Follower],
     installation_id: int,
     listed: Sequence[InstallationRepository],
     write_access: bool,
     now: datetime,
     outcome: FollowOutcome,
 ) -> None:
-    gaps: dict[uuid.UUID, list[InstallationRepository]] = {}
-    for follower in followers:
+    # Lock order: tenant, repository ids ascending, then the installation (as the connect
+    # page's save takes them), then each agent ascending inside `stage_grant`.
+    await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        workspace="share",
+        grants=True,
+    )
+    candidates = await _followers(session, installation_id=installation_id, tenant_id=tenant_id)
+    if not candidates:
+        return
+    repo_ids: set[int] = set()
+    for follower in candidates[tenant_id]:
+        gap, _ = await _gaps(
+            session,
+            tenant_id=tenant_id,
+            follower=follower,
+            installation_id=installation_id,
+            listed=listed,
+        )
+        repo_ids.update(repo.repo_id for repo in gap if repo.repo_id is not None)
+    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=frozenset(repo_ids))
+    installation = await lock_for_reconciliation(session, installation_id=installation_id)
+    if (
+        installation is None
+        or installation.app != "github_app"
+        or installation.repository_selection != "all"
+        or installation.suspended_at is not None
+        or installation.github_removed_at is not None
+    ):
+        return
+    current = await _followers(session, installation_id=installation_id, tenant_id=tenant_id)
+    access: Literal["read", "write"] = "write" if write_access else "read"
+    covered = set(installation.repo_full_names)
+    for follower in sorted(current.get(tenant_id, ()), key=lambda item: str(item.agent_id)):
+        if not await session.scalar(
+            select(Account.id)
+            .where(
+                Account.id == follower.set_by,
+                Account.tenant_id == tenant_id,
+                Account.role == "admin",
+            )
+            .with_for_update(read=True)
+        ):
+            continue
         gap, cut = await _gaps(
             session,
             tenant_id=tenant_id,
@@ -295,29 +339,10 @@ async def _follow_in_tenant(
         )
         if cut:
             outcome.limits.append(FollowLimit(tenant_id, follower.ma_agent_id, "repos"))
-        if gap:
-            gaps[follower.agent_id] = gap
-    if not gaps:
-        return
-    # Lock order: tenant, repository ids ascending, then the installation (as the connect
-    # page's save takes them), then each agent ascending inside `stage_grant`.
-    await acquire_github_locks(
-        session,
-        tenant_id=tenant_id,
-        workspace="share",
-        grants=True,
-        repository_ids=frozenset(
-            repo.repo_id for gap in gaps.values() for repo in gap if repo.repo_id
-        ),
-    )
-    installation = await lock_for_reconciliation(session, installation_id=installation_id)
-    if installation is None:
-        return
-    access: Literal["read", "write"] = "write" if write_access else "read"
-    covered = set(installation.repo_full_names)
-    for follower in followers:
-        for repo in gaps.get(follower.agent_id, ()):
+        for repo in gap:
             assert repo.repo_id is not None and repo.owner_id is not None
+            if repo.repo_id not in repo_ids:
+                continue  # Its facts changed while taking locks. The next refresh can grant it.
             # Another follower's step may have changed the facts since the gaps were read.
             if await session.get(
                 AgentGitHubGrant, (tenant_id, follower.agent_id, repo.repo_id)

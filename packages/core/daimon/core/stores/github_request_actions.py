@@ -164,11 +164,28 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
         mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
         request.approved_by_account_id = by
         if mode_on:
+            request.approval_was_by_admin = await _is_stored_admin(
+                session, tenant_id=tenant_id, account_id=by
+            )
             await ready_and_continue(session, tenant_id=request.tenant_id, request_id=request.id)
         else:
             await _go_on_with_grant(session, request)
         count += 1
     return count
+
+
+async def _is_stored_admin(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> bool:
+    return bool(
+        await session.scalar(
+            select(Account.id)
+            .where(
+                Account.id == account_id, Account.tenant_id == tenant_id, Account.role == "admin"
+            )
+            .with_for_update(read=True)
+        )
+    )
 
 
 async def approve_connected_request(
@@ -197,6 +214,7 @@ async def approve_connected_request(
     requester = await session.get(Account, request.requester_account_id)
     if requester is None or requester.tenant_id != tenant_id:
         return False
+    expected_target = (request.agent_id, request.ma_agent_id, request.requester_account_id)
     panel = await load_grants_panel(
         session, tenant_id=tenant_id, agent_id=request.agent_id, agent_name=request.agent_name
     )
@@ -233,11 +251,14 @@ async def approve_connected_request(
     if (
         request is None
         or request.tenant_id != tenant_id
+        or (request.agent_id, request.ma_agent_id, request.requester_account_id) != expected_target
         or request.status != "open"
         or request.expires_at <= datetime.now(UTC)
     ):
         return False
     require_admin_wait(request)
+    if not await _is_stored_admin(session, tenant_id=tenant_id, account_id=account_id):
+        raise ValueError("Only an admin can approve this request.")
     for repo in selected:
         assert repo is not None
         ceiling: Literal["write"] = "write"
@@ -260,6 +281,7 @@ async def approve_connected_request(
     )
     request.approved_by_account_id = account_id
     if await github_person_mode(session, tenant_id, request.agent_id) == "on":
+        request.approval_was_by_admin = True
         await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
     else:
         await _go_on_with_grant(session, request)
@@ -306,6 +328,8 @@ async def approve_connection_request(
         or request.expires_at <= datetime.now(UTC)
     ):
         return False
+    if not await _is_stored_admin(session, tenant_id=tenant_id, account_id=account_id):
+        raise ValueError("Only an admin can connect repos.")
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
     request.updated_at = datetime.now(UTC)
@@ -359,6 +383,7 @@ async def finish_confirmed_requests(
         # A different confirmed ability or a still-missing repo needs a new decision.
         row.status = "open"
         row.approved_by_account_id = None
+        row.approval_was_by_admin = None
         try:
             async with session.begin_nested():
                 if await approve_connected_request(

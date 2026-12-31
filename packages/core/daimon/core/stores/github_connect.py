@@ -151,13 +151,27 @@ async def _may_hold_link(
 
 
 async def cli_account_id(
-    session: AsyncSession, *, tenant_id: uuid.UUID, os_user: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    os_user: str,
+    grant_target: tuple[uuid.UUID, int] | None = None,
 ) -> uuid.UUID | None:
-    return await session.scalar(
-        select(CliPrincipal.account_id).where(
-            CliPrincipal.tenant_id == tenant_id, CliPrincipal.os_user == os_user
-        )
+    query = select(CliPrincipal.account_id).where(
+        CliPrincipal.tenant_id == tenant_id, CliPrincipal.os_user == os_user
     )
+    if grant_target is not None:
+        agent_id, repo_id = grant_target
+        await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            workspace="share",
+            grants=True,
+            repository_ids=frozenset({repo_id}),
+        )
+        await github_access.lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
+        query = query.with_for_update(read=True)
+    return await session.scalar(query)
 
 
 async def admin_account_for_platform_user(
@@ -1153,6 +1167,7 @@ async def confirm(
     requester_manages_agent: bool = False,
     verified_platform_admin: bool = False,
     expected_agent_snapshot: str | None = None,
+    expected_agent_target: tuple[uuid.UUID | None, str | None] | None = None,
 ) -> bool:
     """Consume the invitation and write confirmed rows in the caller's transaction.
 
@@ -1192,6 +1207,15 @@ async def confirm(
         or invitation.expires_at <= datetime.now(UTC)
     ):
         return False
+    if (
+        expected_agent_target is not None
+        and (
+            invitation.agent_id,
+            invitation.agent_ma_id,
+        )
+        != expected_agent_target
+    ):
+        raise StaleAgentReposError("The agent's repos changed. Reload and try again.")
     account = await session.get(
         Account,
         invitation.requester_account_id,

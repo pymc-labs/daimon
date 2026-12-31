@@ -9,16 +9,16 @@ from daimon.core.stores.github_access_requests import AccessRequest
 
 
 @pytest.mark.parametrize(
-    ("reason", "approved", "sentence"),
+    ("approved", "admin_at_approval", "sentence"),
     [
-        ("github_person_continuing", True, "✓ An admin added this repo. Helper is continuing."),
-        ("github_person_continuing", False, "✓ Helper is continuing."),
-        ("github_access_ready", True, "✓ GitHub access is ready. Helper is continuing."),
-        ("github_access_ready", False, "✓ Helper is continuing."),
+        (True, True, "✓ An admin added this repo. Helper is continuing."),
+        (True, False, "✓ This repo was added. Helper is continuing."),
+        (True, None, "✓ GitHub access is ready. Helper is continuing."),
+        (False, None, "✓ Helper is continuing."),
     ],
 )
 def test_wake_card_uses_the_saved_event_and_approval(
-    reason: str, approved: bool, sentence: str
+    approved: bool, admin_at_approval: bool | None, sentence: str
 ) -> None:
     now = datetime.now(UTC)
     request = AccessRequest(
@@ -36,6 +36,7 @@ def test_wake_card_uses_the_saved_event_and_approval(
         required_ability="write",
         waits_for=None,
         approved_by_account_id=uuid.uuid4() if approved else None,
+        approval_was_by_admin=admin_at_approval,
         requested_work="Update the repository.",
         status="ready",
         created_at=now,
@@ -44,4 +45,4 @@ def test_wake_card_uses_the_saved_event_and_approval(
         admin_notified_at=None,
         resumed_at=now,
     )
-    assert continuation_card_text(request, reason=reason) == sentence
+    assert continuation_card_text(request) == sentence

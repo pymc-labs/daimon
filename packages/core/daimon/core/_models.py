@@ -3666,8 +3666,7 @@ class TaskContinuation(Base):
         ),
         CheckConstraint(
             "reason IN ('task_handoff', 'private_input_applied', 'timer', "
-            "'github_access_ready', 'github_person_continuing', 'watch_fired', "
-            "'job_finished', 'watch_report', "
+            "'github_access_ready', 'watch_fired', 'job_finished', 'watch_report', "
             "'confirmed_call')",
             name="ck_task_continuations_reason",
         ),
@@ -4087,6 +4086,8 @@ class GitHubAccessRequest(Base):
     required_ability: Mapped[str] = mapped_column(server_default="read")
     waits_for: Mapped[str | None]
     approved_by_account_id: Mapped[AccountSetNull]
+    # Personal-access wake wording uses approval-time authority. NULL keeps legacy wording.
+    approval_was_by_admin: Mapped[bool | None]
     requested_work: Mapped[str | None]
     status: Mapped[str] = mapped_column(server_default="open")
     created_at: Mapped[TsNow]

@@ -424,8 +424,18 @@ async def test_a_member_whose_repo_an_admin_added_in_the_server_goes_on(dm: Dm) 
     assert READY in chat.text and not chat.buttons and not chat.posted, chat.text
 
 
-@pytest.mark.parametrize("mode", ["on", "off", "shadow"])
-async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "admin_at_approval", "expected"),
+    [
+        ("on", True, "✓ An admin added this repo. helper is continuing."),
+        ("on", False, "✓ This repo was added. helper is continuing."),
+        ("off", True, "✓ GitHub access is ready. helper is continuing."),
+        ("shadow", True, "✓ GitHub access is ready. helper is continuing."),
+    ],
+)
+async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(
+    dm: Dm, mode: str, admin_at_approval: bool, expected: str
+) -> None:
     chat = await ask(dm, admin=False, linked=mode != "on")
     if mode != "on":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -464,8 +474,17 @@ async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) 
             repo_id=701, baseline_access="write", ceiling_access="write",
             granted_by_account_id=dm.rooms.chats["admin"].account_id,
         )  # fmt: skip
+    if not admin_at_approval:
+        async with dm.sessions.begin() as session:
+            await set_role(session, dm.rooms.chats["admin"].account_id, Role.USER)
     async with dm.sessions.begin() as session:
         assert await go_on_with_granted_dms(session, tenant_id=dm.tenant_id) == 1
+    if not admin_at_approval:
+        async with dm.sessions.begin() as session:
+            await set_role(session, dm.rooms.chats["admin"].account_id, Role.ADMIN)
+    async with dm.sessions() as session:
+        wake = await get_continuation(session, idempotency_key=chat.request.id)
+    assert wake is not None and wake.reason == "github_access_ready"
     if mode != "on":
         real_send = httpx.AsyncHTTPTransport.handle_async_request
 
@@ -481,11 +500,6 @@ async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) 
     else:
         assert await dm.poll() == [ANSWER]
     assert await chat.granted(), "the continued turn kept the grant"
-    expected = (
-        "✓ An admin added this repo. helper is continuing."
-        if mode == "on"
-        else "✓ GitHub access is ready. helper is continuing."
-    )
     assert expected in chat.text
     assert not chat.buttons and not chat.posted
 

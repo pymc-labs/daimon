@@ -42,6 +42,7 @@ from daimon.core.native_admins import AdminAttestationUnavailable
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import get_account_with_tenant, set_role
+from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.domain import AccountIdentityRow, Role
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
@@ -944,6 +945,48 @@ async def _editor_waits_for_row(
                 assert not save.done(), f"editor finished before the {table} lock"
     finally:
         await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_remove_save_refuses_a_real_agent_conversion_during_its_lock_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        adding, _ = await editor.page()
+        assert (await editor.save(adding, repo="101")).status_code == 200
+        removing, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="write"
+            )
+            pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(removing, remove="101"))
+            try:
+                await _editor_waits_for_grants(editor, pid, saving)
+                await rekey_agent(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    old_id="ag_editor",
+                    new_id="ag_converted",
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("converted editor save"):
+            refused = await saving
+        assert refused.status_code == 409
+        assert "The agent's repos changed. Reload and try again." in html.unescape(refused.text)
+        async with editor.sessionmaker() as session:
+            grants = await github_access.list_agent_grants(
+                session,
+                tenant_id=editor.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=editor.tenant_id, ma_agent_id="ag_converted"),
+            )
+            status, _ = await github_connect.invitation_status(session, removing["invitation"])
+        assert [grant.repo_id for grant in grants] == [101]
+        assert status == "active"
 
 
 @pytest.mark.asyncio

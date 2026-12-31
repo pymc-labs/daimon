@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from daimon.core._models import (
 )
 from daimon.core.config import GithubAppSettings
 from daimon.core.features.snapshot import CACHE
+from daimon.core.github_app_auth import InstallationRepository
 from daimon.core.github_installation_reconcile import (
     FOLLOW_REFRESH_EVERY,
     drain_github_installation_reconciliations,
@@ -30,13 +32,16 @@ from daimon.core.stores import github_access, github_app_installations
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_follow_org import FEATURE_KEY
+from daimon.core.stores.github_follow_org import FEATURE_KEY, follow_installation
 from daimon.core.stores.github_installation_reconciliation import enqueue_following_refreshes
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.hang_limit import hang_limit
 from pydantic import SecretStr
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from packages.core.tests.test_github_request_lock_waits import wait_until_blocked_by
 
 INSTALLATION = 7001
 FOLLOWER, BYSTANDER, CLIENT = "agent_follower", "agent_bystander", "agent_client"
@@ -251,6 +256,76 @@ async def _org(
     for world in made:
         await world.set_follow("on")
     return Org(sessions, made)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_grants"),
+    [
+        ("following turned off", {1: ("write", "write")}),
+        ("qualifying repository removed", {}),
+        ("administrator demoted", {1: ("write", "write")}),
+    ],
+)
+async def test_refresh_rechecks_following_after_waiting_for_a_workspace_writer(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    change: str,
+    expected_grants: dict[int, tuple[str, str]],
+) -> None:
+    org = await _org(committing_sessionmaker)
+    world = org.one
+
+    async def write_access() -> bool:
+        return True
+
+    async with committing_sessionmaker.begin() as writer:
+        await acquire_github_locks(
+            writer, tenant_id=world.tenant_id, grants=True, workspace="write"
+        )
+        installation = await writer.get(GitHubAppInstallation, INSTALLATION)
+        assert installation is not None
+        installation.github_repo_full_names = sorted(TWO)
+        await writer.flush()
+        pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+        refresh = asyncio.create_task(
+            follow_installation(
+                committing_sessionmaker,
+                installation_id=INSTALLATION,
+                repos=[InstallationRepository(2, 9, "acme/two")],
+                write_access=write_access,
+                now=datetime.now(UTC),
+            )
+        )
+        engine = committing_sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        try:
+            await wait_until_blocked_by(
+                engine, pid=pid, finished=refresh.done, label="refresh workspace lock"
+            )
+            if change == "following turned off":
+                await set_feature_value(
+                    writer,
+                    tenant_id=world.tenant_id,
+                    target=FeatureTarget("agent", agent_id=FOLLOWER),
+                    key=FEATURE_KEY,
+                    value="off",
+                    set_by=world.admin_id,
+                    surface="web",
+                )
+            elif change == "qualifying repository removed":
+                assert await github_access.remove_grant(
+                    writer, tenant_id=world.tenant_id, agent_id=world.agent(FOLLOWER), repo_id=1
+                )
+            else:
+                await set_role(writer, world.admin_id, Role.USER)
+        except BaseException:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
+            raise
+    async with hang_limit("refresh after the follower's eligibility changed"):
+        outcome = await refresh
+    assert outcome.granted == 0
+    assert outcome.failed_tenants == []
+    assert await world.grants(FOLLOWER) == expected_grants
 
 
 async def test_a_new_repo_goes_to_the_following_agent_only(

@@ -1,4 +1,17 @@
-"""Request operations that wait on shared rows finish without lock cycles."""
+"""Exercise contested GitHub writes against committed changes in another session.
+
+Entrance                      Lock waited on          Facts checked again
+Browser/MCP editor save       Workspace grants        Invitation and converted agent
+Follow-organisation refresh   Workspace grants        Follow setting and qualifying grant
+Follow save / feature sync    Workspace row           Feature rows under the writer lock
+Chat approve / connect        Request row             Request and stored administrator
+CLI grant add / remove        Workspace/repo/agent    Operator binding and stored role
+MCP connect / remove tool     Workspace/repo/agent    Account, management and named repo
+
+The editor and feature sync cases are in the MCP permission and follow files.
+The refresh case is in test_github_follow_org.py.
+The CLI and MCP adapters have entry-point tests without a concurrent writer.
+"""
 
 from __future__ import annotations
 
@@ -16,14 +29,43 @@ from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores import github_app_installations
-from daimon.core.stores.github_access_requests import request_access, retire_open_request
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import Role
+from daimon.core.stores.github_access_requests import (
+    lookup_request,
+    request_access,
+    retire_open_request,
+)
 from daimon.core.stores.github_removal_notices import confirm_removal
-from daimon.core.stores.github_request_actions import approve_connected_request
+from daimon.core.stores.github_request_actions import (
+    approve_connected_request,
+    approve_connection_request,
+)
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from daimon.testing.hang_limit import hang_limit
 from pydantic import PostgresDsn
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+async def wait_until_blocked_by(
+    engine: AsyncEngine, *, pid: int, finished: Callable[[], bool], label: str
+) -> None:
+    watcher = sibling_nullpool_engine(engine)
+    try:
+        async with watcher.connect() as conn, hang_limit(label):
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            while not await conn.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE :pid = ANY(pg_blocking_pids(pid)))"
+                ),
+                {"pid": pid},
+            ):
+                assert not finished(), "the contender finished before waiting"
+    finally:
+        await watcher.dispose()
 
 
 class _PauseAfterAdvisory(AsyncSession):
@@ -67,6 +109,76 @@ class _ModeLockSession(AsyncSession):
             entered.set()
             await release.wait()
         return result
+
+
+@pytest.mark.parametrize(
+    ("approve", "refusal"),
+    [
+        (approve_connected_request, "Only an admin can approve this request."),
+        (approve_connection_request, "Only an admin can connect repos."),
+    ],
+)
+async def test_chat_approval_rechecks_the_admin_after_waiting_for_the_request(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    approve: Callable[..., Awaitable[bool]],
+    refusal: str,
+) -> None:
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        asker = await make_account(session, tenant=tenant)
+        admin = await make_account(session, tenant=tenant)
+        await set_role(session, admin.id, Role.ADMIN)
+        await github_app_installations.upsert(
+            session, installation_id=7004, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant.id,
+            repo_id=7004,
+            full_name="sample/repo",
+            installation_id=7004,
+        )
+        request = await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord", parent_channel_id="room",
+            thread_id="thread", agent_id=uuid.uuid4(), ma_agent_id="agent", agent_name="Helper",
+            repo_name="sample/repo", requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+
+    async def approving() -> str:
+        try:
+            async with committing_sessionmaker.begin() as session:
+                await approve(
+                    session, tenant_id=tenant.id, request_id=request.id, account_id=admin.id
+                )
+        except ValueError as exc:
+            return str(exc)
+        return "approved"
+
+    async with committing_sessionmaker.begin() as holder:
+        await holder.execute(
+            text("SELECT id FROM github_access_requests WHERE id = :id FOR UPDATE"),
+            {"id": request.id},
+        )
+        pid = int(await holder.scalar(text("SELECT pg_backend_pid()")))
+        pending = asyncio.create_task(approving())
+        try:
+            await wait_until_blocked_by(
+                db_committing_engine, pid=pid, finished=pending.done, label="approval request lock"
+            )
+            await set_role(holder, admin.id, Role.USER)
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+    async with hang_limit("approval to see the committed demotion"):
+        assert await pending == refusal
+    async with committing_sessionmaker() as session:
+        current = await lookup_request(session, request_id=request.id)
+        assert current is not None
+        assert current.status == "open"
+        assert current.approved_by_account_id is None
 
 
 @pytest.mark.parametrize("first", ["request", "retire"])

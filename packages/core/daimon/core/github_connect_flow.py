@@ -1504,6 +1504,7 @@ class GitHubConnectFlow:
                     verified_platform_admin=still_admin,
                     requester_manages_agent=True,
                     expected_agent_snapshot=snapshot,
+                    expected_agent_target=(invitation.agent_id, invitation.agent_ma_id),
                 )
                 if saved:
                     # confirm has locked both rows. A demotion or invitation change
@@ -1535,13 +1536,15 @@ class GitHubConnectFlow:
                     await _record_installations(session, details, repos, observed_refreshes)
                     save_stage = "remove_grants"
                     for repo_id in removed_ids:
-                        await github_access.remove_grant(
+                        removed = await github_access.remove_grant(
                             session,
                             tenant_id=invitation.tenant_id,
                             agent_id=agent_id,
                             repo_id=repo_id,
                             changed_by_account_id=invitation.requester_account_id,
                         )
+                        if not removed:
+                            raise github_connect.StaleAgentReposError(_CHANGED)
                     if repos:
                         save_stage = "check_agent"
                         await github_connect.require_app_eligible_agent(
