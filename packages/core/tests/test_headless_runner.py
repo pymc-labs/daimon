@@ -485,6 +485,41 @@ async def test_deciding_step_refuses_an_old_session_before_it_receives_mail(
     step.on_session.assert_not_awaited()
 
 
+async def test_a_mail_deciding_session_mounts_no_files() -> None:
+    """The provider refuses a file resource on a session without the read tool."""
+    from daimon.core.sessions import create_session
+
+    agent = _skilled_mail_agent()
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    mounted: Any = {"type": "file", "file_id": "file_x", "mount_path": "/mnt/session/uploads/x"}
+
+    saved = await create_session(
+        client,
+        agent=agent,
+        environment=ma_environment(id="env_x", name="test-env", created_at=_NOW.isoformat()),
+        mail_deciding=True,
+        extra_resources=[mounted],
+        mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+
+    assert saved.resources == []
+    closed: Any = {
+        "type": "agent_with_overrides",
+        "id": agent.id,
+        "skills": [],
+        "mcp_servers": [server.model_dump(mode="json") for server in saved.agent.mcp_servers],
+        "tools": [tool.model_dump(mode="json", exclude_none=True) for tool in saved.agent.tools],
+    }
+    with pytest.raises(anthropic.BadRequestError, match="file resources require the `read` tool"):
+        await client.beta.sessions.create(agent=closed, environment_id="env_x", resources=[mounted])
+    assert len(state.sessions) == 1
+
+
 async def test_deciding_step_resumes_a_saved_session_with_only_its_mail_tools(
     headless_identity: HeadlessIdentity,
 ) -> None:

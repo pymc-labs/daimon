@@ -12,11 +12,11 @@ import discord
 import pytest
 import structlog.testing
 from aiohttp import ClientConnectionError
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
 from daimon.core._models import LeadNamedHold, Tenant
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy, LeadSource, LeadSourceKind
 from daimon.core.lead_named_hold_notices import (
     poll_interval,
     poll_named_holds_once,
@@ -24,6 +24,7 @@ from daimon.core.lead_named_hold_notices import (
 )
 from daimon.core.stores import lead_named_holds as hold_data
 from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.lead_intake import IntakeStore, erase_named_holds_for_user
 from daimon.core.stores.lead_named_holds import (
     OUTCOME_BY_CONDITION,
@@ -40,9 +41,11 @@ from daimon.testing.discord_surface import OfflineDiscordGateway
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .conftest import wait_for_pg_blocker
 
 
 def _prepare(send):
@@ -77,7 +80,7 @@ def _config() -> IntakeConfig:
 
 async def _held(
     db_nullpool_engine: AsyncEngine, message: str, recipients: tuple[str, ...] = ("8",)
-) -> tuple[async_sessionmaker, object, object, object, LeadSource]:
+) -> tuple[async_sessionmaker[AsyncSession], TenantRow, MultiFernet, IntakeStore, LeadSource]:
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
@@ -87,7 +90,8 @@ async def _held(
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
-    await store.capture_named_hold(config, source, "legal", recipients)
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": recipients}))
+    await store.capture_named_hold(config, source, "legal")
     return sessions, tenant, fernet, store, source
 
 
@@ -104,7 +108,8 @@ async def test_two_workers_claim_one_delivery_and_expired_mail_stays_unseen(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-1"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     assert len(await due(sessions, now)) == 1
     first, second = await asyncio.gather(
@@ -135,7 +140,8 @@ async def test_retry_is_bounded_and_refusal_is_the_operator_issue(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-2"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     times = [now]
     calls: list[tuple[str, str]] = []
@@ -203,7 +209,8 @@ async def test_erased_recipient_and_archived_workspace_are_never_claimed(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-3"
     )
-    await store.capture_named_hold(config, source, "legal", ("8", "9"))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8", "9")}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         assert await erase_named_holds_for_user(session, tenant.id, "8") == 1
@@ -267,14 +274,14 @@ async def test_second_poller_finishes_another_hold_while_first_is_in_flight(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, _tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-worker-1")
-    config = _config()
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("9",)}))
     await store.capture_named_hold(
         config,
         LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-worker-2"
         ),
         "legal",
-        ("9",),
     )
     entered, finish = asyncio.Event(), asyncio.Event()
     sends: list[str] = []
@@ -1059,21 +1066,33 @@ async def test_stopping_worker_releases_claim_without_retry_wait(
     ] == [("legal", "8", "Private message did not arrive after five tries")]
 
 
-@pytest.mark.parametrize(("spent_before", "stopping"), [(0, True), (4, True), (0, False)])
+@pytest.mark.parametrize(
+    ("spent_before", "stopping", "lost"),
+    [
+        (0, True, None),
+        (4, True, None),
+        (0, False, None),
+        (0, False, "messages"),
+        (0, False, "workspace"),
+    ],
+)
 async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     db_nullpool_engine: AsyncEngine,
     db_clean: None,
     monkeypatch: pytest.MonkeyPatch,
     spent_before: int,
     stopping: bool,
+    lost: str | None,
 ) -> None:
     sessions, tenant, fernet, store, source = await _held(
         db_nullpool_engine, "hold-sibling-lock", ("8", "9")
     )
     normal_lock_timeout = hold_data.PURGE_LOCK_TIMEOUT
     normal_attempts = hold_data.PURGE_ATTEMPTS
-    monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
-    monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
+    # Each lock retry judges the workspace again, so its loss must land within one wait.
+    if lost != "workspace":
+        monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", "10ms")
+        monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", 500)
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         row = await session.scalar(select(LeadNamedHold).with_for_update())
@@ -1098,6 +1117,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
     claimed: list[tuple[int, str]] = []
     entered_after_lock: list[str] = []
     locker = sessions()
+    locker_pid: list[int] = []
 
     def server_of(guild_id: str) -> None:
         # The adapter calls this only after enter_send has committed.
@@ -1105,6 +1125,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
 
     async def open_dm(_guild: int, _user: int) -> Any:
         await locker.begin()
+        locker_pid.append((await locker.execute(select(func.pg_backend_pid()))).scalar_one())
         row = await locker.scalar(select(LeadNamedHold).with_for_update())
         assert row is not None
         delivery = row.deliveries["8"]
@@ -1134,19 +1155,39 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
             async def entry_waited() -> bool:
                 return any(entry["event"] == "lead_named_hold.enter_lock_retry" for entry in logs)
 
+            async def locked() -> bool:
+                return bool(claimed)
+
             async with hang_limit("send entry waits for the sibling's row lock"):
-                assert await eventually(entry_waited)
+                assert await eventually(locked if lost == "workspace" else entry_waited)
+            if lost == "workspace":
+                await wait_for_pg_blocker(
+                    sessions,
+                    blocker=locker_pid[0],
+                    work=worker,
+                    boundary="send entry waits once for the sibling's row lock",
+                )
             stop[0] = stopping
+            if lost is not None:
+                async with sessions() as session, session.begin():
+                    if lost == "messages":
+                        await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+                    else:
+                        workspace = await session.get(Tenant, tenant.id)
+                        assert workspace is not None
+                        workspace.archived_at = now
             await locker.commit()
             async with hang_limit("send entry and settlement finish"):
-                assert await worker == (0 if stopping else 1)
+                assert await worker == (0 if stopping or lost else 1)
         finally:
             await locker.rollback()
             await locker.close()
     monkeypatch.setattr(hold_data, "PURGE_LOCK_TIMEOUT", normal_lock_timeout)
     monkeypatch.setattr(hold_data, "PURGE_ATTEMPTS", normal_attempts)
     assert len(claimed) == 1
-    assert entered_after_lock == ["1"]
+    if lost == "workspace":
+        assert not any(entry["event"] == "lead_named_hold.enter_lock_retry" for entry in logs)
+    assert entered_after_lock == ([] if lost else ["1"])
     async with sessions() as session:
         row = await session.scalar(select(LeadNamedHold))
         assert row is not None
@@ -1154,16 +1195,16 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         assert delivery["attempts"] == claimed[0][0] == spent_before + 1
         assert delivery["nonce"] == claimed[0][1]
         assert delivery["state"] == (
-            "refused" if spent_before == 4 else "retry" if stopping else "sent"
+            "refused" if spent_before == 4 else "retry" if stopping or lost else "sent"
         )
-        if stopping and spent_before == 0:
+        if (stopping or lost) and spent_before == 0:
             assert delivery["at"] == datetime.fromtimestamp(0, UTC).isoformat()
-    assert sends == ([] if stopping else [claimed[0][1]])
+    assert sends == ([] if stopping or lost else [claimed[0][1]])
     if stopping and spent_before == 0:
         reclaimed = await claim(
             sessions,
             tenant.id,
-            cast(IntakeStore, store).digest_of(source),
+            store.digest_of(source),
             "8",
             now,
             timedelta(hours=1),
@@ -1440,8 +1481,11 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     root = Path(__file__).parents[1] / "daimon" / "core"
     # These operations deliberately include expired rows: capture checks a
     # unique key, and purge, privacy counting and erasure must reach old rows.
+    # Decision recovery checks for a receipt until the row is purged.
     all_ages = {
-        ("stores/lead_intake.py", "capture_named_hold"),
+        ("stores/lead_intake.py", "_capture"),
+        ("stores/lead_intake.py", "_settled"),
+        ("stores/lead_intake.py", "named_receipt"),
         ("stores/lead_intake.py", "_purge"),
         ("stores/lead_intake.py", "count_named_holds_for_user"),
         ("stores/lead_intake.py", "erase_named_holds_for_user"),
@@ -1485,15 +1529,83 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     }
 
 
+def test_who_is_told_and_the_workspace_switch_are_each_read_under_the_lock() -> None:
+    import ast
+    from pathlib import Path
+
+    stores = Path(hold_data.__file__).parent
+
+    def functions(name: str) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+        return {
+            node.name: node
+            for node in ast.walk(ast.parse((stores / name).read_text()))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+
+    def calls(function: ast.AST, name: str) -> list[ast.Call]:
+        return [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == name)
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == name)
+            )
+        ]
+
+    intake = functions("lead_intake.py")
+    assert {
+        name
+        for name, function in intake.items()
+        if any(
+            isinstance(node, ast.Attribute) and node.attr == "held_user_ids"
+            for node in ast.walk(function)
+        )
+    } == {"_held_people", "accept"}
+    assert len(calls(intake["_held_people"], "_current")) == 1
+    assert len(calls(intake["accept"], "_current")) == 1
+    # `notice_accounts`, outside the store, locks the same row to answer who gets a notice.
+    (store,) = (
+        node
+        for node in ast.parse((stores / "lead_intake.py").read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "IntakeStore"
+    )
+    assert {
+        function.name
+        for function in store.body
+        if isinstance(function, ast.AsyncFunctionDef)
+        and any(
+            isinstance(node, ast.Attribute) and ast.unparse(node) == "LeadIntakeConfig.policy"
+            for node in ast.walk(function)
+        )
+        and any(
+            keyword.arg == "read"
+            and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is True
+            for call in calls(function, "with_for_update")
+            for keyword in call.keywords
+        )
+    } == {"_current"}
+
+    entry = functions("lead_named_holds.py")["write_entry"]
+    (lock,) = calls(entry, "with_for_update")
+    (switch,) = calls(entry, "dm_enabled")
+    # The locking query judges the workspace before it waits; only a later read counts.
+    _, live = sorted(calls(entry, "live_tenant_ids"), key=lambda call: call.lineno)
+    assert lock.end_lineno is not None
+    assert switch.lineno > lock.end_lineno and live.lineno > lock.end_lineno
+
+
 async def test_stopping_worker_does_not_claim_rest_of_batch(
     db_nullpool_engine: AsyncEngine, db_clean: None
 ) -> None:
     sessions, tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-batch-1")
-    config = _config()
+    config, _ = await store.configuration()
     second_source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-batch-2"
     )
-    await store.capture_named_hold(config, second_source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, second_source, "legal")
     stop = [False]
     seen: list[str] = []
 
