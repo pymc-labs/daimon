@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -38,19 +39,7 @@ from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
-from daimon.core.lead_intake_execution import (
-    DECIDE_ONLY,
-    DECIDE_STEP_SKILLS,
-    DECIDE_STEP_TOOLS,
-    RESEARCH_ITEM_REFUSED,
-    RESEARCH_ONLY,
-    RESEARCH_STEP_BUILTINS,
-    RESEARCH_STEP_TOOLS,
-    is_decide_step,
-    is_research_step,
-    lane_grant,
-    research_item,
-)
+from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.mux_backend import resource_scope
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
@@ -106,7 +95,7 @@ from daimon.core.workflows.action_step import (
 )
 from daimon.core.workflows.brief import (
     NUDGE,
-    RESEARCH_NUDGE,
+    contained_nudge,
     render_brief,
     step_inputs,
 )
@@ -140,7 +129,17 @@ from daimon.core.workflows.runs import (
     running_agent_node,
     running_agent_work,
 )
-from daimon.core.workflows.spec import ActionNode, AgentNode, OtherTools, WriteScope, parse_duration
+from daimon.core.workflows.spec import (
+    ActionNode,
+    AgentNode,
+    OtherTools,
+    WriteScope,
+    as_declared,
+    contained_words,
+    is_content_free,
+    legacy_step,
+    parse_duration,
+)
 from daimon.core.workflows.step_calls import (
     ASKED,
     NOT_RUN,
@@ -152,6 +151,7 @@ from daimon.core.workflows.step_calls import (
 from daimon.core.workflows.step_errors import SESSION_LOST, Restart, classify_step_error
 from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
 from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
+from daimon.core.workflows.tool_declarations import LEGACY_STEPS, PROFILE_BUILTINS
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -165,6 +165,7 @@ from daimon.core.workflows.unattended import (
     unset_rule,
     write_rule,
 )
+from daimon.core.workflows.validate import contained_step_problems
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -173,6 +174,58 @@ DECIDING_ATTEMPT_LEFT: Final = (
 )
 
 READ_BUILTINS: Final = frozenset({"read", "glob", "grep", "web_fetch", "web_search"})
+ITEM_REFUSED: Final = (
+    "A lookup step takes only an id: its item is one field, with a plain name, holding a UUID."
+)
+#: A lookup item's field name goes into the brief of a step that has the web, so it is a
+#: name and never free text.
+ITEM_FIELD: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+CONTAINED_REFUSED: Final = (
+    "This step does not fit its `contained` profile, so it did not start. Publishing it says why."
+)
+
+
+def _id_item(item: object, key: str | None = None) -> bool:
+    """Whether the item is one field holding a UUID, named `key` when the step names one,
+    else like an identifier (`ITEM_FIELD`): any other field could carry text to a step that
+    has the web."""
+    if not isinstance(item, dict):
+        return False
+    fields = cast("dict[str, object]", item)
+    if len(fields) != 1:
+        return False
+    [(name, raw)] = fields.items()
+    # `fullmatch`: `$` alone lets a trailing newline through.
+    if not (ITEM_FIELD.fullmatch(name) if key is None else name == key):
+        return False
+    try:
+        return isinstance(raw, str) and bool(uuid.UUID(raw))
+    except ValueError:
+        return False
+
+
+def _contained_refusal(work: StepWork, node: AgentNode) -> str | None:
+    """Why a contained step may not start, checked before any session; `node` is as stored.
+
+    A declared step passes the checks publish makes, so a draft's test run holds no more
+    than a published one. A step stored before `contained` is held only to what it was
+    then: its tools and built-ins are set here (`tools_of`), and a lookup one's item. One
+    that lists the marker tools of two old shapes fits neither."""
+    old = legacy_step(node)
+    if old is None:
+        if node.contained is None:
+            return None
+        if contained_step_problems(work.spec, work.step.node_id):
+            return CONTAINED_REFUSED
+        if node.contained.profile == "lookup" and not _id_item(work.context.get("item")):
+            return ITEM_REFUSED
+    elif sum(shape.marker in (node.tools or ()) for shape in LEGACY_STEPS) > 1:
+        return CONTAINED_REFUSED
+    elif old.profile == "lookup" and not _id_item(work.context.get("item"), old.item_key):
+        return old.item_refused
+    return None
+
+
 #: The mounted personal memory is files; with no way to read them the step cannot use it. No
 #: web tools, so memory adds no way for the step to take in or send out data.
 MEMORY_BUILTINS: Final = frozenset({"read", "glob", "grep"})
@@ -383,9 +436,9 @@ def no_result_message(node: AgentNode) -> str:
 def replied(node: AgentNode, text: str) -> engine.Succeeded | None:
     """A plain final reply settles a step that recorded nothing: a `NO_POST` line finishes
     it early where it may, and a step with no output fields takes the reply as its summary.
-    A step that decides lead intake mail ends only with its decision: a reply could carry
-    the mail's text."""
-    if not text.strip() or is_decide_step(node) or is_research_step(node):
+    A contained step ends only with its ending tool."""
+    node = as_declared(node)
+    if not text.strip() or node.contained is not None:
         return None
     run_text = split_run_text(text)
     if node.can_finish_early and not run_text.post:
@@ -425,15 +478,16 @@ def step_policy(
 def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
     """What the step's agent sees. One that may ask for other tools (`other`) sees all of its
     agent's, so it can name them; `step_decider` lets through only the approved ones."""
-    if is_decide_step(node):
-        # Its mail and its decision, nothing more: no web, which a mail's text could leave
-        # by, and not even the step tools, so it ends only with a decision.
-        decide = frozenset(ServerTool(*key.split("/", 1)) for key in DECIDE_STEP_TOOLS)
-        return StepTools(frozenset(), decide, frozenset())
-    if is_research_step(node):
-        # A domain and the web, nothing more; it ends only by storing its lines.
-        research = frozenset(ServerTool(*key.split("/", 1)) for key in RESEARCH_STEP_TOOLS)
-        return StepTools(RESEARCH_STEP_BUILTINS, research, frozenset())
+    node = as_declared(node)
+    if node.contained is not None:
+        # What it lists and nothing more: not even the step tools, so it ends only with
+        # its ending tool.
+        kept = node.tools if isinstance(node.tools, list) else []
+        return StepTools(
+            PROFILE_BUILTINS[node.contained.profile],
+            frozenset(ServerTool(*key.split("/", 1)) for key in kept),
+            frozenset(),
+        )
     builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(
         node.builtins or "none", frozenset[str]()
     )
@@ -452,11 +506,14 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
 
 
 def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
-    """`names` less the skills the step may not load: a step that decides lead intake mail
-    loads only `DECIDE_STEP_SKILLS`, and one that researches a lead none."""
-    if is_research_step(node):
-        return []
-    return [name for name in names if not is_decide_step(node) or name in DECIDE_STEP_SKILLS]
+    """`names` less the skills the step may not load: a contained step loads only the
+    ones it lists, and one stored before `contained` only the ones it could then."""
+    old = legacy_step(node)
+    if old is not None:
+        return [name for name in names if name in old.skills]
+    if node.contained is None:
+        return list(names)
+    return [name for name in names if name in (node.skills or ())]
 
 
 def _pins(work: StepWork) -> Mapping[str, SkillPin]:
@@ -465,7 +522,7 @@ def _pins(work: StepWork) -> Mapping[str, SkillPin]:
 
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:
     """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned;
-    for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`.
+    for a contained step, only the ones it lists.
 
     None when no step in the lane can open a file: skills need the read tool, which a
     session holding them keeps, and such a step reads them in its brief (`brief_skills`).
@@ -604,8 +661,11 @@ def step_decider(
     ones does what `other` says: `ask_other` asks whoever published it, and lets the call
     through once they said yes to exactly it; `stop` records it, and ends the step."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
-    decide_only = is_decide_step(node)
-    research_only = is_research_step(node)
+    words = contained_words(node)
+    node = as_declared(node)
+    contained = node.contained is not None
+    held = frozenset(node.tools) if isinstance(node.tools, list) else frozenset[str]()
+    web = tools_of(node).builtins if contained else frozenset[str]()
     # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
     memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)
     scoped = {s.tool for s in scopes}
@@ -682,20 +742,13 @@ def step_decider(
                 yes = said_yes(inner.key, result.verdict)
                 return ToolConfirmationResult(allow=True) if yes else result
 
-            if decide_only:
-                # Its two tools are its step tools: each serves only the step it names, and
-                # the server checks the mail is this item's. Nothing else is open to it.
-                if inner.key not in DECIDE_STEP_TOOLS:
-                    return _deny(f"Refused {inner.label}: {DECIDE_ONLY}")
-                if inner.input.get("step") != str(attempt_id):
-                    return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
-                return ToolConfirmationResult(allow=True)
-            if research_only:
-                # A domain, the web, and storing its lines: the web under the session's rules.
-                if inner.server_name is None and inner.tool_name in RESEARCH_STEP_BUILTINS:
+            if contained:
+                # Its listed tools, each serving only the step it names, and the built-ins
+                # it lists under the session's rules. Nothing else is open to it.
+                if inner.server_name is None and inner.tool_name in web:
                     return await base.decide(call)
-                if inner.key not in RESEARCH_STEP_TOOLS:
-                    return _deny(f"Refused {inner.label}: {RESEARCH_ONLY}")
+                if inner.key not in held:
+                    return _deny(f"Refused {inner.label}: {words}")
                 if inner.input.get("step") != str(attempt_id):
                     return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                 return ToolConfirmationResult(allow=True)
@@ -1208,14 +1261,15 @@ class AgentStepExecutor:
         return await self._run(work, terms)
 
     async def _run(self, work: StepWork, terms: StepSessionTerms | None) -> engine.Outcome | Park:
-        node = work.node
-        assert isinstance(node, AgentNode), "the agent executor runs agent nodes"
+        stored = work.node
+        assert isinstance(stored, AgentNode), "the agent executor runs agent nodes"
+        node = as_declared(stored)
         if (held := await reviewed(self.sm, work)) is not None:
             return await send_proposals(
                 self.sm, self.settings, self.tools, work, held, self.clock()
             )
         key = _key(work)
-        attempt_left = DECIDING_ATTEMPT_LEFT if is_decide_step(node) else WORKER_STOPPED
+        attempt_left = DECIDING_ATTEMPT_LEFT if is_content_free(node) else WORKER_STOPPED
         async with self.sm.begin() as s:
             attempt = await workflow_runs.running_attempt(s, work.step.id)
             if attempt is None or attempt.number != work.attempt:
@@ -1224,35 +1278,35 @@ class AgentStepExecutor:
             await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
             session_id = attempt.session_id
-            if session_id is None and not is_decide_step(node):
+            if session_id is None and not is_content_free(node):
                 session_id = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             before = await self._before(s, work, attempt.session_id is not None)
         if terms is not None and attempt.session_id is not None:
             # A deciding attempt has one conversation. Finding it saved means its worker was
             # lost with nothing recorded (`runs` settles what was): the next attempt starts afresh.
             return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
+        if refusal := _contained_refusal(work, stored):
+            return engine.Failed("fatal", refusal)
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
-        if is_research_step(node) and research_item(work.context.get("item")) is None:
-            # Its brief carries its item, and it has the web: only a lead's id may be there.
-            return engine.Failed("fatal", RESEARCH_ITEM_REFUSED)
         place = await self.turn.admit(work)
         if isinstance(place, engine.Failed):
             return place
         if refused := content_free_provider_refusal(
-            is_decide_step(node),
+            is_content_free(node),
             provider=place.admitted.native if place.admitted is not None else None,
         ):
             return refused
-        skills = await self._skills(work, node)
+        # As stored: a step from before `contained` loads only what it could then.
+        skills = await self._skills(work, stored)
         if isinstance(skills, engine.Failed):
             return skills
         brief = render_brief(
             work.spec,
             work.step.node_id,
-            node,
+            stored,
             run_number=work.run.number,
             attempt=work.attempt,
             attempt_id=attempt.id,
@@ -1284,7 +1338,7 @@ class AgentStepExecutor:
                 )
                 if not saved:
                     raise Restart(attempt_left)
-                if not is_decide_step(node):
+                if not is_content_free(node):
                     await workflow_runs.put_lane(
                         s,
                         tenant_id=work.run.tenant_id,
@@ -1328,7 +1382,7 @@ class AgentStepExecutor:
             on_session=on_session,
             resume=resume and asked is None,
             on_render=activity,
-            skills=pinned_skills(work, node),
+            skills=pinned_skills(work, stored),
             before=before,
         )
         result: step_tools.Recorded | None = None
@@ -1374,7 +1428,7 @@ class AgentStepExecutor:
                 session_id = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             step = replace(step, resume=False)
         outcome = step_tools.outcome(result) if result is not None else replied(node, reply.text)
-        if outcome is None and not is_decide_step(node):
+        if outcome is None and not is_content_free(node):
             refused = await self._recheck(work)
             if refused is not None:
                 return refused
@@ -1382,7 +1436,7 @@ class AgentStepExecutor:
                 await self._event(s, work, key, "step.nudged", {"attempt": str(attempt.id)})
                 lane_session = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             nudge = replace(step, resume=False)
-            again = RESEARCH_NUDGE if is_research_step(node) else NUDGE
+            again = contained_nudge(stored) if node.contained is not None else NUDGE
             reply = await self._drive(work, lane, place, again, lane_session, nudge, policy)
             if isinstance(reply, engine.Failed):
                 return reply
@@ -1519,7 +1573,7 @@ class AgentStepExecutor:
             failed = classify_step_error(
                 err,
                 site="workflow.agent_step.turn",
-                include_traceback=not is_decide_step(node),
+                include_traceback=not is_content_free(node),
             )
             return cast(engine.Failed, mail_step_storage.outcome(node, failed))
 

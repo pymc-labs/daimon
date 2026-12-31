@@ -81,6 +81,7 @@ from daimon.core.workflows.spec import (
     WorkflowNode,
     can_spend,
     dump_spec,
+    node_hash,
     parse_spec,
     same_steps,
     slug,
@@ -372,6 +373,30 @@ def _parsed(document: dict[str, Any]) -> Spec | None:
         return None
 
 
+def _keep_published(
+    validation: Validation, spec: Spec, versions: Sequence[WorkflowVersionRow]
+) -> Validation:
+    """`contained` is asked only of a step this publish adds or changes: one that some
+    published version of this workflow already held, hash for hash, was published before the
+    field and publishes as before, so such a version can be restored."""
+    held = {
+        (node_id, node_hash(node))
+        for version in versions
+        if (before := _parsed(version.spec)) is not None
+        for node_id, node in before.nodes.items()
+    }
+    errors = [
+        e
+        for e in validation.errors
+        if not (
+            e.code == "needs_contained"
+            and e.node in spec.nodes
+            and (e.node, node_hash(spec.nodes[e.node])) in held
+        )
+    ]
+    return validation.model_copy(update={"errors": errors})
+
+
 async def publish_checks(
     env: Env,
     workflow: WorkflowRow,
@@ -433,6 +458,12 @@ async def publish_checks(
     )
     if spec is None or tenant is None or features is None:
         return validation
+    if any(e.code == "needs_contained" for e in validation.errors):
+        async with env.sm() as session:
+            versions = await store.list_versions(
+                session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
+            )
+        validation = _keep_published(validation, spec, versions)
     homed = workflow.model_copy(update=_sync(document))
     place = Place(workflow.tenant_id, homed, spec, workflow.live_version or 0, "live", by)
     errors = [*feature_refusals(features, spec)]
@@ -552,7 +583,7 @@ async def _called_specs(
 #: Admission's refusals in workflow words; its own errors are routine words or codes.
 _ADMIT_WORDS: Final = {
     "mail_step_held": (
-        "it decides mail, but its channel is limited to itself. Move it to another channel."
+        "it is closed, but its channel is limited to itself. Move it to another channel."
     ),
     "no_owner": "it has nobody to run as.",
     "tenant_not_found": "this team is gone.",

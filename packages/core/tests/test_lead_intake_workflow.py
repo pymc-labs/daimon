@@ -2621,7 +2621,7 @@ async def test_mailbox_claim_admits_only_attempts_without_a_recorded_failure(
         now = datetime.now(UTC)
         if result == "fail":
             await step_tools.fail(
-                session, grant, reason="Mail decision failed.", kind="missing_data", now=now
+                session, grant, reason="Closed step failed.", kind="missing_data", now=now
             )
         elif result == "complete":
             await step_tools.complete(

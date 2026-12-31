@@ -247,6 +247,60 @@ async def test_publish_shows_each_rule_a_run_applies(
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
 
 
+def _lead_step(profile: str, tools: list[str], *, declared: bool) -> dict[str, Any]:
+    step = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Do",
+        "tools": [f"daimon-mcp/lead_intake_{tool}" for tool in tools],
+        "session": "fresh",
+        "untrusted_waiver": "Each item alone.",
+        **({"contained": {"profile": profile}} if declared else {}),
+    }
+    each = {"kind": "for_each", "items": "${{ [1] }}", "do": step, "next": "f"}
+    return {"a": each, "f": {"kind": "finish"}}
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "old-shape"])
+@pytest.mark.parametrize(
+    ("backend", "lookup", "closed"),
+    [
+        (OPENAI, "backend_unsupported", "content_free_path_unsupported"),
+        (GEMINI, None, None),
+        (SELFHOSTED, None, None),
+    ],
+    ids=["openai", "gemini", "selfhosted"],
+)
+async def test_each_provider_takes_a_lead_step_as_it_did_before_the_field(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: BackendConfig,
+    lookup: str | None,
+    closed: str | None,
+    declared: bool,
+) -> None:
+    """Publish's preflight, the rule a run applies: a lookup step's web is no shell, so
+    OpenAI's always-on shell refuses it as it refused the research step. A closed step on
+    Gemini or a self-hosted harness is refused by its turn, not here (test_agent_place)."""
+    expected = [
+        ("lookup", ["research_subject", "set_research"], lookup),
+        ("closed", ["read_source", "decide"], closed),
+    ]
+    for profile, tools, refusal in expected:
+        case = {
+            "nodes": _lead_step(profile, tools, declared=declared),
+            "backend": backend,
+            "keys": True,
+            "linked": True,
+            "agents": agents_with(
+                {"helper": [f"daimon-mcp/lead_intake_{t}" for _, ts, _ in expected for t in ts]}
+            ),
+        }
+        errors, _ = await _codes(db_session, monkeypatch, case)
+        found = {c for c in errors if c.endswith("_unsupported")}
+        assert found == ({refusal} if refusal else set()), (profile, errors)
+
+
 async def test_a_message_trigger_needs_a_publisher_with_an_account_on_the_chat_platform(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -22,7 +22,6 @@ from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
 from daimon.core.connections.declared import declared_policy
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake_execution import is_decide_step
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
 from daimon.core.pricing import SNAPSHOT_SUFFIX
@@ -61,6 +60,7 @@ from daimon.core.workflows.spec import (
     WaitNode,
     WebhookTrigger,
     can_spend,
+    is_content_free,
     node_hash,
     slug,
 )
@@ -393,7 +393,7 @@ def _step_refusal(
     try:
         require_explicit_execution(backend_profile(provider), sandbox=granted)
     except AdmissionDenied:
-        if is_decide_step(node):
+        if is_content_free(node):
             return Refusal(
                 mail_step_storage.PATH_UNSUPPORTED_REASON,
                 mail_step_storage.PATH_UNSUPPORTED_MESSAGE,

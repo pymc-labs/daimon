@@ -231,6 +231,25 @@ write and `{revision, documents}` from `artifact_db_query`, and it is outside in
 `daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
 as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 
+## Contained steps
+
+An Agent step that reads content which must not spread declares `contained:` with a
+`profile`. It holds the tools it lists, starts fresh for each item of a For each, takes
+that item alone, needs its own `untrusted_waiver` and leaves `builtins` unset. Publish
+accepts only tools built for the profile, which today means
+[lead intake's](lead-intake.md#run-intake-as-a-workflow).
+
+- `profile: closed` has no built-in tools and gets its skills as text. It is never
+  continued or nudged, stores and logs nothing it reads or says, and runs only on Claude
+  Managed Agents.
+- `profile: lookup` holds web search and web fetch. It takes an item of one field, an id,
+  and no skills, keeps ordinary records and may be nudged.
+
+A version published before `contained` existed keeps running as it did. A step unchanged
+from any published version of the workflow publishes without the field; a new or changed
+one needs it, and its waiver. Publish the field only once every worker and server runs a
+release that knows it: an older one refuses the workflow.
+
 ## Board and calendar
 
 Give steps a `stage` and the spec a `card` of `fields`, with `date` naming one of them.

@@ -205,6 +205,8 @@ _STRANGERS = (
     _ASKS.format("teams") + "test_ask_reviewer_in_a_thread_refuses_strangers",
 )
 
+_CONTAINED = _W + "test_contained_profiles.py::"
+_AGENT_STEP = _W + "test_agent_step.py::"
 CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "the run says so": (
         _W + "test_engine.py::test_a_finish_says_when_it_leaves_listed_files_out",
@@ -1017,6 +1019,39 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
     ),
+    "An Agent step that reads content which must not spread": _CONTAINED
+    + "test_a_declared_step_publishes",
+    "It holds the tools it lists, starts fresh for each item": (
+        _CONTAINED + "test_publish_refuses_a_contained_step_that_holds_more",
+        _CONTAINED + "test_a_draft_test_run_holds_a_contained_step_to_publish_s_checks",
+    ),
+    "Publish accepts only tools built for the profile": _CONTAINED
+    + "test_publish_refuses_a_contained_step_that_holds_more",
+    "has no built-in tools and gets its skills as text": (
+        _CONTAINED + "test_a_declared_closed_step_gets_closed_terms_and_content_free_records",
+        _CONTAINED + "test_a_contained_step_s_brief_holds_the_text_of_only_the_skills_it_may_load",
+    ),
+    "It is never continued or nudged, stores and logs nothing": (
+        _AGENT_STEP + "test_a_step_that_decides_lead_mail_ends_only_with_a_decision",
+        _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
+        _AGENT_STEP + "test_mail_decision_refuses_other_turn_path_before_brief_or_session",
+    ),
+    "holds web search and web fetch": _CONTAINED
+    + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+    "It takes an item of one field, an id": (
+        _CONTAINED + "test_a_lookup_item_that_is_not_one_uuid_never_starts",
+        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+    ),
+    "A version published before `contained` existed": (
+        _CONTAINED + "test_a_stored_step_without_the_field_is_read_as_published",
+        _CONTAINED + "test_a_data_change_to_an_old_shape_workflow_publishes_as_before",
+    ),
+    "A step unchanged from any published version": (
+        _CONTAINED + "test_an_old_shape_version_can_be_restored_and_published_again",
+        _CONTAINED + "test_an_edit_to_an_old_shape_step_needs_the_field",
+    ),
+    "an older one refuses the workflow": _CONTAINED
+    + "test_a_field_a_release_does_not_know_refuses_the_workflow",
 }
 
 #: Sentences that direct the reader or point elsewhere; they claim no behaviour.

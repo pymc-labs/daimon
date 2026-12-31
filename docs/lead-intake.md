@@ -58,7 +58,7 @@ Pause the routine and let its last run finish. The workflow decides each message
      --routine ROUTINE_UUID --apply
    ```
 
-2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep the template indentation, then update the workflow:
+2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep indentation and [`contained` lines](workflows-advanced.md#contained-steps), then update the workflow:
 
    ```bash
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID

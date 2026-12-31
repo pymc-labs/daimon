@@ -36,7 +36,6 @@ from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
     READ_SOURCE_TOOL,
-    RESEARCH_ITEM_REFUSED,
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
     lane_grant,
@@ -1871,7 +1870,7 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
     assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
     assert len(heard) == 1
-    assert step.error_message == "Mail decision failed."
+    assert step.error_message == "Closed step failed."
     async with world.sm() as session:
         events = await list_events(session, run.id)
     assert not any(event.type == "step.nudged" for event in events)
@@ -2763,16 +2762,16 @@ async def _deciding_attempt_with_saved_session(
     [
         (
             "mail_step_held",
-            "This step decides mail, but its channel is limited to itself, so it can't. "
+            "This step is closed, but its channel is limited to itself, so it can't run. "
             "Move it to another channel.",
         ),
         (
             "content_free_path_unsupported",
-            "This mail-deciding step cannot run on its agent's current model provider. "
-            "Ask an admin to choose a provider that limits the step to its mail tools. "
-            "The mail remains unread.",
+            "This closed step cannot run on its agent's current model provider. "
+            "Ask an admin to choose a provider that limits the step to its listed tools. "
+            "Nothing was read.",
         ),
-        ("step_failed", "Mail decision failed."),
+        ("step_failed", "Closed step failed."),
     ],
 )
 async def test_a_mail_decision_stores_only_the_fixed_sentence_for_its_reason(
@@ -2843,7 +2842,7 @@ async def test_a_mail_decision_cuts_a_provider_error_logged_by_the_turn_driver(
     rendered = output.out + output.err
     assert marker not in rendered and marker not in transport.rendered()
     assert '"event": "turn.failed"' in rendered and transport.payloads
-    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    assert (await world.steps(run.id))["a"].error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -2898,7 +2897,7 @@ async def test_an_escaping_deciding_turn_error_is_reported_with_fixed_text(
         )
         for payload in transport.payloads
     ), "the escaping worker error must reach the error reporter"
-    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    assert (await world.steps(run.id))["a"].error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -2923,11 +2922,11 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     async with world.sm() as session:
         events = await list_events(session, run.id)
     briefs = [e.data for e in events if e.type == step_tools.BRIEF_SENT]
-    assert len(briefs) == 1 and briefs[0]["brief"] == "Mail decision step started."
+    assert len(briefs) == 1 and briefs[0]["brief"] == "Closed step started."
     assert marker not in str(logs)
     assert any(log["event"] == "workflow.step.errored" for log in logs)
     step = (await world.steps(run.id))["a"]
-    assert step.status == "failed" and step.error_message == "Mail decision failed."
+    assert step.status == "failed" and step.error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -3328,5 +3327,7 @@ async def test_a_research_step_whose_item_names_more_than_its_lead_never_starts(
     claimed = await world.claim(run.id, "each[0]", NOW)
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
     step = (await world.items(run.id))["each[0]"]
-    assert step.status == "failed" and step.error_message == RESEARCH_ITEM_REFUSED, step
+    assert step.status == "failed" and step.error_message == (
+        "A step that researches a lead takes only that lead: its item names nothing else."
+    ), step
     assert lane.sessions == [], "no session ever saw the item"
