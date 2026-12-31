@@ -9,13 +9,14 @@ from daimon.core.stores.github_access_requests import AccessRequest
 
 
 @pytest.mark.parametrize(
-    ("approved", "sentence"),
+    ("approved", "by_admin", "sentence"),
     [
-        (True, "✓ An admin added this repo. Helper is continuing."),
-        (False, "✓ Helper is continuing."),
+        (True, True, "✓ An admin added this repo. Helper is continuing."),
+        (True, False, "✓ This repo was added. Helper is continuing."),
+        (False, False, "✓ Helper is continuing."),
     ],
 )
-def test_wake_card_uses_the_saved_approval(approved: bool, sentence: str) -> None:
+def test_wake_card_uses_the_saved_approval(approved: bool, by_admin: bool, sentence: str) -> None:
     now = datetime.now(UTC)
     request = AccessRequest(
         id=uuid.uuid4(),
@@ -40,4 +41,4 @@ def test_wake_card_uses_the_saved_approval(approved: bool, sentence: str) -> Non
         admin_notified_at=None,
         resumed_at=now,
     )
-    assert continuation_card_text(request) == sentence
+    assert continuation_card_text(request, added_by_admin=by_admin) == sentence

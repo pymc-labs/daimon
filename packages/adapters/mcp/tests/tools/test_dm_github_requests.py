@@ -25,6 +25,7 @@ from aiohttp import ClientConnectionError
 from aioresponses import CallbackResult, aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import github_requests
 from daimon.adapters.mcp.tools.github_request_delivery import (
     deliver_private_request_card,
     deliver_shared_admin_card,
@@ -33,6 +34,7 @@ from daimon.adapters.mcp.tools.github_requests import (
     GitHubRequestResult,
     request_github_access_impl,
 )
+from daimon.adapters.scheduler.github_requests_resume import resume_github_requests
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.github_request_decisions import approve_connected
@@ -43,6 +45,7 @@ from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     _thread_lock_key,
+    cancel_request,
     get_delivery,
     list_asker_requests,
     lookup_request,
@@ -535,7 +538,7 @@ async def test_a_member_whose_agent_has_the_repo_goes_on_at_once(dm: Dm, place: 
     assert (result.status, dm.cards) == ("ready", {}), "there is nothing to ask an admin for"
 
 
-async def test_a_member_without_own_access_does_not_learn_that_the_server_has_the_repo(
+async def test_a_member_whose_own_access_is_unconfirmed_is_told_of_the_check_and_not_that_the_repo_is_connected(
     person_dm: Dm,
 ) -> None:
     dm = person_dm
@@ -1187,3 +1190,95 @@ async def test_slack_person_rows_reach_a_direct_message(
             for block in retired_card["blocks"]
             for action in block.get("elements", ())
         )
+
+
+async def wait_then_switch(dm: Dm, chat: Any, *, mode: str, room: bool) -> GitHubRequestResult:
+    """Maya's wait is saved with personal access on, which is then set to `mode`."""
+    await _on_admin_wait(dm, room=room)
+    if room:
+        chat.type = 11
+    await connect(dm, granted=True)
+    async with dm.runtime.session_factory.begin() as session:
+        await make_github_repo_facts(
+            session, tenant_id=dm.auth.tenant_id, repo_id=701, checked_at=datetime.now(UTC)
+        )
+    answering = dm.runtime
+    dm.runtime = replace(dm.runtime, fernet=None)  # GitHub can't confirm Maya's access yet.
+    first = await dm.ask()
+    assert first.status == "waiting" and first.request_id is not None
+    dm.runtime = answering
+    async with dm.runtime.session_factory.begin() as session:
+        await set_feature_value(
+            session, tenant_id=dm.auth.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value=mode, set_by=None, surface="cli",
+        )  # fmt: skip
+    return first
+
+
+@pytest.mark.parametrize("room", [False, True], ids=["direct message", "thread"])
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_a_retry_answered_ready_leaves_nothing_to_continue(
+    person_dm: Dm, chat: Any, mode: str, room: bool
+) -> None:
+    """The same ask, answered ready after the switch, does the work; the old wait does not."""
+    dm = person_dm
+    first = await wait_then_switch(dm, chat, mode=mode, room=room)
+    assert first.request_id is not None
+    second = await dm.ask()
+    assert (second.status, second.message) == (
+        "ready",
+        "GitHub access is ready. Continue the request.",
+    )
+    await resume_github_requests(dm.runtime.session_factory, dm.runtime.settings, None)
+    async with dm.runtime.session_factory() as session:
+        queued = await session.scalar(text("SELECT count(*) FROM task_continuations"))
+        saved = await lookup_request(session, request_id=first.request_id)
+    assert queued == 0, "the turn that asked does the work, and nothing repeats it"
+    assert saved is not None and saved.status == "cancelled"
+    assert list(dm.cards) == ["9101"] and dm.buttons() == {}
+    if room:
+        assert dm.words().endswith("This request is finished.") and SITE not in dm.words()
+    else:
+        assert "✓ GitHub access is ready. Researcher is continuing." in dm.words()
+        assert "Server: Acme" in dm.words() and "Repo: acme/site" in dm.words()
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+async def test_a_wait_cancelled_meanwhile_keeps_its_card(
+    person_dm: Dm, chat: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Maya cancels between the read of her wait and its end: "continuing" would be untrue."""
+    dm = person_dm
+    first = await wait_then_switch(dm, chat, mode=mode, room=False)
+    if mode == "on":
+        now = datetime.now(UTC)
+        async with dm.runtime.session_factory.begin() as session:
+            await make_github_account_access(
+                session, tenant_id=dm.auth.tenant_id, account_id=dm.auth.account_id,
+                repo_id=701, level="write", checked_at=now, fresh_until=now + timedelta(hours=1),
+            )  # fmt: skip
+    assert first.request_id is not None
+    request_id, words = first.request_id, dm.words()
+    retire = github_requests.retire_open_request
+
+    async def cancelled_first(session: AsyncSession, **kwargs: Any) -> bool:
+        async with dm.runtime.session_factory.begin() as other:
+            assert await cancel_request(
+                other, tenant_id=dm.auth.tenant_id, request_id=request_id,
+                account_id=dm.auth.account_id,
+            )  # fmt: skip
+        return await retire(session, **kwargs)
+
+    monkeypatch.setattr(  # patch-ok: the real call runs, after what another press did
+        github_requests, "retire_open_request", cancelled_first
+    )
+    second = await dm.ask()
+    assert (second.status, second.message) == (
+        "ready",
+        "GitHub access is ready. Continue the request.",
+    )
+    assert dm.words() == words and "continuing" not in words
+    async with dm.runtime.session_factory() as session:
+        rows = (await session.execute(text("SELECT status FROM github_access_requests"))).all()
+        queued = await session.scalar(text("SELECT count(*) FROM task_continuations"))
+    assert [row.status for row in rows] == ["cancelled"] and queued == 0

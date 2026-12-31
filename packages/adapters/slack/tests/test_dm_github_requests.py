@@ -8,6 +8,7 @@ agent's turns are real.
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -188,8 +189,19 @@ async def test_an_admin_adds_the_repo_and_reads_it_in_the_direct_message(scene: 
     assert await grants(chat) == 1
 
 
-@pytest.mark.parametrize("mode", ["on", "off", "shadow"])
-async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "adder", "sentence"),
+    [
+        ("on", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("on", "owner", "✓ This repo was added. helper is continuing."),
+        ("off", "owner", "✓ This repo was added. helper is continuing."),
+    ],
+)
+async def test_granted_dm_wake_card_says_only_what_the_wake_did(
+    scene: Scene, mode: str, adder: str, sentence: str
+) -> None:
     chat = await _Private.of(scene)
     if mode != "on":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -222,10 +234,16 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mo
             session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
             key="github_user_access", value=mode, set_by=None, surface="cli",
         )  # fmt: skip
+        if adder == "owner":
+            # The agent's owner, no admin, connected it for this agent alone.
+            await session.execute(
+                text("UPDATE tenant_github_repos SET scope_agent_id = :agent WHERE repo_id = 701"),
+                {"agent": request.agent_id},
+            )
         await github_access.stage_grant(
             session, tenant_id=scene.tenant_id, agent_id=request.agent_id, repo_id=701,
             baseline_access="none", ceiling_access="write",
-            granted_by_account_id=scene.accounts[ADMIN],
+            granted_by_account_id=scene.accounts[ADMIN if adder == "admin" else MEMBER],
         )  # fmt: skip
     async with scene.runtime.sessionmaker.begin() as session:
         assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
@@ -250,7 +268,7 @@ async def test_granted_dm_wake_card_says_only_what_the_wake_did(scene: Scene, mo
         said = await chat.poll()
     assert ANSWER in "\n".join(said), "the continued turn ran"
     card = "\n".join(reached(scene, "D_MEMBER"))
-    assert "✓ An admin added this repo. helper is continuing." in card
+    assert sentence in card, card
     assert await grants(chat) == 1, "the turn kept the grant"
 
 
@@ -274,10 +292,16 @@ async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(
 
 @pytest.mark.parametrize(
     "failure",
-    [TimeoutError(), aiohttp.ClientError("connection lost"), ["malformed"], b"malformed"],
-    ids=["timeout", "disconnected", "not_an_object", "binary"],
+    [
+        TimeoutError(),
+        aiohttp.ClientError("connection lost"),
+        ["malformed"],
+        b"malformed",
+        ZeroDivisionError("a bug of ours"),  # nothing Slack or its SDK raises
+    ],
+    ids=["timeout", "disconnected", "not_an_object", "binary", "bug"],
 )
-async def test_the_queued_work_runs_once_when_its_card_cannot_be_posted(
+async def test_the_queued_work_runs_once_when_its_card_cannot_be_shown(
     scene: Scene, failure: Exception | list[str] | bytes
 ) -> None:
     chat = await _Private.of(scene)
@@ -298,15 +322,15 @@ async def test_the_queued_work_runs_once_when_its_card_cannot_be_posted(
 @pytest.mark.parametrize(
     ("lookup", "card"),
     [
-        ("Acme", "✓ helper is continuing.\n\nServer: Acme\nRepo: acme/site"),
-        (None, "✓ helper is continuing.\n\nRepo: acme/site"),
-        (TimeoutError(), "✓ helper is continuing.\n\nRepo: acme/site"),
-        (aiohttp.ClientError("connection lost"), "✓ helper is continuing.\n\nRepo: acme/site"),
-        ({"ok": True, "team": ["Acme"]}, "✓ helper is continuing.\n\nRepo: acme/site"),
-        ({"ok": True, "team": {"name": "Acme"}}, "✓ helper is continuing.\n\nRepo: acme/site"),
+        ("Acme", "✓ helper is continuing.\nServer: Acme\nRepo: acme/site"),
+        (None, "✓ helper is continuing.\nRepo: acme/site"),
+        (TimeoutError(), "✓ helper is continuing.\nRepo: acme/site"),
+        (aiohttp.ClientError("connection lost"), "✓ helper is continuing.\nRepo: acme/site"),
+        ({"ok": True, "team": ["Acme"]}, "✓ helper is continuing.\nRepo: acme/site"),
+        ({"ok": True, "team": {"name": "Acme"}}, "✓ helper is continuing.\nRepo: acme/site"),
         # A 200 that is no JSON object, and one that is a file: the SDK raises neither as its own.
-        (["malformed"], "✓ helper is continuing.\n\nRepo: acme/site"),
-        (b"malformed", "✓ helper is continuing.\n\nRepo: acme/site"),
+        (["malformed"], "✓ helper is continuing.\nRepo: acme/site"),
+        (b"malformed", "✓ helper is continuing.\nRepo: acme/site"),
     ],
     ids=[
         "named",
@@ -600,7 +624,9 @@ async def test_an_expired_request_and_a_connected_repo_are_told_in_the_direct_me
         platform="slack",
         post=chat.app._post_github_request_expiry,
     )
-    assert any("Stopped waiting" in said for said in reached(scene, "D_MEMBER"))
+    [said] = reached(scene, "D_MEMBER")
+    assert "Stopped waiting for GitHub access. Ask again any time." in said
+    assert f"Repo: {SITE}" in said
     notice = ConnectNotice(
         token_hash="abc", tenant_id=scene.tenant_id, requester_platform_user_id=MEMBER,
         agent_name="helper", origin_parent_channel_id="D_MEMBER",
@@ -609,6 +635,113 @@ async def test_an_expired_request_and_a_connected_repo_are_told_in_the_direct_me
     )  # fmt: skip
     assert await chat.app._send_connect_notice(notice)
     assert any(f"Connected {SITE}. Ready." in said for said in reached(scene, "D_MEMBER"))
+
+
+def _can_connect(chat: _Private) -> None:
+    """A GitHub app and a page for its links."""
+    scene = chat.scene
+    settings = scene.runtime.settings.model_copy(
+        update={
+            "github_app": GithubAppSettings(
+                app_id="1", app_slug="app", private_key=SecretStr("key"),
+                client_id="client", client_secret=SecretStr("secret"),
+            ),
+            "mcp": scene.runtime.settings.mcp.model_copy(
+                update={"public_url": HttpUrl("https://mcp.test/mcp")}
+            ),
+        }
+    )  # fmt: skip
+    chat.app.runtime = scene.runtime = replace(scene.runtime, settings=settings)
+
+
+@pytest.mark.parametrize(
+    ("failure", "named"),
+    [
+        (TimeoutError(), True),
+        (["malformed"], True),
+        (ZeroDivisionError("a bug of ours"), True),
+        (ZeroDivisionError("a bug of ours"), False),
+    ],
+    ids=["timeout", "unreadable", "bug", "bug in every name lookup"],
+)
+async def test_the_connect_link_is_sent_once_when_the_card_before_it_cannot_be_shown(
+    scene: Scene, failure: Exception | list[str], named: bool
+) -> None:
+    """The workspace's name is asked for once, as part of the card; the link shows what it got."""
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    answers: Any = scene.slack.mock
+    if named:
+        scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    else:
+        lookup = scene.slack._forget("auth.test")  # pyright: ignore[reportPrivateUsage]
+        answers.post(lookup, exception=failure, repeat=True)
+    looked = _name_lookups(scene)
+    url = scene.slack._forget("chat.postEphemeral")  # pyright: ignore[reportPrivateUsage]
+    bad = {"exception": failure} if isinstance(failure, Exception) else {"payload": failure}
+    if named:
+        answers.post(url, **bad)
+    answers.post(url, payload={"ok": True, "message_ts": "9.9"}, repeat=True)
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:connect"}
+    await handle_action(scene.runtime, scene.click(ADMIN, action, channel="D_ADMIN"))
+    posts = private_posts(scene)
+    links = [post for post in posts if "/oauth/github/connect/" in json.dumps(post)]
+    # Without a name that could be asked for, the card itself was never sent.
+    assert (len(posts), len(links)) == (1 + named, 1) and links == posts[-1:]
+    assert _name_lookups(scene) == looked + 1
+    [attachment] = links[0]["attachments"]
+    facts = f"Server: Acme\nRepo: {SITE}" if named else f"Repo: {SITE}"
+    assert [b["text"]["text"] for b in attachment["blocks"] if b["type"] == "section"] == [
+        f"Nothing is connected yet.\n{facts}\n\nTap the button and tick the repos to connect."
+    ]
+    async with scene.runtime.sessionmaker() as session:
+        saved = await lookup_request(session, request_id=request.id)
+    assert saved is not None and saved.status == "waiting_github"
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["server and repo", "repo only"])
+async def test_the_connect_link_and_its_confirmation_say_what_they_are_for(
+    scene: Scene, named: bool
+) -> None:
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    if named:
+        scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    else:
+        _answer(scene, "auth.test", ["malformed"])
+    facts = f"Server: Acme\nRepo: {SITE}" if named else f"Repo: {SITE}"
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:connect"}
+    await handle_action(scene.runtime, scene.click(ADMIN, action, channel="D_ADMIN"))
+    waiting_card, connect_card = private_posts(scene)
+    assert shown_text(waiting_card).strip() == f"Waiting for GitHub confirmation.\n{facts}"
+    [attachment] = connect_card["attachments"]
+    assert [b["text"]["text"] for b in attachment["blocks"] if b["type"] == "section"] == [
+        f"Nothing is connected yet.\n{facts}\n\nTap the button and tick the repos to connect."
+    ]
+    scene.clear()
+    server = "\nServer: Acme" if named else ""
+    scope = chat.rooms.chats["admin"].scope_id
+    for origin, asked, repo, expected in (
+        (scope, None, SITE, f"Connected {SITE}. Ready.{server}"),
+        # Her request for `SITE` waits here; this link was not made for it.
+        (scope, None, "acme/docs", f"Connected acme/docs. Ready.{server}"),
+        (scope, "acme/new", "acme/docs", f"Connected acme/docs. Ready.{server}\nRepo: acme/new"),
+        (scope, SITE, SITE, f"Connected {SITE}. Ready.{server}"),
+        (scope, SITE, "Acme/Site", f"Connected Acme/Site. Ready.{server}"),
+        (scope, SITE, f"{SITE}-docs", f"Connected {SITE}-docs. Ready.{server}\nRepo: {SITE}"),
+        (scope, SITE, f"{SITE}.-docs", f"Connected {SITE}.-docs. Ready.{server}\nRepo: {SITE}"),
+        (None, None, SITE, f"Connected {SITE}. Ready."),
+    ):
+        notice = ConnectNotice(
+            token_hash="abc", tenant_id=scene.tenant_id, requester_platform_user_id=ADMIN,
+            agent_name="helper", origin_parent_channel_id="D_ADMIN", origin_thread_id=origin,
+            requested_repo=asked, connected_repos=[{"name": repo, "access": "read"}],
+            notice_claimed_at=datetime.now(UTC),
+        )  # fmt: skip
+        assert await chat.app._send_connect_notice(notice)  # pyright: ignore[reportPrivateUsage]
+        assert [words.strip() for words in reached(scene, "D_ADMIN")] == [expected]
 
 
 async def test_a_refused_key_form_says_so_in_the_direct_message(scene: Scene) -> None:

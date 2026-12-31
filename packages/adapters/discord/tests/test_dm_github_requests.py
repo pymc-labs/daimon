@@ -515,8 +515,19 @@ async def test_a_member_whose_repo_an_admin_added_in_the_server_goes_on(dm: Dm) 
     assert READY in chat.text and not chat.buttons and not chat.posted, chat.text
 
 
-@pytest.mark.parametrize("mode", ["on", "off", "shadow"])
-async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "adder", "sentence"),
+    [
+        ("on", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("off", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("shadow", "admin", "✓ An admin added this repo. helper is continuing."),
+        ("on", "owner", "✓ This repo was added. helper is continuing."),
+        ("off", "owner", "✓ This repo was added. helper is continuing."),
+    ],
+)
+async def test_a_grant_wakes_a_dm_with_the_grant_kept(
+    dm: Dm, mode: str, adder: str, sentence: str
+) -> None:
     chat = await ask(dm, admin=False, linked=mode != "on")
     if mode != "on":
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -550,10 +561,18 @@ async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) 
             session, tenant_id=dm.tenant_id, target=FeatureTarget("workspace"),
             key="github_user_access", value=mode, set_by=None, surface="cli",
         )  # fmt: skip
+        if adder == "owner":
+            # The agent's owner, no admin, connected it for this agent alone.
+            await session.execute(
+                text("UPDATE tenant_github_repos SET scope_agent_id = :agent WHERE repo_id = 701"),
+                {"agent": chat.request.agent_id},
+            )
         await github_access.stage_grant(
             session, tenant_id=dm.tenant_id, agent_id=chat.request.agent_id,
             repo_id=701, baseline_access="write", ceiling_access="write",
-            granted_by_account_id=dm.rooms.chats["admin"].account_id,
+            granted_by_account_id=dm.rooms.chats[
+                "admin" if adder == "admin" else "member"
+            ].account_id,
         )  # fmt: skip
     async with dm.sessions.begin() as session:
         assert await go_on_with_granted_dms(session, tenant_id=dm.tenant_id) == 1
@@ -575,7 +594,7 @@ async def test_an_admin_grant_wakes_a_dm_with_the_grant_kept(dm: Dm, mode: str) 
     else:
         assert await dm.poll() == [ANSWER]
     assert await chat.granted(), "the continued turn kept the grant"
-    assert "✓ An admin added this repo. helper is continuing." in chat.text
+    assert sentence in chat.text, chat.text
     assert not chat.buttons and not chat.posted
 
 
@@ -591,6 +610,42 @@ async def test_personal_wait_wake_in_dm_names_only_the_continuing_agent(dm: Dm, 
     assert await chat.goes_on() == [ANSWER]
     assert "✓ helper is continuing." in chat.text
     assert "An admin added" not in chat.text and "access is ready" not in chat.text
+
+
+_ODD = [{"type": 1, "id": 1, "components": [{"type": 2, "id": 2, "style": 1, "custom_id": 7}]}]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError(),
+        ["malformed"],
+        {**posted_data(), "components": _ODD},
+        ZeroDivisionError("a bug of ours"),  # nothing Discord or its library raises
+    ],
+    ids=["timeout", "not_an_object", "malformed_component", "bug"],
+)
+@pytest.mark.parametrize("step", ["fetch", "edit"])
+async def test_the_queued_work_runs_once_when_its_card_cannot_be_shown(
+    dm: Dm, step: str, failure: Exception | list[str] | dict[str, Any]
+) -> None:
+    chat = await ask(dm, admin=False, person_wait=True)
+    async with dm.sessions.begin() as session:
+        assert await ready_and_continue(session, tenant_id=dm.tenant_id, request_id=chat.request.id)
+    broken = (
+        AsyncMock(side_effect=failure)
+        if isinstance(failure, Exception)
+        else AsyncMock(return_value=failure)
+    )
+    http: Any = dm.bot.http
+    setattr(http, "get_message" if step == "fetch" else "edit_message", broken)
+    assert [await dm.poll(), await dm.poll()] == [[ANSWER], []]
+    assert broken.await_count == 1, "the card was tried"
+    async with dm.sessions() as session:
+        wake = await get_continuation(session, idempotency_key=chat.request.id)
+    assert wake is not None
+    assert (wake.status, wake.skip_reason, wake.attempts) == ("delivered", None, 1)
+    assert (await chat.saved()).status == "ready"
 
 
 async def test_sign_in_wake_does_not_become_an_admin_action_after_mode_changes(dm: Dm) -> None:

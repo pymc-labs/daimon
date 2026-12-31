@@ -65,7 +65,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from packages.adapters.mcp.tests.test_oauth_github_personal_saved_requests import (
     test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait as exercise_sign_in_callback,
 )
-from packages.adapters.mcp.tests.tools.test_dm_github_requests import Dm
+from packages.adapters.mcp.tests.tools.test_dm_github_requests import Dm, wait_then_switch
 from packages.adapters.mcp.tests.tools.test_dm_github_requests import chat as chat
 from packages.adapters.mcp.tests.tools.test_dm_github_requests import person_dm as person_dm
 from packages.core.tests.test_github_follow_org import TWO, _org
@@ -518,6 +518,26 @@ async def test_real_request_tool_records_its_commit_locks(person_dm: Dm) -> None
         == [outer, LockEvent(f"tenants:{person_dm.auth.tenant_id}", "SHARE", "wait")]
         for index in range(len(locks) - 1)
     ), locks
+
+
+@pytest.mark.asyncio
+async def test_a_ready_answer_retires_the_old_wait_in_the_lock_order(
+    person_dm: Dm, chat: Any
+) -> None:
+    await wait_then_switch(person_dm, chat, mode="off", room=False)
+    engine = person_dm.runtime.session_factory.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    with SqlRecorder(engine) as recorder:
+        assert (await person_dm.ask()).status == "ready"
+    locks = _locks(recorder.events)
+    assert [(lock.resource.partition(":")[0], lock.strength) for lock in locks] == [
+        ("github-agent-grants", "exclusive"),
+        ("github-tenant-grants", "exclusive"),
+        ("tenants", "SHARE"),
+        ("github-access", "exclusive"),
+        ("github_access_requests", "UPDATE"),
+        ("github-request-card", "exclusive"),  # its own transaction, after the commit
+    ]
 
 
 @pytest.mark.asyncio

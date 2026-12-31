@@ -99,13 +99,23 @@ async def blocked_query(engine: AsyncEngine, pid: int, task: asyncio.Task[Any]) 
     try:
         async with hang_limit("a statement to wait on the holder"):
             while True:
-                query = await watcher.fetchval(
-                    "SELECT query FROM pg_stat_activity WHERE $1::integer = "
-                    "ANY(pg_blocking_pids(pid)) LIMIT 1",
+                # The view reads a backend's words before its wait, so one look can pair the words
+                # of the statement before with the new wait: find who waits, then read its words.
+                # The holder still has its lock, so whoever waits on it runs the same statement.
+                blocked = await watcher.fetchval(
+                    "SELECT pid FROM pg_stat_activity WHERE $1::integer = ANY(pg_blocking_pids(pid))"
+                    " LIMIT 1",
                     pid,
                 )
-                if query is not None:
-                    return " ".join(str(query).split())
+                if blocked is not None:
+                    query = await watcher.fetchval(
+                        "SELECT query FROM pg_stat_activity WHERE pid = $2::integer "
+                        "AND $1::integer = ANY(pg_blocking_pids(pid))",
+                        pid,
+                        blocked,
+                    )
+                    if query is not None:
+                        return " ".join(str(query).split())
                 if task.done():
                     return None
     finally:

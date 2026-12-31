@@ -34,6 +34,8 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_github_repo,
 )
+from daimon.testing.ma_models import ma_agent
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -62,7 +64,6 @@ def _settings() -> Settings:
 )
 async def test_real_approval_handler_wakes_once_then_person_rule_decides(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
     case: str,
     expected_status: str,
     expected_wait: str | None,
@@ -121,12 +122,9 @@ async def test_real_approval_handler_wakes_once_then_person_rule_decides(
             text("UPDATE github_access_requests SET admin_card_message_id = '42' WHERE id = :id"),
             {"id": request.id},
         )
-    # The agent catalogue is an external read; approval and request decisions use real rows.
-    monkeypatch.setattr(  # patch-ok: stand in for the external agent catalogue
-        discord_requests,
-        "find_agent_by_derived_uuid",
-        AsyncMock(return_value=SimpleNamespace(id="agent", metadata={}, name="Helper")),
-    )
+    # Only the agent service's HTTP answer is scripted; Daimon looks the agent up in it itself.
+    agents = MARouter()
+    agents.add_agent_list(ma_agent(id="agent", name="Helper", tenant_id=tenant.id))
     member = SimpleNamespace(
         id=99,
         guild_permissions=SimpleNamespace(administrator=True, manage_guild=True),
@@ -148,7 +146,7 @@ async def test_real_approval_handler_wakes_once_then_person_rule_decides(
         session_factory=committing_sessionmaker,
         settings=_settings(),
         fernet=None,
-        anthropic=None,
+        anthropic=build_fake_anthropic(agents.dispatch),
     )
     assert await discord_requests.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     interaction.edit_original_response.assert_awaited_once()
