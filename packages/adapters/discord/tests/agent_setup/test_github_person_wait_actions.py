@@ -96,7 +96,18 @@ async def test_person_wait_admin_action_acknowledges_without_editing_card(
             interaction.edit_original_response.await_args.kwargs
         )
         interaction.followup.send.assert_not_awaited()
+    elif action == "connect":
+        # The requester's Connect press is deferred first, so the answer is a private follow-up.
+        interaction.response.defer.assert_awaited_once()
+        interaction.response.send_message.assert_not_awaited()
+        assert interaction.followup.send.await_args is not None
+        assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+        assert "This request isn't waiting for an admin." in _said(
+            interaction.followup.send.await_args.kwargs
+        )
     else:
+        interaction.response.defer.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
         assert interaction.response.send_message.await_args is not None
         assert "This request isn't waiting for an admin." in _said(
             interaction.response.send_message.await_args.kwargs
