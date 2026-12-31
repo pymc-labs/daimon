@@ -22,6 +22,19 @@ Skill text imported from a repository stays readable by everyone who can call
 the agent. What an agent wrote into a chat stays in the chat. Existing
 conversations keep work they already read.
 
+### What a person sees
+
+When Daimon cannot identify a person's GitHub account, it asks them to link it.
+If the access check is still running, the request waits and
+continues after the check finishes. A person whose account lacks the access can
+link another account. In a room, Daimon asks an admin to add a repository the
+agent needs. In a direct message, the card tells the requester what to ask an
+admin for; Daimon contacts nobody. A workspace read limit tells the person to
+ask an admin to change the limit.
+
+The request continues after an admin adds a repository. Daimon then checks the
+person's access again.
+
 ## For operators
 
 Run the access report to see what Personal GitHub access would change for an agent:

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def get_account_with_tenant(
-    session: AsyncSession, *, account_id: uuid.UUID
+    session: AsyncSession, *, account_id: uuid.UUID, lock_role: bool = False
 ) -> AccountIdentityRow | None:
     """Return full account identity via a single three-table JOIN.
 
@@ -56,6 +56,8 @@ async def get_account_with_tenant(
         )
         .where(Account.id == account_id)
     )
+    if lock_role:
+        stmt = stmt.with_for_update(read=True, of=Account)
     row = (await session.execute(stmt)).one_or_none()
     if row is None:
         return None

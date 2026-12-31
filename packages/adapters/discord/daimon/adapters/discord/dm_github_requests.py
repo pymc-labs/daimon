@@ -22,10 +22,17 @@ from daimon.adapters.discord.checks import PressRefused, card_presser
 from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import dm_card_parts, requester_card
+from daimon.core.github_request_cards import (
+    ShownServer,
+    continuation_card_text,
+    dm_card_parts,
+    dm_card_server,
+    requester_card,
+)
 from daimon.core.github_request_decisions import (
     ConnectOrigin,
     added_text,
@@ -36,6 +43,7 @@ from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
     AccessRequest,
+    added_by_admin,
     cancel_request,
     get_delivery,
     is_person_wait,
@@ -72,13 +80,26 @@ def _cancel(request: AccessRequest) -> Button:
 
 
 def _card(
-    request: AccessRequest, text: str, *, server: str | None, buttons: Sequence[Button] = ()
+    request: AccessRequest,
+    text: str,
+    *,
+    server: str | ShownServer | None,
+    buttons: Sequence[Button] = (),
+    names_repos: bool = False,
 ) -> discord.ui.LayoutView:
-    title, detail = (
-        discord.utils.escape_markdown(part)
-        for part in dm_card_parts(text, server=server, repo_names=request.repo_names)
+    """`names_repos` as on `RequestCard`."""
+    title, detail = dm_card_parts(
+        text,
+        server=server,
+        repo_names=[] if names_repos else request.repo_names,
+        escape=discord.utils.escape_markdown,
     )
     return card_view(detail, title=title, controls=card_rows(buttons))
+
+
+def _named_on(message: discord.Message | None) -> ShownServer | None:
+    """The server a card already names: the bot's own list of servers is empty after a restart."""
+    return dm_card_server(component_text(message.components)) if message else None
 
 
 async def press_in_dm(
@@ -91,7 +112,8 @@ async def press_in_dm(
 ) -> None:
     """`account_id` pressed their own card; the caller checked that it is theirs and in place."""
     await acknowledge(interaction)
-    server = server_name(interaction.client, tenant.external_id)
+    name = server_name(interaction.client, tenant.external_id)
+    server = name or _named_on(interaction.message)
 
     async def show(view: discord.ui.LayoutView) -> None:
         await interaction.edit_original_response(**card_edit(view), allowed_mentions=_NONE)
@@ -186,7 +208,7 @@ async def press_in_dm(
             request_id=request.id,
             account_id=account_id,
             origin=ConnectOrigin(
-                workspace_label=server,
+                workspace_label=name,
                 requester_label=interaction.user.display_name,
                 parent_channel_id=request.parent_channel_id,
                 thread_id=request.thread_id,
@@ -252,16 +274,17 @@ async def show_ready(
     client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID
 ) -> None:
     """The agent goes on: a card that still waits says so. One that already says how it ended
-    is left alone, and the work never waits for it."""
+    is left alone."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
-    if request is None or request.status != "ready":
-        return
+        if request is None or request.status != "ready":
+            return
+        by_admin = await added_by_admin(session, request)
     message, server = await _posted(client, runtime, request)
     try:
-        if message is not None and _buttons(await message.fetch()):
-            text = f"✓ GitHub access is ready. {request.agent_name} is continuing."
-            view = _card(request, text, server=server)
+        if message is not None and _buttons(shown := await message.fetch()):
+            text = continuation_card_text(request, added_by_admin=by_admin)
+            view = _card(request, text, server=server or _named_on(shown))
             await message.edit(**card_edit(view), allowed_mentions=_NONE)
     except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as err:
         log.info("discord.github_request.card_not_changed", error=str(err))
@@ -298,6 +321,7 @@ async def show_connected(
         if _holds_link(message, notice.token_hash):
             card = message
             break
+    server = server or _named_on(card)
     connected = {repo["name"].casefold() for repo in notice.connected_repos}
     view = _ready_view(notice.text, server)
     for request, message_id in requests:
@@ -317,15 +341,21 @@ async def show_connected(
         got = ", ".join(repo["name"] for repo in notice.connected_repos)
         text = ask.text if names else f"{title}\nYou connected {got} only. {detail}"
         primary = _button(request, ask.primary or "", "approve" if names else "connect")
-        view = _card(request, text, server=server, buttons=(primary, _cancel(request)))
+        view = _card(
+            request,
+            text,
+            server=server,
+            buttons=(primary, _cancel(request)),
+            names_repos=ask.names_repos,
+        )
     if card is not None:
         await card.edit(**card_edit(view), allowed_mentions=_NONE)
     else:
         await channel.send(view=view, allowed_mentions=_NONE)
 
 
-def _ready_view(text: str, server: str | None) -> discord.ui.LayoutView:
-    title, body = dm_card_parts(text, server=server, repo_names=[])
-    return card_view(
-        discord.utils.escape_markdown(body), title=discord.utils.escape_markdown(title)
+def _ready_view(text: str, server: str | ShownServer | None) -> discord.ui.LayoutView:
+    title, body = dm_card_parts(
+        text, server=server, repo_names=[], escape=discord.utils.escape_markdown
     )
+    return card_view(body, title=title)

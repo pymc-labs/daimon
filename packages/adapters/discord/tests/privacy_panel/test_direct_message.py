@@ -172,7 +172,7 @@ async def _form(
 async def _submit(
     bot: MagicMock,
     form: DeleteConfirmModal,
-    typed: str = "carlos",
+    typed: str = "example-user",
     *,
     guild_id: int | None = None,
     user_id: int = USER_ID,
@@ -387,7 +387,7 @@ async def test_a_wrong_username_is_said_and_can_be_corrected(
         wrong,
         preview,
         "That isn't your username, so nothing was deleted.\n\n"
-        "To try again, press confirm and type `carlos`.",
+        "To try again, press confirm and type `example-user`.",
     )
     assert await _exists(sm, acme)
     await _submit(bot, await _form(bot, preview, guild_id=guild_id), guild_id=guild_id)
@@ -432,7 +432,7 @@ async def test_a_form_left_open_deletes_nothing_and_keeps_the_result(sm: Session
 
 async def test_the_form_opens_for_the_longest_username() -> None:
     for user_name, label in (
-        ("carlos", "Type 'carlos' to confirm"),
+        ("example-user", "Type 'example-user' to confirm"),
         ("m" * 32, "Type your username to confirm"),  # Discord takes 45 characters
     ):
         panel = _make_panel(user_name=user_name)

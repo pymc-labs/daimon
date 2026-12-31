@@ -1,6 +1,6 @@
 """No Daimon message in Discord draws a coloured stripe down its side.
 
-Derick decided (2026-12-10) that Daimon's Discord cards are boxes with no
+Decided 2026-12-10: Daimon's Discord cards are boxes with no
 stripe: a Components V2 container without an accent colour, built by
 `daimon.adapters.discord.card` (bot) and `daimon.adapters.mcp.tools.discord._card`
 (MCP server) from `daimon.core.discord_card`. An embed always draws a stripe,

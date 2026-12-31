@@ -1172,10 +1172,10 @@ async def test_a_member_cannot_version_a_skill_a_default_fork_shares(
     "text",
     [
         "yes",
-        "<@1530628070405308456> Yes!",
+        "<@100000000000000003> Yes!",
         " CONFIRM ",
         "y.",
-        "<@1530628070405308456> Yes,  please!",
+        "<@100000000000000003> Yes,  please!",
         "<at>Daimon</at> go ahead.",
     ],
 )

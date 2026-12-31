@@ -81,14 +81,14 @@ async def _world(db_session: AsyncSession, ask: dict[str, Any]) -> tuple[World, 
     tenant = await tenants.get_tenant(db_session, world.tenant_id)
     owner = await accounts.get_account(db_session, world.owner)
     assert tenant is not None and owner is not None
-    derick = await make_account(db_session, tenant=tenant)
-    for user, account in (("U1", owner), ("U2", derick)):
+    teammate = await make_account(db_session, tenant=tenant)
+    for user, account in (("U1", owner), ("U2", teammate)):
         await make_platform_principal(
             db_session, platform="slack", external_id=user, tenant=tenant, account=account
         )
     await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=True)
     await db_session.commit()
-    return world, derick.id
+    return world, teammate.id
 
 
 def _surface(world: World, monkeypatch: pytest.MonkeyPatch) -> tuple[AskClient, SlackRuntime]:
@@ -146,20 +146,20 @@ async def _claims(runtime: SlackRuntime, world: World, user: str, text: str, ts:
     return await workflow_asks.claim_event(runtime, event, team_id=tenant.external_id)
 
 
-async def test_ask_derick_by_dm_resolves_in_the_thread_under_it(
+async def test_ask_a_teammate_by_dm_resolves_in_the_thread_under_it(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    world, teammate = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
     client, runtime = _surface(world, monkeypatch)
-    run = await world.run(inputs={"who": str(derick)})
+    run = await world.run(inputs={"who": str(teammate)})
     wait_id = await world.park(run.id, "ok")
     await _deliver(world, runtime)
     [ask] = client.recorder.surviving_messages()
     async with world.sm() as s:
         [post] = await workflow_waits.posts_of_wait(s, wait_id)
-    assert (post.thread_id, post.addressee_account_id) == (f"{HOME}:{post.message_id}", derick)
+    assert (post.thread_id, post.addressee_account_id) == (f"{HOME}:{post.message_id}", teammate)
     assert "Approve" in str(ask), ask
-    env = Env(world.sm, world.settings, Who(world.tenant_id, derick), NOW)
+    env = Env(world.sm, world.settings, Who(world.tenant_id, teammate), NOW)
     [sent] = (await inbox.item(env, wait_id)).sent
     assert (sent["platform"], sent["where"][:18]) == ("slack", "Direct message to "), sent
     assert sent["link"] == "https://example.slack.com/archives/C1/p1", "the run links the ask"
@@ -180,9 +180,9 @@ async def test_ask_derick_by_dm_resolves_in_the_thread_under_it(
 async def test_a_press_shows_its_answer_on_the_question_and_its_reminder_goes(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    world, teammate = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
     client, runtime = _surface(world, monkeypatch)
-    run = await world.run(inputs={"who": str(derick)})
+    run = await world.run(inputs={"who": str(teammate)})
     wait_id = await world.park(run.id, "ok")
     await _deliver(world, runtime)
     async with world.sm.begin() as s:
@@ -206,9 +206,9 @@ async def test_a_press_shows_its_answer_on_the_question_and_its_reminder_goes(
 async def test_an_answer_slack_cannot_show_at_once_shows_with_its_queued_update(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world, derick = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
+    world, teammate = await _world(db_session, {"approvers": ["${{ inputs.who }}"]})
     client, runtime = _surface(world, monkeypatch)
-    run = await world.run(inputs={"who": str(derick)})
+    run = await world.run(inputs={"who": str(teammate)})
     wait_id = await world.park(run.id, "ok")
     await _deliver(world, runtime)
 

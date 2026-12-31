@@ -9,14 +9,19 @@ from typing import Any
 from daimon.adapters.discord.agent_setup.github_card_ui import github_card
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
-from daimon.adapters.discord.checks import is_member_guild_admin
-from daimon.adapters.discord.press import tell_presser
+from daimon.adapters.discord.checks import PressRefused, card_presser, is_member_guild_admin
+from daimon.adapters.discord.names import server_name
+from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
+from daimon.core.card_step import as_notice
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.discord_card import component_text
+from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import CONNECT_GITHUB_EMOJI, resolve_connect_card
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
+from daimon.core.github_request_cards import dm_card_parts, dm_card_repos, dm_card_server
 from daimon.core.github_request_decisions import (
     DECLINED,
     WAITING,
@@ -26,7 +31,9 @@ from daimon.core.github_request_decisions import (
     approve_with_connect,
     decline,
 )
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.operation_policy import TargetFacts, decide_operation
+from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
@@ -40,7 +47,10 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import installation_covers_repo
 from daimon.core.stores.github_personal_links import mint_link
-from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.identity import (
+    find_platform_principal,
+    list_platform_principals_for_account,
+)
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -157,6 +167,145 @@ async def _unavailable(interaction: discord.Interaction) -> None:
 async def handle_request_card(interaction: discord.Interaction, runtime: DiscordRuntime) -> bool:
     data = interaction.data or {}
     custom_id = str(data.get("custom_id") or "")
+    if custom_id.startswith("github_person_link:"):
+        if interaction.guild_id is None:
+            await acknowledge(interaction)
+        try:
+            account_id = uuid.UUID(custom_id.removeprefix("github_person_link:"))
+        except ValueError:
+            account_id = None
+        if account_id is None:
+            if interaction.guild_id is None:
+                await tell_presser(interaction, "This link is unavailable.")
+            else:
+                await interaction.response.send_message(
+                    view=notice_card("This link is unavailable."), ephemeral=True
+                )
+            return True
+        tenant_id = (
+            derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
+            if interaction.guild_id is not None
+            else None
+        )
+        async with runtime.sessionmaker() as session:
+            if tenant_id is None:
+                principals = await list_platform_principals_for_account(
+                    session, account_id=account_id
+                )
+                bound = [
+                    row
+                    for row in principals
+                    if row.platform == "discord" and row.external_id == str(interaction.user.id)
+                ]
+                if len(bound) == 1:
+                    tenant_id = bound[0].tenant_id
+            principal = (
+                await find_platform_principal(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    external_id=str(interaction.user.id),
+                )
+                if tenant_id is not None
+                else None
+            )
+        root = runtime.settings.mcp.app_root_url
+        if (
+            tenant_id is None
+            or principal is None
+            or principal.account_id != account_id
+            or root is None
+        ):
+            if interaction.guild_id is None:
+                await tell_presser(interaction, "This link is unavailable.")
+            else:
+                await interaction.response.send_message(
+                    view=notice_card("This link is unavailable."), ephemeral=True
+                )
+            return True
+        if interaction.guild_id is None:
+            try:
+                await card_presser(interaction, runtime, tenant_id)
+            except PressRefused as refused:
+                await tell_presser(interaction, str(refused))
+                return True
+            async with runtime.sessionmaker() as session:
+                conversation = await get_conversation(
+                    session,
+                    platform="discord",
+                    route_key=str(interaction.channel_id),
+                    external_user_id=str(interaction.user.id),
+                )
+                over = (
+                    "This private chat is over. Ask again in your direct message."
+                    if conversation is None or conversation.account_id != account_id
+                    else await private_chat_over(
+                        session,
+                        tenant_id=tenant_id,
+                        account_id=account_id,
+                        platform="discord",
+                        scope_id=conversation.scope_id,
+                    )
+                )
+            if over is not None:
+                await tell_presser(interaction, over)
+                return True
+        async with runtime.sessionmaker.begin() as session:
+            url = await mint_link(
+                session,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                platform="discord",
+                platform_user_id=str(interaction.user.id),
+                root_url=str(root),
+            )
+        if interaction.guild_id is None:
+            async with runtime.sessionmaker() as session:
+                tenant = await get_tenant(session, tenant_id)
+            name = server_name(interaction.client, tenant.external_id) if tenant else None
+            # A denial saves no request: only the pressed card knows which repo it was about,
+            # and which server while the bot's own list of servers is still empty.
+            message = interaction.message
+            pressed = component_text(message.components if message else [])
+            title, detail = dm_card_parts(
+                "Link GitHub.\nOpen GitHub to link your account.",
+                server=name or dm_card_server(pressed),
+                repo_names=dm_card_repos("\n".join(pressed)),
+                escape=discord.utils.escape_markdown,
+            )
+            await interaction.edit_original_response(
+                view=card_view(
+                    detail,
+                    title=title,
+                    controls=card_rows(
+                        [
+                            discord.ui.Button(
+                                label="Link GitHub", style=discord.ButtonStyle.link, url=url
+                            ),
+                            discord.ui.Button(
+                                label="Get a new link",
+                                custom_id=f"github_person_link:{account_id}",
+                            ),
+                        ]
+                    ),
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return True
+        await interaction.response.send_message(
+            view=github_card(
+                "Link GitHub.",
+                controls=card_rows(
+                    [
+                        discord.ui.Button(
+                            label="Link GitHub", style=discord.ButtonStyle.link, url=url
+                        )
+                    ]
+                ),
+            ),
+            ephemeral=True,
+        )
+        return True
     if not custom_id.startswith("github_request:"):
         return False
     parts = custom_id.split(":")
@@ -336,6 +485,22 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 platform_user_id=str(interaction.user.id),
                 root_url=root,
             )
+        if is_person_wait(request):
+            await interaction.followup.send(
+                view=github_card(
+                    "Link GitHub so Daimon can check that you have access "
+                    "to what this request needs.",
+                    controls=card_rows(
+                        [
+                            discord.ui.Button(
+                                label="Link GitHub", style=discord.ButtonStyle.link, url=url
+                            )
+                        ]
+                    ),
+                ),
+                ephemeral=True,
+            )
+            return True
         from daimon.adapters.discord.agent_setup.github_home import connect_button
 
         card = await resolve_connect_card(
@@ -368,12 +533,13 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         await reply("This request is unavailable.")
         return True
     member = guild.get_member(interaction.user.id)
+    if not deferred and (member is None or action == "connect"):
+        # This is the requester's thread card. Keep its edit target when the member
+        # lookup, or what a Connect press does before its link, needs more than
+        # Discord's response window.
+        await interaction.response.defer(thinking=False)
+        deferred = True
     if member is None:
-        if not deferred:
-            # This is the requester's thread card. Keep its edit target when
-            # the member lookup needs more than Discord's response window.
-            await interaction.response.defer(thinking=False)
-            deferred = True
         try:
             member = await guild.fetch_member(interaction.user.id)
         except discord.HTTPException:
@@ -474,7 +640,8 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         return True
     from daimon.adapters.discord.agent_setup.github_home import connect_button
 
-    await edit_card(github_card(WAITING.text))
+    # The link the presser waits for comes after this card.
+    await as_notice(lambda: edit_card(github_card(WAITING.text)), call="discord.waiting_card")
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,

@@ -18,6 +18,7 @@ from daimon.core import github_request_decisions as decisions
 from daimon.core.config import Settings
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.github_request_cards import RequestCard
+from daimon.core.github_request_decisions import RETRY_TEXT
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import InstallationLimitError
 from daimon.core.stores.github_access_requests import record_delivery, request_access
@@ -38,7 +39,7 @@ class _Sessions:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["expired", "declined"])
+@pytest.mark.parametrize("status", ["expired", "declined", "serialization"])
 @pytest.mark.parametrize("surface", ["modal", "ephemeral"])
 async def test_refused_connect_decision_answers_without_link_or_requester_edit(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
@@ -95,7 +96,7 @@ async def test_refused_connect_decision_answers_without_link_or_requester_edit(
                     WHERE id = :id"""),
             {
                 "id": request.id,
-                "status": "open" if status == "expired" else status,
+                "status": "open" if status in ("expired", "serialization") else status,
                 "expires": datetime.now(UTC) - timedelta(seconds=1)
                 if status == "expired"
                 else request.expires_at,
@@ -116,6 +117,10 @@ async def test_refused_connect_decision_answers_without_link_or_requester_edit(
         "resolve_is_platform_admin",
         AsyncMock(return_value=True),
     )
+    if status == "serialization":
+        monkeypatch.setattr(  # patch-ok: inject a database abort; replacement only raises
+            module, "approve_with_connect", AsyncMock(side_effect=ValueError(RETRY_TEXT))
+        )
     settings = cast(
         Settings,
         SimpleNamespace(
@@ -151,14 +156,16 @@ async def test_refused_connect_decision_answers_without_link_or_requester_edit(
     if surface == "modal":
         client.views_update.assert_awaited_once()
         view = client.views_update.await_args.kwargs["view"]
-        assert "This request is unavailable." in str(view["blocks"])
+        expected = RETRY_TEXT if status == "serialization" else "This request is unavailable."
+        assert expected in str(view["blocks"])
         assert not any(block["type"] == "actions" for block in view["blocks"])
         client.chat_postEphemeral.assert_not_awaited()
     else:
         client.views_update.assert_not_awaited()
         client.chat_postEphemeral.assert_awaited_once()
         assert client.chat_postEphemeral.await_args.kwargs["user"] == "U1"
-        assert "This request is unavailable." in str(client.chat_postEphemeral.await_args.kwargs)
+        expected = RETRY_TEXT if status == "serialization" else "This request is unavailable."
+        assert expected in str(client.chat_postEphemeral.await_args.kwargs)
     client.chat_postMessage.assert_not_awaited()
     async with committing_sessionmaker() as session:
         assert await session.scalar(text("SELECT count(*) FROM github_connect_invitations")) == 0
