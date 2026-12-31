@@ -17,13 +17,17 @@ from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_channel_id, real_thread_id
 from daimon.core.authz import Place
 from daimon.core.github_person_decisions import settled_card_text
-from daimon.core.github_request_cards import RequestCard, dm_card_parts, slack_mrkdwn_escape
+from daimon.core.github_request_cards import (
+    RequestCard,
+    dm_card_parts,
+    slack_dm_card_text,
+    slack_mrkdwn_escape,
+)
 from daimon.core.outbound.mentions import untag
 from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
-    is_person_wait,
     lock_delivery_slot,
     lock_shared_card_slot,
     lookup_request,
@@ -54,18 +58,23 @@ def _card_parts(text: str) -> tuple[str, str]:
     return title, detail
 
 
-async def _slack_dm_request_card(
-    client: AsyncWebClient, card: RequestCard, repo_names: list[str]
-) -> RequestCard:
+async def slack_workspace_name(client: AsyncWebClient) -> str | None:
+    """The workspace's name, or None when Slack does not give it: never its id."""
     try:
         identity = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]
         name = cast(object, identity.get("team"))  # pyright: ignore[reportUnknownMemberType]
-    except (SlackApiError, ClientError, TimeoutError):
-        name = None
-    title, detail = dm_card_parts(
-        card.text, server=name if isinstance(name, str) else None, repo_names=repo_names
-    )
-    return replace(card, text=f"{title}\n{detail}" if detail else title)
+    # The SDK raises the last two for a 200 that is not a JSON object.
+    except (SlackApiError, ClientError, TimeoutError, AttributeError, ValueError):
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+async def _slack_dm_request_card(
+    client: AsyncWebClient, card: RequestCard, repo_names: list[str]
+) -> RequestCard:
+    server = await slack_workspace_name(client)
+    names = [] if card.names_repos else repo_names
+    return replace(card, text=slack_dm_card_text(card.text, server=server, repo_names=names))
 
 
 def _discord_card(
@@ -506,7 +515,9 @@ async def deliver_private_request_card(
                         request_id=request_id,
                         link_url=link_url,
                         dm_parts=dm_card_parts(
-                            card.text, server=place.dm_server, repo_names=request.repo_names
+                            card.text,
+                            server=place.dm_server,
+                            repo_names=[] if card.names_repos else request.repo_names,
                         )
                         if place.own_dm
                         else None,
@@ -524,7 +535,7 @@ async def deliver_private_request_card(
                     message_id = str(message.id)
             elif platform == "slack":
                 client = await slack_web_client(runtime, team_id=workspace_id)
-                if is_person_wait(request) and request.thread_id.startswith(DM_SCOPE_PREFIX):
+                if request.thread_id.startswith(DM_SCOPE_PREFIX):
                     card = await _slack_dm_request_card(client, card, request.repo_names)
                 blocks = _slack_blocks(card, request_id=request_id, link_url=link_url)
                 sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]

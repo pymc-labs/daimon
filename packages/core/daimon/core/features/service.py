@@ -869,7 +869,11 @@ async def _write_in(
                 "Set the server's internal roles before you turn this on.",
                 "audience_hold_needs_internal_roles",
             )
-    await lock_tenant(session, place.tenant_id, key_share_compatible=key_share_compatible)
+    # The `expected` check below is then atomic.
+    if key_share_compatible:
+        await lock_tenant(session, place.tenant_id, key_share_compatible=True)
+    else:
+        await lock_tenant(session, place.tenant_id)
     values = await _values_at(session, settings, spec, place)
     before = _before(spec, place, values, tier)
     if expected is not None and expected.value != before.text:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import html
 import logging
@@ -19,6 +20,7 @@ from daimon.adapters.mcp.branded_pages import branded_page
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
+from daimon.core.card_step import as_notice
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.github_connect_views import host_cookie
@@ -215,9 +217,9 @@ def build_personal_link_routes(
     ) -> None:
         if runtime is None or link_url is None:
             return
-        async with sessionmaker() as session:
-            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
-        for waiting in pending:
+        chat = runtime
+
+        async def show(waiting: AccessRequest) -> None:
             async with sessionmaker() as session:
                 delivery = await get_delivery(
                     session,
@@ -226,9 +228,9 @@ def build_personal_link_routes(
                     recipient_account_id=account_id,
                 )
             if delivery is None or delivery.message_id is None:
-                continue
+                return
             await deliver_private_request_card(
-                runtime,
+                chat,
                 tenant_id=tenant_id,
                 platform=platform,
                 workspace_id=workspace_id,
@@ -238,6 +240,11 @@ def build_personal_link_routes(
                 card=RequestCard(message, action_label, ("Cancel request",)),
                 link_url=link_url,
             )
+
+        async with sessionmaker() as session:
+            pending = await list_asker_requests(session, tenant_id=tenant_id, account_id=account_id)
+        for waiting in pending:
+            await as_notice(functools.partial(show, waiting), call="github_sign_in.failed_card")
 
     async def start(request: Request) -> Response:
         token = request.path_params["token"]
@@ -576,9 +583,9 @@ def build_personal_link_routes(
             for waiting in pending
         }
         if runtime is not None:
-            for waiting in pending:
-                if outcomes[waiting.id] in ("ask_again", "gone"):
-                    continue
+            chat = runtime
+
+            async def show_linked(waiting: AccessRequest) -> None:
                 async with sessionmaker() as session:
                     delivery = await get_delivery(
                         session,
@@ -587,7 +594,7 @@ def build_personal_link_routes(
                         recipient_account_id=intent.account_id,
                     )
                 if delivery is None or delivery.message_id is None:
-                    continue
+                    return
                 card, needs_link = _linked_request_card(
                     waiting, login=login, resumed=outcomes[waiting.id] == "resumed"
                 )
@@ -603,7 +610,7 @@ def build_personal_link_routes(
                             root_url=str(root),
                         )
                 await deliver_private_request_card(
-                    runtime,
+                    chat,
                     tenant_id=intent.tenant_id,
                     platform=intent.platform,
                     workspace_id=workspace_id,
@@ -613,6 +620,12 @@ def build_personal_link_routes(
                     card=card,
                     link_url=link_url,
                 )
+
+            for waiting in pending:
+                if outcomes[waiting.id] not in ("ask_again", "gone"):
+                    await as_notice(
+                        functools.partial(show_linked, waiting), call="github_sign_in.linked_card"
+                    )
         message = _linked_page_message(
             login,
             continuing="resumed" in outcomes.values(),

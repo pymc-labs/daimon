@@ -37,6 +37,7 @@ from daimon.core.agent_identity import (
     resolve_agent_identity,
 )
 from daimon.core.authz import Subject, build_subject
+from daimon.core.card_step import as_notice
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import WATCH_REASONS
@@ -71,7 +72,7 @@ from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounc
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
-from daimon.core.github_request_cards import continuation_card_text, dm_card_parts
+from daimon.core.github_request_cards import continuation_card_text
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -81,7 +82,7 @@ from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled
 from daimon.core.stores.domain import Role, TaskContinuationRow
-from daimon.core.stores.github_access_requests import lookup_request
+from daimon.core.stores.github_access_requests import added_by_admin, lookup_request
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
@@ -748,28 +749,25 @@ async def go_on_in_private(
 
     `workspace_name` is asked only for a card that names the workspace."""
 
+    async def show_ready(request_id: uuid.UUID) -> None:
+        async with runtime.sessionmaker() as session:
+            request = await lookup_request(session, request_id=request_id)
+            if request is None or request.status != "ready":
+                return
+            by_admin = await added_by_admin(session, request)
+        await update_requester_card(
+            runtime,
+            client,
+            tenant_id=tenant_id,
+            request_id=request.id,
+            text=continuation_card_text(request, added_by_admin=by_admin),
+            name=workspace_name,
+            can_cancel=False,
+        )
+
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
         if row.reason == "github_access_ready":
-            async with runtime.sessionmaker() as session:
-                request = await lookup_request(session, request_id=row.idempotency_key)
-            if request is not None and request.status == "ready":
-                sentence, repo_names = continuation_card_text(request), request.repo_names
-
-                async def card_text() -> str:
-                    return "\n\n".join(
-                        dm_card_parts(
-                            sentence, server=await workspace_name(), repo_names=repo_names
-                        )
-                    )
-
-                await update_requester_card(
-                    runtime,
-                    client,
-                    tenant_id=tenant_id,
-                    request_id=request.id,
-                    text=card_text,
-                    can_cancel=False,
-                )
+            await as_notice(lambda: show_ready(row.idempotency_key), call="slack.ready_card")
         user_id = chat.external_user_id
         groups = await lookup_dm_groups(
             runtime.sessionmaker,

@@ -14,6 +14,7 @@ from daimon.adapters.discord.names import server_name
 from daimon.adapters.discord.press import acknowledge, tell_presser
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
+from daimon.core.card_step import as_notice
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.discord_card import component_text
@@ -532,12 +533,13 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         await reply("This request is unavailable.")
         return True
     member = guild.get_member(interaction.user.id)
+    if not deferred and (member is None or action == "connect"):
+        # This is the requester's thread card. Keep its edit target when the member
+        # lookup, or what a Connect press does before its link, needs more than
+        # Discord's response window.
+        await interaction.response.defer(thinking=False)
+        deferred = True
     if member is None:
-        if not deferred:
-            # This is the requester's thread card. Keep its edit target when
-            # the member lookup needs more than Discord's response window.
-            await interaction.response.defer(thinking=False)
-            deferred = True
         try:
             member = await guild.fetch_member(interaction.user.id)
         except discord.HTTPException:
@@ -638,7 +640,8 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         return True
     from daimon.adapters.discord.agent_setup.github_home import connect_button
 
-    await edit_card(github_card(WAITING.text))
+    # The link the presser waits for comes after this card.
+    await as_notice(lambda: edit_card(github_card(WAITING.text)), call="discord.waiting_card")
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,

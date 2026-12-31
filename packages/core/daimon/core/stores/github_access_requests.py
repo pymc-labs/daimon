@@ -260,6 +260,18 @@ async def lookup_request(session: AsyncSession, *, request_id: uuid.UUID) -> Acc
     return AccessRequest.model_validate(row) if row is not None else None
 
 
+async def added_by_admin(session: AsyncSession, request: AccessRequest) -> bool:
+    """Whether the account that added the request's repo is a stored admin of its server."""
+    if request.approved_by_account_id is None:
+        return False
+    role = await session.scalar(
+        select(Account.role).where(
+            Account.id == request.approved_by_account_id, Account.tenant_id == request.tenant_id
+        )
+    )
+    return role == "admin"
+
+
 async def list_asker_requests(
     session: AsyncSession,
     *,
@@ -531,9 +543,12 @@ async def retire_open_request(
     thread_id: str,
     requester_account_id: uuid.UUID,
     agent_id: uuid.UUID,
+    only: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Cancel an old wait when this turn has already answered the request."""
+    """Cancel an old wait when this turn has already answered the request.
+
+    `only` is the wait that was answered: another one that took its place is left alone."""
     current = now or datetime.now(UTC)
     key = _thread_lock_key(tenant_id, platform, thread_id, requester_account_id, agent_id)
     await session.execute(
@@ -554,7 +569,7 @@ async def retire_open_request(
         ),
     )
     row = locked.requests[0] if locked.requests else None
-    if row is None:
+    if row is None or only not in (None, row.id):
         return False
     await _cancel(session, row, now=current)
     return True

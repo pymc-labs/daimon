@@ -43,6 +43,7 @@ from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
     AccessRequest,
+    added_by_admin,
     cancel_request,
     get_delivery,
     is_person_wait,
@@ -84,9 +85,14 @@ def _card(
     *,
     server: str | ShownServer | None,
     buttons: Sequence[Button] = (),
+    names_repos: bool = False,
 ) -> discord.ui.LayoutView:
+    """`names_repos` as on `RequestCard`."""
     title, detail = dm_card_parts(
-        text, server=server, repo_names=request.repo_names, escape=discord.utils.escape_markdown
+        text,
+        server=server,
+        repo_names=[] if names_repos else request.repo_names,
+        escape=discord.utils.escape_markdown,
     )
     return card_view(detail, title=title, controls=card_rows(buttons))
 
@@ -268,15 +274,16 @@ async def show_ready(
     client: discord.Client, runtime: DiscordRuntime, request_id: uuid.UUID
 ) -> None:
     """The agent goes on: a card that still waits says so. One that already says how it ended
-    is left alone, and the work never waits for it."""
+    is left alone."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
-    if request is None or request.status != "ready":
-        return
+        if request is None or request.status != "ready":
+            return
+        by_admin = await added_by_admin(session, request)
     message, server = await _posted(client, runtime, request)
     try:
         if message is not None and _buttons(shown := await message.fetch()):
-            text = continuation_card_text(request)
+            text = continuation_card_text(request, added_by_admin=by_admin)
             view = _card(request, text, server=server or _named_on(shown))
             await message.edit(**card_edit(view), allowed_mentions=_NONE)
     except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as err:
@@ -334,7 +341,13 @@ async def show_connected(
         got = ", ".join(repo["name"] for repo in notice.connected_repos)
         text = ask.text if names else f"{title}\nYou connected {got} only. {detail}"
         primary = _button(request, ask.primary or "", "approve" if names else "connect")
-        view = _card(request, text, server=server, buttons=(primary, _cancel(request)))
+        view = _card(
+            request,
+            text,
+            server=server,
+            buttons=(primary, _cancel(request)),
+            names_repos=ask.names_repos,
+        )
     if card is not None:
         await card.edit(**card_edit(view), allowed_mentions=_NONE)
     else:

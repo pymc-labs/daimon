@@ -17,7 +17,8 @@ from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
 from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.access_policy import real_thread_id
+from daimon.core.access_policy import DM_SCOPE_PREFIX, real_thread_id
+from daimon.core.card_step import as_notice
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import (
     ConnectCard,
@@ -25,7 +26,7 @@ from daimon.core.github_connect_cards import (
     resolve_connect_card,
 )
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
-from daimon.core.github_request_cards import slack_mrkdwn_escape
+from daimon.core.github_request_cards import slack_dm_card_text, slack_mrkdwn_escape
 from daimon.core.github_request_decisions import (
     DECLINED,
     WAITING,
@@ -39,6 +40,7 @@ from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import list_authorized_repos
 from daimon.core.stores.github_access_requests import (
     PERSON_WAIT_ERROR,
+    AccessRequest,
     cancel_request,
     dismiss_delivery,
     get_delivery,
@@ -53,6 +55,33 @@ from daimon.core.stores.identity import find_platform_principal
 from slack_sdk.web.async_client import AsyncWebClient
 
 log = structlog.get_logger(__name__)
+
+
+async def _workspace_name(client: AsyncWebClient) -> str | None:
+    """The workspace's name, or None when Slack does not give it: never its id."""
+    try:
+        identity = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]
+        name = cast(object, identity.get("team"))  # pyright: ignore[reportUnknownMemberType]
+    # The SDK raises the last two for a 200 that is not a JSON object.
+    except (*CLICK_REPLY_ERRORS, AttributeError, ValueError):
+        return None
+    return name if isinstance(name, str) and name else None
+
+
+async def request_card_text(
+    client: AsyncWebClient,
+    request: AccessRequest,
+    text: str,
+    *,
+    name: Callable[[], Awaitable[str | None]] | None = None,
+) -> str:
+    """`text` as a card of `request` says it: in a direct message with its workspace and repo.
+
+    `name` answers the workspace's name from what the app knows; without it Slack is asked."""
+    if not request.thread_id.startswith(DM_SCOPE_PREFIX):
+        return text
+    server = await (name() if name is not None else _workspace_name(client))
+    return slack_dm_card_text(text, server=server, repo_names=request.repo_names)
 
 
 async def _replace_card(
@@ -168,7 +197,8 @@ async def update_requester_card(
     *,
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
-    text: str | Callable[[], Awaitable[str]],
+    text: str,
+    name: Callable[[], Awaitable[str | None]] | None = None,
     can_cancel: bool,
     link_url: str | None = None,
     link_label: str = "Get a new link",
@@ -177,8 +207,8 @@ async def update_requester_card(
     """Post an updated ephemeral requester card at the original conversation. A handled failure
     to post does not stop the decision or queued work.
 
-    A `text` that has to ask Slack for something is a callable: it is awaited only for a person
-    who has a card, and before the card's lock is taken."""
+    `name` as for `request_card_text`: asked only for a person who has a card, and before the
+    card's lock is taken."""
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
         if request is None or request.tenant_id != tenant_id:
@@ -193,8 +223,7 @@ async def update_requester_card(
         )
     if delivery is None:
         return False
-    if not isinstance(text, str):
-        text = await text()
+    text = await request_card_text(client, request, text, name=name)
     buttons: list[dict[str, Any]] = []
     if can_cancel or link_url:
         if link_url:
@@ -375,7 +404,13 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         )
         return
 
-    async def respond(text: str, *, url: str | None = None, error: bool = False) -> None:
+    async def respond(
+        text: str,
+        *,
+        url: str | None = None,
+        error: bool = False,
+        name: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> None:
         if modal:
             card = (
                 await resolve_connect_card(
@@ -397,7 +432,8 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 channel_id=channel_id,
                 thread_id=real_thread_id(request.thread_id),
                 user_id=user_id,
-                text=text,
+                # A refusal is a notice beside the card; anything else is the card itself.
+                text=text if error else await request_card_text(client, request, text, name=name),
                 error=error,
             )
 
@@ -540,14 +576,30 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
     if not changed:
         await respond("This request is unavailable.", error=True)
         return
-    await respond(WAITING.text, url=url if modal else None)
-    if not modal:
+    if modal:
+        # This update delivers the link itself.
+        await respond(WAITING.text, url=url)
+    else:
+        server: str | None = None
+
+        async def workspace_name() -> str | None:
+            nonlocal server
+            server = await _workspace_name(client)
+            return server
+
+        # The link the presser waits for comes after this card, with the name it found.
+        await as_notice(
+            lambda: respond(WAITING.text, name=workspace_name), call="slack.waiting_card"
+        )
         await send_link(
             client,
             channel_id=channel_id,
             thread_id=real_thread_id(request.thread_id),
             user_id=user_id,
             url=url,
+            dm=(server, ", ".join(request.repo_names))
+            if request.thread_id.startswith(DM_SCOPE_PREFIX)
+            else None,
             app_root_url=str(runtime.settings.mcp.app_root_url)
             if runtime.settings.mcp.app_root_url
             else None,

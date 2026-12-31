@@ -19,6 +19,7 @@ from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
 )
+from daimon.adapters.mcp.tools.github_request_delivery import slack_workspace_name
 from daimon.adapters.mcp.tools.setup_target import (
     origin_channel_id,
     refuse_helper,
@@ -39,7 +40,7 @@ from daimon.core.github_connect_cards import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_panel import connect_root, requester_manages_agent
-from daimon.core.github_request_cards import server_line
+from daimon.core.github_request_cards import server_line, slack_dm_connect_card
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.github_access import (
@@ -219,6 +220,10 @@ async def _post_slack_connect_card(
         requested_repo=requested_repo,
     )
     client = await slack_web_client(runtime, team_id=auth.external_id)
+    if thread_id.startswith(DM_SCOPE_PREFIX) and requested_repo is not None:
+        server = await slack_workspace_name(client)
+        # Its words name the requested repo.
+        card = slack_dm_connect_card(card, server=server, repo=None)
     await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
         channel=channel_id,
         thread_ts=real_thread_id(thread_id),

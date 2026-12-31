@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Literal
 
+from daimon.core.github_connect_cards import ConnectCard
 from daimon.core.notice_facts import fact_lines
 from daimon.core.stores.github_access_requests import AccessRequest
 
@@ -19,6 +20,7 @@ class RequestCard:
     text: str
     primary: str | None
     secondary: tuple[str, ...] = ()
+    #: Whether `text` itself names the repos: whoever writes it says so.
     names_repos: bool = False
 
 
@@ -45,12 +47,29 @@ def dm_card_parts(
     escape: Callable[[str], str] = str,
 ) -> tuple[str, str]:
     """A card's title and body in its asker's own direct message, which say the server and the
-    repo it is about: its one reader asked for that repo. `escape` keeps the words literal."""
+    repo it is about: its one reader asked for that repo. `repo_names` is empty when `text` names
+    the repo itself, which the caller knows. `escape` keeps the words literal."""
     title, _, detail = text.partition("\n")
-    repos = ", ".join(repo_names)
-    repo_line = escape(fact_lines(("Repo", None if repos in text else repos)))
+    repo_line = escape(fact_lines(("Repo", ", ".join(repo_names) or None)))
     facts = "\n".join(line for line in (server_line(server, escape=escape), repo_line) if line)
-    return escape(title), "\n\n".join(part for part in (facts, escape(detail)) if part)
+    return escape(title), "\n\n".join(part for part in (facts, escape(detail.lstrip("\n"))) if part)
+
+
+def slack_dm_card_text(text: str, *, server: str | None, repo_names: list[str]) -> str:
+    """`dm_card_parts` as the one text of a Slack card, whose first line is its title. Every card
+    of a request in a Slack direct message is written here, whatever the request waits for."""
+    title, body = dm_card_parts(text, server=server, repo_names=repo_names)
+    return f"{title}\n{body}" if body else title
+
+
+def slack_dm_connect_card(
+    card: ConnectCard, *, server: str | None, repo: str | None
+) -> ConnectCard:
+    """The Connect card of a request for `repo` in a Slack direct message; None when the card's
+    own words name the repo."""
+    names = [] if repo is None else [repo]
+    words = slack_dm_card_text(card.description, server=server, repo_names=names)
+    return replace(card, description=words)
 
 
 def dm_card_repos(text: str) -> list[str]:
@@ -95,13 +114,16 @@ def dm_admin_step_card(request: AccessRequest, *, own_access: bool) -> RequestCa
         f"No admin was asked. {admin_step(request)}{own}",
         None,
         ("Cancel request",),
+        names_repos=True,
     )
 
 
-def continuation_card_text(request: AccessRequest) -> str:
-    """Describe the approval recorded on the saved request."""
+def continuation_card_text(request: AccessRequest, *, added_by_admin: bool) -> str:
+    """Describe the approval recorded on the saved request. The account on it may be an agent's
+    owner, so only `added_by_admin` (`github_access_requests.added_by_admin`) credits an admin."""
     if request.approved_by_account_id is not None:
-        return f"✓ An admin added this repo. {request.agent_name} is continuing."
+        who = "An admin added this repo." if added_by_admin else "This repo was added."
+        return f"✓ {who} {request.agent_name} is continuing."
     return f"✓ {request.agent_name} is continuing."
 
 
@@ -164,6 +186,4 @@ def requester_card(
     detail = "The agent can read and change the repo."
     if not connected_names:
         detail = "GitHub will ask someone who manages it to confirm.\n" + detail
-    return RequestCard(
-        f"{title}\n{detail}", action, ("Cancel request",), names_repos=bool(connected_names)
-    )
+    return RequestCard(f"{title}\n{detail}", action, ("Cancel request",), names_repos=bool(shown))
