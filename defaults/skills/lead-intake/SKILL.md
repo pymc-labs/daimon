@@ -20,8 +20,8 @@ A supplier mentioning a project or consulting is still a sales pitch.
 In a routine, begin every email-triage run with lead_intake_resume. Inspect
 mailbox coverage, errors, pending/review work and remaining discovered messages
 separately; a successful routine run does not prove intake completion. Fetch each
-ID with lead_intake_read_source to read attachment-free original text using the
-configured mailbox; this does not expose service credentials. Classify
+ID with lead_intake_read_source to read the original text and attachment names and kinds
+using the configured mailbox. The tool does not read attachment contents or expose credentials. Classify
 every discovered message, including archived mail and the last page, and submit
 each one once. A message that is not a lead needs only its `message_id`,
 classification `other` and a short `reason`. Choose `needs_person` for a message
@@ -38,7 +38,12 @@ In a lead intake workflow, each mail is its own step, and that step has only two
 Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.
 Then call lead_intake_decide once with the draft a submit takes, without `message_id` or
 `source`, and the `read` value the read returned: that ends the step.
-The workflow delivers what you decide, so never resume, post or archive in that step.
+For a contract or legal document sent for review, choose `needs_person` with
+`held_kind: "legal"`. If the mail says little and carries a document but its purpose
+is unclear, choose `needs_person` without a kind. A genuine enquiry remains a lead
+when it carries an NDA or other document. Say "A document is attached and was not read."
+in its dossier. The workflow delivers what you decide, so never resume, post or archive
+in that step.
 
 For consulting/project enquiries addressed to configured recipients, prepare
 company/contact/opportunity and literal evidence. Use actual Gmail getProfile

@@ -260,11 +260,48 @@ LEAD_WORKFLOW_CLAIMS: dict[str, tuple[str, ...]] = {
     ),
     "Then call lead_intake_decide once with the draft a submit takes, without `message_id` or "
     "`source`, and the `read` value the read returned: that ends the step.": (_PARITY, _ENDS),
+    "For a contract or legal document sent for review, choose `needs_person` with "
+    '`held_kind: "legal"`.': (
+        "tests/parity/test_lead_read_parity.py::test_named_mail_decision_paths",
+    ),
+    "If the mail says little and carries a document but its purpose is unclear, choose "
+    "`needs_person` without a kind.": (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_other_mail_with_an_unread_part_uses_existing_hold_only_if_archive_was_due",
+    ),
+    "A genuine enquiry remains a lead when it carries an NDA or other document.": (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_only_the_steps_own_hold_classification_can_use_a_kind",
+    ),
+    'Say "A document is attached and was not read." in its dossier.': (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_only_the_steps_own_hold_classification_can_use_a_kind",
+    ),
     "The workflow delivers what you decide, so never resume, post or archive in that step.": (
         _PARITY,
         _DELIVERS,
     ),
 }
+
+
+def test_the_legal_kind_rule_is_in_the_skill_and_listed_decide_schema() -> None:
+    from daimon.core.lead_intake import LEGAL_KIND_RULE
+
+    expected = (
+        'For a contract or legal document sent for review, choose `needs_person` with `held_kind: "legal"`. '
+        "If the mail says little and carries a document but its purpose is unclear, choose "
+        "`needs_person` without a kind. A genuine enquiry remains a lead when it carries an NDA or other document."
+    )
+    assert expected == LEGAL_KIND_RULE
+    skill = " ".join((_ROOT / "defaults/skills/lead-intake/SKILL.md").read_text().split())
+    assert LEGAL_KIND_RULE in skill
+    snapshot = (
+        _ROOT
+        / "packages/adapters/mcp/tests/__snapshots__/test_tool_schema_snapshot"
+        / "test_rendered_tool_schema_matches_snapshot[lead_intake_decide].json"
+    )
+    listed = json.loads(snapshot.read_text())
+    assert LEGAL_KIND_RULE in listed["parameters"]["properties"]["draft"]["description"]
 
 
 def test_every_workflow_sentence_in_the_skill_has_its_test() -> None:
