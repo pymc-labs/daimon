@@ -149,8 +149,17 @@ const defaults: ChannelDefaults = {
   participation: sw("off", "deployment"), progress_plans: sw("on", "workspace", "on"),
   approvals: ap("on", "default"), cost_footer: { shown: true, editable: true },
 }
-/** The agent that answers where nothing else is chosen: the workspace's, else the installation's. */
-export const fallbackAgent = () => refOf(defaults.agent.value ?? "default")
+/** A default kept as a name is one agent only when exactly one carries it, however it is capitalised. */
+export function agentNamed(name: string): { id: string | null; name: string | null } {
+  const nameOf = (r: ReturnType<typeof roster.all>[number]) => r.versions.at(-1)!.config.name
+  const found = roster.all().filter((r) => nameOf(r).trim().toLowerCase() === name.trim().toLowerCase())
+  return found.length === 1 ? { id: found[0]!.id, name: nameOf(found[0]!) } : { id: null, name: null }
+}
+/** The agent that answers where nothing else is chosen: the workspace's, else the installation's. A key is its own agent; anything else is a name. */
+export const fallbackAgent = () => {
+  const key = defaults.agent.value ?? "default"
+  return key in KEYS ? refOf(key) : agentNamed(key)
+}
 const confirmNeeded = () => HttpResponse.json({ detail: "This channel is sealed and that sandbox has open network access. Confirm to go ahead." }, { status: 428 })
 
 const manage = () => me()?.capabilities.includes("channels.manage") ?? false

@@ -5,7 +5,7 @@ import type { CatchUp, Choices, Destination, NewRoutine, Routine, RoutineChange 
 import { fromCron } from "@/modules/routines/cron"
 import { chosen, onWebForMe } from "./admin"
 import { roster } from "./agents"
-import { fallbackAgent } from "./channels"
+import { agentNamed, fallbackAgent } from "./channels"
 import { forbidden, notFound, unauthorized, wait } from "./util"
 import { AGENTS, me } from "./world"
 
@@ -71,13 +71,7 @@ function placeAgent(b: NewRoutine): { id: string; name: string } | null {
   }
   const gone = { id: null, name: null }
   const channel = dest(b.destination)?.name
-  // A default kept as a name is one agent only when exactly one carries it, however it is capitalised.
-  const same = (x: string, y: string) => x.trim().toLowerCase() === y.trim().toLowerCase()
-  const byName = (name: string) => {
-    const found = roster.all().filter((r) => same(config(r).name, name))
-    return found.length === 1 ? { id: found[0]!.id, name: config(found[0]!).name } : gone
-  }
-  const own = b.dm ? chosen.dm() && byName(chosen.dm()!)
+  const own = b.dm ? chosen.dm() && agentNamed(chosen.dm()!)
     : channel ? named((r) => !!config(r).places?.some((p) => p.kind === "channel" && p.default && p.name === channel))
       : named((r) => r.id === chosen.web()) ?? gone
   const { id, name } = own || fallbackAgent()

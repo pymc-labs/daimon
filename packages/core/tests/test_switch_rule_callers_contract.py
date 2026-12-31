@@ -882,7 +882,7 @@ _ADDED_RULES = {
     (CORE + "turn/admission.py", "_tightened_hold"): ProviderRule(
         "unrelated", "raises", "current DM source hold", dynamic_reasons="client_requester"
     ),
-    (CORE + "turn/admission.py", "reauthorize"): ProviderRule(
+    (CORE + "turn/admission.py", "_decide_again"): ProviderRule(
         "runtime",
         "raises",
         "current policy, membership, and backend revision",
@@ -1448,7 +1448,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/admission.py", "turn_start_hold"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_tightened_hold"): (1, 1),
-    ("packages/core/daimon/core/turn/admission.py", "reauthorize"): (4, 1),
+    ("packages/core/daimon/core/turn/admission.py", "_decide_again"): (4, 1),
     ("packages/core/daimon/core/turn/admission.py", "require_current_spend"): (2, 1),
     ("packages/core/daimon/core/turn/admission.py", "require_run_agent"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "require_tool_limits_hold"): (1, 0),

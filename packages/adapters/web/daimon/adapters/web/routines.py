@@ -317,17 +317,37 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         return await reachable_channels_of(runtime, db, caller, platform)
 
     async def service(
-        caller: WebCaller,
+        caller: WebCaller, *, owns: bool = False
     ) -> tuple[RoutineEnv, RoutineCaller, str]:
-        """The service's view of this request, with the workspace's chat platform."""
+        """The service's view of this request, with the workspace's chat platform.
+
+        `owns` is for a request that makes or changes a routine. It runs as the person's
+        chat account, so that must be linked, and whether they may use routines at all is
+        decided before any agent is listed: one who may not hears only that, whatever
+        agent they name and whether or not the agents can be listed just now.
+        """
         tenant_id = caller.person.tenant_id
         async with runtime.sessionmaker() as db:
             tenant = await get_tenant(db, tenant_id)
             principal = await caller.principal(db)
-            agents = await usable_agents(db, caller)
         if tenant is None:
             raise HTTPException(status_code=404, detail=GONE)
         platform = tenant.platform
+        acting = RoutineCaller(
+            tenant_id=tenant_id,
+            subject=principal.subject,
+            platform=platform,
+            is_admin=is_admin(caller.role),
+            own_agent_ids=frozenset(),
+        )
+        if owns:
+            require_linked(platform, principal.platform)
+            try:
+                routine_service.require_allowed(acting)
+            except RoutineRefused as refused:
+                raise _refusal(refused) from refused
+        async with runtime.sessionmaker() as db:
+            agents = await usable_agents(db, caller)
 
         async def resolve(kind: RoutineDestinationKind, destination_id: str) -> Placement:
             async with runtime.sessionmaker() as db:
@@ -357,24 +377,13 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
             on_change=record,
             now=runtime.now,
         )
-        acting = RoutineCaller(
-            tenant_id=tenant_id,
-            subject=principal.subject,
-            platform=platform,
-            is_admin=is_admin(caller.role),
+        acting = replace(
+            acting,
             own_agent_ids=frozenset(
                 derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id) for a in agents
             ),
         )
         return env, acting, principal.platform
-
-    def require_allowed(acting: RoutineCaller) -> None:
-        """One who may not use routines at all hears only that, before any agent is looked
-        at: never whether an agent they named exists or answers somewhere."""
-        try:
-            routine_service.require_allowed(acting)
-        except RoutineRefused as refused:
-            raise _refusal(refused) from refused
 
     def require_linked(chat_platform: str, linked_platform: str) -> None:
         """A routine runs as its owner's chat account, so only a linked one can own it."""
@@ -561,9 +570,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
 
     @router.post("")
     async def create(body: NewBody, caller: Manager) -> Routine:  # pyright: ignore[reportUnusedFunction]
-        env, acting, linked = await service(caller)
-        require_linked(acting.platform, linked)
-        require_allowed(acting)
+        env, acting, _ = await service(caller, owns=True)
         kind = _kind(body.dm, body.destination)
         destination_id = None if body.dm else body.destination
         if acting.is_admin:
@@ -598,10 +605,8 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
 
     @router.patch("/{routine_id}")
     async def edit(routine_id: uuid.UUID, body: EditBody, caller: Manager) -> Routine:  # pyright: ignore[reportUnusedFunction]
-        env, acting, linked = await service(caller)
         # A changed routine runs as whoever changed it, so that must be a linked account.
-        require_linked(acting.platform, linked)
-        require_allowed(acting)
+        env, acting, _ = await service(caller, owns=True)
         name = None
         if body.agent_id is not None and acting.is_admin:
             async with runtime.sessionmaker() as db:

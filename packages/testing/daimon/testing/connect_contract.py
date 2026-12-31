@@ -502,7 +502,7 @@ async def private_turns(
         made = ma_session(
             id=f"sess_{uuid.uuid4().hex}", agent_id=AGENT, environment_id=ENV_ID,
             # A mounted file comes back with fields of its own that nothing here reads.
-            resources=[r for r in body["resources"] if r["type"] != "file"],
+            resources=[r for r in body.get("resources", []) if r["type"] != "file"],
             metadata=body.get("metadata", {}),
         )  # fmt: skip
         turns.add_session(made, with_archive=True)
