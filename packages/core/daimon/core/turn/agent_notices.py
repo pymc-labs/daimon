@@ -48,7 +48,7 @@ GITHUB_KEY_RESTART_NOTICE = (
 # Files carry over only when the new agent may read them, so this never promises them.
 HANDED_OVER_NOTICE = (
     "Someone here handed this conversation over to you. "
-    "You answer with your own keys, connections and memory."
+    "You answer with your own keys and connections."
 )
 
 LOST_WORKSPACE_NOTICE = (

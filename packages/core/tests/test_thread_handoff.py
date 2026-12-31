@@ -1267,3 +1267,11 @@ async def test_switch_dm_groups_is_none_outside_a_dm_or_without_a_lookup(
             db_session_factory, tenant_id=tenant_id, platform=platform,
             thread_id=thread_id, user_id="U1", groups=groups,
         ) is None  # fmt: skip
+
+
+def test_switch_confirmation_names_the_destination_keys_and_connections() -> None:
+    from daimon.core.thread_handoff import render_switched
+
+    assert render_switched("Ada") == (
+        "Your latest message is being sent to Ada. Ada uses its own keys and connections."
+    )

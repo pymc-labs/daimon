@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable
 from typing import Final
 
+import structlog
 from daimon.core._models import Base, ProviderBinding, ProviderBindingSlot, WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ops_catalog import CATALOG, fingerprint_of
@@ -21,6 +22,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     Table,
+    UniqueConstraint,
     and_,
     case,
     delete,
@@ -31,6 +33,9 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement, TextClause
+
+_log = structlog.get_logger(__name__)
 
 REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
     {
@@ -215,6 +220,50 @@ def agent_id_columns() -> set[tuple[str, str]]:
     }
 
 
+# An overlapping memory pointer must stay discoverable for deletion under its old id.
+_MEMORY_TABLES = frozenset(
+    {
+        "agent_memory_store",
+        "agent_channel_memory_store",
+        "agent_personal_memory_store",
+        "selfhosted_memory_stores",
+    }
+)
+
+
+def _memory_conflicts(table: Table, agent_column: str, new_id: object) -> list[ColumnElement[bool]]:
+    keys: list[tuple[tuple[str, ...], TextClause | ColumnElement[bool] | None]] = [
+        (tuple(table.primary_key.columns.keys()), None)
+    ]
+    keys.extend(
+        (tuple(constraint.columns.keys()), None)
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    )
+    keys.extend(
+        (tuple(index.columns.keys()), index.dialect_options["postgresql"]["where"])
+        for index in table.indexes
+        if index.unique
+    )
+    conflicts: list[ColumnElement[bool]] = []
+    for columns, predicate in keys:
+        if agent_column not in columns:
+            continue
+        # A partial unique index applies only when both rows satisfy its predicate.
+        eligible = select(table) if predicate is None else select(table).where(predicate)
+        destination = eligible.subquery()
+        conflict = exists(
+            select(1)
+            .select_from(destination)
+            .where(
+                destination.c[agent_column] == new_id,
+                *(destination.c[key] == table.c[key] for key in columns if key != agent_column),
+            )
+        )
+        conflicts.append(conflict if predicate is None else and_(predicate, conflict))
+    return conflicts
+
+
 def _is_uuid(column: Column[object]) -> bool:
     try:
         return column.type.python_type is uuid.UUID
@@ -225,10 +274,10 @@ def _is_uuid(column: Column[object]) -> bool:
 async def rekey_agent(
     session: AsyncSession, *, tenant_id: uuid.UUID, old_id: str, new_id: str
 ) -> int:
-    """Point every `REKEYED` row at `new_id`; returns rows moved. Re-running moves none.
+    """Point `REKEYED` rows at `new_id`; returns rows moved. Re-running moves none.
 
     Text columns hold either the provider id or the derived uuid as text, so both
-    spellings are mapped.
+    spellings are mapped. Memory pointers with overlapping keys stay under `old_id`.
     """
     old_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=old_id)
     new_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=new_id)
@@ -258,8 +307,17 @@ async def rekey_agent(
         # because both ids are tenant-derived uuids or globally unique record ids.
         if "tenant_id" in table.c:
             match = and_(match, table.c.tenant_id == tenant_id)
-        result = await session.execute(update(table).where(match).values({column_name: value}))
+        statement = update(table).where(match).values({column_name: value})
+        if table_name in _MEMORY_TABLES:
+            conflicts = _memory_conflicts(table, column_name, value)
+            if conflicts:
+                statement = statement.where(~or_(*conflicts))
+        result = await session.execute(statement)
         moved += int(getattr(result, "rowcount", 0) or 0)
+        if table_name in _MEMORY_TABLES:
+            left = await session.scalar(select(func.count()).select_from(table).where(match))
+            if left:
+                _log.info("agent.memory_rows_left", table=table_name, count=left)
     return moved
 
 

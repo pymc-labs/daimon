@@ -24,6 +24,7 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
 )
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 TENANT = uuid.UUID("11111111-1111-1111-1111-111111111111")
@@ -260,3 +261,135 @@ async def test_guidance_update_refuses_unbound_resource_before_io(violation: str
             )
     trace.assert_consumed()
     assert not trace.requests
+
+
+async def test_boot_refresh_upgrades_only_the_legacy_memory_prompt() -> None:
+    expected = f"{SAFETY_BLOCK}\n\nMy own instructions\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    legacy = expected.replace(
+        "Your keys and mounted files (/mnt/session/uploads)",
+        "Your memory store\n(/mnt/memory) and your keys and mounted files (/mnt/session/uploads)",
+    )
+    agents = [
+        _agent("legacy", legacy, version=7),
+        _agent("current", expected, version=7),
+    ]
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _req, _match: list_response(agents))
+    writes: list[str] = []
+
+    def update(req: httpx.Request, match: Any) -> httpx.Response:
+        agent_id = match.group(1)
+        agent = next(agent for agent in agents if agent["id"] == agent_id)
+        body = json_body(req)
+        assert body["version"] == 7
+        writes.append(agent_id)
+        agent.update(system=body["system"], version=8)
+        return httpx.Response(200, json=agent)
+
+    router.add("POST", r"/v1/agents/([^/]+)", update)
+    await backfill_credential_guidance(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=TENANT,
+        seeded_agent_ids=set(),
+        seeded_agent_names=set(),
+        seeded_account_id=None,
+    )
+    assert writes == ["legacy"]
+    assert [(agent["version"], agent["system"]) for agent in agents] == [
+        (8, expected),
+        (7, expected),
+    ]
+
+
+async def test_seeded_reconcile_updates_only_the_legacy_prompt_and_reuses_the_current_session(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.core.defaults.reconcile_agents import reconcile_agent
+    from daimon.core.defaults.report import Action
+    from daimon.core.specs import AgentSpec
+    from daimon.core.turn.prepare import PreparedTurn
+    from daimon.testing.factories import make_account, make_tenant
+
+    from ..test_session_preparation import (
+        _admission,  # pyright: ignore[reportPrivateUsage]
+        _deps,  # pyright: ignore[reportPrivateUsage]
+        _prepare,  # pyright: ignore[reportPrivateUsage]
+        _register,  # pyright: ignore[reportPrivateUsage]
+        _Transport,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    tenant = await make_tenant(db_session)
+    legacy_tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    body = "Keep my instructions."
+    current = f"{SAFETY_BLOCK}\n\n{body}\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    legacy = current.replace(
+        "Your keys and mounted files",
+        "Your memory store\n(/mnt/memory) and your keys and mounted files",
+    )
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    tools: list[Any] = [
+        {
+            "type": "agent_toolset_20260401",
+            "configs": [],
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        }
+    ]
+    agents = [
+        ma_agent(
+            id=f"ag_{name}",
+            name="default",
+            tenant_id=workspace,
+            model="claude-sonnet-4-6",
+            system=system,
+            version=7,
+            tools=tools,
+            metadata={"daimon_managed": "true", "daimon_spec_hash": fingerprint},
+        )
+        # Stored spec fingerprints from the previous release, with memory off and on.
+        for name, workspace, system, fingerprint in (
+            ("current", tenant.id, current, "656ceaa010d55bc9"),
+            ("legacy", legacy_tenant.id, legacy, "c771dea3502fcd92"),
+        )
+    ]
+    for agent in agents:
+        _register(transport.state, agent)
+    first = await _prepare(
+        deps, _admission(account=account, agent=agents[0]), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn)
+
+    for workspace, action in (
+        (tenant.id, Action.SKIPPED),
+        (legacy_tenant.id, Action.UPDATED),
+        (legacy_tenant.id, Action.SKIPPED),
+    ):
+        outcome = await reconcile_agent(
+            deps.anthropic,
+            AgentSpec(name="default", model="claude-sonnet-4-6", system=body, tools=tools),
+            tenant_id=workspace,
+            dry_run=False,
+            managed=True,
+            settings=None,
+            sessions=db_session_factory,
+        )
+        assert outcome.action is action
+
+    assert transport.paths("POST", "/v1/agents/") == ["/v1/agents/ag_legacy"]
+    preserved, refreshed = [
+        BetaManagedAgentsAgent.model_validate(transport.state.ma.agents[agent.id])
+        for agent in agents
+    ]
+    assert (preserved.version, refreshed.version) == (7, 8)
+    assert preserved.system == refreshed.system == current
+    next_turn = await _prepare(
+        deps, _admission(account=account, agent=preserved), tenant=tenant, account=account
+    )
+    assert isinstance(next_turn, PreparedTurn)
+    assert next_turn.reused is True
+    assert next_turn.ma_session_id == first.ma_session_id
+    assert transport.creates == 1

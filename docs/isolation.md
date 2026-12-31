@@ -36,8 +36,6 @@ uses the same one.
 | Session outputs | own | own | own | **own** | own | own |
 | Chat attachments | n/a | visible to channel readers | **shared, by design** | posted by the caller | n/a | not delivered |
 | Published notebooks | own | shared by link | shared by link | managed by the publisher | n/a | shared by link |
-| Shared memory store | own | **shared** | **shared** | **shared** | **own** | shared, optionally read-only |
-| Personal memory store | own | follows the caller | follows the caller | **own** | **own** | the caller's own |
 | Agent keys (`.env`) | own | shared | shared | **shared** | **own** | shared |
 | Token MCP credentials | own | shared | shared | **shared** | **own** | shared |
 | OAuth MCP credentials | own | shared | shared | **own** | own | own |
@@ -48,7 +46,7 @@ uses the same one.
 | Prepaid balance | **own** | shared | shared | shared | shared | shared |
 | Channel budget | own | **own** | counts toward its channel | shared | shared | counts toward the source channel |
 | Per-member cap | own | shared | shared | **own** | shared | own |
-| Routines | own | visible only inside a `readers: own` channel | n/a | **own** (creator or admin) | run the agent's shared keys and memory | n/a |
+| Routines | own | visible only inside a `readers: own` channel | n/a | **own** (creator or admin) | run with the agent's shared keys | n/a |
 
 ## Sessions, files and attachments
 
@@ -95,32 +93,7 @@ earlier messages by any author, within bounds:
 
 ## Agent memory
 
-An agent has two kinds of memory store:
-
-- **Shared**: one per agent, mounted on every ordinary session of that agent,
-  for every person, channel, thread and DM. Its instructions keep it to team
-  and agent knowledge such as conventions and project facts.
-- **Personal**: one per agent and person, mounted only on that person's own
-  sessions. The separation is the mount, not the prompt. Only the choice of
-  which store a fact goes to depends on the agent following its instructions.
-
-Personal stores are mounted on chat turns on every platform, on the hub's `ask`
-and `start_turn`, on a routine that reports to its owner's DM, and read-only on
-a routine with no destination or channel. Per-agent keys, operator and CLI
-tokens and every other routine get the shared store alone. `daimon sessions
-create` mounts no memory for a Claude agent and the shared store for any other.
-
-Both mounts are read-only in three cases. This stops a turn from writing; it
-does not hide what others wrote to the shared store.
-
-- A channel or thread with limited readers, unless the agent is that channel's
-  own.
-- A DM, when the workspace turns on `dm_memory_read_only`.
-- A routine run, except an owner-DM routine, which follows the DM rule.
-
-Tightening access replaces an idle writable session. An active session refuses
-the restricted turn instead. The replacement skips the old session's checkpoint
-and uncommitted workspace files, and history supplies the new turn's context.
+Agents do not keep notes between conversations when agent memory is switched off.
 
 An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connection or MCP server,
@@ -129,8 +102,8 @@ memory, repository, helper agent or platform, feature or channel skill.
 A bundle needs an isolated agent. On a provider other than Claude, Daimon keeps it and
 the first message carries it in the agent's uploads folder, up to 10 MiB.
 
-Without a bundle, an isolated agent's only Daimon tools are its own memory's and,
-where open to it, the seven for [connections](connections.md), with the usual card for a yes.
+Without a bundle, an isolated agent can use the seven tools for
+[connections](connections.md) where available, with the usual approval card.
 
 Setting or removing the mark ends the agent's open conversations: a follow-up is
 refused as an agent change.
@@ -181,14 +154,6 @@ daimon sessions start-fresh --tenant "$TENANT" --dry-run
 Rerun marking if any remain. Confirm all three features are Off and locked
 for each provider.
 
-```bash
-# Restore each recorded value. Add --lock if it was locked. This example restores Default.
-daimon features set memory_shared default --tier workspace --expected off:locked --tenant "$TENANT"
-daimon features set memory_personal default --tier workspace --expected off:locked --tenant "$TENANT"
-daimon features set memory_channel default --tier workspace --expected off:locked --tenant "$TENANT"
-```
-
-Hosted chats regain memory immediately. Claude chats regain it after `/new`.
 Stored memories stay untouched.
 
 ## Keys and credentials
@@ -255,7 +220,7 @@ A routine belongs to its creator: only the creator or an admin lists, reads,
 pauses or deletes it. A routine of a `readers: own` channel is visible only
 from inside that channel. Each fire opens a fresh session on the creator's
 account, stamped private so only the owner reads the transcript. It still runs
-with the agent's shared keys, connectors, repo and shared memory. See
+with the agent's shared keys, connectors and repo. See
 [routines.md](routines.md).
 
 ## Direct messages
@@ -265,10 +230,8 @@ MCP session tools open it only with a matching execution grant, admins
 included. A Slack private turn carries that grant, so its owner can inspect it.
 A Discord private scope carries none, so nobody can, not even its owner.
 
-A DM shares the agent's shared memory and mounts the person's personal memory,
-both read-only if the tenant says so. Its spend counts toward the channel it
-came from. A cold DM on Discord starts with no source channel and copies no
-public history. See [direct messages](direct-messages.md).
+A DM's spend counts toward the channel it came from. A cold DM on Discord starts
+with no source channel and copies no public history. See [direct messages](direct-messages.md).
 
 ### Agent-initiated DMs
 
@@ -310,18 +273,16 @@ paths still carry something from one person to the other.
    because it can land after the other person's turn has started.
 3. **Notebook links.** A link carries its access token, so the other person can
    open it, and run code in it if it is editable.
-4. **Shared agent memory.** What one session writes there, the other reads, in
-   this thread and every other.
-5. **Keys, token connectors and the repo.** Both sessions mount the same `.env`
+4. **Keys, token connectors and the repo.** Both sessions mount the same `.env`
    and token credentials and clone the same repo. A branch one session pushes is
    visible to the other.
-6. **The answering agent.** Roles can choose different agents in one thread.
-7. **Feedback and support.** A down-vote or support request attaches the newest
+5. **The answering agent.** Roles can choose different agents in one thread.
+6. **Feedback and support.** A down-vote or support request attaches the newest
    live session in the thread, whoever owns it, so the operator reading the
    report may be pointed at the other person's session.
-8. **The turn queue.** Mentions are serialised per thread, so one person's turn
+7. **The turn queue.** Mentions are serialised per thread, so one person's turn
    waits for the other's. Queued messages stay grouped by author.
 
 What does not cross: the session and transcript, the sandbox, the output
-listing, carried work on replacement, OAuth grants, personal memory, the Daimon
+listing, carried work on replacement, OAuth grants, the Daimon
 MCP vault, notebook listing and deletion, allowances and routines.

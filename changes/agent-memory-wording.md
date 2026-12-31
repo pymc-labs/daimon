@@ -1,0 +1,1 @@
+- **Agent instructions and help drop references to agent memory.** Existing instructions that already omit memory keep the same text.
