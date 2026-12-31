@@ -15,6 +15,10 @@ report hosts), `defaults/` (seeded agents, environments, skills), `docs/`,
 `scripts/`. `CONTRIBUTING.md` has the full tour, the dependency rules and the
 dev setup.
 
+This repo holds generic platform and workflow primitives only. A workflow or
+process that belongs to one company, including the company that maintains
+Daimon, lives in that company's own private repo.
+
 Commits and PR titles follow Conventional Commits
 (`feat|fix|docs|test|refactor|perf|chore|ci`, optional scope, lowercase subject); a
 commit-msg hook and the `pr-title` check reject anything else.
