@@ -1497,9 +1497,9 @@ async def _prepare_session_for_turn_locked(
             return await on_current(CONTINUED, recorded.pricing_id)
 
         if any(isinstance(op, RotateAppTokens) for op in applying):
-            # The scheduler, sweep and CLI renew and revoke this session's tokens
-            # under this fence. Overlapping one of them would record tokens it had
-            # just replaced and retire the replacements.
+            # Scheduled renewal, the scheduled revocation and CLI renewal change this
+            # session's tokens under this fence. Overlapping one of them would record
+            # tokens it had just replaced and retire the replacements.
             await lock_session_mutation(db, row.ma_session_id, check=False)
             # Renewal writes on other connections: keep this one's locks while it waits.
             await allow_provider_transaction_idle(db)
