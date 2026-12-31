@@ -4350,6 +4350,14 @@ class RepoMemorySettings(BaseModel):
             "Set these before cutover so the agent sees one memory source."
         ),
     )
+    reviewed_repositories: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "GitHub repositories (`owner/name`, any capitals) whose reference notes are "
+            "reviewed in Git: saving a `reference` memory for one is refused and the agent is "
+            "told to open a pull request. Directives are saved as usual. A JSON array."
+        ),
+    )
 
     @field_validator("legacy_mcp_server_names")
     @classmethod

@@ -12,6 +12,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import load_channel_policy
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
+from daimon.core.config import get_repo_memory_settings
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, resolve_features
 from daimon.core.github_app_session import REQUESTER_CACHE, effective_app_grant_view
 from daimon.core.github_requester_access import linked_permissions
@@ -162,6 +163,9 @@ async def repo_memory_impl(
                     body=body,
                     kind=kind,
                     scope=scope,
+                    reviewed_repositories=get_repo_memory_settings(
+                        runtime.settings
+                    ).reviewed_repositories,
                 )
                 previous = await save_entry(session, entry=entry)
             except ValueError as exc:

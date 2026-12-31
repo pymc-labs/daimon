@@ -259,3 +259,26 @@ async def test_unknown_or_inherited_restriction_denies_both_writes(
             await tools.repo_memory_impl(
                 runtime, auth, operation=operation, origin_context_id="origin"
             )
+
+
+async def test_a_listed_repository_refuses_a_reference_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The setting reaches the tool: `repo_memory_save` refuses and nothing is written."""
+    runtime, auth, _ = setup_call(monkeypatch)
+    runtime.settings.repo_memory = RepoMemorySettings(
+        enabled=True, reviewed_repositories=("Owner/Repo",)
+    )
+    save = AsyncMock(side_effect=AssertionError("Must not save a reviewed reference"))
+    monkeypatch.setattr(tools, "save_entry", save)
+    with pytest.raises(ToolError, match="reviewed facts in Git"):
+        await tools.repo_memory_impl(
+            cast(McpRuntime, runtime),
+            auth,
+            operation="save",
+            origin_context_id="origin",
+            title="Fact",
+            body="Remember",
+            kind="reference",
+        )
+    save.assert_not_awaited()

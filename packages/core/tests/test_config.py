@@ -2504,3 +2504,14 @@ def test_a_file_edit_needs_the_map() -> None:
     with pytest.raises(ValidationError, match="invalid door from_apps"):
         _app_door([["report", "read"], ["note_add", "write"]], {})
     assert "from_apps" not in _app_door([["report", "read"]], {}).model_dump(mode="json")["door"]
+
+
+def test_reviewed_memory_repositories_default_empty_and_read_a_json_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.delenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", raising=False)
+    assert load_settings(_env_file=None).repo_memory.reviewed_repositories == ()
+    monkeypatch.setenv("DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES", '["acme/notes"]')
+    assert load_settings(_env_file=None).repo_memory.reviewed_repositories == ("acme/notes",)
