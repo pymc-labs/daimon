@@ -29,10 +29,12 @@ counts of Daimon's own memory rows, and notes of what each run did. The file
 only narrows work found again in the database and provider. Its notes never
 authorize deletion or pointer clearing.
 
-The dry run prints counts by workspace and kind, plus the IDs of pointer rows
-whose stores are not found. It prints no file ID, name, path or content. Review
-these counts and missing-row IDs before applying. Known kinds of active
-conversation appear as counts only; they cannot prove that all use has stopped.
+The dry run prints counts by workspace and kind. It also lists every item left
+for a person by store ID, workspace ID, kind and reason. Inventory, apply and
+verify show the same details. The file records them as observations that
+authorize nothing. Output contains no file ID, name, path or content. Review
+the counts and listed items before applying. Known kinds of active conversation
+appear as counts only; they cannot prove that all use has stopped.
 
 Apply derives the selected workspaces, pointer rows and move records from the
 database and lists the provider's stores again under the same key. A pointer
@@ -74,11 +76,12 @@ Verify reads the database again, fetches approved IDs, and makes a separate
 full provider listing. It fails while selected pointer rows, owned stores or
 Daimon's own memory rows remain. Stores kept outside the selected workspace do
 not fail a one-workspace verify. If the final listing fails after deletions,
-the command reports how many delete requests it already sent.
+the command reports confirmed deletions and what remains by category. If a
+provider answer prevents a fresh count, the remaining category is unknown.
 
-Run record: switches locked at [DATE AND TIME]; no provider workspace move
-until the deletion proof: [CONFIRMED]; longest local turn limit 45 minutes;
-MCP provider turn upper limit **none proven**; measured paused-turn outcome:
-[STAGING MEASUREMENT]; deletion at [DATE AND TIME]. After deletion, send one
-message to an old chat thread, then list the provider's stores again and
+The run record must give the date and time the switches were locked, confirm
+that no provider workspace move occurred before proof, and give the deletion
+time. It must include the 45-minute local turn limit, the unbounded MCP provider
+turn, and the measured outcome of resuming a paused turn. After deletion, send
+one message to an old chat thread. Then list the provider's stores again and
 confirm no Daimon store was recreated.

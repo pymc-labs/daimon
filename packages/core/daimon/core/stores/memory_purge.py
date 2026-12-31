@@ -25,7 +25,7 @@ from daimon.core._models import (
 )
 from daimon.core.stores.erasure_work import pending_ids as pending_erasure_ids
 from daimon.core.stores.session_settle_state import count_recorded_agent_chats
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -98,14 +98,90 @@ async def workspace_ids(sessions: async_sessionmaker[AsyncSession]) -> set[str]:
         return {str(value) for value in (await session.scalars(select(Tenant.id))).all()}
 
 
-async def move_store_id_exists(sessions: async_sessionmaker[AsyncSession], store_id: str) -> bool:
-    async with sessions() as session:
-        found = await session.scalar(
-            select(WorkspaceMoveMap.new_id).where(
-                WorkspaceMoveMap.kind == "memory_store", WorkspaceMoveMap.new_id == store_id
-            )
+async def deletion_source_matches(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    store_id: str,
+    workspace_id: str | None,
+    row: dict[str, Any] | None,
+) -> bool:
+    """Read all ownership facts in one database statement immediately before send.
+
+    Archived pointer rows count because their provider stores remain.
+    """
+    models = (AgentMemoryStore, AgentChannelMemoryStore, AgentPersonalMemoryStore)
+    counts = [
+        select(func.count())
+        .select_from(model)
+        .where(model.memory_store_id == store_id)
+        .scalar_subquery()
+        for model in models
+    ]
+    named_count = counts[0] + counts[1] + counts[2]
+    workspace_exists = (
+        select(Tenant.id).where(Tenant.id == uuid.UUID(workspace_id)).exists()
+        if workspace_id is not None
+        else None
+    )
+    if row is None:
+        source_exists = (
+            select(WorkspaceMoveMap.new_id)
+            .where(WorkspaceMoveMap.kind == "memory_store", WorkspaceMoveMap.new_id == store_id)
+            .exists()
         )
-        return found is not None
+        wanted_count = 0
+    else:
+        tenant = uuid.UUID(row["tenant_id"])
+        agent = uuid.UUID(row["agent_id"])
+        if row["kind"] == "agent":
+            source_exists = (
+                select(AgentMemoryStore.memory_store_id)
+                .where(
+                    AgentMemoryStore.tenant_id == tenant,
+                    AgentMemoryStore.agent_id == agent,
+                    AgentMemoryStore.memory_store_id == store_id,
+                )
+                .exists()
+            )
+        elif row["kind"] == "room":
+            source_exists = (
+                select(AgentChannelMemoryStore.memory_store_id)
+                .where(
+                    AgentChannelMemoryStore.tenant_id == tenant,
+                    AgentChannelMemoryStore.agent_id == agent,
+                    AgentChannelMemoryStore.platform == row["platform"],
+                    AgentChannelMemoryStore.channel_id == row["channel_id"],
+                    AgentChannelMemoryStore.memory_store_id == store_id,
+                )
+                .exists()
+            )
+        elif row["kind"] == "personal":
+            source_exists = (
+                select(AgentPersonalMemoryStore.memory_store_id)
+                .where(
+                    AgentPersonalMemoryStore.tenant_id == tenant,
+                    AgentPersonalMemoryStore.agent_id == agent,
+                    AgentPersonalMemoryStore.account_id == uuid.UUID(row["account_id"]),
+                    AgentPersonalMemoryStore.memory_store_id == store_id,
+                )
+                .exists()
+            )
+        else:
+            return False
+        wanted_count = 1
+    async with sessions() as session:
+        current_count, source_ok, workspace_ok = (
+            await session.execute(
+                select(
+                    named_count,
+                    source_exists,
+                    workspace_exists if workspace_exists is not None else literal(True),
+                )
+            )
+        ).one()
+    return bool(
+        current_count == wanted_count and source_ok and (workspace_id is None or workspace_ok)
+    )
 
 
 async def pending_work(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:

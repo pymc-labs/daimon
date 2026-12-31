@@ -762,6 +762,8 @@ def make_fake_memory_store_handler(
         method = request.method
 
         if method == "GET" and path == "/v1/memory_stores":
+            # Synthetic listing and pagination shape for the existing workspace wrapper.
+            # This route has not been measured against a live provider account.
             include_archived = request.url.params.get("include_archived") == "true"
             stores = [
                 store
