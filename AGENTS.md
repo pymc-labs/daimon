@@ -21,6 +21,7 @@ commit-msg hook and the `pr-title` check reject anything else.
 Keep one logical change per PR, fill in the `## Summary`, `## Proof` and
 `## Checklist` sections of the PR template, and make `pytest`, `pyright`, `ruff` and
 `lint-imports` pass locally before asking for review.
+Write `## Proof` last, from what actually ran, and say what did not run.
 
 CI's `conventions` job enforces the Migrations, Changelog and Documentation
 rules below. When it fails, read its message and the section it names on
@@ -151,6 +152,10 @@ copy of a rule that was left behind. Before you change a behaviour:
 6. Record a deliberate difference between paths in a test or allow-list, with
    its reason. A comment alone is not enough. Example:
    `tests/parity/test_teams_deliberate_gaps.py`.
+7. A check, preview or dry run calls the function the real action uses. It
+   does not decide again.
+8. Before an action that cannot be undone, read again the fact it depends on,
+   after the last wait.
 
 ## Fix the cause
 
@@ -162,6 +167,8 @@ Before you design a fundamental fix or a redesign, diagnose the class of
 problems. Find the other faults that share this one's cause, name that cause,
 and design for it. A fix designed from one symptom removes that symptom and
 leaves the rest.
+When review finds the same class of fault twice, stop patching and change the
+design.
 
 The one exception is a hotfix: something people use is broken now. Give the PR the
 `hotfix` label, keep the patch small, and name in its description the follow-up
@@ -240,6 +247,8 @@ ourselves: a fake vendor, a patched-out function, a fresh database.
    A necessary exception needs `# sleep-ok: <reason>` within the call. The lint
    check advises on new calls only; existing and moved calls stay valid.
 7. Keep a test patch of a production timing constant scoped to the step it tests; `scripts/check_short_deadlines.py` lists existing unscoped sites and blocks new ones. Classify a newly patched numeric constant in `scripts/timing_constants.json`, and regenerate the baseline after reviewing new unscoped sites.
+8. A test states its own expected answer. It does not compute it from the code
+   under test, and a generated case checks that it built the state it names.
 
 Probes make real calls, so they never run in PR CI. A probe is one file for one
 question, checks shapes, statuses and published constants only, and deletes what it creates.
