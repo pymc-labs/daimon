@@ -15,9 +15,9 @@ report hosts), `defaults/` (seeded agents, environments, skills), `docs/`,
 `scripts/`. `CONTRIBUTING.md` has the full tour, the dependency rules and the
 dev setup.
 
-This repo holds generic platform and workflow primitives only. A workflow or
+Keep this repo to generic platform and workflow primitives. A workflow or
 process that belongs to one company, including the company that maintains
-Daimon, lives in that company's own private repo.
+Daimon, goes in that company's own private repo.
 
 PyMC Labs staff: follow the private companion repo's setup instructions for
 your checkout. Company workflows and deployment live there, and its setup script
