@@ -5,6 +5,7 @@ identity outside the reader, fails here until it is listed with the reason it is
 """
 
 import ast
+import json
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
@@ -12,12 +13,13 @@ from datetime import UTC, datetime, timedelta
 from itertools import product
 from pathlib import Path
 
+import httpx
 import mux.drivers.gemini
 import pytest
 from mux.contracts.resources import EnvironmentSpec
-from mux.drivers.gemini import GeminiManagedAgents
+from mux.drivers.gemini import DispatchFacts, GeminiManagedAgents
 from mux.drivers.gemini.flash import FlashTransport
-from mux.drivers.gemini.transport import Object
+from mux.drivers.gemini.transport import Object, dispatching
 from mux.errors import ProviderError
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.gemini.accounting import Accounting
@@ -145,6 +147,9 @@ ACCEPTANCE = {
     "self._accepting_model": {"GeminiEvents._created": 1, "GeminiEvents._recovered": 1},
     "self._keep": {"GeminiEvents._send": 2},
     "self._accept": {"GeminiEvents._keep": 1},
+    # What only the accepting process knows: saved before the receipt, and with the rest.
+    "self._remember_first": {"GeminiEvents._send": 1},
+    "self._remember": {"GeminiEvents._remember_first": 1, "GeminiEvents._accept": 1},
     # Of a new acceptance only in `_keep`: once unchecked, once on a checked one's copy. The
     # others observe a later read of a run the record already holds.
     "self._observe": {
@@ -164,6 +169,24 @@ def test_an_acceptance_reaches_the_record_by_one_path() -> None:
                 if isinstance(node, ast.Call) and (call := ast.unparse(node.func)) in found:
                     found[call][name] += 1
     assert found == ACCEPTANCE
+
+
+def test_the_durable_facts_of_an_acceptance_have_one_writer() -> None:
+    writers = Counter[str]()
+    for path in sorted(SOURCE.glob("*.py")):
+        for name, scope in scopes(ast.parse(path.read_text())):
+            for node in ast.walk(scope):
+                if (
+                    isinstance(node, ast.Subscript)
+                    and isinstance(node.ctx, ast.Store)
+                    and isinstance(node.value, ast.Attribute)
+                    and node.value.attr in ("interaction_models", "mount_echo_digests")
+                ):
+                    writers[f"{name} {node.value.attr}"] += 1
+    assert writers == {
+        "GeminiEvents._remember interaction_models": 1,
+        "GeminiEvents._remember mount_echo_digests": 1,
+    }
 
 
 class Holds(Accounting):
@@ -190,11 +213,19 @@ class Result:
 
 
 UNREADABLE = b"[" * 200_000
+#: The longest id a checked reply may name. Longer, a request could still send it.
+LONGEST = "i" * 32_768
 REPLIES: dict[str, str | int | None | bytes] = {
     "equal": "i1",
     "other": "i2",
     "missing": None,
     "empty": "",
+    # No request can name these: two resolve to another resource, one has no UTF-8.
+    "dot": ".",
+    "dots": "..",
+    "surrogate": "\ud800",
+    "longest": LONGEST,
+    "too-long": LONGEST + "i",
     "unsafe": "id-dispatch-fixture-key",
     "too-deep": UNREADABLE,
     "unrenderable": "i1",
@@ -205,7 +236,7 @@ UNSAFE = "provider error: upstream (unsafe_identity)"
 MALFORMED_ENVIRONMENT = "provider error: upstream (malformed_environment)"
 
 RUNNING = ("i1", "e1", "running", False)
-UNNAMED = ("missing", "empty", "too-deep")
+UNNAMED = ("missing", "empty", "dot", "dots", "surrogate", "too-long", "too-deep")
 #: entrances, reply ids -> the literal result
 TABLE: list[tuple[tuple[str, ...], tuple[str, ...], Result]] = [
     (("create",), ("equal",), Result("queued", [], ["accepted"], RUNNING)),
@@ -220,9 +251,14 @@ TABLE: list[tuple[tuple[str, ...], tuple[str, ...], Result]] = [
         ("unrenderable",),
         Result(MALFORMED, [], ["accepted"], ("i1", None, "running", False)),
     ),
+    (
+        ("create",),
+        ("longest",),
+        Result("queued", [], ["accepted"], (LONGEST, "e1", "running", False)),
+    ),
     (("get",), ("equal",), Result("idle", ["i1"], ["accepted"], ("i1", "e1", "idle", False))),
     (("cancel",), ("equal",), Result("requested", ["i1"], ["accepted"], RUNNING)),
-    (("get", "cancel"), ("other",), Result(MISMATCH, [], ["accepted"], RUNNING)),
+    (("get", "cancel"), ("other", "longest"), Result(MISMATCH, [], ["accepted"], RUNNING)),
     (
         ("get", "cancel"),
         (*UNNAMED, "unrenderable"),
@@ -234,11 +270,12 @@ TABLE: list[tuple[tuple[str, ...], tuple[str, ...], Result]] = [
         ("equal", "unrenderable"),
         Result("made", [], [], (None, "i1", "idle", False)),
     ),
+    (("environment",), ("longest",), Result("made", [], [], (None, LONGEST, "idle", False))),
     (("environment",), UNNAMED, Result(MALFORMED_ENVIRONMENT, [], [], (None, None, "idle", False))),
     (("environment",), ("unsafe",), Result(UNSAFE, [], [], (None, None, "idle", False))),
     (
         ("self-hosted",),
-        ("equal", "unrenderable"),
+        ("equal", "longest", "unrenderable"),
         Result("made", [], [], (None, None, "none", False)),
     ),
     (("self-hosted",), UNNAMED, Result(MALFORMED_ENVIRONMENT, [], [], (None, None, "none", False))),
@@ -252,8 +289,8 @@ CELLS = [
 
 
 def test_the_table_covers_every_entrance() -> None:
-    # 5 entrances x 7 replies; the 3 creates ask for no run or environment that could differ.
-    assert len({cell.id for cell in CELLS}) == len(CELLS) == 32
+    # 5 entrances x 12 replies; the 3 creates ask for no run or environment that could differ.
+    assert len({cell.id for cell in CELLS}) == len(CELLS) == 57
 
 
 def nested() -> JsonValue:
@@ -265,6 +302,12 @@ def nested() -> JsonValue:
 
 
 def scripted(entrance: str, reply: str) -> Object | bytes:
+    value = reply_of(entrance, reply)
+    # As the wire carries it: a lone surrogate exists only as an ASCII escape.
+    return json.dumps(value).encode() if reply == "surrogate" else value
+
+
+def reply_of(entrance: str, reply: str) -> Object | bytes:
     """The entrance's reply: a cancelled run with no usage, the kind that frees a hold."""
     named = REPLIES[reply]
     if isinstance(named, bytes):
@@ -344,6 +387,65 @@ async def test_a_reply_that_is_not_this_runs_stops_at_the_reader(
     )
     assert edge.cancels == (["i1"] if entrance == "cancel" else [])
     assert "dispatch-fixture-key" not in answer
+
+
+class PathEdge(Edge):
+    """Also keeps each request's path as it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.paths: list[str] = []
+
+    def reply(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(f"{request.method} {request.url.raw_path.decode()}")
+        return super().reply(request)
+
+
+@pytest.mark.parametrize(
+    ("id_", "segment", "admitted"),
+    [
+        pytest.param(LONGEST, LONGEST, True, id="32768"),
+        # Counted as sent: 2 + 5,461 x 6 characters.
+        pytest.param("ii" + "é" * 5461, "ii" + "%C3%A9" * 5461, True, id="32768-quoted"),
+        pytest.param(LONGEST + "i", LONGEST + "i", False, id="32769"),
+        pytest.param("iii" + "é" * 5461, "iii" + "%C3%A9" * 5461, False, id="32769-quoted"),
+    ],
+)
+@pytest.mark.parametrize("checked", [True, False])
+async def test_every_admitted_id_can_be_sent_back(
+    id_: str, segment: str, admitted: bool, checked: bool
+) -> None:
+    edge, storage = PathEdge(), MemoryStorage()
+    async with protected(edge, Check(edge) if checked else None) as sdk:
+        ma = GeminiManagedAgents(
+            sdk, storage=storage, state_store=MemoryStateStore(), account_scope_id="project"
+        )
+        session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+        edge.responses.append(native(id_, status="in_progress", environment_id=None))
+        sent = await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+        edge.paths.clear()
+        if checked and not admitted:
+            assert sent.status == "outcome_unknown"
+        else:
+            assert (sent.status, sent.input_ids) == ("queued", (id_,))
+            assert (await ma.events.reconcile(SCOPE, session.ref)).state == "running"
+            await sdk.cancel(id_)
+            assert edge.paths == [
+                f"GET /v1beta/interactions/{segment}",
+                f"POST /v1beta/interactions/{segment}/cancel",
+            ]
+        edge.paths.clear()
+        edge.environment = {"id": id_}
+        if checked and not admitted:
+            with pytest.raises(ProviderError) as refused:
+                await sdk.create_environment({"network": "disabled"})
+            assert refused.value.native_code == "malformed_environment"
+            return
+        made = await sdk.create_environment({"network": "disabled"})
+        with dispatching(DispatchFacts("session", made, None)):
+            await sdk.upload_archive(made, "skills", b"archive", overwrite=True)
+        put = edge.paths[-1].split("?")[0]
+        assert put == f"PUT /upload/v1beta/environments/{segment}/files/skills/"
 
 
 async def test_a_cancel_answered_for_another_run_is_not_sent_twice() -> None:

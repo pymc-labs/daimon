@@ -12,14 +12,13 @@ import json
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from answer import cannot_ask, compare, key
+from answer import cannot_ask, clean_up, compare, key
 
 HOST = "https://generativelanguage.googleapis.com"
 # mux.drivers.gemini.core.BASE_AGENT
@@ -164,12 +163,11 @@ def look(client: httpx.Client) -> dict[str, object]:
         seen["stream of the ended run"] = stream(client, short)
         return seen
     finally:
-        # Newest first, so each run goes before its environment.
-        for path in reversed(made):
-            with suppress(httpx.TransportError):
-                if "/interactions/" in path:
-                    client.post(f"{path}/cancel", json={})
-                client.delete(path)
+        clean_up(
+            made,
+            cancel=lambda path: client.post(f"{path}/cancel", json={}),
+            delete=lambda path: client.delete(path).status_code,
+        )
 
 
 if __name__ == "__main__":

@@ -974,6 +974,10 @@ def compile_environment(
     return result
 
 
+#: Every key a `gemini.session` extension may have.
+SESSION_KEYS = ("thread", "binding_id", WITHHOLD_BUILTINS, CONTAINED_TOOLS)
+
+
 class GeminiSessions(Base):
     async def create(
         self, scope: Scope, spec: SessionSpec, *, key: str, initial: UserMessage | None = None
@@ -987,17 +991,12 @@ class GeminiSessions(Base):
         if ext.version != 1:
             raise ExtensionVersionError("gemini.session", ext.version, (1,))
         if (
-            not {"thread", "binding_id"}
-            <= set(ext.value)
-            <= {
-                "thread",
-                "binding_id",
-                WITHHOLD_BUILTINS,
-                CONTAINED_TOOLS,
-            }
+            not {"thread", "binding_id"} <= set(ext.value) <= set(SESSION_KEYS)
             or ext.value.get(WITHHOLD_BUILTINS, True) is not True
         ):
-            raise ValueError("gemini.session accepts thread, binding_id and withhold_builtins")
+            raise ValueError(
+                f"gemini.session accepts {', '.join(SESSION_KEYS[:-1])} and {SESSION_KEYS[-1]}"
+            )
         thread = ThreadRef.model_validate(ext.value["thread"])
         if thread.channel.tenant_id != scope.tenant_id:
             raise ScopeViolation(thread.thread_id, "thread is outside tenant scope")
@@ -1583,18 +1582,22 @@ class GeminiEvents(Base):
     ) -> tuple[ModelRef | None, Exception | None]:
         """Which model accepted this run, and the host lookup's failure if it had one.
 
-        The host's answer; else the model the accepted request named, which a recovery no
-        longer has; else the transport's memory; else the session's own model, where no
-        attempt can name another; else, on the Flash chain, what a recovery's `read` says.
-        Without a check, the host's answer alone.
+        What `_remember` saved when it was accepted. Else the host's answer; else the model
+        the accepted request named, which a recovery no longer has; else the transport's
+        memory; else the session's own model, where no attempt can name another; else, on
+        the Flash chain, what a recovery's `read` says. Without a check, the saved model or
+        the host's answer alone.
         """
-        if identities is None:
-            return self._selected_model(record, interaction), None
+        saved = record.interaction_models.get(interaction)
+        if saved is not None:
+            return saved, None
         model, failed = None, None
         try:
             model = self._selected_model(record, interaction)
         except Exception as error:
             failed = error
+        if identities is None:
+            return model, failed
         model = model or identities.model
         lookup = getattr(self._transport, "model_for_interaction", None)
         if model is None and lookup is not None:
@@ -1629,6 +1632,8 @@ class GeminiEvents(Base):
         """The acceptance a saved receipt names, once `read` confirmed its run."""
         model, failed = self._accepting_model(record, interaction, identities, read)
         if identities is None:
+            if failed is not None:
+                raise failed
             return Acceptance(interaction, root, model)
         if model is None:
             # Never a guess: usage would be priced on the model the session asks for first.
@@ -1653,6 +1658,8 @@ class GeminiEvents(Base):
         A checked reply is observed on a copy, so a defect found halfway leaves exactly the
         acceptance. The defect is returned, for the caller to raise once that is saved.
         """
+        if accepted.identities is None and accepted.lookup_error is not None:
+            raise accepted.lookup_error
         self._accept(record, accepted, events)
         if accepted.identities is None:
             if raw is not None:
@@ -1673,16 +1680,39 @@ class GeminiEvents(Base):
         dispatched = getattr(self._transport, "mount_echo_digests", None)
         return () if dispatched is None else tuple(sorted(dispatched(interaction)))
 
+    @staticmethod
+    def _remember(record: SessionRecord, accepted: Acceptance) -> None:
+        """The one writer of what only the accepting process knows of a run."""
+        if accepted.model is not None:
+            record.interaction_models[accepted.interaction] = accepted.model
+        if accepted.mount_echo_digests:
+            record.mount_echo_digests[accepted.interaction] = list(accepted.mount_echo_digests)
+
+    async def _remember_first(
+        self, scope: Scope, session: ResourceRef, accepted: Acceptance
+    ) -> None:
+        """Save those facts before the receipt, so a recovery that finds it finds them too.
+
+        Not inside it: the operation's result is read as a closed `SendReceipt`, which the
+        previous release would refuse with another field. These session fields it knows.
+        """
+        if accepted.model is None and not accepted.mount_echo_digests:
+            return
+        try:
+            async with self._storage.transaction(
+                session_keys(session.id, lock=True), after_dispatch=True
+            ) as records:
+                self._remember(self._record(records, scope, session), accepted)
+        except Exception as error:
+            # The receipt matters more: without it the run could never be recovered.
+            log.warning("gemini_acceptance_facts_not_saved error=%s", type(error).__name__)
+
     def _accept(
         self, record: SessionRecord, accepted: Acceptance, events: Sequence[InputEvent]
     ) -> None:
         """The one writer of an acceptance, for `_keep` alone."""
         interaction, root = accepted.interaction, accepted.root
-        if accepted.model is not None:
-            record.interaction_models[interaction] = accepted.model
-        if accepted.mount_echo_digests:
-            # Kept with the acceptance, before any read.
-            record.mount_echo_digests[interaction] = list(accepted.mount_echo_digests)
+        self._remember(record, accepted)
         record.current, record.root = interaction, root
         record.interactions[interaction] = root
         for index, input_ in enumerate(events):
@@ -1995,13 +2025,16 @@ class GeminiEvents(Base):
             raise ProviderError(
                 "upstream", retryable=False, native_code="malformed_interaction"
             ) from None
+        interaction = string(raw["id"])
+        if not is_result:
+            root = interaction
+        # The host's lookup is asked once.
+        accepted = self._created(record, interaction, root, completion.identities)
+        await self._remember_first(scope, session, accepted)
         async with self._storage.transaction(
             session_keys(session.id, lock=True), after_dispatch=True
         ) as records:
             record = self._record(records, scope, session)
-            interaction = string(raw["id"])
-            if not is_result:
-                root = interaction
             if completion.identities is not None:
                 # Another call can have saved an environment while the create was out.
                 replaced = observe and completion.identities.replaces(record.environment_id)
@@ -2027,8 +2060,7 @@ class GeminiEvents(Base):
                 result=receipt.model_dump(mode="json"),
             )
             # A checked run was accepted and reported: whatever fails from here on, keep the
-            # acceptance, then surface the defect. The host's lookup is asked once.
-            accepted = self._created(record, interaction, root, completion.identities)
+            # acceptance, then surface the defect.
             record.sends[key] = scope.principal_id, digest, receipt
             defect = self._keep(records, record, accepted, raw if observe else None, events)
             if defect is not None:

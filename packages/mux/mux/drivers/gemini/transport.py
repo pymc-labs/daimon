@@ -110,6 +110,34 @@ def _given(identity: JsonValue) -> str | None:
     return identity if isinstance(identity, str) and identity else None
 
 
+def usable_id(identity: str) -> bool:
+    """Whether this id can be the one path segment of a request that names its resource.
+
+    Quoting leaves `.` and `..` as they are, and the client then resolves them to
+    another resource: `/environments/../files` is the project's file list. It can't
+    encode a lone surrogate, which a JSON escape can carry."""
+    if identity in ("", ".", ".."):
+        return False
+    try:
+        quote(identity, safe="")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+MAX_QUOTED_ID = 32_768
+
+
+def _given_id(identity: JsonValue) -> str | None:
+    """A checked reply's id, if every later request can name it; any other is as good as none."""
+    given = _given(identity)
+    if given is None or not usable_id(given):
+        return None
+    # Stricter than `path_segment`, so that whatever is admitted can be sent: the client
+    # refuses a whole URL above 65,536 characters. This bound is ours, half of that.
+    return given if len(quote(given, safe="")) <= MAX_QUOTED_ID else None
+
+
 def _reply_fields(response: httpx.Response) -> Object:
     """A reply's own fields; none when its body can't be read, whatever reading it raised."""
     try:
@@ -135,7 +163,7 @@ class ReplyIdentities:
     unsafe_interaction: bool = False
     unsafe_environment: bool = False
     malformed_environment: bool = False
-    """Present, but empty or not a string: a defect, never another environment."""
+    """Present, but no usable id: a defect, never another environment."""
 
     @property
     def new_environment(self) -> str | None:
@@ -909,11 +937,8 @@ async def close_iterator(source: AsyncIterator[object]) -> None:
 
 
 def path_segment(identity: str, what: str) -> str:
-    """`identity` as one path segment of a request.
-
-    Quoting leaves `.` and `..` as they are, and the client then resolves them to
-    another resource: `/environments/../files` is the project's file list."""
-    if not identity or identity in (".", ".."):
+    """`identity` as one path segment of a request."""
+    if not usable_id(identity):
         raise ValueError(f"{what} id is required")
     return quote(identity, safe="")
 
@@ -1039,8 +1064,8 @@ class SDKTransport:
         A stream event is no such reply: the driver takes nothing of a run from one.
         """
         named_environment = reply.get("id" if makes_environment else "environment_id")
-        interaction = None if makes_environment else _given(reply.get("id"))
-        environment = _given(named_environment)
+        interaction = None if makes_environment else _given_id(reply.get("id"))
+        environment = _given_id(named_environment)
         unsafe_interaction = interaction is not None and self._holds_secret(interaction, sent)
         unsafe_environment = environment is not None and self._holds_secret(environment, sent)
         asked = request or {}
@@ -1169,8 +1194,9 @@ class SDKTransport:
                 identities = self._identities(answer, response.request, makes_environment=True)
                 if identities.unsafe_environment:
                     raise _unsafe_identity()
-                if identities.environment is not None:
-                    await self._made("environment", identities.environment, response)
+                if identities.environment is None:
+                    raise _malformed_environment()
+                await self._made("environment", identities.environment, response)
             try:
                 return read(answer)
             except (KeyError, ValueError):

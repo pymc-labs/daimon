@@ -17,6 +17,6 @@ line with `cannot_ask` and the reason.
 | 0 | All facts match. |
 | 2 | The probe could not ask. Examples include a missing key, no response, a cut response, an oversized or invalid JSON response on HTTP 200, or HTTP 407, 408, 429 or 5xx. |
 | 3 | A fact changed. |
-| Any other status, including 1 | The probe itself is broken. |
+| Any other status, including 1 | The probe itself is broken, or its cleanup failed: `Not cleaned up:` names each step. |
 
 When a fact changed on purpose, change the JSON file and what depends on it in one pull request.

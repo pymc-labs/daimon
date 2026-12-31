@@ -9,13 +9,12 @@ Run: uv run python probes/manual/gemini_run_states_its_model.py
 
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from answer import cannot_ask, compare, key
+from answer import cannot_ask, clean_up, compare, key
 
 HOST = "https://generativelanguage.googleapis.com"
 # mux.drivers.gemini.core.BASE_AGENT
@@ -79,12 +78,11 @@ def look(client: httpx.Client) -> dict[str, object]:
     try:
         return {f"a run created with {model}": sample(client, made, model) for model in MODELS}
     finally:
-        # Newest first, so each run goes before its environment.
-        for path in reversed(made):
-            with suppress(httpx.TransportError):
-                if "/interactions/" in path:
-                    client.post(f"{path}/cancel", json={})
-                client.delete(path)
+        clean_up(
+            made,
+            cancel=lambda path: client.post(f"{path}/cancel", json={}),
+            delete=lambda path: client.delete(path).status_code,
+        )
 
 
 if __name__ == "__main__":

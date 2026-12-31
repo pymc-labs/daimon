@@ -24,6 +24,7 @@ from mux.contracts.resources import (
     MCPConnection,
     SessionSpec,
     SkillUpload,
+    SkillUploadFile,
     ToolSpec,
 )
 from mux.drivers.gemini import DispatchCheck, DispatchFacts, GeminiManagedAgents, dispatch_facts
@@ -56,6 +57,7 @@ from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
 
 from .test_core import MESSAGE, SCOPE, THREAD, native
+from .test_skill_deployment import OfflinePublisher
 from .test_skill_upload import LARGE, Files, pins
 
 
@@ -329,7 +331,7 @@ async def test_skill_preparation_uses_facts_from_after_archive_read(
 
 
 class InterruptedStorage(MemoryStorage):
-    """Lets `interrupt` finish just before the first lock asked for once `due` says so."""
+    """Lets `interrupt` finish, or fail, just before the first lock asked for once `due`."""
 
     due: Callable[[], bool] | None = None
     interrupt: Callable[[], Awaitable[object]]
@@ -1166,7 +1168,8 @@ async def test_only_a_checked_send_observes_on_a_copy(harness: Harness, checked:
         session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
         edge.responses.append(native())
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
-    assert storage.kept == [not checked]
+    # A checked send knows the model, and saves it before the receipt.
+    assert storage.kept == ([True, False] if checked else [True])
     async with storage.read() as records:
         record = records.sessions[session.ref.id]
     assert (record.current, record.session.state) == ("i1", "idle")
@@ -1546,14 +1549,15 @@ async def test_an_unsafe_inline_environment_id_keeps_the_acceptance(harness: Har
     assert record.session.state == "running"
 
 
+@pytest.mark.parametrize("unusable", ["", ".", ".."])
 async def test_an_empty_environment_id_is_a_defect_and_not_another_environment(
-    harness: Harness,
+    harness: Harness, unusable: str
 ) -> None:
     edge, check, _, storage, state = harness
     ma = driver(harness)
     spec = session_spec(await agent_for(ma), allowed={})
     session = await ma.sessions.create(SCOPE, spec, key="session")
-    edge.responses.append(native(status="in_progress", environment_id=""))
+    edge.responses.append(native(status="in_progress", environment_id=unusable))
     with pytest.raises(ProviderError) as error:
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
     assert (error.value.category, error.value.native_code) == ("upstream", "malformed_interaction")
@@ -1898,93 +1902,295 @@ async def lose_the_save(
         await sending
 
 
-@pytest.mark.parametrize("checked", [True, False])
+def fail_the_first_save(storage: InterruptedStorage, edge: Edge) -> None:
+    """The store is down for the first save asked for once a create has answered."""
+
+    async def fail() -> None:
+        raise OSError("store is down")
+
+    storage.interrupt = fail
+    storage.due = lambda: bool(edge.posts)
+
+
+async def forget_the_facts(storage: MemoryStorage, session: ResourceRef) -> None:
+    """What an older release left: the receipt, and nothing it alone knew of the run."""
+    async with storage.transaction() as records:
+        record = records.sessions[session.id]
+        record.interaction_models.clear()
+        record.mount_echo_digests.clear()
+
+
+PRIMARY, FALLBACK, LITE = "gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"
+HOSTS = ("absent", "raises", "memory")
+STATED = (FALLBACK, LITE, "gemini-4-neon", None)
+NOT_A_MEMBER = ("gemini-4-neon", None)
+STORE_DOWN = "model store is down"
+UNKNOWN_MODEL = "provider error: upstream (unknown_selected_model)"
+#: receipt, checked, host lookup, restarted, what the read names -> the model it is saved on
+#: or the error, and the type of a lookup failure that was only logged.
+type Recovered = tuple[str, str | None]
+RECOVERIES: list[
+    tuple[str, bool, tuple[str, ...], tuple[bool, ...], tuple[str | None, ...], Recovered]
+] = [
+    ("saved", True, HOSTS, (False, True), STATED, (FALLBACK, None)),
+    ("saved", False, ("memory",), (False, True), STATED, (FALLBACK, None)),
+    # Without a check and with no host answer nothing is saved: as on an older receipt.
+    ("saved", False, ("absent",), (False, True), STATED, (PRIMARY, None)),
+    ("saved", False, ("raises",), (False, True), STATED, (STORE_DOWN, None)),
+    ("older", True, ("absent", "memory"), (False,), STATED, (FALLBACK, None)),
+    ("older", True, ("raises",), (False,), STATED, (FALLBACK, "LookupError")),
+    ("older", True, ("absent",), (True,), (FALLBACK,), (FALLBACK, None)),
+    ("older", True, ("raises",), (True,), (FALLBACK,), (FALLBACK, "LookupError")),
+    ("older", True, ("memory",), (True,), (FALLBACK,), (FALLBACK, "ProviderError")),
+    ("older", True, ("absent",), (True,), (LITE,), (LITE, None)),
+    ("older", True, ("raises",), (True,), (LITE,), (LITE, "LookupError")),
+    ("older", True, ("memory",), (True,), (LITE,), (LITE, "ProviderError")),
+    ("older", True, ("absent", "memory"), (True,), NOT_A_MEMBER, (UNKNOWN_MODEL, None)),
+    ("older", True, ("raises",), (True,), NOT_A_MEMBER, (STORE_DOWN, None)),
+    ("older", False, ("absent",), (False, True), STATED, (PRIMARY, None)),
+    ("older", False, ("raises",), (False, True), STATED, (STORE_DOWN, None)),
+    ("older", False, ("memory",), (False,), STATED, (FALLBACK, None)),
+    ("older", False, ("memory",), (True,), STATED, (UNKNOWN_MODEL, None)),
+]
+#: Both saves lost: the facts could not be saved first, and the save after the receipt was cut
+#: off. Recovery then knows what it knows of an older receipt, so a restart can take the
+#: model from the read. `memory` is the host's own lookup.
+BOTH_LOST = [
+    ("unsaved", True, ("memory",), (False,), STATED, (FALLBACK, None)),
+    ("unsaved", True, ("memory",), (True,), (FALLBACK,), (FALLBACK, "ProviderError")),
+    ("unsaved", True, ("memory",), (True,), (LITE,), (LITE, "ProviderError")),
+    ("unsaved", True, ("memory",), (True,), NOT_A_MEMBER, (UNKNOWN_MODEL, None)),
+    ("unsaved", False, ("memory",), (False,), STATED, (FALLBACK, None)),
+    ("unsaved", False, ("memory",), (True,), STATED, (UNKNOWN_MODEL, None)),
+]
+RECOVERY_CELLS = [
+    (receipt, checked, host, restarted, stated, expected)
+    for receipt, checked, hosts, restarts, reads, expected in (*RECOVERIES, *BOTH_LOST)
+    for host, restarted, stated in product(hosts, restarts, reads)
+]
+
+
+def test_the_recovery_table_covers_every_case() -> None:
+    # 2 receipts x 2 checked x 3 host lookups x 2 restarted x 4 reads; both saves lost: 16
+    assert len({cell[:5] for cell in RECOVERY_CELLS}) == len(RECOVERY_CELLS) == 96 + 16
+
+
 @pytest.mark.parametrize(
-    ("host", "restarted"),
-    [("absent", False), ("absent", True), ("raises", False), ("raises", True)],
-)
-@pytest.mark.parametrize(
-    "stated",
-    ["gemini-flash-latest", "gemini-3.5-flash-lite", "gemini-4-neon", None],
-    ids=["fallback", "other-member", "non-member", "none"],
+    ("receipt", "checked", "host", "restarted", "stated", "expected"), RECOVERY_CELLS
 )
 async def test_a_recovered_fallback_is_never_priced_on_a_guess(
     caplog: pytest.LogCaptureFixture,
+    receipt: str,
     checked: bool,
-    host: Literal["absent", "raises"],
+    host: str,
     restarted: bool,
     stated: str | None,
+    expected: Recovered,
 ) -> None:
-    edge, storage, state = Edge(), MemoryStorage(), HeldStateStore()
+    edge, storage, state = Edge(), InterruptedStorage(), HeldStateStore()
+    check = Check(edge) if checked else None
 
     def failing(interaction: str) -> ModelRef | None:
-        raise LookupError("model store is down")
+        raise LookupError(STORE_DOWN)
 
-    async with protected(edge, Check(edge) if checked else None) as sdk:
-
-        def agents(transport: FlashTransport, *, host: str = host) -> GeminiManagedAgents:
-            return GeminiManagedAgents(
-                transport,
-                storage=storage,
-                state_store=state,
-                account_scope_id="project",
-                model_for_interaction=None if host == "absent" else failing,
-            )
-
+    def agents(sdk: SDKTransport, *, host: str = host) -> GeminiManagedAgents:
         flash = FlashTransport(sdk, Accounting())
-        ma = agents(flash)
+        lookups = {"absent": None, "raises": failing, "memory": flash.model_for_interaction}
+        return GeminiManagedAgents(
+            flash,
+            storage=storage,
+            state_store=state,
+            account_scope_id="project",
+            model_for_interaction=lookups[host],
+        )
+
+    async with protected(edge, check) as first, protected(edge, check) as second:
+        ma = agents(first)
         spec = session_spec(await agent_for(ma), allowed={})
         session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
         edge.responses.extend([503, native(status="in_progress", usage={})])
+        if receipt == "unsaved":
+            fail_the_first_save(storage, edge)
         await lose_the_save(ma, state, session)
+        assert ("facts_not_saved error=OSError" in caplog.text) == (receipt == "unsaved")
+        if receipt == "older":
+            await forget_the_facts(storage, session)
         async with storage.read() as records:
             lost = deepcopy(records.sessions[session.id])
         assert (lost.current, lost.unknown_delivery) == (None, True)
         edge.reads["i1"] = native(agent_config=agent_config(stated) if stated else None)
-        # After a restart only the read can say it, and only by naming a member of the chain.
-        lost_model = restarted and stated in ("gemini-4-neon", None)
-        # Flash keeps its answers in memory, so a new one knows no earlier run.
-        ma = agents(FlashTransport(sdk, Accounting())) if restarted else ma
-        known = flash.model_for_interaction("i1")
-        assert known is not None and known.id == "gemini-flash-latest"
-        # What it remembers is exact, so a read that names another member never replaces it.
-        expected = "gemini-3.8-flash"  # without a check: the session's model, as on the base
-        if checked:
-            expected = stated if restarted else "gemini-flash-latest"
-        failure = ""
+        # A real restart: nothing in memory survives, neither Flash's nor the transport's.
+        ma = agents(second) if restarted else ma
+        caplog.clear()
+        failure = None
         try:
             sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="send")
             assert (sent.status, sent.turn_id) == ("queued", "i1")
         except (LookupError, ProviderError) as error:
             failure = str(error)
-        logged = "gemini_model_lookup_failed error=LookupError" in caplog.text
-        assert logged == (host == "raises" and failure == "")
+        model, logged = expected
+        assert [r.getMessage() for r in caplog.records if "lookup_failed" in r.msg] == (
+            [f"gemini_model_lookup_failed error={logged}"] if logged else []
+        )
         async with storage.read() as records:
             after = records.sessions[session.id]
         assert len(edge.posts) == 2  # the primary's 503 and the fallback, never a third
-        if checked and not lost_model:
-            assert failure == ""  # another source answered: a failing host lookup is no defect
-        elif host == "raises":
-            assert failure == "model store is down"
-        elif checked:
-            assert failure == "provider error: upstream (unknown_selected_model)"
-        else:
-            assert failure == ""
-        if (checked and lost_model) or (not checked and host == "raises"):
-            assert after == lost
+        if model in (STORE_DOWN, UNKNOWN_MODEL):
+            assert (failure, after) == (model, lost)
             return
+        assert failure is None
         assert (after.current, after.environment_id, after.unknown_delivery) == ("i1", "e1", False)
         assert (await ma.events.reconcile(SCOPE, session)).state == "idle"
         usage = (await ma.usage.list(SCOPE, session, page=PageRequest())).data
         # Not blocked: the ended run lets the next send through.
         edge.responses.append(native("i2"))
-        ma = agents(FlashTransport(sdk, Accounting()), host="absent")
-        sent = await ma.events.send(SCOPE, session, (MESSAGE,), key="next")
+        sent = await agents(second, host="absent").events.send(
+            SCOPE, session, (MESSAGE,), key="next"
+        )
         assert (sent.status, sent.turn_id, len(edge.posts)) == ("queued", "i2", 3)
     assert [
         (o.model.id if o.model is not None else None, o.input_tokens, o.output_tokens)
         for o in usage
-    ] == [(expected, 10, 23)]
+    ] == [(model, 10, 23)]
+
+
+@pytest.mark.parametrize("checked", [True, False])
+@pytest.mark.parametrize("receipt", ["saved", "older", "unsaved"])
+async def test_a_restart_clears_the_echo_of_a_mounted_run_whose_save_was_lost(
+    receipt: str, checked: bool
+) -> None:
+    edge, storage, state = Edge(), InterruptedStorage(), HeldStateStore()
+    check = Check(edge) if checked else None
+
+    async def mcp(scope: Scope, reference: str, url: str) -> str:
+        return "mcp-token"
+
+    async def mount(scope: Scope, sources: tuple[str, ...]) -> str:
+        return "mount-token"
+
+    def agents(sdk: SDKTransport) -> GeminiManagedAgents:
+        flash = FlashTransport(sdk, Accounting())
+        return GeminiManagedAgents(
+            flash,
+            storage=storage,
+            state_store=state,
+            account_scope_id="project",
+            model_for_interaction=flash.model_for_interaction,
+            mcp_secrets=mcp,
+            gcs_secrets=mount,
+            skill_bundle_publisher=OfflinePublisher(),
+        )
+
+    async with protected(edge, check) as first, protected(edge, check) as second:
+        ma = agents(first)
+        text = b"---\nname: owned\ndescription: Owned.\n---\nBody."
+        skill = await ma.skills.create(
+            SCOPE,
+            SkillUpload(
+                display_title="owned", files=(SkillUploadFile(path="SKILL.md", content=text),)
+            ),
+            key="skill",
+        )
+        assert skill.latest_version is not None
+        agent = await ma.agents.create(
+            SCOPE,
+            AgentSpec(
+                name="agent",
+                model=ModelRef(provider="gemini", id=FLASH_PRIMARY),
+                skills=(skill.latest_version,),
+                mcp_servers=(
+                    MCPConnection(
+                        name="own",
+                        url="https://tools.invalid/mcp",
+                        credential_ref="host:token",
+                        tool_policy={"allowed_tools": ["a"]},
+                    ),
+                ),
+            ),
+            key="agent",
+        )
+        session = (await ma.sessions.create(SCOPE, session_spec(agent), key="session")).ref
+        edge.responses.append(native(status="in_progress", usage={}))
+        if receipt == "unsaved":  # both saves are lost, so only the receipt is left
+            fail_the_first_save(storage, edge)
+        await lose_the_save(ma, state, session)
+        if receipt == "older":
+            await forget_the_facts(storage, session)
+        async with storage.read() as records:
+            lost = deepcopy(records.sessions[session.id])
+        sent = json.loads(edge.posts[0])["environment"]
+        assert sent["network"]["allowlist"][0]["transform"] == {
+            "Authorization": "Bearer mount-token"
+        }
+        # The provider gives the mount back as it was sent.
+        config = agent_config(FLASH_PRIMARY)
+        edge.reads["i1"] = native(status="in_progress", environment=sent, agent_config=config)
+        restarted = agents(second)
+        if receipt == "saved":
+            recovered = await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert (recovered.status, recovered.turn_id) == ("queued", "i1")
+        else:
+            with pytest.raises(ProviderError) as refused:
+                await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
+            assert refused.value.native_code == "gcs_transform_echo"
+    async with storage.read() as records:
+        record = records.sessions[session.id]
+    if receipt != "saved":
+        assert record == lost
+        assert (record.current, record.unknown_delivery) == (None, True)
+        assert (record.interaction_models, record.mount_echo_digests) == ({}, {})
+        return
+    assert (record.current, record.environment_id, record.unknown_delivery) == ("i1", "e1", False)
+    assert (record.session.state, record.session.active_root_turn) == ("running", "i1")
+    assert {k: v.id for k, v in record.interaction_models.items()} == {"i1": FLASH_PRIMARY}
+    # sha256 of b"mcp_server\0Bearer mcp-token" and of b"Bearer mount-token", in order
+    assert record.mount_echo_digests == {
+        "i1": [
+            "cdbf3eeb15ddba2907a5ec8e7aca3b6f3e7a532201f088eb3291d796b5f4f61e",
+            "d924b2a722e3e5b143a81aee460b75b8a0169bd0bc3dffd99bb119171971c06e",
+        ]
+    }
+    assert "mount-token" not in repr(record)
+    assert len(edge.posts) == 1
+
+
+async def test_facts_that_cannot_be_saved_first_never_lose_the_receipt(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    edge, _, sdk, _, state = harness
+    storage = InterruptedStorage()
+    ma = GeminiManagedAgents(
+        FlashTransport(sdk, Accounting()),
+        storage=storage,
+        state_store=state,
+        account_scope_id="project",
+    )
+    session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    edge.responses.append(native(status="in_progress"))
+
+    fail_the_first_save(storage, edge)
+    assert (await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")).turn_id == "i1"
+    assert "gemini_acceptance_facts_not_saved error=OSError" in caplog.text
+    async with storage.read() as records:
+        record = records.sessions[session.ref.id]
+    assert (record.current, record.unknown_delivery) == ("i1", False)
+    assert {k: v.id for k, v in record.interaction_models.items()} == {"i1": FLASH_PRIMARY}
+
+
+async def test_an_unknown_session_key_is_refused_by_naming_every_key(harness: Harness) -> None:
+    ma = driver(harness)
+    spec = session_spec(await agent_for(ma), allowed={})
+    extension = spec.extensions[SESSION_NAMESPACE]
+    wrong = extension.model_copy(update={"value": {**extension.value, "contained": {}}})
+    with pytest.raises(ValueError) as refused:
+        await ma.sessions.create(
+            SCOPE,
+            spec.model_copy(update={"extensions": {SESSION_NAMESPACE: wrong}}),
+            key="session",
+        )
+    assert str(refused.value) == (
+        "gemini.session accepts thread, binding_id, withhold_builtins and contained_tools"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1998,13 +2204,14 @@ async def test_a_recovered_fallback_is_never_priced_on_a_guess(
     ids=["opt-in", "named-agent", "flash-chain"],
 )
 @pytest.mark.parametrize("stated", [None, "gemini-3.5-flash-lite"])
-async def test_a_recovery_after_a_restart_knows_a_chain_of_one(
+async def test_an_older_receipt_after_a_restart_knows_a_chain_of_one(
     model: str, named: bool, known: bool, stated: str | None
 ) -> None:
     edge, storage, state = Edge(), MemoryStorage(), HeldStateStore()
-    async with protected(edge, Check(edge)) as sdk:
+    check = Check(edge)
+    async with protected(edge, check) as sdk, protected(edge, check) as fresh:
 
-        def agents(native: Agent | None = None) -> GeminiManagedAgents:
+        def agents(native: Agent | None = None, *, sdk: SDKTransport = sdk) -> GeminiManagedAgents:
             transport = FlashTransport(sdk, Accounting(), primary=model, native_agent=native)
             return GeminiManagedAgents(
                 transport,
@@ -2024,8 +2231,9 @@ async def test_a_recovery_after_a_restart_knows_a_chain_of_one(
         session = (await ma.sessions.create(SCOPE, spec, key="session")).ref
         edge.responses.append(native(status="in_progress", usage={}))
         await lose_the_save(ma, state, session)
+        await forget_the_facts(storage, session)
         edge.reads["i1"] = native(agent_config=agent_config(stated) if stated else None)
-        restarted = agents(native_agent)
+        restarted = agents(native_agent, sdk=fresh)
         if known or stated:
             sent = await restarted.events.send(SCOPE, session, (MESSAGE,), key="send")
             assert (sent.status, sent.turn_id) == ("queued", "i1")
