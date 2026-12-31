@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import mcp_types
 from daimon.adapters.mcp.middleware.content_free_request import REPLY_MARK_SCOPE
 from fastmcp import FastMCP
@@ -18,6 +20,15 @@ def _failure(error: BaseException | None = None) -> str:
 
 class ContentFreeFastMCP(FastMCP):
     """Cut handled tool errors at wire dispatch, before the caller gets a reply."""
+
+    def __init__(
+        self,
+        *args: Any,  # noqa: ANN401 - forwarded to FastMCP
+        fixed_replies: frozenset[str] = frozenset(),
+        **kwargs: Any,  # noqa: ANN401 - forwarded to FastMCP
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._fixed_replies = fixed_replies
 
     async def _on_call_tool(
         self,
@@ -37,7 +48,14 @@ class ContentFreeFastMCP(FastMCP):
                 content=[mcp_types.TextContent(type="text", text=_failure(error))], is_error=True
             )
         if isinstance(result, mcp_types.CallToolResult) and result.is_error:
+            text = _failure()
+            if (
+                len(result.content) == 1
+                and isinstance(item := result.content[0], mcp_types.TextContent)
+                and item.text in self._fixed_replies
+            ):
+                text = item.text
             return mcp_types.CallToolResult(
-                content=[mcp_types.TextContent(type="text", text=_failure())], is_error=True
+                content=[mcp_types.TextContent(type="text", text=text)], is_error=True
             )
         return result
