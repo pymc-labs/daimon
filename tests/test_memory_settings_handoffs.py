@@ -10,10 +10,6 @@ import pytest
 # Each entry names a production call that can reach one of the two store creation doors.
 # A caller with no settings deliberately falls back to the process environment.
 _HANDOFFS: dict[str, dict[str, tuple[int, str]]] = {
-    "packages/adapters/cli/daimon/adapters/cli/commands/agents.py": {
-        "convert_agent_to_anthropic": (1, "rt.settings"),
-        "convert_agent_to_daimon": (1, "rt.settings"),
-    },
     "packages/adapters/cli/daimon/adapters/cli/commands/sessions.py": {
         "create_session": (1, "rt.settings"),
     },
@@ -23,26 +19,12 @@ _HANDOFFS: dict[str, dict[str, tuple[int, str]]] = {
     "packages/adapters/mcp/daimon/adapters/mcp/tools/agent_memory.py": {
         "HostMemory": (1, "runtime.settings"),
     },
-    "packages/core/daimon/core/agent_convert.py": {"carry_memory": (2, "settings")},
-    "packages/core/daimon/core/backend_refusals.py": {
-        "convert_agent_to_anthropic": (1, "edit.settings"),
-    },
     "packages/core/daimon/core/headless_runner.py": {"create_session": (1, "feature_settings")},
     "packages/core/daimon/core/host_memory.py": {
         "selfhosted_store": (1, "self._settings"),
         "ensure_channel_memory_store_and_mount": (1, "self._settings"),
         "ensure_personal_memory_store_and_mount": (1, "self._settings"),
         "ensure_memory_store_and_mount": (1, "self._settings"),
-    },
-    "packages/core/daimon/core/memory_carry.py": {
-        "memory_creation_locked_off": (2, "settings"),
-        "_to_daimon": (1, "settings"),
-        "_to_anthropic": (1, "settings"),
-        "selfhosted_store": (1, "settings"),
-        "_anthropic_mount": (1, "settings"),
-        "ensure_channel_memory_store_and_mount": (1, "settings"),
-        "ensure_personal_memory_store_and_mount": (1, "settings"),
-        "ensure_memory_store_and_mount": (1, "settings"),
     },
     "packages/core/daimon/core/memory_resource.py": {
         "_ensure_store": (3, "settings"),

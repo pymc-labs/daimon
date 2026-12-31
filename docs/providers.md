@@ -124,8 +124,9 @@ An admin runs it. Without `--to` it picks the first keyed provider. A move to
 OpenAI, Gemini or the default self-hosted model keeps the agent's name, owner,
 channels and rules. Custom and office skills come along; others are named. `--to
 anthropic` makes it a Claude agent again with the same owner, threads,
-routines, settings and grants. Both are safe to re-run. Daimon refuses a move
-while the agent has queued wakes, pending approvals or running jobs.
+routines, settings and grants. Stored notes stay where they were.
+You can re-run either move. If the agent has work in progress, try again
+after its queued wakes, pending approvals or running jobs clear.
 
 ## Run without an Anthropic key
 

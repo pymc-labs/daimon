@@ -10,9 +10,13 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
 from daimon.core._models import (
+    AgentChannelMemoryStore,
+    AgentMemoryStore,
+    AgentPersonalMemoryStore,
     ConnectionConsent,
     ConnectionRunAsk,
     GitHubPersonSwitch,
+    SelfHostedMemoryStore,
     ThreadLease,
     WriteProof,
 )
@@ -58,6 +62,7 @@ from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import insert, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .factories.write_proofs import proof_values
@@ -143,6 +148,20 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     mine = await make_routine(db_session, tenant=tenant, agent_id="agent_old")
     other = await make_routine(db_session, tenant=tenant, agent_id="agent_other")
     thread = await make_thread_session(db_session, tenant=tenant, ma_agent_id="agent_old")
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_old")
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="dm_x")
+    hosted = uuid.UUID(int=42)
+    keys = {"tenant_id": tenant.id, "agent_id": old}
+    db_session.add_all(
+        [
+            AgentMemoryStore(memory_store_id="shared", **keys),
+            AgentChannelMemoryStore(
+                platform="discord", channel_id="room", memory_store_id="room", **keys
+            ),
+            AgentPersonalMemoryStore(account_id=account.id, memory_store_id="personal", **keys),
+            SelfHostedMemoryStore(id=hosted, scope="shared", **keys),
+        ]
+    )
     await db_session.commit()
     await record_agent_creator(
         db_session_factory,
@@ -165,10 +184,42 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
         owner = await agent_owners.owner_of(
             session, tenant.id, derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="dm_x")
         )
+        shared = await session.get(AgentMemoryStore, (tenant.id, new))
+        room = await session.get(AgentChannelMemoryStore, (tenant.id, new, "discord", "room"))
+        personal = await session.get(AgentPersonalMemoryStore, (tenant.id, new, account.id))
+        store = await session.get(SelfHostedMemoryStore, hosted)
+        assert shared is not None and shared.memory_store_id == "shared"
+        assert room is not None and room.memory_store_id == "room"
+        assert personal is not None and personal.memory_store_id == "personal"
+        assert store is not None and store.agent_id == new and store.archived_at is None
+        assert await session.get(AgentMemoryStore, (tenant.id, old)) is None
+        assert (
+            await session.get(AgentChannelMemoryStore, (tenant.id, old, "discord", "room")) is None
+        )
+        assert await session.get(AgentPersonalMemoryStore, (tenant.id, old, account.id)) is None
     assert moved_routine is not None and moved_routine.agent_id == "dm_x", "routine follows"
     assert kept_routine is not None and kept_routine.agent_id == "agent_other", "other stays"
     assert moved_thread is not None and moved_thread.ma_agent_id == "dm_x", "thread follows"
     assert owner == account.id, "owner follows"
+
+
+async def test_a_non_memory_overlap_still_fails_the_move(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    started = datetime(2026, 1, 1, tzinfo=UTC)
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-old")
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-new")
+    db_session.add_all(
+        [
+            GitHubPersonSwitch(tenant_id=tenant.id, agent_id=old, on_since=started),
+            GitHubPersonSwitch(tenant_id=tenant.id, agent_id=new, on_since=started),
+        ]
+    )
+    await db_session.flush()
+    with pytest.raises(IntegrityError, match="github_person_switch"):
+        async with db_session.begin_nested():
+            await rekey_agent(
+                db_session, tenant_id=tenant.id, old_id="agent-old", new_id="agent-new"
+            )
 
 
 async def test_what_the_move_kept_and_what_a_run_asked_follow_the_agent(

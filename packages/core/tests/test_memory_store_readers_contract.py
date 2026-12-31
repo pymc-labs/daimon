@@ -39,7 +39,6 @@ READ_HELPERS = {
         "delete_personal_memory_stores_for_account",
         "sweep_erased_personal_memory",
     },
-    "daimon.core.memory_carry": {"carry_memory"},
     "daimon.core.memory_personal_scan": {"scan_shared_memory"},
     "daimon.core.profile": {"forget_personal_memory"},
 }
@@ -49,7 +48,7 @@ READ_HELPER_PATHS = {
 # A category records why the reader remains while stored notes are being erased.
 # Generic wrappers name their exact symbol below; they are checked separately.
 READERS = {
-    "packages/core/daimon/core/agent_convert.py": "retention and transfer",
+    "packages/core/daimon/core/agent_convert.py": "pointer retention through re-keying",
     "packages/core/daimon/core/agent_lifecycle.py": "retirement",
     "packages/core/daimon/core/channel_copies.py": "retention and transfer",
     "packages/adapters/cli/daimon/adapters/cli/commands/memory.py": "operator command",
@@ -62,7 +61,6 @@ READERS = {
     "packages/core/daimon/core/defaults/platform_export.py": "operator export",
     "packages/core/daimon/core/erasure.py": "erasure",
     "packages/core/daimon/core/host_memory.py": "agent tools",
-    "packages/core/daimon/core/memory_carry.py": "retention and transfer",
     "packages/core/daimon/core/memory_personal_scan.py": "operator command",
     "packages/core/daimon/core/memory_resource.py": "conversation preparation and erasure",
     "packages/core/daimon/core/memory_store.py": "agent tools and forgetting",
@@ -80,7 +78,7 @@ READERS = {
 # Every listed module names a concrete symbol that must still exist. These generic
 # store readers cannot be detected from their method names without false positives.
 SYMBOLS = {
-    "packages/core/daimon/core/agent_convert.py": "convert_agent_to_daimon",
+    "packages/core/daimon/core/agent_convert.py": "_move_rows",
     "packages/core/daimon/core/agent_lifecycle.py": "archive_memory_store_best_effort",
     "packages/core/daimon/core/channel_copies.py": "archive_channel_copy",
     "packages/adapters/cli/daimon/adapters/cli/commands/memory.py": "memory_list_impl",
@@ -93,7 +91,6 @@ SYMBOLS = {
     "packages/core/daimon/core/defaults/platform_export.py": "export_platform",
     "packages/core/daimon/core/erasure.py": "purge_attempt",
     "packages/core/daimon/core/host_memory.py": "view",
-    "packages/core/daimon/core/memory_carry.py": "_listing",
     "packages/core/daimon/core/memory_personal_scan.py": "scan_shared_memory",
     "packages/core/daimon/core/memory_resource.py": "delete_personal_memory_stores_for_account",
     "packages/core/daimon/core/memory_store.py": "selfhosted_store",
