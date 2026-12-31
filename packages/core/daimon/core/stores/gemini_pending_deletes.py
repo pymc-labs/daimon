@@ -7,6 +7,7 @@ from uuid import UUID
 
 from daimon.core._models import GeminiPendingDelete
 from sqlalchemy import case, delete, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Owner = tuple[UUID, UUID, str]
@@ -21,28 +22,39 @@ class PendingDelete:
     created_at: datetime
     attempts: int
     next_attempt_at: datetime
+    session_id: str | None = None
 
 
-def enqueue(
+async def enqueue(
     session: AsyncSession,
     *,
     owner: Owner,
     kind: Literal["interaction", "environment"],
     provider_id: str,
     key_digest: str,
+    session_id: str | None = None,
+    first_due: datetime | None = None,
 ) -> None:
-    """Save the id with the digest of the key used when it was created."""
+    """Save the id with the digest of the key used when it was created.
+
+    A session id is the caller's statement that the object was made for that one
+    session and that no other conversation uses it.
+    """
+    if session_id is not None and not session_id.strip():
+        raise ValueError("session_id must be non-empty when set")
     tenant, account, project = owner
-    session.add(
-        GeminiPendingDelete(
-            tenant_id=tenant,
-            account_id=account,
-            project=project,
-            kind=kind,
-            provider_id=provider_id,
-            key_digest=key_digest,
-        )
+    row = insert(GeminiPendingDelete).values(
+        tenant_id=tenant,
+        account_id=account,
+        project=project,
+        kind=kind,
+        provider_id=provider_id,
+        key_digest=key_digest,
+        session_id=session_id,
     )
+    if first_due is not None:
+        row = row.values(next_attempt_at=first_due)
+    await session.execute(row.on_conflict_do_nothing())
 
 
 def _key(row: PendingDelete):
@@ -88,6 +100,7 @@ async def due(
                 r.created_at,
                 r.attempts,
                 r.next_attempt_at,
+                r.session_id,
             )
             for r in found
         ]

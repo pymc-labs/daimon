@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final
@@ -233,6 +234,69 @@ def report_ops_event(
     except Exception as exc:
         # Boundary: reporting must never break the failure path that called it.
         log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
+
+
+def _to_write(counted: Sequence[tuple[OpsEvent, int]]) -> list[tuple[OpsEvent, int]]:
+    """The counted events that have a row to write: a workspace's, counted at least once."""
+    return [(event, count) for event, count in counted if count > 0 and event.tenant_id is not None]
+
+
+def leave_ops_counts(counted: Sequence[tuple[OpsEvent, int]], *, error_class: str) -> None:
+    """Say once that these counted events were not written, and how many had a row to write."""
+    left = _to_write(counted)
+    if left:
+        log.warning(
+            "ops.event_unrecorded",
+            code=left[0][0].code,
+            error_class=error_class,
+            events=len(left),
+        )
+
+
+async def record_ops_counts(
+    sm: async_sessionmaker[AsyncSession],
+    counted: Sequence[tuple[OpsEvent, int]],
+    *,
+    start_within_s: float = _WRITE_TIMEOUT_S,
+    now: Callable[[], float] | None = None,
+) -> None:
+    """Write events a caller already counted, now. Raises only its caller's cancellation.
+
+    For a caller that holds the counts when it ends: the queue takes a bounded number of
+    groups and drops the rest. Each event goes through `_write`, the writer every reported
+    event uses: its own connection and transaction, its retry, its time limit and its log.
+    So one event's failure is that event's alone, whatever failed.
+
+    Writes only START within `start_within_s`, so a caller that holds a lock is held for
+    that window plus one write at most. The events it did not start, for time or because
+    its caller was cancelled, are said once with their number (`leave_ops_counts`). A write
+    that cancellation interrupts is neither: it is said by itself, since it may have been
+    written, and `_write` has already said so when its commit was under way."""
+    clock = now or asyncio.get_running_loop().time
+    stop_at = clock() + start_within_s
+    at = datetime.now(UTC)
+    todo = _to_write(counted)
+    started = 0
+    why = "TimeoutError"
+    try:
+        for event, count in todo:
+            if clock() >= stop_at:
+                break
+            started += 1
+            try:
+                record = record_of(event, at=at)
+            except Exception as exc:
+                # Boundary: one event that cannot be built loses only itself.
+                log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
+            else:
+                assert event.tenant_id is not None
+                await _write(sm, event.tenant_id, _Window(event, record, count=count))
+    except asyncio.CancelledError:
+        why = "CancelledError"
+        log.warning("ops.event_write_interrupted", code=todo[started - 1][0].code, error_class=why)
+        raise
+    finally:
+        leave_ops_counts(todo[started:], error_class=why)
 
 
 async def drain_ops_events() -> None:
