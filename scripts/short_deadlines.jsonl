@@ -149,6 +149,8 @@
 {"constant": "daimon.adapters.web.stream.KEEP_CLOSED_S", "site": 1, "test": "packages/adapters/web/tests/test_stream.py::test_a_closed_stream_is_dropped_though_nobody_asks_for_it"}
 {"constant": "daimon.adapters.web.stream.KEEP_CLOSED_S", "site": 1, "test": "packages/adapters/web/tests/test_stream.py::test_a_newer_turn_is_not_dropped_by_an_older_ones_timer"}
 {"constant": "daimon.adapters.web.upload_limit.READ_TIMEOUT_SECONDS", "site": 1, "test": "packages/adapters/web/tests/test_upload_limits.py::test_a_body_that_never_finishes_is_cut_off_and_frees_its_slot"}
+{"constant": "daimon.core.helpers.IDLE_POLL_S", "site": 1, "test": "packages/core/tests/conftest.py::fast_poll"}
+{"constant": "daimon.core.helpers.POLL_S", "site": 1, "test": "packages/core/tests/conftest.py::fast_poll"}
 {"constant": "daimon.core.continuity.wakes.WAKE_RENEW_INTERVAL", "site": 1, "test": "packages/core/tests/continuity/test_wakes.py::test_a_lost_row_stops_the_renewals"}
 {"constant": "daimon.core.continuity.wakes.WAKE_RENEW_INTERVAL", "site": 1, "test": "packages/core/tests/continuity/test_wakes.py::test_a_running_turn_renews_its_lease_and_a_dead_one_settles_within_it"}
 {"constant": "daimon.core.stores.github_asks.LEASE", "site": 1, "test": "packages/core/tests/github_reviews/test_runner.py::test_slow_delivery_keeps_its_lease_until_the_post_finishes"}
@@ -226,8 +228,6 @@
 {"constant": "mux.drivers.openai.sessions._DELETE_TIMEOUT", "site": 1, "test": "packages/core/tests/test_purge_openai.py::test_a_conversation_that_never_ends_does_not_hold_back_a_newer_account"}
 {"constant": "daimon.core.purge.VAULTS_WAIT_S", "site": 1, "test": "packages/core/tests/test_purge_vaults.py::test_a_slow_vault_list_is_left_to_the_queue"}
 {"constant": "daimon.core.purge.MEMORY_WAIT_S", "site": 1, "test": "packages/core/tests/test_purge_vaults.py::test_slow_personal_memories_are_left_to_the_queue"}
-{"constant": "daimon.core.helpers.IDLE_POLL_S", "site": 1, "test": "packages/core/tests/test_self_helpers.py::fast_poll"}
-{"constant": "daimon.core.helpers.POLL_S", "site": 1, "test": "packages/core/tests/test_self_helpers.py::fast_poll"}
 {"constant": "daimon.core.helpers.IDLE_POLL_S", "site": 1, "test": "packages/core/tests/test_self_helpers.py::test_a_desk_polls_fast_only_while_an_ask_runs"}
 {"constant": "daimon.core.helpers.POLL_S", "site": 1, "test": "packages/core/tests/test_self_helpers.py::test_a_desk_polls_fast_only_while_an_ask_runs"}
 {"constant": "daimon.core.selfhosted_models._LIVE_PENDING_FOR_S", "site": 1, "test": "packages/core/tests/test_selfhosted_models.py::test_models_are_offered_at_once_and_their_hosts_follow"}
@@ -257,7 +257,6 @@
 {"constant": "mux.drivers.gemini.core.INTERACTION_READ_RETRY_DELAYS_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_preparation.py::test_an_unreadable_last_interaction_starts_a_fresh_session_not_a_failed_turn"}
 {"constant": "mux.drivers.gemini.core.INTERACTION_READ_RETRY_DELAYS_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_preparation.py::test_capacity_or_network_failures_keep_the_session"}
 {"constant": "daimon.core.turn.gemini.STREAM_RETRY_BASE_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_resume.py::fast_backoff"}
-{"constant": "daimon.core.turn.gemini.GeminiTurnIO.idle_check_s", "site": 1, "test": "packages/core/tests/turn/test_gemini_resume.py::test_a_silent_stream_still_checks_mid_run_usage_against_the_spend_limit"}
 {"constant": "daimon.core.turn.gemini.GeminiTurnIO.idle_check_s", "site": 1, "test": "packages/core/tests/turn/test_gemini_resume.py::test_a_silent_thinking_reply_keeps_its_stream_and_ends_on_a_status_check"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_credential_minted_after_a_failed_mint_is_renewed_too"}
 {"constant": "daimon.core.turn.run._FINALIZE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_a_finalizer_outliving_its_wait_stays_referenced_and_its_failure_is_logged"}
@@ -268,8 +267,6 @@
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_gemini_provider_routine_renews_without_member_roster"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_gemini_running_turn_is_renewed_at_minute_twenty"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_gemini_template_mcp.py::test_running_renewal_waits_for_a_join_replayed_after_reload"}
-{"constant": "daimon.core.helpers.IDLE_POLL_S", "site": 1, "test": "packages/core/tests/turn/test_helper_turns.py::run_asking_turn"}
-{"constant": "daimon.core.helpers.POLL_S", "site": 1, "test": "packages/core/tests/turn/test_helper_turns.py::run_asking_turn"}
 {"constant": "daimon.core.stores.access_policy.POLICY_WRITE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/turn/test_j7_policy_fence_guard.py::test_a_policy_write_past_the_deadline_reads_as_busy_not_a_raw_fence"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_openai_template_mcp.py::test_openai_prepared_but_never_run_does_not_renew"}
 {"constant": "daimon.core.turn.template_mcp.RENEW_INTERVAL_S", "site": 1, "test": "packages/core/tests/turn/test_openai_template_mcp.py::test_openai_running_turn_is_renewed_at_minute_twenty"}
@@ -320,6 +317,10 @@
 {"constant": "daimon.adapters.discord.bot.FACTS_WAIT_S", "site": 2, "test": "tests/integration/test_signed_read.py::test_channel_mention_opens_a_public_thread"}
 {"constant": "daimon.core.output_delivery._MIN_SETTLE_S", "site": 1, "test": "tests/integration/test_workflow_step_data.py::_flow"}
 {"constant": "mux.drivers.gemini.core.INTERACTION_READ_RETRY_DELAYS_S", "site": 1, "test": "tests/judge/conftest.py::gemini_fixture_clock"}
+{"constant": "daimon.adapters.mcp.tools.helpers._POLL_S", "site": 1, "test": "tests/parity/test_asking_temporary_helpers.py::fast_polls"}
+{"constant": "daimon.core.helpers.IDLE_POLL_S", "site": 1, "test": "tests/parity/test_asking_temporary_helpers.py::fast_polls"}
+{"constant": "daimon.core.helpers.POLL_S", "site": 1, "test": "tests/parity/test_asking_temporary_helpers.py::fast_polls"}
+{"constant": "daimon.core.output_delivery._MIN_SETTLE_S", "site": 1, "test": "tests/parity/test_asking_temporary_helpers.py::fast_polls"}
 {"constant": "daimon_harness.relay.RETRY_WAITS_S", "site": 1, "test": "tests/parity/test_selfhosted_e2e.py::test_a_model_provider_that_refuses_is_told_apart"}
 {"constant": "daimon_harness.relay.LOOKUP_DELAYS_S", "site": 1, "test": "tests/parity/test_selfhosted_e2e.py::test_a_record_that_appears_after_the_quick_lookups_settles_the_estimate"}
 {"constant": "daimon_harness.relay.LOOKUP_DELAYS_S", "site": 1, "test": "tests/parity/test_selfhosted_e2e.py::test_a_stopped_request_without_a_gateway_record_is_charged_its_estimate"}

@@ -29,14 +29,10 @@ from daimon.testing.turn_fakes import deps_for
 from daimon.testing.usage_calls import MODEL_CALL_USD, model_call
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+pytestmark = pytest.mark.usefixtures("fast_poll")
+
 LEAD = "ag_lead"
 TOKEN = "folder-token"
-
-
-@pytest.fixture(autouse=True)
-def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(helpers, "POLL_S", 0.02)
-    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
 async def _origin(sm: async_sessionmaker[AsyncSession], *, folder: bool = False) -> TurnOriginRow:
@@ -693,7 +689,6 @@ async def test_files_that_cannot_be_looked_up_are_said_not_raised(
 async def test_a_reply_is_handed_back_though_its_files_never_come(
     db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(helpers, "COLLECT_S", 0.0)
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     origin = await _origin(sm, folder=True)
 
@@ -708,13 +703,15 @@ async def test_a_reply_is_handed_back_though_its_files_never_come(
 
     asked = await _ask(sm, origin, "m")
     desk = _desk(sm, origin, runner, folder=True)
-    serving = asyncio.create_task(desk.serve())
-    try:
-        await _until(sm, origin, {"m": "done"})
-    finally:
-        serving.cancel()
-        await asyncio.gather(serving, return_exceptions=True)
-        await desk.stop()
+    with monkeypatch.context() as patched:
+        patched.setattr(helpers, "COLLECT_S", 0.0)
+        serving = asyncio.create_task(desk.serve())
+        try:
+            await _until(sm, origin, {"m": "done"})
+        finally:
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+            await desk.stop()
     async with sm() as session:
         [ask] = await helper_asks.list_asks(
             session, tenant_id=origin.tenant_id, origin_id=origin.id

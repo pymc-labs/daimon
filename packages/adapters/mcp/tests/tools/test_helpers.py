@@ -890,7 +890,6 @@ async def test_an_answer_lists_only_what_its_own_helper_put_in_the_folder(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool, "WAIT_S", 0.0)
     monkeypatch.setattr(tool, "MAX_ANSWER_FILES", 2)
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime = world.runtime(URL)
@@ -935,7 +934,6 @@ async def test_waiting_for_the_first_returns_when_one_is_over(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool, "WAIT_S", 0.0)
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime = world.runtime(URL)
     one = await _ask(runtime, auth, origin, "argon")
@@ -945,13 +943,13 @@ async def test_waiting_for_the_first_returns_when_one_is_over(
             session, ask_id=uuid.UUID(two.ask_id), status="done", reply="ok", now=datetime.now(UTC)
         )
     ids = [one.ask_id, two.ask_id]
-    # With no time to wait, only `first` shows the difference: it stops at once, all would too.
-    monkeypatch.setattr(tool, "WAIT_S", 3600.0)
-    monkeypatch.setattr(tool, "_POLL_S", 0.0)
 
-    first = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
-        runtime, auth, origin_context_id=str(origin.id), ask_ids=ids, first=True
-    )
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "WAIT_S", 3600.0)  # Out of time it answers the same.
+        async with hang_limit("the first reply"):
+            first = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                runtime, auth, origin_context_id=str(origin.id), ask_ids=ids, first=True
+            )
 
     assert [(a.helper, a.status) for a in first.answers] == [("argon", "queued"), ("other", "done")]
 
@@ -984,7 +982,6 @@ async def test_stopping_a_helper_by_an_earlier_ask_answers_with_the_one_that_was
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool, "STOP_GRACE_S", 0)
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime = world.runtime(URL)
 
@@ -1013,7 +1010,10 @@ async def test_stopping_a_helper_by_an_earlier_ask_answers_with_the_one_that_was
         )
     assert await stop(earlier) == (earlier.ask_id, "done"), "nothing was open"
     later = await running()
-    assert await stop(earlier) == (later.ask_id, "running"), "no desk has stopped it yet"
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "STOP_GRACE_S", 0)
+        stopped = await stop(earlier)
+    assert stopped == (later.ask_id, "running"), "no desk has stopped it yet"
 
 
 async def test_the_list_gives_this_turns_asks_and_the_folder_commands(
@@ -1039,7 +1039,6 @@ async def test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_c
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(tool, "WAIT_S", 0.0)
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime, host = world.runtime(URL), urlsplit(URL).hostname
     async with committing_sessionmaker.begin() as session:
@@ -1056,9 +1055,11 @@ async def test_an_agent_that_cannot_reach_the_folder_is_told_instead_of_handed_c
     listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
         runtime, auth, origin_context_id=str(origin.id)
     )
-    waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
-        runtime, auth, origin_context_id=str(origin.id), ask_ids=[made.ask_id]
-    )
+    with monkeypatch.context() as patched:
+        patched.setattr(tool, "WAIT_S", 0.0)  # That helper is still at work.
+        waited = await tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime, auth, origin_context_id=str(origin.id), ask_ids=[made.ask_id]
+        )
     shown = await _ask(runtime, auth, origin, "other", files=["argon/a.txt"])
     with pytest.raises(ToolError) as refused:
         await _ask(runtime, auth, origin, "other", files=["nope.txt"])
@@ -1148,8 +1149,6 @@ async def test_waiting_reads_the_folder_only_when_it_returns(
     world, auth, origin = await _setup(db_session, committing_sessionmaker, folder=True)
     runtime = world.runtime(URL)
     started = await _ask(runtime, auth, origin, "argon")
-    monkeypatch.setattr(tool, "WAIT_S", 3600.0)
-    monkeypatch.setattr(tool, "_POLL_S", 0.0)
     sent: list[str] = []
     bind = committing_sessionmaker.kw["bind"].sync_engine
 
@@ -1161,21 +1160,23 @@ async def test_waiting_reads_the_folder_only_when_it_returns(
 
     event.listen(bind, "before_cursor_execute", record)
     try:
-        async with hang_limit("the helper's reply"), asyncio.TaskGroup() as tasks:
-            waiting = tasks.create_task(
-                tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
-                    runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
+        with monkeypatch.context() as patched:
+            patched.setattr(tool, "_POLL_S", 0.0)
+            async with hang_limit("the helper's reply"), asyncio.TaskGroup() as tasks:
+                waiting = tasks.create_task(
+                    tool._wait_for_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+                        runtime, auth, origin_context_id=str(origin.id), ask_ids=[started.ask_id]
+                    )
                 )
-            )
-            assert await eventually(polled), "it looks again until the helper is done"
-            async with committing_sessionmaker.begin() as session:
-                await helper_asks.finish_ask(
-                    session,
-                    ask_id=uuid.UUID(started.ask_id),
-                    status="done",
-                    reply="ok",
-                    now=datetime.now(UTC),
-                )
+                assert await eventually(polled), "it looks again until the helper is done"
+                async with committing_sessionmaker.begin() as session:
+                    await helper_asks.finish_ask(
+                        session,
+                        ask_id=uuid.UUID(started.ask_id),
+                        status="done",
+                        reply="ok",
+                        now=datetime.now(UTC),
+                    )
     finally:
         event.remove(bind, "before_cursor_execute", record)
 
@@ -1201,8 +1202,6 @@ async def test_what_the_model_gives_each_tool_reaches_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The other tests call what is behind the tools; this one calls them as a model does."""
-    monkeypatch.setattr(tool, "WAIT_S", 3600.0)
-    monkeypatch.setattr(tool, "_POLL_S", 0.0)
     sm = committing_sessionmaker
     world, auth, origin = await _setup(db_session, sm, folder=True)
     await _put(sm, auth, origin, "notes.txt", b"abc")
@@ -1236,7 +1235,9 @@ async def test_what_the_model_gives_each_tool_reaches_it(
             await call("ask_helper", helper="argon", message="go", model="Astra", wait=False)
         stopped = await call("stop_helper", ask_id=reader["ask_id"])
         asked = [thinker["ask_id"], reader["ask_id"]]
-        first = await call("wait_for_helpers", ask_ids=asked, first=True)
+        with monkeypatch.context() as patched:
+            patched.setattr(tool, "WAIT_S", 3600.0)  # Out of time it answers the same.
+            first = await call("wait_for_helpers", ask_ids=asked, first=True)
         listed = await call("list_helpers")
 
     one, two = await _asks(sm, auth, origin)

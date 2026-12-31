@@ -685,8 +685,9 @@ async def test_idle_stream_while_running_keeps_polling_then_delivers_once(
 async def test_idle_stream_past_the_real_deadline_is_the_ceiling(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(gemini_turn, "ABANDON_TIMEOUT_S", 0.05)  # this wire never says it stopped
-    state, lifecycle = await stalled_turn(harness, flip_after_opens=None, deadline_s=1.0)
+    with monkeypatch.context() as patched:
+        patched.setattr(gemini_turn, "ABANDON_TIMEOUT_S", 0.05)  # this wire never says it stopped
+        state, lifecycle = await stalled_turn(harness, flip_after_opens=None, deadline_s=1.0)
     assert state.termination == TerminationReason.CEILING
     assert len(lifecycle.terminal_failures) == 1 and not lifecycle.terminal_success
     assert len(harness.transport.opened) >= 2  # idle reads were cycles, not the ceiling

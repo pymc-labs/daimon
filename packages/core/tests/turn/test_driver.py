@@ -120,8 +120,6 @@ async def test_parent_cancel_during_setup_stop_join(
     else:
         probe.install_streams()
         monkeypatch.setattr(MuxTurnIO, "send", hold)
-        # The Stop gives the message no time to be answered, so it cancels the send at once.
-        monkeypatch.setattr(driver, "ORPHAN_INTERRUPT_TIMEOUT_S", 0.0)
     probe.install_timers()
     probe.install_tasks(select)
     attempt = run_turn_on_leg(
@@ -130,11 +128,14 @@ async def test_parent_cancel_during_setup_stop_join(
         cancel=stop,
         deadline=future_deadline() if mode == "driver" else None,
     )
-    if mode == "parent":
-        await probe.assert_outside_cancel(attempt, lifecycle)
-    else:
-        async with asyncio.timeout(5):
-            probe.assert_ceiling(await attempt, lifecycle)
+    with monkeypatch.context() as patched:
+        # A Stop gives a message no time to be answered, so it cancels the send at once.
+        patched.setattr(driver, "ORPHAN_INTERRUPT_TIMEOUT_S", 0.0)
+        if mode == "parent":
+            await probe.assert_outside_cancel(attempt, lifecycle)
+        else:
+            async with asyncio.timeout(5):
+                probe.assert_ceiling(await attempt, lifecycle)
     assert entered == cancelled == [phase]
     assert events.sent_events == []
     if phase == "stream_open":

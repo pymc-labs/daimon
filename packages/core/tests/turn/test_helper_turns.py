@@ -152,9 +152,6 @@ async def run_asking_turn(
 
     The helper is the person's own agent unless `helper_owned` is False; then it is
     another member's, routed nowhere."""
-    monkeypatch.setattr(helpers, "POLL_S", poll_s)
-    monkeypatch.setattr(helpers, "IDLE_POLL_S", poll_s)
-    monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))  # One listing settles.
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
         await make_tenant_config(db, tenant=tenant, agent_name="daimon", environment_name="default")
@@ -275,19 +272,23 @@ async def run_asking_turn(
         platform_channel_id="channel",
     ) as origin:
         scene.origin_id = origin.id
-        outcome = await run_prepared(
-            deps,
-            prepared,
-            tenant_id=tenant.id,
-            platform="slack",
-            thread_id=THREAD,
-            external_user_id="writer",
-            user_message=QUESTION,
-            lifecycle=lifecycle,
-            reseed_user_message=reseed,
-            recovery_lifecycle=lambda _cancel: RecordingLifecycle(),
-            operation_key="helper-turn-test",
-        )
+        with monkeypatch.context() as patched:
+            patched.setattr(helpers, "POLL_S", poll_s)
+            patched.setattr(helpers, "IDLE_POLL_S", poll_s)
+            patched.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))  # One listing settles.
+            outcome = await run_prepared(
+                deps,
+                prepared,
+                tenant_id=tenant.id,
+                platform="slack",
+                thread_id=THREAD,
+                external_user_id="writer",
+                user_message=QUESTION,
+                lifecycle=lifecycle,
+                reseed_user_message=reseed,
+                recovery_lifecycle=lambda _cancel: RecordingLifecycle(),
+                operation_key="helper-turn-test",
+            )
         # The origin, and with it the asks, goes when this block ends.
         final_ask = await scene.current()
         async with db_session_factory() as db:

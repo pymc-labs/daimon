@@ -275,12 +275,6 @@ async def _settled(
             await asyncio.sleep(0.02)
 
 
-@pytest.fixture
-def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(helpers, "POLL_S", 0.02)
-    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
-
-
 @pytest.mark.usefixtures("fast_poll")
 async def test_the_spend_ceiling_stops_further_copies(db_committing_engine: AsyncEngine) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
