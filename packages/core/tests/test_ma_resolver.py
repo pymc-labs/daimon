@@ -188,6 +188,101 @@ async def test_resolve_agent_cached_id_live_returns_cached_id(
     assert calls == ["retrieve"], "only one retrieve should fire on the live path"
 
 
+@pytest.mark.parametrize("saved_first", [True, False])
+async def test_a_saved_id_does_not_change_what_its_shared_name_means(
+    tenant_id: uuid.UUID, resolver_cache: ResolverCache, saved_first: bool
+) -> None:
+    older = ma_agent(
+        id="ag_older",
+        name="daimon",
+        tenant_id=tenant_id,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    newer = ma_agent(
+        id="ag_newer",
+        name="daimon",
+        tenant_id=tenant_id,
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents/ag_older",
+        lambda _r, _m: httpx.Response(200, json=_agent_payload(older)),
+    )
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _r, _m: list_response([_agent_payload(older), _agent_payload(newer)]),
+    )
+    client = build_fake_anthropic(router.dispatch)
+
+    async def found(cached_id: str | None) -> str:
+        return await resolve_agent(
+            client,
+            tenant_id=tenant_id,
+            daimon_tag="daimon",
+            cached_id=cached_id,
+            apply_callable=_noop_apply,
+            cache=resolver_cache,
+        )
+
+    order = ("ag_older", None) if saved_first else (None, "ag_older")
+    assert {cached_id: await found(cached_id) for cached_id in order} == {
+        "ag_older": "ag_older",
+        None: "ag_newer",
+    }
+    assert resolver_cache[(tenant_id, "agent", "daimon")] == "ag_newer"
+
+
+async def test_a_dead_saved_id_reads_the_name_afresh(
+    tenant_id: uuid.UUID, resolver_cache: ResolverCache
+) -> None:
+    key = (tenant_id, "agent", "daimon")
+    resolver_cache[key] = "ag_replaced"  # remembered for the name, and since replaced
+    current = ma_agent(id="ag_current", name="daimon", tenant_id=tenant_id)
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents/ag_gone",
+        lambda _r, _m: not_found_response("gone"),
+    )
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([_agent_payload(current)]))
+    out = await resolve_agent(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant_id,
+        daimon_tag="daimon",
+        cached_id="ag_gone",
+        apply_callable=_noop_apply,
+        cache=resolver_cache,
+    )
+    assert out == resolver_cache[key] == "ag_current"
+
+
+async def test_a_dead_saved_id_and_a_name_the_listing_lacks_leave_nothing_remembered(
+    tenant_id: uuid.UUID, resolver_cache: ResolverCache
+) -> None:
+    key = (tenant_id, "agent", "daimon")
+    resolver_cache[key] = "ag_replaced"
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents/ag_gone",
+        lambda _r, _m: not_found_response("gone"),
+    )
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
+    with pytest.raises(MAResolverMissError):
+        await resolve_agent(
+            build_fake_anthropic(router.dispatch),
+            tenant_id=tenant_id,
+            daimon_tag="daimon",
+            cached_id="ag_gone",
+            apply_callable=_noop_apply,
+            cache=resolver_cache,
+        )
+    assert key not in resolver_cache
+
+
 async def test_resolve_agent_cached_id_archived_falls_through_to_tag_lookup(
     tenant_id: uuid.UUID,
     resolver_cache: ResolverCache,
