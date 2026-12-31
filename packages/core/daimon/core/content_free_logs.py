@@ -75,6 +75,13 @@ def diagnostic_value(value: object) -> object:
     return WITHHELD
 
 
+def declared_code(value: object) -> object:
+    """A refusal code survives a marked diagnostic only as a declared member."""
+    if isinstance(value, str) and (value in SAFE_DIAGNOSTICS or value in _DECLARED):
+        return value
+    return WITHHELD
+
+
 def is_marked() -> bool:
     return structlog.contextvars.get_contextvars().get(MARK) is True
 

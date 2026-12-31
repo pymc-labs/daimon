@@ -29,7 +29,13 @@ from types import TracebackType
 from typing import TextIO, cast
 
 import structlog
-from daimon.core.content_free_logs import MARK, WITHHELD, diagnostic_value, is_marked
+from daimon.core.content_free_logs import (
+    MARK,
+    WITHHELD,
+    declared_code,
+    diagnostic_value,
+    is_marked,
+)
 from daimon.core.observability import (
     JsonLineFormatter,
     install_log_redaction,
@@ -244,7 +250,9 @@ def cut_marked_content(
         elif key not in (_FOREIGN_MARK, _FOREIGN_LOGGER, _EXCEPTION_CLASS):
             # Unknown names can themselves contain mail text. Keep one fixed
             # placeholder instead of rendering either their names or values.
-            if key in _DIAGNOSTIC_FIELDS:
+            if key == "code":
+                kept[key] = declared_code(value)
+            elif key in _DIAGNOSTIC_FIELDS:
                 kept[key] = diagnostic_value(value)
             else:
                 kept["withheld"] = WITHHELD

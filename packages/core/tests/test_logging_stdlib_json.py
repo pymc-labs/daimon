@@ -633,14 +633,21 @@ def test_marked_log_keeps_declared_mail_refusal_code(
     configure_log_level("INFO")
     log = structlog.get_logger()
     with marked():
-        for code in ("classification_unknown", "PRIVATE_MAIL_MARKER_93a8"):
+        for code in (
+            "classification_unknown",
+            "PRIVATE_MAIL_MARKER_93a8",
+            "81b56d74-021c-4567-a38a-2ef7295ad731",
+            404,
+        ):
             log.warning(
                 "lead_intake.submit_refused", code=code, fields=["thread_content"], frames="x"
             )
         log.info("lead_intake.step_read_failed", code="provider_http_404")
-    known, unknown, read_failed = [
+    known, unknown, undeclared_id, undeclared_number, read_failed = [
         json.loads(line) for line in capsys.readouterr().out.splitlines()
     ]
+    assert undeclared_id["code"] == "[content withheld]"
+    assert undeclared_number["code"] == "[content withheld]"
     assert known["event"] == "lead_intake.submit_refused"
     assert known["code"] == "classification_unknown"
     assert "fields" not in known and "frames" not in known
