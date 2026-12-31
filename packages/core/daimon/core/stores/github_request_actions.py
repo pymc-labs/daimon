@@ -21,9 +21,9 @@ from daimon.core.stores.github_access import (
     SessionVaultBudgetError,
 )
 from daimon.core.stores.github_access_requests import (
+    continue_or_abort,
     grant_wake_key,
     is_person_wait,
-    ready_and_continue,
     require_admin_wait,
 )
 from daimon.core.stores.github_links import account_link_status
@@ -97,10 +97,14 @@ async def lock_confirmed_request_repos(
     return tuple(request.id for request in requests)
 
 
-async def _go_on_with_grant(session: AsyncSession, request: GitHubAccessRequest) -> None:
+async def _go_on_with_grant(
+    session: AsyncSession, request: GitHubAccessRequest, *, now: datetime
+) -> None:
     """Queue the waiting work of an agent that has its repo now."""
     if await account_link_status(session, account_id=request.requester_account_id):
-        await ready_and_continue(session, tenant_id=request.tenant_id, request_id=request.id)
+        await continue_or_abort(
+            session, tenant_id=request.tenant_id, request_id=request.id, now=now
+        )
     elif request.requested_work:
         # Continue the same request once so it can show the personal link card.
         # The request stays open; linking later queues its final continuation.
@@ -118,7 +122,7 @@ async def _go_on_with_grant(session: AsyncSession, request: GitHubAccessRequest)
             attended=True,
             idempotency_key=grant_wake_key(request.id),
             requested_work=request.requested_work,
-            available_at=datetime.now(UTC),
+            available_at=now,
         )
 
 
@@ -147,8 +151,9 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
         ),
         request_skip_locked=True,
     )
+    now = datetime.now(UTC)
     for request in locked.requests:
-        if is_person_wait(request):
+        if request.expires_at <= now or is_person_wait(request):
             continue
         granted = {
             repo.repo_full_name.casefold(): grant
@@ -164,9 +169,11 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
         mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
         request.approved_by_account_id = by
         if mode_on:
-            await ready_and_continue(session, tenant_id=request.tenant_id, request_id=request.id)
+            await continue_or_abort(
+                session, tenant_id=request.tenant_id, request_id=request.id, now=now
+            )
         else:
-            await _go_on_with_grant(session, request)
+            await _go_on_with_grant(session, request, now=now)
         count += 1
     return count
 
@@ -192,8 +199,13 @@ async def approve_connected_request(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     account_id: uuid.UUID,
+    now: datetime | None = None,
 ) -> bool:
-    """Add every requested connected repo with today's limits, then resume once."""
+    """Add every requested connected repo with today's limits, then resume once.
+
+    `now` is the caller's own decision time; without it the clock is read after the last
+    lock the decision waits for.
+    """
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     actor = await session.get(Account, account_id)
     if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
@@ -206,7 +218,7 @@ async def approve_connected_request(
         request is None
         or request.tenant_id != tenant_id
         or request.status != "open"
-        or request.expires_at <= datetime.now(UTC)
+        or request.expires_at <= (now or datetime.now(UTC))
     ):
         return False
     requester = await session.get(Account, request.requester_account_id)
@@ -246,16 +258,18 @@ async def approve_connected_request(
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
     request = locked.requests[0] if locked.requests else None
+    still_admin = await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id)
+    current = now or datetime.now(UTC)
     if (
         request is None
         or request.tenant_id != tenant_id
         or (request.agent_id, request.ma_agent_id, request.requester_account_id) != expected_target
         or request.status != "open"
-        or request.expires_at <= datetime.now(UTC)
+        or request.expires_at <= current
     ):
         return False
     require_admin_wait(request)
-    if not await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id):
+    if not still_admin:
         raise ValueError("Only an admin can approve this request.")
     for repo in selected:
         assert repo is not None
@@ -279,9 +293,9 @@ async def approve_connected_request(
     )
     request.approved_by_account_id = account_id
     if await github_person_mode(session, tenant_id, request.agent_id) == "on":
-        await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id)
+        await continue_or_abort(session, tenant_id=tenant_id, request_id=request_id, now=current)
     else:
-        await _go_on_with_grant(session, request)
+        await _go_on_with_grant(session, request, now=current)
     await append_event(
         session,
         tenant_id=tenant_id,
@@ -293,6 +307,7 @@ async def approve_connected_request(
         operation="github_grant",
         outcome="allowed",
         reason="admin approved waiting GitHub request",
+        occurred_at=current,
         github_repo_ids=[repo.repo_id for repo in selected if repo is not None],
     )
     return True
@@ -304,8 +319,12 @@ async def approve_connection_request(
     tenant_id: uuid.UUID,
     request_id: uuid.UUID,
     account_id: uuid.UUID,
+    now: datetime | None = None,
 ) -> bool:
-    """Remember the one admin decision while GitHub confirmation is pending."""
+    """Remember the one admin decision while GitHub confirmation is pending.
+
+    `now` as for `approve_connected_request`.
+    """
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     actor = await session.get(Account, account_id)
     if actor is None or actor.tenant_id != tenant_id or actor.role != "admin":
@@ -316,20 +335,22 @@ async def approve_connection_request(
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
     request = locked.requests[0] if locked.requests else None
+    still_admin = await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id)
+    current = now or datetime.now(UTC)
     if request is not None and request.tenant_id == tenant_id:
         require_admin_wait(request)
     if (
         request is None
         or request.tenant_id != tenant_id
         or request.status != "open"
-        or request.expires_at <= datetime.now(UTC)
+        or request.expires_at <= current
     ):
         return False
-    if not await _lock_approval_admin(session, tenant_id=tenant_id, account_id=account_id):
+    if not still_admin:
         raise ValueError("Only an admin can connect repos.")
     request.status = "waiting_github"
     request.approved_by_account_id = account_id
-    request.updated_at = datetime.now(UTC)
+    request.updated_at = current
     await append_event(
         session,
         tenant_id=tenant_id,
@@ -341,6 +362,7 @@ async def approve_connection_request(
         operation="github_connect",
         outcome="allowed",
         reason="admin approved waiting GitHub connection",
+        occurred_at=current,
     )
     return True
 
@@ -374,7 +396,8 @@ async def finish_confirmed_requests(
         request_query=query.order_by(GitHubAccessRequest.id),
         request_skip_locked=True,
     )
-    rows = list(locked.requests)
+    now = datetime.now(UTC)
+    rows = [row for row in locked.requests if row.expires_at > now]
     count = 0
     for row in rows:
         # A different confirmed ability or a still-missing repo needs a new decision.
@@ -387,6 +410,7 @@ async def finish_confirmed_requests(
                     tenant_id=tenant_id,
                     request_id=row.id,
                     account_id=approved_by_account_id,
+                    now=now,
                 ):
                     count += 1
         except (InstallationLimitError, SessionVaultBudgetError, ReadOnlyMultiInstallationError):

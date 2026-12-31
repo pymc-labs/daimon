@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import Any
 
 import asyncpg
 import pytest
+import structlog
 from daimon.adapters.scheduler.github_requests_resume import resume_github_requests
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.stores import github_access, github_app_installations
@@ -297,3 +299,75 @@ async def test_dm_wake_uses_the_mode_committed_during_its_lock_wait(
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
         await watcher.close()
+
+
+class _CancelsTheFirstDirectMessage(AsyncSession):
+    """Cancel the first workspace's request on its own connection once its grants are read."""
+
+    async def execute(self, statement: Any, params: Any = None, **kwargs: Any) -> Any:  # type: ignore[override]
+        result = await super().execute(statement, params, **kwargs)
+        broken: list[uuid.UUID] = self.info["broken"]
+        if not broken and "FROM agent_github_grants" in str(statement):
+            _, tenant_id = self.info["github_tenant_grant_lock"]
+            broken.append(tenant_id)
+            await super().execute(
+                text("UPDATE github_access_requests SET status = 'cancelled' WHERE tenant_id = :t"),
+                {"t": tenant_id},
+            )
+        return result
+
+
+async def test_a_workspace_whose_request_cannot_go_on_does_not_stop_the_next_one(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], db_committing_engine: AsyncEngine
+) -> None:
+    requests: dict[uuid.UUID, uuid.UUID] = {}
+    for number in (1, 2):
+        async with committing_sessionmaker.begin() as session:
+            tenant = await make_tenant(session)
+            asker, admin = [await make_account(session, tenant=tenant) for _ in range(2)]
+            await set_role(session, admin.id, Role.ADMIN)
+            await set_feature_value(
+                session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+                key="github_user_access", value="on", set_by=None, surface="cli",
+            )  # fmt: skip
+            request = await request_access(
+                session, tenant_id=tenant.id, requester_account_id=asker.id,
+                requester_platform_user_id="person", platform="discord",
+                parent_channel_id="channel", thread_id="dm:one", agent_id=uuid.uuid4(),
+                ma_agent_id="agent", agent_name="Helper", repo_name="one/repo",
+                requested_work="Continue task", is_admin=False,
+            )  # fmt: skip
+            await github_app_installations.upsert(
+                session, installation_id=number, account_login="one", repo_full_names=["one/repo"]
+            )
+            await make_tenant_github_repo(
+                session, tenant_id=tenant.id, repo_id=number, full_name="one/repo",
+                installation_id=number,
+            )  # fmt: skip
+            await github_access.stage_grant(
+                session, tenant_id=tenant.id, agent_id=request.agent_id, repo_id=number,
+                baseline_access="none", ceiling_access="write", granted_by_account_id=admin.id,
+            )  # fmt: skip
+            requests[tenant.id] = request.id
+    broken: list[uuid.UUID] = []
+    sessions = async_sessionmaker(
+        db_committing_engine,
+        class_=_CancelsTheFirstDirectMessage,
+        expire_on_commit=False,
+        info={"broken": broken},
+    )
+    with structlog.testing.capture_logs() as logs:
+        await resume_github_requests(sessions, _SETTINGS, None)
+    [first] = broken
+    [second] = requests.keys() - {first}
+    async with committing_sessionmaker() as session:
+        rolled_back = await get_request(session, tenant_id=first, request_id=requests[first])
+        went_on = await get_request(session, tenant_id=second, request_id=requests[second])
+        first_wake = await get_continuation(session, idempotency_key=requests[first])
+        second_wake = await get_continuation(session, idempotency_key=requests[second])
+    assert rolled_back is not None and rolled_back.status == "open"
+    assert rolled_back.approved_by_account_id is None and first_wake is None
+    assert went_on is not None and went_on.status == "ready" and second_wake is not None
+    assert [(row["event"], row["tenant_id"]) for row in logs if row["log_level"] == "error"] == [
+        ("scheduler.github_granted_dms.failed", str(first))
+    ]

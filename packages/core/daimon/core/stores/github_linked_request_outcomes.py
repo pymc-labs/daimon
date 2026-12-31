@@ -43,12 +43,9 @@ async def commit_linked_request(
                 GitHubAccessRequest.tenant_id == tenant_id,
             ),
         )
+        current = datetime.now(UTC)
         row = locked.requests[0] if locked.requests else None
-        if (
-            row is None
-            or row.status not in ("open", "waiting_github")
-            or row.expires_at <= datetime.now(UTC)
-        ):
+        if row is None or row.status not in ("open", "waiting_github") or row.expires_at <= current:
             return "gone"
         # The grants and workspace locks hold the decision facts through commit.
         if row.waits_for == "person":
@@ -89,5 +86,7 @@ async def commit_linked_request(
                 write_ids = {repo.repo_id for _, repo, profile in accepted if profile == "write"}
                 if not all(by_name.get(name) in write_ids for name in names):
                     return "no_access"
-        resumed = await ready_and_continue(session, tenant_id=tenant_id, request_id=row.id)
+        resumed = await ready_and_continue(
+            session, tenant_id=tenant_id, request_id=row.id, now=current
+        )
         return "resumed" if resumed else "gone"

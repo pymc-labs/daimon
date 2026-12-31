@@ -23,6 +23,7 @@ from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.stores.github_access_requests import (
     AccessRequest,
     get_delivery,
+    is_person_wait,
     lock_delivery_slot,
     lock_shared_card_slot,
     lookup_request,
@@ -509,7 +510,7 @@ async def deliver_private_request_card(
                     message_id = str(message.id)
             elif platform == "slack":
                 client = await slack_web_client(runtime, team_id=workspace_id)
-                if request.waits_for == "person" and request.thread_id.startswith(DM_SCOPE_PREFIX):
+                if is_person_wait(request) and request.thread_id.startswith(DM_SCOPE_PREFIX):
                     card = await _slack_dm_request_card(client, card, request.repo_names)
                 blocks = _slack_blocks(card, request_id=request_id, link_url=link_url)
                 sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]

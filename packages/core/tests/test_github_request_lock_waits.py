@@ -30,7 +30,8 @@ from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.stores import github_app_installations
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
     lookup_request,
     request_access,
@@ -40,6 +41,7 @@ from daimon.core.stores.github_removal_notices import confirm_removal
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    finish_confirmed_requests,
 )
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
@@ -616,3 +618,102 @@ async def test_removal_and_two_approvals_finish_in_both_orders(
             for request in requests
         }
     assert set(statuses.values()) == {"cancelled"}
+
+
+async def _two_installations(
+    sessions: async_sessionmaker[AsyncSession], *, repo_name: str
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    """A workspace with one repo from each of two installations, and a request for `repo_name`."""
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        asker = await make_account(session, tenant=tenant)
+        admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
+        session.add(admin)
+        await session.flush()
+        await set_feature_value(
+            session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        for number, name in ((7101, "sample/kept"), (7102, "sample/removed")):
+            await github_app_installations.upsert(
+                session, installation_id=number, account_login="sample", repo_full_names=[name]
+            )
+            await make_tenant_github_repo(
+                session, tenant_id=tenant.id, repo_id=number, full_name=name, installation_id=number
+            )
+        request = await request_access(
+            session, tenant_id=tenant.id, requester_account_id=asker.id,
+            requester_platform_user_id="person", platform="discord",
+            parent_channel_id="room", thread_id="thread", agent_id=uuid.uuid4(),
+            ma_agent_id="agent", agent_name="Helper", repo_name=repo_name,
+            requested_work="Continue task", is_admin=False,
+        )  # fmt: skip
+    return tenant.id, admin.id, request.id
+
+
+async def test_a_removal_does_not_hold_back_a_request_for_another_installation(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant_id, admin_id, request_id = await _two_installations(
+        committing_sessionmaker, repo_name="sample/kept"
+    )
+    async with committing_sessionmaker.begin() as session:
+        assert await approve_connection_request(
+            session, tenant_id=tenant_id, request_id=request_id, account_id=admin_id
+        )
+    async with committing_sessionmaker.begin() as removing:
+        await confirm_removal(removing, installation_id=7102, now=datetime.now(UTC))
+        await removing.flush()
+        async with committing_sessionmaker.begin() as saving:
+            await saving.execute(text("SET LOCAL lock_timeout = '2s'"))
+            count = await finish_confirmed_requests(
+                saving, tenant_id=tenant_id, approved_by_account_id=admin_id
+            )
+    async with committing_sessionmaker() as session:
+        row = await lookup_request(session, request_id=request_id)
+    assert row is not None
+    assert (count, row.status) == (1, "ready")
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        ("updated_at = updated_at", "cancelled"),
+        ("repo_names = '[\"sample/kept\"]'", "open"),
+        ("status = 'ready'", "ready"),
+    ],
+    ids=["still-matches", "names-another-repo", "no-longer-active"],
+)
+async def test_a_removal_judges_a_request_as_it_is_once_locked(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    change: str,
+    status: str,
+) -> None:
+    _tenant_id, _admin_id, request_id = await _two_installations(
+        committing_sessionmaker, repo_name="Sample/Removed"
+    )
+
+    async def remove() -> None:
+        async with committing_sessionmaker.begin() as session:
+            await confirm_removal(session, installation_id=7102, now=datetime.now(UTC))
+
+    async with committing_sessionmaker.begin() as holder:
+        await holder.execute(
+            text(f"UPDATE github_access_requests SET {change} WHERE id = :id"), {"id": request_id}
+        )
+        pid = int(await holder.scalar(text("SELECT pg_backend_pid()")))
+        task = asyncio.create_task(remove())
+        try:
+            await wait_until_blocked_by(
+                db_committing_engine, pid=pid, finished=task.done, label="removal to wait"
+            )
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+    async with hang_limit("removal to finish"):
+        await task
+    async with committing_sessionmaker() as session:
+        row = await lookup_request(session, request_id=request_id)
+    assert row is not None and row.status == status

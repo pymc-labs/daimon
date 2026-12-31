@@ -458,7 +458,7 @@ async def test_request_collects_repos_and_is_asker_bound(db_session: AsyncSessio
             ability="read",
             admin_status="recent",
         ).text
-        == "An admin was already asked. You'll see it here when it's done."
+        == "The request was posted without notifying an admin."
     )
     assert await record_delivery(
         db_session,

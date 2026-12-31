@@ -55,6 +55,7 @@ from daimon.testing.factories import (
     make_github_repo_facts,
     make_tenant_github_repo,
 )
+from daimon.testing.sim.slack import SlackAPI
 from mux.errors import ProviderError
 from pydantic import HttpUrl, SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
@@ -333,7 +334,7 @@ async def test_continued_private_turn_calls_the_request_tool(
         assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
 
     results: list[Any] = []
-    sent: list[dict[str, Any]] = []
+    slack_api = SlackAPI(team=_TEAM)
     runtime = McpRuntime(
         session_factory=scene.runtime.sessionmaker,
         client=chat.rooms.turns.anthropic,
@@ -362,10 +363,12 @@ async def test_continued_private_turn_calls_the_request_tool(
             async def slack_call(
                 _client: AsyncWebClient, api_method: str, **kwargs: Any
             ) -> dict[str, Any]:
-                if api_method in {"chat.postEphemeral", "chat.postMessage", "chat.update"}:
-                    sent.append({"method": api_method, **kwargs})
-                    return {"ok": True, "ts": "9101", "message_ts": "9101"}
-                raise AssertionError(f"unexpected Slack call: {api_method}")
+                answer = await slack_api.handle(
+                    httpx.Request(
+                        "POST", f"https://slack.com/api/{api_method}", json=kwargs.get("json") or {}
+                    )
+                )
+                return answer.json()
 
             with patch.object(AsyncWebClient, "api_call", slack_call):
                 results.append(
@@ -419,6 +422,8 @@ async def test_continued_private_turn_calls_the_request_tool(
         patch.object(httpx.AsyncHTTPTransport, "handle_async_request", app_request),
     ):
         assert ANSWER in "\n".join(await chat.poll())
+    assert slack_api.violations == []
+    sent = [post for _, post in slack_api.posts]
     assert len(results) == 1 and results[0].status == expected
     assert "✓ An admin added this repo. helper is continuing." in "\n".join(
         reached(scene, "D_MEMBER")
@@ -449,6 +454,7 @@ async def test_continued_private_turn_calls_the_request_tool(
         assert len(open_rows) == 1 and open_rows[0].waits_for == "person"
     else:
         assert sent == [] and open_rows == []
+    assert all("Server: Sim" in str(post) and f"Repo: {SITE}" in str(post) for post in sent), sent
 
 
 async def test_what_happens_to_a_request_reaches_the_requesters_direct_message(

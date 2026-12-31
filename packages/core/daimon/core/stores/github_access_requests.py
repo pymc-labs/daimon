@@ -603,6 +603,21 @@ async def ready_and_continue(
     return True
 
 
+class RequestTransitionRefused(Exception):
+    """A request could not move on after its decision was written; the transaction rolls back.
+
+    Not a `ValueError`: callers show those to people and may commit what came before.
+    """
+
+
+async def continue_or_abort(
+    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, now: datetime
+) -> None:
+    """`ready_and_continue` for a caller that has already written on the decision."""
+    if not await ready_and_continue(session, tenant_id=tenant_id, request_id=request_id, now=now):
+        raise RequestTransitionRefused(f"GitHub request {request_id} did not become ready")
+
+
 async def claim_due_expiry_group(
     session: AsyncSession,
     *,
