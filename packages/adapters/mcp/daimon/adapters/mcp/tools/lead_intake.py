@@ -72,6 +72,7 @@ from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
     FIXED_SENTENCES,
+    REFUSED_OTHERWISE,
     FailedForNow,
     IntakeAccess,
     IntakeService,
@@ -1147,7 +1148,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         try:
             parsed = parse_draft(_step_draft(draft))
         except SubmitRefused as exc:
-            raise ToolError(exc.sentence) from None
+            raise ToolError(refusal_words(exc.code) or REFUSED_OTHERWISE) from None
         async with (
             _in_words(),
             service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake,

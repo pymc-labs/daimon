@@ -1173,12 +1173,17 @@ async def test_a_marked_deciding_step_still_reads_its_tools_fixed_words(
             True,
             "Set classification to consulting, project, other or needs_person, then submit again.",
         )
-        assert await world.mcp(
+        refused, text = await world.mcp(
             "step", "lead_intake_decide", **call, draft={"reason": "ordinary"}
-        ) == (True, "Tool call failed (ToolError).")
+        )
+        assert (refused, text) == (
+            True,
+            "The draft has the wrong form. Send it as the tool describes.",
+        )
+        assert "classification" not in text
         assert await world.mcp(
-            "step", "lead_intake_decide", **call, draft={**draft, "reason": [marker]}
-        ) == (True, "Tool call failed (ToolError).")
+            "step", "lead_intake_decide", **{**call, "step": "not-a-uuid"}, draft=draft
+        ) == (True, "The mail tool arguments are invalid.")
 
         async def gone(path: str) -> None:
             if path == "messages/m-own":

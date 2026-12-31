@@ -298,6 +298,13 @@ def test_mail_tools_declare_every_fixed_reply() -> None:
             if isinstance(value, str):
                 return {value}
             return {text for value in assignments[node.id] for text in texts(value, assignments)}
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            return {text for value in node.values for text in texts(value, assignments)}
+        if isinstance(node, ast.Call) and ast.unparse(node) == "refusal_words(exc.code)":
+            # parse_draft raises draft_invalid when it cannot read the draft.
+            reply = lead_intake.refusal_words("draft_invalid")
+            assert reply == "The draft has the wrong form. Send it as the tool describes."
+            return {reply}
         if isinstance(node, ast.IfExp):
             return texts(node.body, assignments) | texts(node.orelse, assignments)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
@@ -338,13 +345,24 @@ def test_mail_tools_declare_every_fixed_reply() -> None:
             if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
         }
 
+        service_refusals = {
+            statement
+            for node in nodes
+            if isinstance(node, ast.If) and ast.unparse(node.test) == "exc.code in _DRAFT_REFUSALS"
+            for statement in node.body
+        }
         for node in nodes:
             if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
                 continue
             if not isinstance(node.exc.func, ast.Name) or node.exc.func.id != "ToolError":
                 continue
             (arg,) = node.exc.args
-            if ast.unparse(arg) == "exc.sentence":
+            if node in service_refusals and ast.unparse(arg) == "exc.sentence":
+                # These service decisions use the default sentence for their refusal code.
+                assert all(
+                    lead_intake.SubmitRefused(code).sentence in lead_intake.MAIL_TOOL_REPLIES
+                    for code in lead_intake._DRAFT_REFUSALS  # pyright: ignore[reportPrivateUsage]
+                )
                 continue
             if isinstance(arg, ast.Name) and arg.id == "WORKFLOW_REFUSED":
                 # This is a refusal code. _in_words converts it before the filter sees it.
