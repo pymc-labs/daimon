@@ -56,12 +56,19 @@ MAX_LISTING_PAGE_BYTES = 8 * 1024 * 1024
 A page of 1,000 entries, which it honours, was 258 KB (observed 2026-12-25)."""
 PATH_NOT_FOUND = "path_not_found"
 """The `native_code` of a `not_found` for a path in an environment that does exist."""
+UNSAFE_IDENTITY = "unsafe_identity"
+"""The `native_code` of a checked create whose reply gave an id holding a secret."""
 log = logging.getLogger(__name__)
 type Object = dict[str, JsonValue]
 
 
 class DispatchCheck(Protocol):
-    """Raise ContainmentRefused to stop the run. Report only ids, kinds, counts or digests."""
+    """Raise ContainmentRefused to stop the run. Report only ids, kinds, counts or digests.
+
+    A create made for no session (a self-hosted environment) has no `dispatch_facts`.
+    `made` must not raise for it: the environment's one-time key is returned once, and
+    a raise here loses it.
+    """
 
     async def session(self, session_id: str) -> None: ...
     async def request(self, final: Mapping[str, JsonValue]) -> None: ...
@@ -88,6 +95,8 @@ class DispatchCompletion:
     """Keep a post-acceptance failure until the driver records the provider id."""
 
     error: Exception | asyncio.CancelledError | None = None
+    accepted: bool = False
+    """A checked create returned a safe interaction id and reported it."""
     identity_only: bool = False
 
     def finish(self) -> None:
@@ -841,6 +850,14 @@ def _listed_size(entry: Object) -> int | None:
     return int(size)
 
 
+def _reply_fields(response: httpx.Response) -> Object:
+    """A reply's own fields, or none: the normal decoder reports a malformed reply."""
+    try:
+        return object_value(cast(JsonValue, response.json()))
+    except ValueError:
+        return {}
+
+
 class SDKTransport:
     """Caller supplies a no-retry SDK client; no keys or raw SDK values leave this boundary.
 
@@ -904,6 +921,16 @@ class SDKTransport:
         if driver_completion is None:
             completion.finish()
         return result
+
+    def _reportable(self, identity: JsonValue, response: httpx.Response) -> str | None:
+        """The id a reply gave, None when it gave none; one holding a secret is refused."""
+        if not isinstance(identity, str) or not identity:
+            return None
+        api_key = response.request.headers.get("x-goog-api-key")
+        secrets = {*self._storage_tokens, *self._mcp_tokens, *([api_key] if api_key else [])}
+        if any(secret in identity for secret in secrets):
+            raise ProviderError("upstream", retryable=False, native_code=UNSAFE_IDENTITY)
+        return identity
 
     async def _made(
         self,
@@ -979,12 +1006,12 @@ class SDKTransport:
         tail = f"/files/{quote(path)}" if path else ""
         return f"{prefix}/{self._raw.api_version}/environments/{name}{tail}"
 
-    async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
-        body = dict(config)
+    async def _create_environment[T](self, body: Object, read: Callable[[Object], T]) -> T:
+        """Post one environment and `read` its reply; a check learns the id first."""
         if self.dispatch_check is not None:
             await self.dispatch_check.environment(body)
 
-        async def create() -> str:
+        async def create() -> T:
             response = await provider_call(
                 self._raw.post(
                     f"/{self._raw.api_version}/environments",
@@ -994,32 +1021,27 @@ class SDKTransport:
                 )
             )
             try:
-                identity = string(object_value(cast(JsonValue, response.json()))["id"])
+                answer = object_value(cast(JsonValue, response.json()))
+                if self.dispatch_check is not None:
+                    identity = self._reportable(answer.get("id"), response)
+                    if identity is not None:
+                        await self._made("environment", identity, response)
+                return read(answer)
             except (KeyError, ValueError, TypeError):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="malformed_environment"
                 ) from None
-            await self._made("environment", identity, response)
-            return identity
 
         return await self._finish_create(create())
 
+    async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
+        return await self._create_environment(dict(config), lambda made: string(made["id"]))
+
     async def create_self_hosted_environment(self) -> tuple[str, str]:
-        response = await provider_call(
-            self._raw.post(
-                f"/{self._raw.api_version}/environments",
-                cast_to=httpx.Response,
-                body={"mode": "self_hosted"},
-                options={"headers": {"Api-Revision": API_REVISION}},
-            )
+        return await self._create_environment(
+            {"mode": "self_hosted"},
+            lambda made: (string(made["id"]), string(made["environment_key"])),
         )
-        try:
-            made = object_value(cast(JsonValue, response.json()))
-            return string(made["id"]), string(made["environment_key"])
-        except (KeyError, ValueError, TypeError):
-            raise ProviderError(
-                "upstream", retryable=False, native_code="malformed_environment"
-            ) from None
 
     async def upload_archive(
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
@@ -1231,37 +1253,46 @@ class SDKTransport:
                         extra_headers={"Api-Revision": API_REVISION},
                     )
                 )
+
+            async def decoded() -> Object:
+                if protected:
+                    return self._protected_interaction(response.http_response)
+                parsed = await response.parse()
+                return object_value(
+                    cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
+                )
+
             created: Object | None = None
             if self.dispatch_check is not None:
                 # Learn the id before interpreting any other response fields.
                 http_response = response.http_response
-                try:
-                    answer = object_value(cast(JsonValue, http_response.json()))
-                except ValueError:
-                    answer = {}  # Let the normal decoder report a malformed reply.
-                accepted_id = answer.get("id")
-                secrets = self._storage_tokens | self._mcp_tokens
-                api_key = http_response.request.headers.get("x-goog-api-key")
-                if (
-                    isinstance(accepted_id, str)
-                    and accepted_id
-                    and not any(secret in accepted_id for secret in secrets)
-                    and (not api_key or api_key not in accepted_id)
-                ):
-                    await self._made("interaction", accepted_id, http_response)
+                answer = _reply_fields(http_response)
+                accepted_id = self._reportable(answer.get("id"), http_response)
+                if accepted_id is not None:
                     acceptance = _dispatch_completion.get()
                     assert acceptance is not None, "checked create owns a completion"
-                    if acceptance.error is not None:
+                    await self._made("interaction", accepted_id, http_response)
+                    acceptance.accepted = True
+                    try:
+                        environment = self._reportable(answer.get("environment_id"), http_response)
+                        if environment is not None and environment != bounded.get("environment"):
+                            await self._made("environment", environment, http_response)
+                        if acceptance.error is None:
+                            reply = await decoded()
+                            if not isinstance(status := reply.get("status"), str) or not status:
+                                raise ProviderError(
+                                    "upstream", retryable=False, native_code="malformed_interaction"
+                                )
+                            created = reply
+                    except Exception as error:
+                        if acceptance.error is None:
+                            acceptance.error = error
+                    if created is None:
                         # The accepted id is enough to account and journal the send.
                         acceptance.identity_only = True
                         created = {"id": accepted_id}
-            if created is None and protected:
-                created = self._protected_interaction(response.http_response)
-            elif created is None:
-                parsed = await response.parse()
-                created = object_value(
-                    cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
-                )
+            if created is None:
+                created = await decoded()
             identity = created.get("id")
             if token is not None and isinstance(identity, str) and identity:
                 # Keyed to the accepted interaction, so it can clear only that echo later.
@@ -1282,6 +1313,11 @@ class SDKTransport:
                 extra_headers={"Api-Revision": API_REVISION},
             )
         )
+        if self.dispatch_check is not None:
+            # The driver records both ids, so neither may hold a secret.
+            answer = _reply_fields(response.http_response)
+            self._reportable(answer.get("id"), response.http_response)
+            self._reportable(answer.get("environment_id"), response.http_response)
         if self._protects(interaction_id):
             return self._protected_interaction(response.http_response, interaction_id)
         parsed = await response.parse()

@@ -1,5 +1,6 @@
 """Explicit host Flash policy; no client creation, retry or implicit selection."""
 
+import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -235,16 +236,24 @@ class FlashTransport:
             # context-local, and a shielded task would clear only its own copy. A
             # create cancelled once still completes this await.
             unwinding = sys.exc_info()[1]
+            # Not `unwinding`, which also sees an exception the caller is handling.
+            accepted = completion.accepted and receipt.outcome == "accepted"
             try:
                 await self.accounting.after_attempt(receipt=receipt)
-            except Exception:
+            except asyncio.CancelledError as error:
+                if not accepted:
+                    raise
+                # As during the create: the driver saves the id, then the cancel goes on.
+                completion.error = error
+            except Exception as error:
                 # A failed receipt never replaces a cancel or timeout in flight (the
                 # hold stays for the TTL). Preserve a deferred acceptance error
                 # so the driver still receives the id and can save it.
-                if completion.error is None and (
-                    unwinding is None or isinstance(unwinding, ProviderError)
-                ):
-                    raise
+                if completion.error is None:
+                    if accepted:
+                        completion.error = error
+                    elif unwinding is None or isinstance(unwinding, ProviderError):
+                        raise
                 log.warning(
                     "gemini_attempt_receipt_failed attempt=%s outcome=%s",
                     attempt,

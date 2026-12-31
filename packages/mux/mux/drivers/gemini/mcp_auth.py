@@ -20,7 +20,7 @@ MCPSecretResolver = Callable[[Scope, str, str], Awaitable[str]]
 GCSSecretResolver = Callable[[Scope, tuple[str, ...]], Awaitable[str]]
 type Object = dict[str, JsonValue]
 _REF = re.compile(r"[A-Za-z0-9_.:/-]{1,128}\Z")
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
+MCP_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
 # Gemini rejects any other mcp_server name on every interaction read:
 # "MCP server name must be lowercase and snake case".
 _SERVER_NAME = re.compile(r"[a-z][a-z0-9_]{0,127}\Z")
@@ -100,7 +100,7 @@ def compile_mcp(connections: Sequence[MCPConnection], *, enabled: bool) -> list[
         if (
             connection.transport != "streamable_http"
             or not destination(connection.url)
-            or not _NAME.fullmatch(connection.name)
+            or not MCP_NAME.fullmatch(connection.name)
         ):
             refuse("https_mcp_destination")
         name = native_server_name(connection.name)
@@ -126,7 +126,9 @@ def compile_mcp(connections: Sequence[MCPConnection], *, enabled: bool) -> list[
                 set(policy) != {"allowed_tools"}
                 or not isinstance(allowed, list)
                 or not allowed
-                or any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in allowed)
+                or any(
+                    not isinstance(name, str) or not MCP_NAME.fullmatch(name) for name in allowed
+                )
                 or len(set(str(name) for name in allowed)) != len(allowed)
             ):
                 refuse("mcp_tool_policy")

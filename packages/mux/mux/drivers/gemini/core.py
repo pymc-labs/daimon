@@ -71,6 +71,7 @@ from mux.drivers.gemini.bundles import (
 )
 from mux.drivers.gemini.mcp_auth import (
     LEGACY_SERVER_NAME,
+    MCP_NAME,
     GCSSecretResolver,
     MCPSecretResolver,
     active_mcp_connections,
@@ -100,6 +101,7 @@ from mux.drivers.gemini.storage import (
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
     NO_TOOLS_TOOL,
+    UNSAFE_IDENTITY,
     DispatchCheck,
     DispatchFacts,
     EnvironmentTransport,
@@ -159,7 +161,8 @@ def contained_tools(spec: SessionSpec) -> Object | None:
     if not isinstance(value, dict) or any(
         not name
         or not isinstance(tools, list)
-        or any(not isinstance(tool, str) or not tool for tool in tools)
+        or any(not isinstance(tool, str) or not MCP_NAME.fullmatch(tool) for tool in tools)
+        or len(set(map(str, tools))) != len(tools)
         for name, tools in value.items()
     ):
         raise ValueError("contained_tools must map server names to lists of tool names")
@@ -1138,7 +1141,11 @@ class GeminiSessions(Base):
                     with dispatching(facts) as completion:
                         made = await environments.create_environment(config)
                 except ProviderError as error:
-                    if error.retryable or (needs_environment and not pending):
+                    if (
+                        error.retryable
+                        or error.native_code == UNSAFE_IDENTITY
+                        or (needs_environment and not pending)
+                    ):
                         raise
                     log.warning("gemini_environment_create_refused category=%s", error.category)
                     async with self._storage.transaction(
@@ -1341,7 +1348,7 @@ class GeminiSessions(Base):
                 with dispatching(facts) as completion:
                     made = await environments.create_environment(config)
             except ProviderError as error:
-                if error.retryable:
+                if error.retryable or error.native_code == UNSAFE_IDENTITY:
                     raise
                 log.warning("gemini_environment_create_refused category=%s", error.category)
                 return False
@@ -1507,11 +1514,12 @@ class GeminiEvents(Base):
             selected = record.interaction_models.get(interaction) or self._model_for_interaction(
                 interaction
             )
-            if selected is None or selected.provider != "gemini":
+            if selected is not None and selected.provider == "gemini":
+                record.interaction_models[interaction] = selected
+            elif observe:
                 raise ProviderError(
                     "upstream", retryable=False, native_code="unknown_selected_model"
                 )
-            record.interaction_models[interaction] = selected
         record.current, record.root = interaction, root
         record.interactions[interaction] = root
         for index, input_ in enumerate(events):
@@ -1535,6 +1543,18 @@ class GeminiEvents(Base):
                 )
         if observe:
             self._observe(record, raw, root)
+            return
+        # Only the id is known: the run is live until a read says otherwise.
+        session = record.session
+        refs = {**session.binding.native_refs, "interaction": interaction}
+        record.session = session.model_copy(
+            update={
+                "binding": session.binding.model_copy(update={"native_refs": refs}),
+                "state": "running",
+                "active_root_turn": root,
+                "required_actions": (),
+            }
+        )
 
     async def send(
         self,
@@ -1822,9 +1842,22 @@ class GeminiEvents(Base):
             dispatched = getattr(self._transport, "mount_echo_digests", None)
             if dispatched is not None and (sent := dispatched(interaction)):
                 record.mount_echo_digests[interaction] = sorted(sent)
-            self._accept(record, raw, root, events, observe=observe)
-            record.unknown_delivery = False
-            record.sends[key] = scope.principal_id, digest, receipt
+            # A checked reply is observed on a copy: a defect found halfway leaves nothing behind.
+            accepted = copy.deepcopy(record) if completion.accepted and observe else record
+            try:
+                self._accept(accepted, raw, root, events, observe=observe)
+            except Exception as error:
+                if not completion.accepted or not observe:
+                    raise
+                # A checked run was accepted and reported: keep its id, then surface the defect.
+                if completion.error is None:
+                    completion.error = error
+                accepted = record
+                self._accept(accepted, raw, root, events, observe=False)
+            accepted.unknown_delivery = False
+            accepted.sends[key] = scope.principal_id, digest, receipt
+            if accepted is not record:
+                records.sessions[session.id] = accepted
         completion.finish()
         return receipt
 
