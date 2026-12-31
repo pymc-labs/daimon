@@ -171,13 +171,18 @@ def _sdk_cause(error: BaseException) -> AnthropicError | None:
     return None
 
 
+def retry_after_seconds(error: APIStatusError) -> float | None:
+    headers = error.response.headers
+    return parse_retry_after(headers, now=_server_now(headers))
+
+
 def _classify_status(error: APIStatusError) -> MutationFailure:
     status = error.status_code
     reason = f"http_{status}"
     headers = error.response.headers
     server_forbids_retry = headers.get("x-should-retry") == "false"
     if status == 429:
-        retry_after = parse_retry_after(headers, now=_server_now(headers))
+        retry_after = retry_after_seconds(error)
         retryable = (
             retry_after is not None
             and not server_forbids_retry

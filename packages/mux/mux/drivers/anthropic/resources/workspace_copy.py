@@ -8,9 +8,11 @@ supplied by the host's operator authorization.
 """
 
 from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
+from json import JSONDecodeError
 from typing import Protocol, cast
 
-from anthropic import AsyncAnthropic
+from anthropic import APIError, APIResponseValidationError, APIStatusError, AsyncAnthropic
 from anthropic.types.beta.agent_create_params import AgentCreateParams
 from anthropic.types.beta.agent_update_params import AgentUpdateParams
 from anthropic.types.beta.environment_create_params import EnvironmentCreateParams
@@ -22,12 +24,29 @@ from pydantic import BaseModel, JsonValue
 from mux.contracts.ids import Scope
 from mux.drivers.anthropic.resources._errors import provider_call, provider_iter
 from mux.drivers.anthropic.resources.skills import AnthropicSkillVersions
+from mux.drivers.anthropic.transport import (
+    classify_mutation_failure,
+    mutation_client,
+    retry_after_seconds,
+)
 from mux.errors import ScopeViolation
+from mux.state.mutation_retry import MutationFailure
 
 WORKSPACE_COPY_AUTHORIZATION = "workspace-move"
 
 Json = dict[str, JsonValue]
 Files = Sequence[tuple[str, bytes]]
+
+
+@dataclass(frozen=True)
+class MemoryStoreDeleteAttempt:
+    """Evidence from one provider request, before any follow-up reads."""
+
+    confirmed: bool
+    transmission_confirmed: bool
+    failure: MutationFailure | None = None
+    retry_after_s: float | None = None
+    in_use: bool = False
 
 
 class WorkspaceCopy(Protocol):
@@ -61,7 +80,9 @@ class WorkspaceCopy(Protocol):
     async def update_memory_store(
         self, scope: Scope, store_id: str, payload: Mapping[str, JsonValue]
     ) -> Json: ...
-    async def delete_memory_store(self, scope: Scope, store_id: str) -> bool: ...
+    async def delete_memory_store(
+        self, scope: Scope, store_id: str
+    ) -> MemoryStoreDeleteAttempt: ...
     def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
     def memory_digests(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
     async def create_memory(self, scope: Scope, store_id: str, path: str, content: str) -> None: ...
@@ -202,12 +223,34 @@ class AnthropicWorkspaceCopy:
             await provider_call(self._client.beta.memory_stores.update(store_id, **params))
         )
 
-    async def delete_memory_store(self, scope: Scope, store_id: str) -> bool:
+    async def delete_memory_store(self, scope: Scope, store_id: str) -> MemoryStoreDeleteAttempt:
         self._authorize(scope)
-        answer = await provider_call(self._client.beta.memory_stores.delete(store_id))
-        return (
-            getattr(answer, "id", None) == store_id
-            and getattr(answer, "type", None) == "memory_store_deleted"
+        client = mutation_client(self._client, single_attempt=True)
+        try:
+            answer = await client.beta.memory_stores.delete(store_id)
+        except JSONDecodeError:
+            # The SDK received a response, but its body did not confirm an ID.
+            return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=True)
+        except APIError as error:
+            failure = classify_mutation_failure(error)
+            replied = isinstance(error, APIStatusError)
+            return MemoryStoreDeleteAttempt(
+                confirmed=False,
+                transmission_confirmed=isinstance(
+                    error, (APIStatusError, APIResponseValidationError)
+                ),
+                failure=failure,
+                retry_after_s=retry_after_seconds(error) if replied else None,
+                in_use=replied
+                and error.status_code in (400, 409)
+                and "in use" in str(error).lower(),
+            )
+        return MemoryStoreDeleteAttempt(
+            confirmed=(
+                getattr(answer, "id", None) == store_id
+                and getattr(answer, "type", None) == "memory_store_deleted"
+            ),
+            transmission_confirmed=True,
         )
 
     async def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]:

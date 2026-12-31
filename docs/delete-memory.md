@@ -48,8 +48,9 @@ those tagged with an unknown workspace.
 Before each provider or own-memory deletion, apply checks that all three
 switches remain off and locked, no erasure or retirement work is pending, and
 the inventory is at most 24 hours old. Provider requests follow a fresh fetch
-and a final database check of ownership and pending work. They use no automatic
-retries. A request already sent cannot be rechecked.
+and a final database check of ownership and pending work. Each request gets
+one attempt with redirects disabled. The command waits for any retry delay
+the provider asks for before making another request.
 
 Daimon's own memory files are deleted before their store rows. Under the store
 lock, a file belonging to another workspace blocks deletion of the entire store.
@@ -57,11 +58,14 @@ The command lists that store for review. Work absent from the approved file
 stays untouched and requires another inventory.
 
 Apply clears the pointer only if it still names the requested store and the
-provider confirms that store's deletion. If the reply is uncertain, apply fetches
-the requested ID again. A not-found result after the request also permits the
-conditional clear. A store that still exists goes on the review list. Other
-missing-store rows stay for a person to review, including any row left by an
-interrupted run.
+provider confirms that store's deletion. If the reply is uncertain, an exact
+fetch and a fresh full listing must both show the store is absent.
+
+A rejected request or a store that still appears leaves the pointer in place.
+The command reports failed checks and deletes and lists uncertain stores for
+review. It continues with independent stores and exits with an error if work
+failed. Other missing-store rows stay for a person to review, including any
+row left by an interrupted run.
 
 To clear one reviewed row, type the store ID printed by the dry run:
 
@@ -81,8 +85,10 @@ means the new file was saved, but durability was not confirmed. If the file
 cannot load, take a new inventory and review any missing-store rows manually.
 
 Verify reads the database again, fetches approved IDs, and makes a separate
-full provider listing. It fails while selected pointer rows, owned stores or
-Daimon's own memory rows remain. Stores kept outside the selected workspace do
+full provider listing. That listing must exclude every approved store ID and
+every inventoried pointer's store ID in scope, including manually cleared
+pointers. Verification also fails while selected pointer rows, owned stores
+or Daimon's own memory rows remain. Stores kept outside the selected workspace do
 not fail a one-workspace verify. If the final listing fails after deletions,
 apply reports confirmed deletions and what remains by category. If the recovery
 listing also fails, apply reports the remaining counts as unknown.

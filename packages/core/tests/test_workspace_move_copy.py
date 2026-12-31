@@ -365,3 +365,98 @@ async def test_recopy_reads_a_store_text_only_when_its_hashes_changed() -> None:
         ("/notes/a.md", "alpha, edited"),
         ("/notes/b.md", "beta"),
     ], "the copy holds the edited text"
+
+
+@pytest.mark.parametrize(
+    "reply", ["malformed_deleted", "invalid_json_deleted", "malformed_kept", "redirect"]
+)
+async def test_retire_dropped_copy_uses_one_request_and_reconciles_the_missing_copy(
+    reply: str,
+) -> None:
+    from daimon.core.workspace_move_copy import (
+        SourceInventory,
+        copy_deployment,
+        retire_dropped_copies,
+    )
+    from mux.testing.drivers.anthropic.ma import combine_handlers
+
+    state = FakeMemoryStoreState()
+    memory = make_fake_memory_store_handler(state)
+    empty_routes = MARouter()
+    empty_routes.add_agent_list()
+    empty_routes.add_environment_list()
+    empty_routes.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    fallback = combine_handlers(memory, empty_routes.dispatch)
+    source = combine_handlers(make_fake_memory_store_handler(), empty_routes.dispatch)
+    requested = ""
+    other_id = ""
+    deletes: list[str] = []
+
+    def at_transport(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            deletes.append(request.url.path.rsplit("/", 1)[-1])
+            if request.url.path.endswith("/" + requested):
+                if reply == "redirect":
+                    return httpx.Response(
+                        307, headers={"Location": f"/v1/memory_stores/{other_id}"}
+                    )
+                if reply in {"malformed_deleted", "invalid_json_deleted"}:
+                    response = memory(request)
+                    assert response.status_code == 200
+                if reply == "invalid_json_deleted":
+                    return httpx.Response(
+                        200, content=b"{", headers={"Content-Type": "application/json"}
+                    )
+                return httpx.Response(200, json={"id": other_id, "type": "memory_store_deleted"})
+        return fallback(request)
+
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with (
+        build_fake_anthropic(at_transport) as base_client,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(at_transport), follow_redirects=True
+        ) as http,
+    ):
+        client = base_client.with_options(http_client=http)
+        requested = (await client.beta.memory_stores.create(name="DROP")).id
+        other_id = (await client.beta.memory_stores.create(name="KEEP")).id
+        workspace = Workspace.of(client)
+        row = WorkspaceMoveMapRow(
+            kind="memory_store", old_id="memstore_source", new_id=requested, source_version=None
+        )
+        empty = SourceInventory(
+            agents=[], environments=[], memory_stores=[], skill_ids=[], not_live={}
+        )
+        report = CopyReport()
+        if reply in {"malformed_kept", "redirect"}:
+            with pytest.raises(WorkspaceMoveError):
+                await retire_dropped_copies(
+                    workspace, empty, copies=[row], record=record, report=report
+                )
+            assert set(state.stores) == {requested, other_id}
+            assert recorded == []
+            assert report.retired == {}
+        else:
+            await retire_dropped_copies(
+                workspace, empty, copies=[row], record=record, report=report
+            )
+            assert set(state.stores) == {other_id}
+            assert [item.source_version for item in recorded] == ["deleted"]
+            assert report.retired == {"memory_store": 1}
+            async with build_fake_anthropic(source) as source_client:
+                _, rerun = await copy_deployment(
+                    Workspace.of(source_client),
+                    workspace,
+                    tenant_ids=set(),
+                    referenced_ids=[],
+                    copies=recorded[:],
+                    record=record,
+                    progress=lambda _: None,
+                )
+            assert rerun.retired == {}
+            assert len(recorded) == 1
+        assert deletes == [requested]

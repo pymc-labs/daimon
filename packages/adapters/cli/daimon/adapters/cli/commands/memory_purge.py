@@ -7,6 +7,7 @@ for another precondition check.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -19,11 +20,12 @@ from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, cast
 
 import typer
-from anthropic import APIError, NotFoundError
+from anthropic import APIError, APIStatusError, NotFoundError
 from anthropic.types.beta import BetaManagedAgentsMemoryStore
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -45,7 +47,12 @@ from daimon.core.stores.memory_purge import (
     selfhosted_entries,
     workspace_ids,
 )
-from daimon.core.workspace_move_copy import Workspace
+from daimon.core.workspace_move_copy import (
+    Workspace,
+    memory_store_deletion_outcome,
+    resolve_memory_store_deletion,
+)
+from mux.drivers.anthropic import MemoryStoreDeleteAttempt, retry_after_seconds
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -111,6 +118,22 @@ def _selected(workspace_id: uuid.UUID | None, all_workspaces: bool) -> str | Non
     if (workspace_id is None) == (not all_workspaces):
         raise PurgeRefused("Choose --workspace-id or --all-workspaces, but not both.")
     return str(workspace_id) if workspace_id is not None else None
+
+
+def _new_progress() -> dict[str, int]:
+    return dict.fromkeys(
+        (
+            "provider_attempted",
+            "provider_sent",
+            "provider_confirmed",
+            "provider_failed",
+            "provider_uncertain",
+            "provider_in_use",
+            "rows_cleared",
+            "own_deleted",
+        ),
+        0,
+    )
 
 
 def _deletion_summary() -> str:
@@ -278,15 +301,16 @@ def _save_observations(path: Path, data: dict[str, Any], snapshot: dict[str, Any
 
 class _Provider:
     def __init__(self, rt: CliRuntime) -> None:
-        self.workspace = Workspace.of(rt.anthropic)
-        self.delete_workspace = Workspace.of(rt.anthropic.with_options(max_retries=0))
+        self.workspace = Workspace.of(rt.anthropic.with_options(max_retries=0))
         self.next_at = 0.0
+
+    def defer(self, retry_after: float | None) -> None:
+        if retry_after is not None:
+            self.next_at = max(self.next_at, time.monotonic() + retry_after)
 
     async def pace(self) -> None:
         remaining = self.next_at - time.monotonic()
         if remaining > 0:
-            import asyncio
-
             await asyncio.sleep(remaining)
         self.next_at = time.monotonic() + _MIN_REQUEST_INTERVAL
 
@@ -294,7 +318,9 @@ class _Provider:
         await self.pace()
         try:
             return await self.workspace.memory_stores(include_archived=True)
-        except APIError as exc:
+        except (APIError, json.JSONDecodeError) as exc:
+            if isinstance(exc, APIStatusError):
+                self.defer(retry_after_seconds(exc))
             raise PurgeRefused(
                 f"The provider listing failed. This run has {_deletion_summary()}."
             ) from exc
@@ -303,26 +329,43 @@ class _Provider:
         await self.pace()
         try:
             found = await self.workspace.memory_store(store_id)
-        except NotFoundError:
-            return "not_found", None
-        except APIError:
-            return "error", None
+        except (APIError, json.JSONDecodeError) as exc:
+            if isinstance(exc, APIStatusError):
+                self.defer(retry_after_seconds(exc))
+            return ("not_found" if isinstance(exc, NotFoundError) else "error"), None
         if found.id != store_id:
-            raise PurgeRefused(
-                f"The provider returned a different store id. This run has {_deletion_summary()}."
-            )
+            return "wrong_id", None
         return "found", found
 
-    async def delete(self, store_id: str) -> bool:
-        # The caller has paced, fetched the exact id, and checked preconditions.
-        # No controlled wait belongs between that check and this request.
-        progress = _PROGRESS.get()
-        if progress is not None:
-            progress["provider_sent"] += 1
-        confirmed = await self.delete_workspace.delete_memory_store(store_id)
-        if confirmed and progress is not None:
-            progress["provider_confirmed"] += 1
-        return confirmed
+    async def fetched(self, store_id: str) -> bool | None:
+        status, _ = await self.fetch(store_id)
+        return _fetch_presence(status)
+
+    async def listed(self, store_id: str) -> bool | None:
+        try:
+            return store_id in _unique_listing(await self.list())
+        except PurgeRefused:
+            return None
+
+    async def delete(self, store_id: str) -> MemoryStoreDeleteAttempt:
+        # Pacing and all provider reads precede the final database proof.
+        attempt = await self.workspace.delete_memory_store(store_id)
+        self.defer(attempt.retry_after_s)
+        return attempt
+
+
+def _fetch_presence(status: str) -> bool | None:
+    if status == "found":
+        return True
+    if status == "not_found":
+        return False
+    return None
+
+
+_FETCH_FAILURES = {
+    "error": "provider fetch failed",
+    "wrong_id": "provider returned a different store id",
+}
 
 
 def _metadata_workspace(store: BetaManagedAgentsMemoryStore) -> str | None:
@@ -384,8 +427,6 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
     fetched: dict[str, tuple[str, BetaManagedAgentsMemoryStore | None]] = {}
     for store_id in sorted(set(listed) | {row["store_id"] for row in rows}):
         fetched[store_id] = await provider.fetch(store_id)
-        if fetched[store_id][0] == "error":
-            raise PurgeRefused(f"A provider fetch failed. This run has {_deletion_summary()}.")
     named = Counter(row["store_id"] for row in all_rows)
     targets: list[dict[str, Any]] = []
     missing: list[str] = []
@@ -396,14 +437,23 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
         group = counts[(row["tenant_id"], row["kind"])]
         group["rows"] += 1
         status, found = fetched[row["store_id"]]
+        absence = memory_store_deletion_outcome(
+            fetched=_fetch_presence(status), listed=row["store_id"] in listed
+        )
         item: dict[str, str | None]
-        if status == "not_found" and row["store_id"] in listed:
+        if status in _FETCH_FAILURES:
+            group["for_person"] += 1
+            item = _observation(
+                row["store_id"], row["tenant_id"], row["kind"], _FETCH_FAILURES[status]
+            )
+            review.append(item)
+        elif status == "not_found" and absence == "not_deleted":
             group["for_person"] += 1
             item = _observation(
                 row["store_id"], row["tenant_id"], row["kind"], "listed store returned not found"
             )
             review.append(item)
-        elif status == "not_found":
+        elif absence == "deleted":
             group["not_found_rows"] += 1
             missing.append(row["store_id"])
             item = _observation(row["store_id"], row["tenant_id"], row["kind"], "store not found")
@@ -442,12 +492,14 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
         if store_id in named:
             continue
         status, found = fetched[store_id]
-        if status != "found" or found is None:
-            if selected is None:
-                item = _observation(store_id, None, "unbound", "listed store not found on fetch")
+        if found is None:
+            owner = _metadata_workspace(listed_store)
+            if status in _FETCH_FAILURES or selected is None or owner == selected:
+                reason = _FETCH_FAILURES.get(status, "listed store not found on fetch")
+                item = _observation(store_id, owner, "unbound", reason)
                 observations.append(item)
                 review.append(item)
-                counts[("unknown", "unbound")]["for_person"] += 1
+                counts[(owner if owner in local else "unknown", "unbound")]["for_person"] += 1
             continue
         owner = _metadata_workspace(found)
         is_move = store_id in moved
@@ -570,17 +622,16 @@ def _report(snapshot: dict[str, Any], known: dict[str, int]) -> dict[str, Any]:
         "selfhosted": own,
         "missing_row_ids": snapshot["missing_row_ids"],
         "review_stores": len(snapshot["review_store_ids"]),
+        "fetch_failures": len(
+            {
+                item["store_id"]
+                for item in snapshot["for_person"]
+                if item["reason"] in _FETCH_FAILURES.values()
+            }
+        ),
         "for_person": snapshot["for_person"],
         "derived_not_approved": {"stores": 0, "rows": 0, "own_workspaces": 0},
-        "run_activity": dict(progress)
-        if progress is not None
-        else {
-            "provider_sent": 0,
-            "provider_confirmed": 0,
-            "provider_in_use": 0,
-            "rows_cleared": 0,
-            "own_deleted": 0,
-        },
+        "run_activity": dict(progress) if progress is not None else _new_progress(),
         "in_use": {"label": "known kinds only", **known},
     }
 
@@ -640,6 +691,12 @@ def _print_review(console: Console, items: list[dict[str, str | None]]) -> None:
             "  ".join(str(item[key]) for key in ("store_id", "workspace_id", "kind", "reason")),
             markup=False,
         )
+
+
+def _print_read_report(console: Console, report: dict[str, Any], *, as_json: bool) -> None:
+    print_counts(console, report, as_json=as_json)
+    if report["fetch_failures"]:
+        raise PurgeRefused("A provider fetch failed. Review the listed stores.")
 
 
 async def inventory(
@@ -713,10 +770,12 @@ async def _delete_live_target(
     data: dict[str, Any],
     selected: str | None,
     target: dict[str, Any],
-) -> bool:
+) -> MemoryStoreDeleteAttempt:
     """Finish provider reads first and send inside the final ownership session."""
     status, found = await provider.fetch(target["store_id"])
     workspace = target["workspace_id"]
+    if status in _FETCH_FAILURES:
+        raise _StoreFetchFailed(_FETCH_FAILURES[status])
     if (
         status != "found"
         or found is None
@@ -759,8 +818,8 @@ async def _clear_pointer_now(rt: CliRuntime, data: dict[str, Any], row: dict[str
     return cleared
 
 
-def _in_use(error: APIError) -> bool:
-    return getattr(error, "status_code", None) in (400, 409) and "in use" in str(error).lower()
+class _StoreFetchFailed(PurgeRefused):
+    """The final read for one candidate failed before any mutation."""
 
 
 def _record_review(snapshot: dict[str, Any], item: dict[str, str | None]) -> None:
@@ -798,17 +857,12 @@ async def apply(
 ) -> dict[str, Any]:
     selected = _selected(workspace_id, all_workspaces)
     data = _load(rt, path, selected)
-    progress = {
-        "provider_sent": 0,
-        "provider_confirmed": 0,
-        "provider_in_use": 0,
-        "rows_cleared": 0,
-        "own_deleted": 0,
-    }
+    progress = _new_progress()
     token = _PROGRESS.set(progress)
     report: dict[str, Any] | None = None
-    review_item: dict[str, str | None] | None = None
+    run_reviews: list[dict[str, str | None]] = []
     provider: _Provider | None = None
+    current: dict[str, Any] | None = None
     try:
         provider = _Provider(rt)
         snapshot = await _derive(rt, provider, selected)
@@ -822,42 +876,56 @@ async def apply(
                 f"{json.dumps(drift, sort_keys=True)}; "
                 "take a new inventory."
             )
+        run_reviews.extend(
+            item for item in snapshot["for_person"] if item["reason"] in _FETCH_FAILURES.values()
+        )
+
+        def remember_review(item: dict[str, str | None]) -> None:
+            run_reviews.append(item)
+            _record_review(snapshot, item)
+            data["observations"] = snapshot["observations"]
+
         for target in snapshot["targets"]:
+            store_id = target["store_id"]
+            row = target["row"]
+            kind = row["kind"] if row is not None else "unbound"
             try:
-                confirmed = await _delete_live_target(rt, provider, data, selected, target)
-            except APIError as exc:
-                if _in_use(exc):
-                    progress["provider_in_use"] += 1
-                    _note(path, data, "in_use", target["store_id"])
-                    continue
-                confirmed = False
-            outcome = "provider_deleted"
-            if not confirmed:
-                row = target["row"]
-                review_item = _observation(
-                    target["store_id"],
-                    target["workspace_id"],
-                    row["kind"] if row is not None else "unbound",
-                    "provider delete outcome unclear",
-                )
-                status, _ = await provider.fetch(target["store_id"])
-                if status != "not_found":
-                    _record_review(snapshot, review_item)
-                    data["observations"] = snapshot["observations"]
-                    _note(path, data, "delete_outcome_unclear", target["store_id"])
-                    raise PurgeRefused("A provider delete has an unclear outcome.")
-                review_item = None
-                outcome = "sent_then_not_found"
-                progress["provider_confirmed"] += 1
+                attempt = await _delete_live_target(rt, provider, data, selected, target)
+            except _StoreFetchFailed as exc:
+                remember_review(_observation(store_id, target["workspace_id"], kind, str(exc)))
+                _note(path, data, "provider_fetch_failed", store_id)
+                continue
+            outcome = await resolve_memory_store_deletion(
+                attempt,
+                fetch=partial(provider.fetched, store_id),
+                listing=partial(provider.listed, store_id),
+            )
+            progress["provider_attempted"] += 1
+            progress["provider_sent"] += attempt.transmission_confirmed
+            if outcome != "deleted":
+                progress["provider_failed"] += outcome == "not_deleted"
+                progress["provider_uncertain"] += outcome == "uncertain"
+                progress["provider_in_use"] += attempt.in_use
+                reason = {
+                    "not_deleted": "provider delete did not remove the store",
+                    "uncertain": "provider delete outcome unclear",
+                }[outcome]
+                if attempt.in_use:
+                    reason = "provider refused to delete a store in use"
+                remember_review(_observation(store_id, target["workspace_id"], kind, reason))
+                _note(path, data, "in_use" if attempt.in_use else f"delete_{outcome}", store_id)
+                continue
+            progress["provider_confirmed"] += 1
+            note = "provider_deleted" if attempt.confirmed else "sent_then_not_found"
             if target["row"] is not None:
                 cleared = await _clear_pointer_now(rt, data, target["row"])
-                _note(path, data, outcome, target["store_id"])
+                _note(path, data, note, target["store_id"])
                 if not cleared:
                     raise PurgeRefused(
                         "The pointer row changed after provider deletion; review it."
                     )
             else:
-                _note(path, data, outcome, target["store_id"])
+                _note(path, data, note, target["store_id"])
         approved_own = {item["workspace_id"]: item for item in data["own_counts"]}
         completed: dict[str, Counter[str]] = defaultdict(Counter)
         for entry in snapshot["own"]:
@@ -883,8 +951,9 @@ async def apply(
                 before_delete=before_delete,
             )
             if result == "foreign_files":
-                review_item = _foreign_file_review(entry)
-                _record_review(snapshot, review_item)
+                item = _foreign_file_review(entry)
+                run_reviews.append(item)
+                _record_review(snapshot, item)
                 report["for_person"] = snapshot["for_person"]
                 report["review_stores"] = len(snapshot["review_store_ids"])
                 _save_observations(path, data, snapshot)
@@ -898,10 +967,13 @@ async def apply(
             completed[workspace]["files"] += len(entry["file_ids"])
             _note(path, data, "own_store_deleted", entry["store_id"])
         final = await _derive(rt, provider, selected)
-        _save_observations(path, data, final)
+        for item in run_reviews:
+            _record_review(final, item)
         report = _report(final, await known_in_use_counts(rt.sessionmaker))
         drift = _drift(data, final)
         report["derived_not_approved"] = drift
+        current = final
+        _save_observations(path, data, final)
         if any(drift.values()):
             raise PurgeRefused("Derived work changed during apply; take a new inventory.")
         if (
@@ -910,20 +982,22 @@ async def apply(
             or final["targets"]
             or final["own"]
         ):
-            if not (progress["provider_sent"] or progress["own_deleted"]):
-                raise PurgeRefused(f"Work remains. {_remaining(final)}")
-            raise PurgeRefused("Work remains.")
+            message = "Work remains."
+            if any(item["reason"] == _FETCH_FAILURES["wrong_id"] for item in final["for_person"]):
+                message += " The provider returned a different store id."
+            if not (progress["provider_attempted"] or progress["own_deleted"]):
+                message += f" {_remaining(final)}"
+            raise PurgeRefused(message)
         _note(path, data, "apply_finished")
         return report
     except Exception as exc:
-        if not (progress["provider_sent"] or progress["own_deleted"]):
+        if not (progress["provider_attempted"] or progress["own_deleted"]):
             raise
-        current: dict[str, Any] | None = None
-        if provider is not None:
+        if provider is not None and current is None:
             try:
                 current = await _derive(rt, provider, selected)
-                if review_item is not None:
-                    _record_review(current, review_item)
+                for item in run_reviews:
+                    _record_review(current, item)
                 report = _report(current, await known_in_use_counts(rt.sessionmaker))
                 report["derived_not_approved"] = _drift(data, current)
                 if not isinstance(exc, (_StorageRefused, _DurabilityRefused)):
@@ -937,7 +1011,7 @@ async def apply(
                 "remaining": dict.fromkeys(
                     ("targets", "own_memory", "missing_rows", "review_stores")
                 ),
-                "for_person": [review_item] if review_item is not None else [],
+                "for_person": run_reviews,
             }
         message = (
             str(exc) if isinstance(exc, PurgeRefused) else "Apply stopped after a delete request."
@@ -972,14 +1046,22 @@ async def clear_missing(
         raise PurgeRefused("The store is still listed. No row was cleared.")
     if store_id not in snapshot["missing_row_ids"]:
         raise PurgeRefused("The named store is found; no row was cleared.")
-    status, _ = await provider.fetch(store_id)
-    if status != "not_found":
-        raise PurgeRefused("The named store is found or could not be checked; no row was cleared.")
-    if store_id in _unique_listing(await provider.list()):
-        raise PurgeRefused("The store is still listed. No row was cleared.")
-    if not await _clear_pointer_now(rt, data, matches[0]):
-        raise PurgeRefused("The named row changed; no row was cleared.")
-    _note(path, data, "person_cleared_missing_row", store_id)
+    outcome = await resolve_memory_store_deletion(
+        None,
+        fetch=lambda: provider.fetched(store_id),
+        listing=lambda: provider.listed(store_id),
+    )
+    if outcome == "not_deleted":
+        raise PurgeRefused("The store is still listed or found. No row was cleared.")
+    if outcome == "uncertain":
+        raise PurgeRefused("The store's absence could not be checked. No row was cleared.")
+    token = _PROGRESS.set(_new_progress())
+    try:
+        if not await _clear_pointer_now(rt, data, matches[0]):
+            raise PurgeRefused("The named row changed; no row was cleared.")
+        _note(path, data, "person_cleared_missing_row", store_id)
+    finally:
+        _PROGRESS.reset(token)
 
 
 async def verify(
@@ -997,16 +1079,22 @@ async def verify(
     _save_observations(path, data, snapshot)
     if on_summary is not None:
         on_summary(_report(snapshot, await known_in_use_counts(rt.sessionmaker)))
-    approved = data["approved_stores"]
-    found = 0
-    errors = 0
-    for item in approved:
-        status, _ = await provider.fetch(item["store_id"])
-        found += status == "found"
-        errors += status == "error"
+    checklist = {
+        item["store_id"]
+        for field in ("approved_stores", "row_ids")
+        for item in data[field]
+        if selected is None or item["workspace_id"] == selected
+    }
+    fetched = {store_id: await provider.fetched(store_id) for store_id in sorted(checklist)}
     second = await provider.list()
-    second_ids = {store.id for store in second}
-    listed_approved = len(second_ids & {item["store_id"] for item in approved})
+    second_ids = set(_unique_listing(second))
+    outcomes = {
+        store_id: memory_store_deletion_outcome(fetched=present, listed=store_id in second_ids)
+        for store_id, present in fetched.items()
+    }
+    found = sum(present is True for present in fetched.values())
+    errors = sum(present is None for present in fetched.values())
+    listed_approved = len(second_ids & checklist)
     move_ids = await move_store_ids(rt.sessionmaker)
     listed_move = sum(
         store.id in move_ids and (selected is None or _metadata_workspace(store) == selected)
@@ -1028,9 +1116,7 @@ async def verify(
         "derived_not_approved": _drift(data, snapshot),
     }
     if (
-        found
-        or errors
-        or listed_approved
+        any(outcome != "deleted" for outcome in outcomes.values())
         or listed_move
         or result["rows_left"]
         or result["review_stores"]
@@ -1060,9 +1146,9 @@ def register(memory_app: typer.Typer) -> None:
                 report = await inventory(
                     rt, file, workspace_id=workspace_id, all_workspaces=all_workspaces
                 )
-                print_counts(console, report, as_json=as_json)
+                _print_read_report(console, report, as_json=as_json)
 
-        run_cli(run(), console=console)
+        run_cli(run(), console=Console(stderr=True) if as_json else console)
 
     @memory_app.command("purge")
     def purge_command(  # pyright: ignore[reportUnusedFunction]
@@ -1091,9 +1177,9 @@ def register(memory_app: typer.Typer) -> None:
                     report = await dry_run(
                         rt, file, workspace_id=workspace_id, all_workspaces=all_workspaces
                     )
-                    print_counts(console, report, as_json=as_json)
+                    _print_read_report(console, report, as_json=as_json)
 
-        run_cli(run(), console=console)
+        run_cli(run(), console=Console(stderr=True) if as_json else console)
 
     @memory_app.command("purge-clear-missing")
     def clear_missing_command(  # pyright: ignore[reportUnusedFunction]
@@ -1126,15 +1212,29 @@ def register(memory_app: typer.Typer) -> None:
 
         async def run() -> None:
             async with build_runtime(load_settings()) as rt:
-                result = await verify(
-                    rt,
-                    file,
-                    workspace_id=workspace_id,
-                    all_workspaces=all_workspaces,
-                    on_summary=lambda report: print_counts(console, report, as_json=as_json),
-                )
+                reports: list[dict[str, Any]] = []
+                try:
+                    result = await verify(
+                        rt,
+                        file,
+                        workspace_id=workspace_id,
+                        all_workspaces=all_workspaces,
+                        on_summary=reports.append
+                        if as_json
+                        else (lambda report: print_counts(console, report, as_json=False)),
+                    )
+                except PurgeRefused as exc:
+                    if not as_json:
+                        raise
+                    console.print_json(
+                        data={
+                            "summary": reports[0] if reports else None,
+                            "error": str(exc),
+                        }
+                    )
+                    raise typer.Exit(1) from exc
                 if as_json:
-                    console.print_json(data=result)
+                    console.print_json(data={"summary": reports[0], "verification": result})
                 else:
                     console.print(result, markup=False)
 

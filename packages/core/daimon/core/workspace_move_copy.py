@@ -31,7 +31,7 @@ import uuid
 import zipfile
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Literal, cast
 
 import anthropic
 from anthropic import AsyncAnthropic
@@ -66,6 +66,7 @@ from mux.contracts.ids import Scope
 from mux.drivers.anthropic import (
     WORKSPACE_COPY_AUTHORIZATION,
     WORKSPACE_COPY_NAMESPACE,
+    MemoryStoreDeleteAttempt,
     WorkspaceCopy,
 )
 from pydantic import BaseModel, JsonValue
@@ -196,6 +197,43 @@ def _move_scope() -> Scope:
     )
 
 
+type MemoryStoreDeletion = Literal["deleted", "not_deleted", "uncertain"]
+
+
+def memory_store_deletion_outcome(
+    attempt: MemoryStoreDeleteAttempt | None = None,
+    *,
+    fetched: bool | None = None,
+    listed: bool | None = None,
+) -> MemoryStoreDeletion:
+    """A positive read proves presence. Absence takes two independent reads."""
+    if attempt is not None:
+        if attempt.failure is not None and attempt.failure.delivery == "rejected":
+            return "not_deleted"
+        if attempt.confirmed:
+            return "deleted"
+    if fetched is True or listed is True:
+        return "not_deleted"
+    if fetched is False and listed is False:
+        return "deleted"
+    return "uncertain"
+
+
+async def resolve_memory_store_deletion(
+    attempt: MemoryStoreDeleteAttempt | None,
+    *,
+    fetch: Callable[[], Awaitable[bool | None]],
+    listing: Callable[[], Awaitable[bool | None]],
+) -> MemoryStoreDeletion:
+    outcome = memory_store_deletion_outcome(attempt)
+    if outcome != "uncertain":
+        return outcome
+    fetched = await fetch()
+    if fetched is True:
+        return memory_store_deletion_outcome(attempt, fetched=fetched)
+    return memory_store_deletion_outcome(attempt, fetched=fetched, listed=await listing())
+
+
 class Workspace:
     """One Anthropic workspace's resources, through the provider layer, as SDK models.
 
@@ -308,7 +346,7 @@ class Workspace:
     async def update_memory_store(self, store_id: str, payload: Mapping[str, JsonValue]) -> None:
         await legacy_call(self._port.update_memory_store(self._scope, store_id, payload))
 
-    async def delete_memory_store(self, store_id: str) -> bool:
+    async def delete_memory_store(self, store_id: str) -> MemoryStoreDeleteAttempt:
         return await legacy_call(self._port.delete_memory_store(self._scope, store_id))
 
     async def memories(self, store_id: str) -> list[Memory]:
@@ -797,6 +835,30 @@ async def check_target(
         )
 
 
+async def _dropped_store_outcome(target: Workspace, store_id: str) -> MemoryStoreDeletion:
+    attempt = await target.delete_memory_store(store_id)
+
+    async def fetch() -> bool | None:
+        if attempt.retry_after_s:
+            await asyncio.sleep(attempt.retry_after_s)
+        try:
+            found = await target.memory_store(store_id)
+        except anthropic.NotFoundError:
+            return False
+        except (anthropic.APIError, json.JSONDecodeError):
+            return None
+        return True if found.id == store_id else None
+
+    async def listing() -> bool | None:
+        try:
+            stores = await target.memory_stores(include_archived=True)
+        except (anthropic.APIError, json.JSONDecodeError):
+            return None
+        return any(store.id == store_id for store in stores)
+
+    return await resolve_memory_store_deletion(attempt, fetch=fetch, listing=listing)
+
+
 async def retire_dropped_copies(
     target: Workspace,
     inventory: SourceInventory,
@@ -825,7 +887,7 @@ async def retire_dropped_copies(
             await target.archive_environment(row.new_id)
             retired = "archived"
         else:
-            if not await target.delete_memory_store(row.new_id):
+            if await _dropped_store_outcome(target, row.new_id) != "deleted":
                 raise WorkspaceMoveError(
                     "The provider did not confirm the requested store deletion."
                 )
