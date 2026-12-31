@@ -26,6 +26,7 @@ from daimon.core.config import (
     AnthropicSettings,
     CryptoSettings,
     DatabaseSettings,
+    DiscordSettings,
     GithubAppSettings,
     McpSettings,
     Settings,
@@ -44,6 +45,7 @@ from daimon.core.stores.accounts import get_account_with_tenant, set_role
 from daimon.core.stores.domain import AccountIdentityRow, Role
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.admin_facts import GUILD, MEMBER, OWNER
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
@@ -54,6 +56,8 @@ from daimon.testing.factories import (
     set_github_installation_snapshot,
 )
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.sim.discord import DiscordAPI
+from daimon.testing.sim.network import ProviderNetwork
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -125,6 +129,7 @@ class _Editor:
         requester_platform_user_id: str = "editor",
         status: int = 200,
         operator_issued: bool = False,
+        workspace_wide: bool = False,
     ) -> tuple[dict[str, str], str]:
         async with self.sessionmaker.begin() as session:
             invitation = await github_connect.mint_invitation(
@@ -133,9 +138,9 @@ class _Editor:
                 requester_account_id=self.account_id,
                 requester_label="Admin",
                 requester_platform_user_id=requester_platform_user_id,
-                agent_id=self.agent_id,
-                agent_name="Editor",
-                agent_ma_id="ag_editor",
+                agent_id=None if workspace_wide else self.agent_id,
+                agent_name=None if workspace_wide else "Editor",
+                agent_ma_id=None if workspace_wide else "ag_editor",
                 agent_manager_verified=True,
                 operator_issued=operator_issued,
                 origin_platform=self.platform,
@@ -176,8 +181,15 @@ async def _editor(
     platform: Literal["discord", "slack"] = "discord",
     requester: Literal["admin", "owner", "co_owner", "member"] = "admin",
     workspace_id: str = "perm-workspace",
+    discord_user_id: str | None = None,
 ) -> AsyncIterator[_Editor]:
-    monkeypatch.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
+    if discord_user_id is None:
+        monkeypatch.setattr(
+            github_connect_flow, "attest_native_admin", AsyncMock(return_value=True)
+        )
+    else:
+        assert platform == "discord"
+        workspace_id = GUILD
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_editor")
     async with sessionmaker.begin() as session:
@@ -188,7 +200,11 @@ async def _editor(
         if requester == "admin":
             await set_role(session, account_id, Role.ADMIN)
         await make_platform_principal(
-            session, platform=platform, external_id="editor", tenant=tenant, account=account
+            session,
+            platform=platform,
+            external_id=discord_user_id or "editor",
+            tenant=tenant,
+            account=account,
         )
         if requester == "owner":
             await agent_owners.set_owner(
@@ -271,8 +287,13 @@ async def _editor(
     monkeypatch.setattr(github_connect_flow, "find_agent_by_derived_uuid", find_agent)
     monkeypatch.setattr(github_connect_flow, "build_app_jwt", lambda *_args, **_kwargs: "app-jwt")
     key = Fernet.generate_key().decode()
+    settings = _settings(key)
+    if discord_user_id is not None:
+        settings = settings.model_copy(
+            update={"discord": DiscordSettings(bot_token=SecretStr("test-bot-token"))}
+        )
     connect, callback, setup, confirm = build_oauth_github_routes(
-        settings=_settings(key),
+        settings=settings,
         sessionmaker=sessionmaker,
         fernet=build_multifernet((key,)),
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(github_handler)),
@@ -290,7 +311,14 @@ async def _editor(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://mcp.test"
     ) as browser:
-        yield _Editor(browser, sessionmaker, tenant_id, agent_id, account_id, platform)
+        editor = _Editor(browser, sessionmaker, tenant_id, agent_id, account_id, platform)
+        if discord_user_id is None:
+            yield editor
+        else:
+            discord = DiscordAPI(guild=int(GUILD), owner=int(OWNER))
+            discord.members[discord_user_id] = False
+            with ProviderNetwork({discord.host: discord}).installed():
+                yield editor
 
 
 @pytest.mark.asyncio
@@ -814,14 +842,42 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
 
 def test_server_wide_save_authority_requires_the_live_attestation() -> None:
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
-    invitation = github_connect.Invitation.model_construct(
+    invitation = github_connect.Invitation(
+        token_hash=github_connect.digest("test-invitation"),
         tenant_id=tenant_id,
         requester_account_id=account_id,
+        workspace_label="Test workspace",
+        requester_label="Editor",
+        requester_platform_user_id=MEMBER,
         agent_id=None,
+        agent_name=None,
         operator_issued=False,
+        connected_repo_count=None,
+        origin_platform="discord",
+        origin_parent_channel_id=None,
+        origin_thread_id=None,
+        origin_ma_agent_id=None,
+        origin_responder_name=None,
+        requested_work=None,
+        requested_repo=None,
+        encrypted_origin_followup=None,
+        origin_followup_expires_at=None,
+        connected_repos=None,
+        notice_claimed_at=None,
+        notice_delivered_at=None,
+        notice_attempts=0,
+        notice_next_attempt_at=None,
+        encrypted_token=None,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        used_at=None,
     )
-    requester = AccountIdentityRow.model_construct(
-        tenant_id=tenant_id, account_id=account_id, role=Role.USER
+    requester = AccountIdentityRow(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        role=Role.USER,
+        platform="discord",
+        external_id=GUILD,
+        platform_user_id=MEMBER,
     )
     decide = github_connect_flow._may_save_agent_now
     facts = dict(
@@ -895,13 +951,12 @@ async def test_owner_removed_during_confirmation_invitation_wait_is_refused(
     committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(committing_sessionmaker, monkeypatch, [org], requester="owner") as editor:
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], requester="owner", discord_user_id=MEMBER
+    ) as editor:
         async with editor.sessionmaker.begin() as session:
             await set_role(session, editor.account_id, Role.ADMIN)
-        hidden, _ = await editor.page()
-        monkeypatch.setattr(
-            github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
-        )
+        hidden, _ = await editor.page(requester_platform_user_id=MEMBER)
         async with editor.sessionmaker.begin() as writer:
             locked_invitation = await writer.scalar(
                 text(
@@ -1007,11 +1062,10 @@ async def test_operator_issued_save_refuses_a_demoted_admin_after_the_grants_wai
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
-    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
-        hidden, _ = await editor.page(operator_issued=True)
-        monkeypatch.setattr(
-            github_connect_flow, "attest_native_admin", AsyncMock(return_value=False)
-        )
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], discord_user_id=MEMBER
+    ) as editor:
+        hidden, _ = await editor.page(operator_issued=True, requester_platform_user_id=MEMBER)
         async with editor.sessionmaker.begin() as writer:
             await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
             await acquire_github_locks(

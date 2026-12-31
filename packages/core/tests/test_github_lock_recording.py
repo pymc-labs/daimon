@@ -20,13 +20,11 @@ from datetime import UTC, datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.webhooks import _handle_installation
-from daimon.core import github_connect_flow
 from daimon.core._models import Account, AgentGitHubGrant, AgentGitHubGrantDraft, Base
 from daimon.core.agent_convert import _move_rows
 from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
@@ -60,6 +58,7 @@ from daimon.core.stores.github_request_actions import (
     approve_connection_request,
     go_on_with_granted_dms,
 )
+from daimon.testing.admin_facts import OWNER
 from daimon.testing.db import wipe_schema
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import PostgresDsn
@@ -991,27 +990,21 @@ async def test_server_wide_invitation_save_records_the_strong_first_workspace_as
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from packages.adapters.mcp.tests.test_oauth_github_connect import (
-        test_connection_happy_path_and_rechecks,
+    from packages.adapters.mcp.tests.test_oauth_github_permissions import (
+        WRITE_INSTALLATION,
+        _editor,
+        _Org,
     )
 
     engine = committing_sessionmaker.kw["bind"]
     assert isinstance(engine, AsyncEngine)
-    recorded: SqlRecorder | None = None
-
-    async def record_confirm(request: Awaitable[httpx.Response]) -> httpx.Response:
-        nonlocal recorded
-        with SqlRecorder(engine) as recorder:
-            response = await request
-        recorded = recorder
-        return response
-
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
     with monkeypatch.context() as scoped:
-        scoped.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
-        await test_connection_happy_path_and_rechecks(
-            committing_sessionmaker, scoped, record_confirm=record_confirm
-        )
-    assert recorded is not None
+        async with _editor(committing_sessionmaker, scoped, [org], discord_user_id=OWNER) as editor:
+            hidden, _ = await editor.page(requester_platform_user_id=OWNER, workspace_wide=True)
+            with SqlRecorder(engine) as recorded:
+                saved = await editor.save(hidden, repo="101")
+            assert saved.status_code == 200, saved.text
     locks = _locks(recorded.events)
     assert [item.resource.partition(":")[0] for item in locks[:2]] == [
         "github-tenant-grants",
