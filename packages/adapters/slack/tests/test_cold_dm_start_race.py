@@ -21,6 +21,7 @@ from daimon.core.direct_messages import (
     cold_dm_text,
     start_cold_dm,
 )
+from daimon.core.dm_debounce import BurstPhase
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.stores.direct_messages import get_conversation, set_dm_agent_name, set_dm_enabled
 from daimon.core.stores.dm_access import set_grant
@@ -547,3 +548,37 @@ async def test_late_pick_cannot_settle_a_newer_burst(real_slack_dm):
     assert not newer.closed and not newer.refused
     assert world.runtime.dm_bursts._open.get(KEY) is newer
     assert answers(world) == []
+
+
+async def test_losing_card_click_cannot_end_an_answer_being_posted(real_slack_dm):
+    world = real_slack_dm
+    await allow_picker(world)
+    burst = world.runtime.dm_bursts.open(KEY, event("first", "1.1"))
+    card = (*KEY, CHAT_OK_PAYLOAD["ts"])
+    world.runtime.dm_bursts.remember_card(card, burst)
+    world.provider.pause_next_listing = True
+    posting, release_post = asyncio.Event(), asyncio.Event()
+
+    async def react(_item, _on):
+        pass
+
+    async def answer(_group):
+        posting.set()
+        await release_post.wait()
+
+    with capture_logs() as logs:
+        async with hang_limit("Slack card cannot stop posted answer"):
+            clicking = asyncio.create_task(
+                dm_module.handle_dm_agent_pick(world.runtime, pick("9999999999"))
+            )
+            await world.provider.listing_entered.wait()
+            draining = asyncio.create_task(burst.answer(0, react, answer))
+            await posting.wait()
+            await competing_start(world, other_workspace=True)
+            world.provider.release_listing.set()
+            await clicking
+            assert burst.phase is BurstPhase.ANSWERING and not burst.refused
+            release_post.set()
+            await draining
+    assert burst.unanswered == []
+    assert not [row for row in logs if row.get("event") == "slack.dm.start_lost"]

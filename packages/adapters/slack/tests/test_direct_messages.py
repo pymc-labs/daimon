@@ -25,7 +25,12 @@ from daimon.adapters.slack import direct_messages as dm_module
 from daimon.adapters.slack.blockkit import ERROR_COLOR, NEUTRAL_COLOR
 from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
-from daimon.core.direct_messages import ColdDmNotices, DirectMessageReply, start_cold_dm
+from daimon.core.direct_messages import (
+    COLD_DM_START_LOST,
+    ColdDmNotices,
+    DirectMessageReply,
+    start_cold_dm,
+)
 from daimon.core.errors import TurnError
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.output_runtime import ArtifactOutputRuntime
@@ -185,6 +190,23 @@ async def test_error_in_dm_thread_stays_in_that_thread(
     )
 
     assert client.chat_postMessage.await_args.kwargs["thread_ts"] == "1.1"
+
+
+async def test_lost_first_dm_notice_stays_in_that_thread() -> None:
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    client = MagicMock()
+    client.chat_postMessage = AsyncMock()
+    key = (_TEAM, "D_THREAD", "U1")
+    burst = runtime.dm_bursts.open(key, {"ts": "2.1", "text": "first"})
+
+    await dm_module._tell_lost_cold_start(  # pyright: ignore[reportPrivateUsage]
+        runtime, client, key, burst=burst, thread={"thread_ts": "1.1"}
+    )
+
+    sent = client.chat_postMessage.await_args.kwargs
+    assert sent["thread_ts"] == "1.1"
+    assert shown_text(sent) == COLD_DM_START_LOST
 
 
 @pytest.mark.parametrize("over_budget", [True, False])

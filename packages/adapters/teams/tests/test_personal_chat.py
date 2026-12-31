@@ -25,7 +25,7 @@ from daimon.core import dm_debounce
 from daimon.core.authz import AgentRef
 from daimon.core.direct_messages import DM_AGENT_REFUSED, dm_permission_text
 from daimon.core.dm_access import DmAgent
-from daimon.core.dm_debounce import PICK_EXPIRED, DmBurst, DmBursts
+from daimon.core.dm_debounce import PICK_EXPIRED, BurstPhase, DmBurst, DmBursts
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import dm_access as dm_store
 from daimon.core.stores.direct_messages import set_dm_agent_name, set_dm_enabled
@@ -271,6 +271,9 @@ async def _pick(
     picker = TeamsDmPick(
         runtime,
         held=lambda chat, pick_id: bursts.card_burst((chat, pick_id)) if bursts else None,
+        refuse=lambda chat, pick_id, burst: (
+            bursts.refuse_card((chat, pick_id), burst) if bursts else False
+        ),
     )
     return await picker._on_action(  # pyright: ignore[reportPrivateUsage]
         _click(agent, until, pick_id)
@@ -394,3 +397,45 @@ async def test_dm_pick_when_a_lock_names_another_agent_then_refused_and_the_hold
     newer = bursts.open(CONVERSATION_ID, make_inbound("new request"))
     await _pick(runtime, monkeypatch, "beta", pick_id=_pick_id(posted_card), bursts=bursts)
     assert not newer.refused and not newer.closed, "an old card cannot refuse a newer request"
+
+
+@pytest.mark.usefixtures("routed")
+async def test_second_card_click_cannot_refuse_an_answer_being_posted(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _agents(monkeypatch, "alpha", "beta")
+    runtime = build_teams_runtime(db_session_factory)
+    routing, burst, bursts, _, posted_card = await _held(
+        db_session_factory, runtime, make_inbound("hello")
+    )
+    card_id = _pick_id(posted_card)
+    await _pick(runtime, monkeypatch, "beta", pick_id=card_id, bursts=bursts)
+    assert (await routing)[0]
+    posting, release = asyncio.Event(), asyncio.Event()
+
+    async def answer(_group: list[TeamsInbound]) -> None:
+        posting.set()
+        await release.wait()
+
+    async def mark(_item: TeamsInbound, _on: bool) -> None:
+        pass
+
+    draining = asyncio.create_task(burst.answer(0, mark, answer))
+    await posting.wait()
+    async with db_session_factory() as session, session.begin():
+        await dm_store.add_rule(
+            session,
+            tenant_id=TENANT,
+            subject="everyone",
+            subject_id=None,
+            agent_name="alpha",
+            locked=True,
+            set_by=None,
+            now=_NOW,
+            position=0,
+        )
+    await _pick(runtime, monkeypatch, "beta", pick_id=card_id, bursts=bursts)
+    assert burst.phase is BurstPhase.ANSWERING and not burst.refused
+    release.set()
+    await draining
+    assert burst.unanswered == [], "the posted group is recorded once"

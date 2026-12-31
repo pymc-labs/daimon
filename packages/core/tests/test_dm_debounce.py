@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 from daimon.core import dm_debounce
-from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds, split_approvals
+from daimon.core.dm_debounce import BurstPhase, DmBurst, DmBursts, debounce_seconds, split_approvals
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -133,7 +133,7 @@ async def test_an_approval_reply_ends_the_wait_and_stands_alone() -> None:
     assert turns.groups == [["question"], ["yes"]], "the approval gets its own turn"
 
 
-async def test_refusal_stops_groups_already_selected_for_a_burst() -> None:
+async def test_end_stops_groups_already_selected_for_a_burst() -> None:
     burst = DmBurst("first", str)
     burst.add("yes")
     burst.add("third")
@@ -141,11 +141,12 @@ async def test_refusal_stops_groups_already_selected_for_a_burst() -> None:
 
     async def answer(group: list[str]) -> None:
         groups.append(group)
-        burst.refuse()
-        await burst.close()
+        burst.end()
 
     await burst.answer(5.0, _Turns().react, answer)
     assert groups == [["first"]]
+    assert burst.unanswered == ["yes", "third"], "the posted group is recorded before stopping"
+    assert await burst.close() == ["yes", "third"]
 
 
 async def test_an_approval_alone_is_answered_unmarked() -> None:
@@ -235,7 +236,7 @@ def test_a_message_joins_only_an_open_burst() -> None:
     assert bursts.join("k", "early") is None
     burst = bursts.open("k", "first")
     assert bursts.join("k", "second") is burst and burst.unanswered == ["first", "second"]
-    burst.closed = True
+    burst.end()
     assert bursts.join("k", "late") is None, "a closed burst takes nothing more"
     refused = bursts.open("k", "next")
     refused.refuse()
@@ -250,6 +251,76 @@ async def test_ending_a_stale_burst_keeps_the_newer_one() -> None:
     newer = bursts.open("k", "next")
     await bursts.end(old)
     assert bursts.join("k", "still open") is newer and newer.unanswered == ["next", "still open"]
+
+
+async def test_detaching_an_overwritten_answering_burst_stops_its_selected_groups() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    old = bursts.open("k", "first")
+    old.add("yes")
+    old.add("third")
+    groups: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        groups.append(group)
+        newer = bursts.open("k", "new request")
+        assert bursts.detach(old) is old
+        assert await old.close() == ["first", "yes", "third"]
+        assert bursts.join("k", "still here") is newer
+
+    await old.answer(0, _Turns().react, answer)
+    assert groups == [["first"]] and old.phase is BurstPhase.ENDED
+
+
+async def test_card_cannot_refuse_an_answering_burst_or_erase_a_posted_group() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    burst = bursts.open("k", "first")
+    burst.add("yes")
+    burst.add("third")
+    bursts.remember_card("card", burst)
+    posted: list[list[str]] = []
+
+    async def answer(group: list[str]) -> None:
+        posted.append(group)
+        assert not bursts.refuse_card("card", burst)
+
+    await burst.answer(0, _Turns().react, answer)
+    assert posted == [["first"], ["yes"], ["third"]]
+    assert burst.unanswered == [] and not burst.refused
+
+
+async def test_refused_wait_exits_without_reopening_or_dispatching() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    with _stopped() as clock:
+        burst = bursts.open("k", "first")
+        posted: list[list[str]] = []
+
+        async def answer(group: list[str]) -> None:
+            posted.append(group)
+
+        answering = asyncio.create_task(burst.answer(5, _Turns().react, answer))
+        await clock.advance(0.05)
+        bursts.refuse(burst)
+        await clock.finish(answering)
+    assert posted == [] and burst.phase is BurstPhase.ENDED and burst.refused
+    assert bursts.join("k", "retry") is None
+
+
+async def test_ended_hold_ignores_a_winner_that_arrives_after_its_end() -> None:
+    bursts: DmBursts[str, str] = DmBursts(str)
+    burst = bursts.open("k", "first")
+    looking, release = asyncio.Event(), asyncio.Event()
+
+    async def picked() -> str:
+        looking.set()
+        await release.wait()
+        return "agent"
+
+    holding = asyncio.create_task(burst.hold(picked, _Turns().react, 300))
+    await looking.wait()
+    await bursts.end(burst)
+    release.set()
+    assert await holding is None
+    assert burst.phase is BurstPhase.ENDED
 
 
 async def test_detach_removes_a_refused_burst_before_reaction_cleanup() -> None:

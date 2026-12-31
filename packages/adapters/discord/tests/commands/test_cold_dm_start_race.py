@@ -247,7 +247,7 @@ async def test_held_workspace_changes_only_for_a_requested_switch(real_dm, reque
         assert (await active(real_dm)).tenant_id == target.id
         assert losses == 0
     else:
-        assert burst.closed and burst.refused
+        assert burst.closed, "the owner ended this answering burst"
         assert answers(approval) == answers(third) == []
         assert [sent_text(call) for call in approval.channel.send.await_args_list] == [
             module._DROPPED_NOTICE
@@ -255,6 +255,50 @@ async def test_held_workspace_changes_only_for_a_requested_switch(real_dm, reque
         assert third.channel.send.await_count == 0
         assert len(real_dm.provider.submissions) == 1
         assert losses == 1
+
+
+async def test_picker_burst_scope_replacement_tells_once_and_stops_later_groups(real_dm):
+    original = await moved_chat(real_dm)
+    first, approval, third = (
+        _typed("first question", 301),
+        _typed("yes", 302),
+        _typed("third question", 303),
+    )
+    burst = real_dm.cog._bursts.open((999, 555), first)
+    burst.add(approval)
+    burst.add(third)
+    first_done, continue_groups = asyncio.Event(), asyncio.Event()
+    scope_id, tenant_id = original.scope_id, original.tenant_id
+
+    async def answer(group):
+        nonlocal scope_id, tenant_id
+        scope_id, tenant_id = await real_dm.cog._answer(
+            group, scope_id, tenant_id, burst=burst, follow=False
+        )
+        if group[0] is first:
+            first_done.set()
+            await continue_groups.wait()
+
+    with capture_logs() as logs:
+        async with hang_limit("Discord replaced picker scope"):
+            draining = asyncio.create_task(burst.answer(5.0, real_dm.cog._react, answer))
+            await first_done.wait()
+            replacement = await moved_chat(real_dm)
+            assert replacement.scope_id != original.scope_id
+            continue_groups.set()
+            await draining
+    losses = [
+        row
+        for row in logs
+        if row.get("event") == "discord.dm.dropped" and row.get("reason") == "conversation_moved"
+    ]
+    assert len(losses) == 1
+    assert answers(first) == ["private answer"]
+    assert answers(approval) == answers(third) == []
+    assert [sent_text(call) for call in approval.channel.send.await_args_list] == [
+        module._DROPPED_NOTICE
+    ]
+    assert third.channel.send.await_count == 0
 
 
 async def test_first_burst_releases_before_lost_notice(real_dm):

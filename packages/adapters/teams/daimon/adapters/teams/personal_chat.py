@@ -251,9 +251,11 @@ class TeamsDmPick:
         runtime: TeamsRuntime,
         *,
         held: Callable[[str, str], DmBurst[TeamsInbound] | None],
+        refuse: Callable[[str, str, DmBurst[TeamsInbound]], bool],
     ) -> None:
         self._runtime = runtime
         self._held = held
+        self._refuse = refuse
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -282,7 +284,7 @@ class TeamsDmPick:
         route = decision.route
         if not decision.may_use(name):
             if burst is not None:
-                burst.refuse()
+                self._refuse(chat, pick_id, burst)
             refusal = UNCHECKED if isinstance(route, DmUnchecked) else DM_AGENT_REFUSED
             return replace_card(notice_adaptive_card(refusal))
         agent = next(a for a in agents if a.name == name)

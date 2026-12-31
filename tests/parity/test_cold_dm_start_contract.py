@@ -45,17 +45,41 @@ BURST_SETTLEMENTS = Counter(
         f"{DISCORD}:DirectMessageCog._settle_lost_start:detached.close()": 1,
         f"{SLACK}:handle_direct_message:bursts.end(burst)": 2,
         f"{SLACK}:_answer_burst:runtime.dm_bursts.end(burst)": 2,
+        f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach_card(card, burst)": 1,
         f"{SLACK}:_tell_lost_cold_start:runtime.dm_bursts.detach(burst)": 1,
         f"{SLACK}:_tell_lost_cold_start:detached.close()": 1,
         f"{SLACK}:_pick:runtime.dm_bursts.end(burst)": 1,
-        f"{SLACK}:handle_dm_agent_pick:runtime.dm_bursts.refuse(held)": 2,
+        f"{SLACK}:handle_dm_agent_pick:runtime.dm_bursts.refuse_card(card, held)": 2,
         f"{TEAMS}:TeamsApp._answer_burst:self._dm_bursts.end(burst)": 2,
-        f"{TEAMS_PICK}:TeamsDmPick._on_action:burst.refuse()": 1,
+        f"{TEAMS}:TeamsApp.refuse_dm_pick:self._dm_bursts.refuse_card((chat, pick_id), burst)": 1,
         f"{DEBOUNCE}:DmBursts.end:burst.close()": 1,
         f"{DEBOUNCE}:DmBursts.refuse:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBursts.detach:burst.refuse()": 1,
+        f"{DEBOUNCE}:DmBursts.detach:burst.end()": 1,
+        f"{DEBOUNCE}:DmBursts.detach_card:burst.refuse()": 1,
     }
 )
+
+# Each adapter settlement owner must trace its object to an opened burst or
+# the exact picker card. The settlement inventory above counts its call sites.
+SETTLEMENT_ORIGINS = {
+    f"{DISCORD}:DirectMessageCog.on_message": ("burst = self._bursts.open(burst_key, message)",),
+    f"{DISCORD}:DirectMessageCog._settle_lost_start": ("self._bursts.detach(burst)",),
+    f"{SLACK}:handle_direct_message": ("burst = bursts.open(key, event)",),
+    f"{SLACK}:_answer_burst": ("burst: DmBurst",),
+    f"{SLACK}:_tell_lost_cold_start": (
+        "runtime.dm_bursts.detach_card(card, burst)",
+        "runtime.dm_bursts.detach(burst)",
+    ),
+    f"{SLACK}:_pick": ("burst: DmBurst",),
+    f"{SLACK}:handle_dm_agent_pick": (
+        "card = (team_id, channel_id, user_id, message_ts)",
+        "held = runtime.dm_bursts.card_burst(card)",
+        "runtime.dm_bursts.refuse_card(card, held)",
+    ),
+    f"{TEAMS}:TeamsApp._answer_burst": ("burst = self._dm_bursts.open(key, held[0])",),
+    f"{TEAMS}:TeamsApp.refuse_dm_pick": ("self._dm_bursts.refuse_card((chat, pick_id), burst)",),
+}
 
 # Every end is verified below against its actual handling code. A new caller
 # must be classified before it can silently drop a lost result.
@@ -397,13 +421,22 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
         receiver = ast.unparse(func.value)
         manager = receiver.endswith(("bursts", "_bursts"))
         object_call = receiver in {"burst", "detached"}
-        settling = manager and func.attr in {"end", "detach", "refuse", "refuse_and_end"}
-        direct = object_call and func.attr in {"close", "refuse"}
+        settling = manager and func.attr in {
+            "end",
+            "detach",
+            "refuse",
+            "refuse_card",
+            "detach_card",
+            "refuse_and_end",
+        }
+        direct = object_call and func.attr in {"end", "close", "refuse"}
         if not (settling or direct):
             continue
         if settling:
-            assert len(call.node.args) == 1 and isinstance(call.node.args[0], ast.Name)
-            assert call.node.args[0].id in {"burst", "held"}, (
+            card = func.attr.endswith("_card")
+            assert len(call.node.args) == (2 if card else 1)
+            held = call.node.args[-1]
+            assert isinstance(held, ast.Name) and held.id in {"burst", "held"}, (
                 f"burst settlement must carry its object: {call.owner}:{call.node.lineno}"
             )
         else:
@@ -415,8 +448,35 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
 def test_every_burst_settlement_holds_its_own_object() -> None:
     funcs, calls, _ = _inventory()
     assert _settlement_calls(calls) == BURST_SETTLEMENTS
+    owners = {
+        entry.rsplit(":", 1)[0]
+        for entry in _settlement_calls(calls)
+        if not entry.startswith(f"{DEBOUNCE}:")
+    }
+    assert owners == set(SETTLEMENT_ORIGINS)
+    for owner, source_steps in SETTLEMENT_ORIGINS.items():
+        code = ast.unparse(funcs[owner])
+        for step in source_steps:
+            assert step in code, f"{owner} lost its held-object source: {step}"
+
+    slack_handler = ast.unparse(funcs[f"{SLACK}:handle_direct_message"])
+    slack_answer = ast.unparse(funcs[f"{SLACK}:_answer_burst"])
+    slack_pick = ast.unparse(funcs[f"{SLACK}:_pick"])
+    assert "_answer_burst(runtime, client, burst, key" in slack_handler
+    assert "_pick(runtime, client, burst, key" in slack_answer
+    assert "runtime.dm_bursts.remember_card(card, burst)" in slack_pick
+    assert "runtime.dm_bursts.forget_card(card, burst)" in slack_pick
+    _assert_slack_card_origin(funcs[f"{SLACK}:handle_dm_agent_pick"])
+
+    discord_offer = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._offer"])
+    discord_settle = ast.unparse(funcs[f"{DISCORD}:DirectMessageCog._settle"])
+    assert "burst=burst" in discord_offer
+    assert "burst=pending.burst" in discord_settle
     teams_pick = ast.unparse(funcs[f"{TEAMS_PICK}:TeamsDmPick._on_action"])
     assert "burst = self._held(chat, pick_id)" in teams_pick
+    assert "self._refuse(chat, pick_id, burst)" in teams_pick
+    teams_getter = ast.unparse(funcs[f"{TEAMS}:TeamsApp.held_dm_pick"])
+    assert "self._dm_bursts.card_burst((chat, pick_id))" in teams_getter
     teams_offer = ast.unparse(funcs[f"{TEAMS_PICK}:route_personal_chat"])
     assert "pick_id = uuid.uuid4().hex" in teams_offer
     assert "pick_id=pick_id" in teams_offer
@@ -424,14 +484,51 @@ def test_every_burst_settlement_holds_its_own_object() -> None:
     assert "bursts.forget_card(card, burst)" in teams_offer
 
 
+def _assert_slack_card_origin(handler: ast.AST) -> None:
+    code = ast.unparse(handler)
+    assert "card = (team_id, channel_id, user_id, message_ts)" in code
+    assert "held = runtime.dm_bursts.card_burst(card)" in code
+    assert "runtime.dm_bursts.refuse_card(card, held)" in code
+
+
+def test_a_by_person_slack_pick_lookup_fails_the_source_scan() -> None:
+    source = (ROOT / SLACK).read_text(encoding="utf-8")
+    mutated = source.replace(
+        "held = runtime.dm_bursts.card_burst(card)",
+        "held = runtime.dm_bursts._open.get((team_id, channel_id, user_id))",
+    )
+    assert mutated != source
+    funcs, _, _ = _analyze({SLACK: mutated})
+    with pytest.raises(AssertionError):
+        _assert_slack_card_origin(funcs[f"{SLACK}:handle_dm_agent_pick"])
+
+
 def test_a_settled_burst_cannot_dispatch_another_selected_group() -> None:
     funcs, _, _ = _inventory()
     join = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.join"])
     add = ast.unparse(funcs[f"{DEBOUNCE}:DmBurst.add"])
-    assert "burst.closed or burst.refused" in join
-    assert "self.closed or self.refused" in add
+    assert "burst.closed" in join
+    assert "if self.closed:" in add
+    transition = ast.unparse(funcs[f"{DEBOUNCE}:DmBurst._transition"])
+    assert "self._phase is BurstPhase.ENDED" in transition
+    assert "self._phase = phase" in transition
+    card_burst = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.card_burst"])
+    refuse_card = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.refuse_card"])
+    detach_card = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.detach_card"])
+    detach = ast.unparse(funcs[f"{DEBOUNCE}:DmBursts.detach"])
+    assert "burst.phase is BurstPhase.WAITING" in card_burst
+    assert "self.card_burst(card) is not burst" in refuse_card
+    assert "self.card_burst(card) is not burst" in detach_card
+    assert "burst.end()" in detach and "self._remove(burst)" in detach
+    take = ast.unparse(funcs[f"{DEBOUNCE}:DmBurst._take"])
+    assert "if self.closed:" in take and "return []" in take
+    assert "self.end()" in take
     answer = funcs[f"{DEBOUNCE}:DmBurst.answer"]
     assert isinstance(answer, ast.AsyncFunctionDef)
+    answer_text = ast.unparse(answer)
+    assert answer_text.index("await self._take(seconds)") < answer_text.index(
+        "_transition(BurstPhase.ANSWERING)"
+    )
     loops = [
         item
         for item in _local_nodes(answer)
@@ -439,17 +536,14 @@ def test_a_settled_burst_cannot_dispatch_another_selected_group() -> None:
     ]
     assert len(loops) == 1
     body = loops[0].body
-    assert isinstance(body[0], ast.If) and ast.unparse(body[0].test) == (
-        "self.closed or self.refused"
-    )
+    assert isinstance(body[0], ast.If) and ast.unparse(body[0].test) == "self.closed"
     dispatch = next(
         index
         for index, item in enumerate(body)
         if isinstance(item, ast.Expr) and "answer_group(group)" in ast.unparse(item)
     )
-    assert isinstance(body[dispatch + 1], ast.If) and ast.unparse(body[dispatch + 1].test) == (
-        "self.closed or self.refused"
-    )
+    after = ast.unparse(ast.Module(body=body[dispatch + 1 :], type_ignores=[]))
+    assert after.index("self.unanswered =") < after.rindex("if self.closed:")
 
 
 def test_discord_keeps_the_held_workspace_until_a_requested_move() -> None:

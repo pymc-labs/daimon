@@ -2152,10 +2152,13 @@ class DirectMessageCog(commands.Cog):
             pending.told = True
             self._drop(pending)
         detached = self._bursts.detach(burst) if burst is not None else None
+        already_settled = burst is not None and detached is None
+        if already_settled and pending is None and move is None:
+            return
         if detached is not None:
             await detached.close()
         card_notice = pending is not None or move is not None
-        if not already_logged:
+        if not (already_logged or already_settled):
             await self._tell_dropped(
                 message,
                 reason=reason,
@@ -2546,15 +2549,21 @@ class DirectMessageCog(commands.Cog):
             return expected_scope_id, tenant_id
         if conversation is None or conversation.scope_id != expected_scope_id:
             # Messages sent before /dm-me moved the conversation.
+            if not follow or conversation is None:
+                await self._settle_lost_start(
+                    message,
+                    reason="conversation_moved",
+                    tenant_id=tenant_id,
+                    burst=burst,
+                )
+                return expected_scope_id, tenant_id
             self._suppress(message, "conversation_moved")
             await self._tell_dropped(
                 message,
                 reason="conversation_moved",
-                tenant_id=conversation.tenant_id if conversation is not None else None,
+                tenant_id=conversation.tenant_id,
             )
-            if not follow:
-                return expected_scope_id, tenant_id
-            return (None if conversation is None else conversation.scope_id), tenant_id
+            return conversation.scope_id, tenant_id
         answered = await self._turns(message, conversation, group, burst=burst)
         return answered.scope_id, answered.tenant_id
 

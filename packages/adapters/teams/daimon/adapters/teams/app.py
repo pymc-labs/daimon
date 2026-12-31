@@ -1622,6 +1622,10 @@ class TeamsApp:
         """Return only the burst that posted this pick card on this process."""
         return self._dm_bursts.card_burst((chat, pick_id))
 
+    def refuse_dm_pick(self, chat: str, pick_id: str, burst: DmBurst[TeamsInbound]) -> bool:
+        """Refuse the card's burst only while it is still waiting for that card."""
+        return self._dm_bursts.refuse_card((chat, pick_id), burst)
+
     def _burst_mark(self, tenant_id: uuid.UUID) -> BurstMark[TeamsInbound]:
         """A burst's 👀, only where admission would let the message start a turn."""
 
