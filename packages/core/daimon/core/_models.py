@@ -5877,6 +5877,7 @@ class GeminiPendingDelete(Base):
     kind: Mapped[str]
     provider_id: Mapped[str]
     key_digest: Mapped[str]
+    session_id: Mapped[str | None]
     created_at: Mapped[TsNow]
     attempts: Mapped[int] = mapped_column(server_default=text("0"))
     next_attempt_at: Mapped[TsNow]
