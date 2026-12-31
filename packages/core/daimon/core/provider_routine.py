@@ -37,6 +37,7 @@ from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.core.workflows.step_session_terms import StepSessionTerms
 from mux.contracts.config import DEFAULT_BACKEND, ResolvedBackend
 from mux.profiles import backend_profile
 
@@ -294,6 +295,7 @@ async def run_provider_routine(
     prompt: str,
     scope_id: str | None = None,
     reuse_existing: bool = False,
+    session_terms: StepSessionTerms | None = None,
     on_session: Callable[[str], Awaitable[None]] | None = None,
     on_render: Callable[[TurnState], Awaitable[None]] | None = None,
     on_outputs: Callable[[OutputRuntime | None], Awaitable[None]] | None = None,
@@ -320,6 +322,7 @@ async def run_provider_routine(
         thread_id=scope_id,
         session_account_id=admission.account_id,
         reuse_existing=reuse_existing,
+        session_terms=session_terms,
         deadline=deadline,
     )
     # The snapshot first: a successor that finds the session id resumes with it saved.

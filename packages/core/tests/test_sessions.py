@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
+import jwt
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
@@ -28,9 +29,11 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL,
 )
 from daimon.core.errors import UserFacingError
+from daimon.core.features.model_input import SessionToolset
 from daimon.core.github_app_auth import BotIdentity
 from daimon.core.github_app_session import AppSessionAccess, AppToken
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake_execution import DECIDE_TOOL
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding
 from daimon.core.memory_resource import (
     CHANNEL_MEMORY_INSTRUCTIONS,
@@ -48,6 +51,8 @@ from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows.spec import AgentNode
+from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -91,6 +96,172 @@ async def test_create_session_calls_ma_api_and_returns_sdk_type() -> None:
         "create_session must return BetaManagedAgentsSession"
     )
     assert result.id == "sess_1", "session id must match MA-minted id"
+
+
+async def test_mail_decision_session_does_not_mount_an_unrelated_resource(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_uuid = uuid.uuid4()
+    run_id, step_id, execution_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    terms = for_step(
+        AgentNode(kind="agent", instructions="Decide the mail.", tools=[DECIDE_TOOL]),
+        run_id=run_id,
+        step_id=step_id,
+        execution_id=execution_id,
+    )
+    assert terms is not None
+    noisy_agent = ma_agent(
+        id="ag_mail",
+        model="claude-opus-4-7",
+        tools=[
+            {
+                "type": "agent_toolset_20260401",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+                "configs": [
+                    {
+                        "name": "read",
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    },
+                    {
+                        "name": "web_search",
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    },
+                ],
+            },
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "other",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+                "configs": [
+                    {
+                        "name": "load_skill",
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                ],
+            },
+        ],
+        mcp_servers=[{"type": "url", "name": "other", "url": "https://other.example/mcp"}],
+        skills=[{"type": "custom", "skill_id": "skill_attached", "version": "1"}],
+    )
+    bodies: list[dict[str, Any]] = []
+    tokens: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/vaults":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if request.method == "POST" and request.url.path == "/v1/vaults":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "vlt_mail",
+                    "type": "vault",
+                    "display_name": json.loads(request.content)["display_name"],
+                    "metadata": None,
+                    "archived_at": None,
+                    "created_at": "2026-04-24T00:00:00Z",
+                },
+            )
+        if request.method == "POST" and request.url.path == "/v1/vaults/vlt_mail/credentials":
+            credential = json.loads(request.content)
+            tokens.append(credential["auth"]["token"])
+            return httpx.Response(
+                200,
+                json={
+                    "id": "vcrd_mail",
+                    "type": "vault_credential",
+                    "vault_id": "vlt_mail",
+                    "metadata": credential["metadata"],
+                    "created_at": "2026-04-24T00:00:00Z",
+                    "updated_at": "2026-04-24T00:00:00Z",
+                    "auth": {
+                        "type": "static_bearer",
+                        "mcp_server_url": credential["auth"]["mcp_server_url"],
+                    },
+                },
+            )
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx.Response(
+            200,
+            json=ma_session(
+                id="sess_mail",
+                agent=ma_session_agent(
+                    id=body["agent"]["id"],
+                    tools=body["agent"]["tools"],
+                    mcp_servers=body["agent"]["mcp_servers"],
+                    skills=body["agent"]["skills"],
+                ),
+                environment_id=body["environment_id"],
+                metadata=body["metadata"],
+                vault_ids=body["vault_ids"],
+            ).model_dump(mode="json"),
+        )
+
+    await create_session(
+        build_fake_anthropic_http(handler),
+        agent=noisy_agent,
+        environment=_make_env(),
+        workflow_run_id=run_id,
+        workflow_step_id=step_id,
+        session_terms=terms,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        mcp_settings=McpSettings(
+            jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://mcp.example.com/mcp")
+        ),
+        extra_resources=[{"type": "file", "file_id": "file_unrelated", "mount_path": "/other"}],
+        channel_skills=noisy_agent.skills,
+        toolset=SessionToolset(builtins={"read": True, "web_search": True}),
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+
+    assert len(bodies) == 1
+    assert bodies[0]["resources"] == []
+    assert bodies[0]["vault_ids"] == ["vlt_mail"]
+    assert [s["name"] for s in bodies[0]["agent"]["mcp_servers"]] == ["daimon-mcp"]
+    assert bodies[0]["agent"]["skills"] == []
+    assert [tool["type"] for tool in bodies[0]["agent"]["tools"]] == ["mcp_toolset"]
+    assert len(tokens) == 1
+    claims = jwt.decode(tokens[0], "x" * 32, algorithms=["HS256"])
+    assert claims["content_free"] is True
+    assert claims["workflow_run_id"] == str(run_id)
+    assert claims["execution_id"] == str(execution_id)
+
+
+async def test_deciding_session_refuses_terms_for_another_step_without_sending() -> None:
+    run_id, step_id = uuid.uuid4(), uuid.uuid4()
+    terms = for_step(
+        AgentNode(kind="agent", instructions="Decide the mail.", tools=[DECIDE_TOOL]),
+        run_id=run_id,
+        step_id=step_id,
+        execution_id=uuid.uuid4(),
+    )
+    requests: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(400)
+
+    with pytest.raises(ValueError, match="mail decision session requires issued step terms"):
+        await create_session(
+            build_fake_anthropic_http(record),
+            agent=_make_agent(),
+            environment=_make_env(),
+            workflow_run_id=run_id,
+            workflow_step_id=uuid.uuid4(),
+            session_terms=terms,
+            tool_safety=OPEN_TOOL_SAFETY,
+        )
+    assert requests == []
 
 
 async def test_create_session_propagates_ma_error() -> None:

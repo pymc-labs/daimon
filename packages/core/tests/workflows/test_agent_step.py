@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import io
 import re
+import subprocess
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Collection
@@ -122,6 +123,7 @@ from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.ids import Scope
+from mux.profiles import PROFILES
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
@@ -165,6 +167,7 @@ class Lane:
     place: StepPlace = field(default_factory=StepPlace)
     #: The names of the files in the lane's session, which a script adds to.
     outputs: list[str] = field(default_factory=list[str])
+    script_opens_session: bool = False
 
     def listed(self, sizes: dict[str, int] | None = None) -> CollectFiles:
         """The lane session's files as a step's end listing finds them."""
@@ -195,11 +198,13 @@ class Lane:
         self.steps.append(step)
         sid = session_id or f"ses_{len(self.sessions)}"
         await step.before.snapshot(cast("Any", Listing(self.outputs)) if session_id else None)
-        await step.on_session(sid)
+        if not self.script_opens_session:
+            await step.on_session(sid)
         if found := re.search(r'step="([0-9a-f-]{36})"', message):
             self.attempt = uuid.UUID(found.group(1))
         assert work.step.started_at is not None
-        await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
+        if not self.script_opens_session:
+            await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
         failed = await self.scripts.pop(0)(self, work, message)
         return failed or self.reply
 
@@ -1791,7 +1796,7 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its own words never finish it, as they would another step: they could carry the
-    mail's text. After one nudge to decide, the step fails and so does the run. It has no
+    mail's text. The step fails after the first turn and so does the run. It has no
     tool to open the lead-intake skill's files, so its brief writes the skill out, read from
     the library at the version its workflow pinned when it was published."""
     world = await make_world(db_session, DECIDES, "each")
@@ -1838,7 +1843,15 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     step = (await world.items(run.id))["each[0]"]
     assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
     assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
-    assert heard[1] == brief.DECIDE_NUDGE
+    assert len(heard) == 1
+    assert step.error_message == "Mail decision failed."
+    async with world.sm() as session:
+        events = await list_events(session, run.id)
+    assert not any(event.type == "step.nudged" for event in events)
+    [failed] = [
+        event for event in events if event.type == "step.failed" and event.step_key == "each[0]"
+    ]
+    assert failed.data["reason"] == "no_result"
     assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
     parts = split_frontmatter((seeded / "SKILL.md").read_text())
     assert parts is not None
@@ -1848,6 +1861,41 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     pin = SkillPin(id="skill_lead", version="7")
     assert await agent_step.skill_text(cast(Any, None), world.tenant_id, pin) == parts[1].strip()
     assert len(downloads) == 1, "a version never changes, so it is read once"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from mail import {name} as prompt",
+        "def follow_up(): return prompts.{name}",
+        "send_message(prompt={name})",
+    ],
+    ids=["alias", "helper", "caller"],
+)
+def test_retired_mail_prompt_is_detected_in_any_reference(tmp_path: Path, source: str) -> None:
+    name = "_".join(("DECIDE", "NUDGE"))
+    (tmp_path / "workflow.py").write_text(source.format(name=name))
+    result = subprocess.run(
+        ["git", "grep", "--no-index", "-I", "-w", name],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"workflow.py:{source.format(name=name)}\n"
+
+
+def test_retired_mail_prompt_is_absent_from_the_tree() -> None:
+    name = "_".join(("DECIDE", "NUDGE"))
+    result = subprocess.run(
+        ["git", "grep", "--untracked", "-I", "-n", "-w", name],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout or result.stderr
 
 
 async def test_a_mail_decision_recovers_a_lost_session_without_storing_its_reason(
@@ -1887,33 +1935,59 @@ async def test_a_mail_decision_recovers_a_lost_session_without_storing_its_reaso
     step = (await world.steps(run.id))["a"]
     assert step.status == "succeeded" and step.summary is None
     assert lane.sessions == [None, None]
+    first, second = (turn.session_terms for turn in lane.steps)
+    assert first is not None and second is not None and first is not second
+    assert first.step_id == second.step_id == step.id
     async with world.sm() as session:
+        attempts = await workflow_runs.list_attempts(session, step.id)
         shown = await run_views.step_detail(session, run, "a", None, now=NOW)
         events = await list_events(session, run.id)
+    assert len(attempts) == 2
+    assert (attempts[0].status, attempts[0].error_class) == ("failed", "retryable")
     assert shown is not None and marker not in shown.model_dump_json()
     assert marker not in str(events)
     await world.verified(run.id)
 
 
-async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
+@pytest.mark.parametrize("old_kind", ["ordinary", "terms"], ids=["ordinary", "terms"])
+async def test_a_deciding_attempt_left_by_its_worker_never_runs_again(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str], old_kind: str
+) -> None:
+    await _deciding_attempt_with_saved_session(db_session, capsys, old_kind, completed=False)
+
+
+async def test_a_deciding_attempt_left_by_its_worker_settles_its_recorded_completion(
     db_session: AsyncSession, capsys: pytest.CaptureFixture[str]
+) -> None:
+    await _deciding_attempt_with_saved_session(db_session, capsys, "terms", completed=True)
+
+
+async def _deciding_attempt_with_saved_session(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str], old_kind: str, *, completed: bool
 ) -> None:
     import sentry_sdk
     import structlog
     from daimon.core.config import McpSettings
     from daimon.core.headless_runner import run_turn as run_headless_turn
     from daimon.core.logging_setup import configure_log_level
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.observability import capture_exception_with_scope
+    from daimon.core.sessions import create_session
+    from daimon.core.stores.workflow_run_events import step_events
     from daimon.core.tool_safety import OPEN_TOOL_SAFETY
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.workflows.step_session_terms import for_step
     from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
     from daimon.testing.sentry_capture import capture_sentry
+    from daimon.testing.sim.vaults import Vaults
     from mux.testing.drivers.anthropic.ma import (
         FakeMAState,
+        MARouter,
         combine_handlers,
         make_fake_ma_handler,
     )
-    from pydantic import HttpUrl
+    from mux.testing.drivers.anthropic.ma_models import ma_environment
+    from pydantic import HttpUrl, SecretStr
 
     marker = "PRIVATE_MAIL_MARKER_67b1c"
     nodes = {
@@ -1954,20 +2028,56 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
     )
     provider = FakeSessionsState(ma=FakeMAState())
     provider.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(provider), make_fake_ma_handler(provider.ma))
+    vaults = MARouter()
+    for method, path, handler in Vaults().routes():
+        vaults.add(method, path, handler)
+    sessions = combine_handlers(
+        make_fake_sessions_handler(provider), make_fake_ma_handler(provider.ma)
     )
-    old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
-    assert old.agent.skills and old.agent.tools[0].type == "agent_toolset_20260401"
+    requests: list[tuple[str, str]] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path.startswith("/v1/vaults"):
+            return vaults.dispatch(request)
+        return sessions(request)
+
+    client = build_fake_anthropic(dispatch)
+    mcp = McpSettings(jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp"))
+    agent_uuid = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=agent.id)
+    if old_kind == "ordinary":
+        old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
+        assert old.agent.skills and old.agent.tools[0].type == "agent_toolset_20260401"
+    else:
+        assert claimed.step.lane is not None
+        terms = for_step(
+            AgentNode.model_validate(nodes["a"]),
+            run_id=run.id,
+            step_id=claimed.step.id,
+            execution_id=lane_grant(run.id, claimed.step.lane),
+        )
+        old = await create_session(
+            client,
+            agent=agent,
+            environment=ma_environment(id="env_x"),
+            workflow_run_id=run.id,
+            workflow_step_id=claimed.step.id,
+            session_terms=terms,
+            account_id=world.owner,
+            tenant_id=world.tenant_id,
+            agent_uuid=agent_uuid,
+            session_factory=world.sm,
+            mcp_settings=mcp,
+            tool_safety=OPEN_TOOL_SAFETY,
+        )
     async with world.sm.begin() as session:
         await workflow_runs.set_attempt_session(
             session, attempt_id=attempt.id, session_id=old.id, now=NOW
         )
-    mcp = McpSettings(public_url=HttpUrl("https://x/mcp"))
 
-    async def lost(lane: Lane, work: StepWork, message: str) -> None:
+    async def decided(lane: Lane, work: StepWork, message: str) -> None:
         assert lane.step is not None
-        error = AdmissionDenied(reason="backend_unsupported", cause="session_lost", detail=marker)
+        error = AdmissionDenied(reason="backend_unsupported", detail=marker)
         structlog.get_logger().warning("turn.failed", error=f"provider quoted {marker}")
         capture_exception_with_scope(error)
         await run_headless_turn(
@@ -1975,25 +2085,11 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             agent_id=agent.id,
             environment_id="env_x",
             trigger_message=message,
-            session_id=old.id,
             step=lane.step,
             tenant_id=world.tenant_id,
             account_id=world.owner,
-            mcp_settings=mcp,
-            tool_safety=OPEN_TOOL_SAFETY,
-        )
-        pytest.fail("an old deciding session must enter recovery before receiving mail")
-
-    async def decided(lane: Lane, work: StepWork, message: str) -> None:
-        assert lane.step is not None
-        await run_headless_turn(
-            anthropic=client,
-            agent_id=agent.id,
-            environment_id="env_x",
-            trigger_message=message,
-            step=lane.step,
-            tenant_id=world.tenant_id,
-            account_id=world.owner,
+            agent_uuid=agent_uuid,
+            session_factory=world.sm,
             mcp_settings=mcp,
             tool_safety=OPEN_TOOL_SAFETY,
         )
@@ -2003,7 +2099,34 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             )
         )
 
-    lane = Lane(world, [lost, decided])
+    requests.clear()
+    lane = Lane(world, [decided], script_opens_session=True)
+    if completed:
+        lane.attempt = attempt.id
+        await lane.call(
+            lambda s, g: step_tools.complete(
+                s,
+                g,
+                output=None,
+                # The stored mail completion has no summary.
+                summary=None,  # pyright: ignore[reportArgumentType]
+                route=None,
+                reason=None,
+                now=NOW,
+            )
+        )
+        executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+        assert lane.sessions == []
+        assert requests == []
+        async with world.sm() as session:
+            [finished] = await workflow_runs.list_attempts(session, claimed.step.id)
+        assert finished.status == "succeeded"
+        assert (await world.steps(run.id))["a"].status == "succeeded"
+        return
+    later = NOW + timedelta(minutes=5)
     executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
     configure_log_level("INFO")
     try:
@@ -2011,25 +2134,104 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             await runs.execute(
                 world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
             )
+            assert lane.sessions == []
+            assert provider.events[old.id] == []
+            assert old.id not in provider.pending_agent_update
+            assert provider.sent_batches == []
+            async with world.sm() as session:
+                [failed] = await workflow_runs.list_attempts(session, claimed.step.id)
+            assert (failed.status, failed.error_class, failed.session_id) == (
+                "failed",
+                "retryable",
+                old.id,
+            )
+            assert (await world.steps(run.id))["a"].status == "ready"
+            again = await world.claim(run.id, "a", now=later)
+            executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: later)
+            await runs.execute(
+                world.sm, world.settings, {"agent": executor}, again, clock=lambda: later
+            )
             sentry_sdk.flush()
     finally:
         structlog.reset_defaults()
     assert marker not in capsys.readouterr().out
     assert marker not in transport.rendered()
-    assert lane.sessions == [old.id, None]
-    assert provider.events[old.id] == [] and old.id not in provider.pending_agent_update
+    assert lane.sessions == [None]
+    assert lane.resumes == [False]
     assert len(provider.sent_batches) == 1 and provider.sent_batches[0][0] != old.id
     replacement = provider.sessions[provider.sent_batches[0][0]]
     assert replacement.agent.skills == []
-    assert [tool.mcp_server_name for tool in replacement.agent.tools] == ["daimon-mcp"]
+    assert len(replacement.agent.tools) == 1
+    assert replacement.resources == []
+    assert len(replacement.vault_ids) == 1
+    toolset = replacement.agent.tools[0]
+    assert toolset.type == "mcp_toolset"
+    assert toolset.mcp_server_name == "daimon-mcp"
+    assert {config.name for config in toolset.configs if config.enabled} == {
+        "lead_intake_read_source",
+        "lead_intake_decide",
+    }
+    assert toolset.default_config.permission_policy.model_dump(mode="json") == {
+        "type": "always_ask"
+    }
     assert (await world.steps(run.id))["a"].status == "succeeded"
     async with world.sm() as session:
         attempts = await workflow_runs.list_attempts(session, claimed.step.id)
         shown = await run_views.step_detail(session, run, "a", None, now=NOW)
         events = await list_events(session, run.id)
-    assert len(attempts) == 1 and shown is not None
+        briefs = await step_events(session, run.id, step_key="a", types=[step_tools.BRIEF_SENT])
+        old_usage = await workflow_runs.attempt_of_session(
+            session, run_id=run.id, session_id=old.id, at=later
+        )
+        new_usage = await workflow_runs.attempt_of_session(
+            session, run_id=run.id, session_id=replacement.id, at=later
+        )
+    assert [a.session_id for a in attempts] == [old.id, replacement.id]
+    [brief] = briefs
+    assert brief.data["attempt"] == str(attempts[1].id)
+    assert old_usage == (claimed.step.id, attempts[0].id)
+    assert new_usage == (claimed.step.id, attempts[1].id)
+    assert shown is not None
     assert marker not in shown.model_dump_json() and marker not in str(events)
     await world.verified(run.id)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "mail_step_held",
+            "This step decides mail, but its channel is limited to itself, so it can't. "
+            "Move it to another channel.",
+        ),
+        (
+            "content_free_path_unsupported",
+            "This mail-deciding step cannot run on its agent's current model provider. "
+            "Ask an admin to choose a provider that limits the step to its mail tools. "
+            "The mail remains unread.",
+        ),
+        ("step_failed", "Mail decision failed."),
+    ],
+)
+async def test_a_mail_decision_stores_only_the_fixed_sentence_for_its_reason(
+    db_session: AsyncSession, reason: str, expected: str
+) -> None:
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    await world.execute(claimed, Failed("gate", "MODEL_PROSE_9d1", reason))
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed"
+    assert step.error_message == expected
+    assert "MODEL_PROSE_9d1" not in step.model_dump_json()
 
 
 async def test_a_mail_decision_cuts_a_provider_error_logged_by_the_turn_driver(
@@ -2155,7 +2357,7 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     lane = Lane(world, [raises(RuntimeError(marker))])
     with capture_logs() as logs:
         await drive(world, run.id, lane)
-    assert len(lane.steps) == 1 and lane.steps[0].content_free
+    assert len(lane.steps) == 1 and lane.steps[0].session_terms is not None
     async with world.sm() as session:
         events = await list_events(session, run.id)
     briefs = [e.data for e in events if e.type == step_tools.BRIEF_SENT]
@@ -2167,8 +2369,13 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     await world.verified(run.id)
 
 
+@pytest.mark.parametrize(
+    "provider",
+    sorted({p.provider for p in PROFILES.values()} - {"anthropic"}) + ["future_provider"],
+)
 async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
     db_session: AsyncSession,
+    provider: str,
 ) -> None:
     nodes = {
         "a": {
@@ -2184,7 +2391,7 @@ async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
     lane = Lane(
         world,
         [idle],
-        place=StepPlace(admitted=cast("Any", SimpleNamespace(native="selfhosted"))),
+        place=StepPlace(admitted=cast("Any", SimpleNamespace(native=provider))),
     )
     executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
@@ -2196,6 +2403,70 @@ async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
         events = await list_events(session, run.id)
     assert not any(e.type == step_tools.BRIEF_SENT for e in events)
     await world.verified(run.id)
+
+
+def test_no_hosted_backend_supports_mail_session_terms() -> None:
+    from daimon.core.turn.runtimes import hosted_backend
+
+    assert [
+        p.profile_id
+        for p in PROFILES.values()
+        if (b := hosted_backend(p.profile_id)) and b.mail_session_terms
+    ] == []
+
+
+def test_only_a_deciding_step_receives_issued_session_terms() -> None:
+    import inspect
+    from dataclasses import fields
+
+    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.sessions import create_session
+    from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
+
+    run_id, step_id, execution_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ids = dict(run_id=run_id, step_id=step_id, execution_id=execution_id)
+    ordinary = AgentNode(kind="agent", instructions="Work normally")
+    assert for_step(ordinary, **ids) is None
+    deciding = AgentNode(kind="agent", instructions="Decide", tools=[DECIDE_TOOL])
+    terms = for_step(deciding, **ids)
+    assert terms is not None
+    assert terms.tools == {"daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"}
+    assert terms.skills == () and terms.builtins == frozenset()
+    with pytest.raises(TypeError):
+        StepSessionTerms()
+    with pytest.raises(TypeError):
+        terms._step_id = uuid.uuid4()  # type: ignore[misc]
+
+    async def on_session(_sid: str) -> None:
+        pass
+
+    def build_step(workflow_run_id: uuid.UUID, workflow_step_id: uuid.UUID) -> StepTurn:
+        return StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=workflow_run_id,
+            workflow_step_id=workflow_step_id,
+            on_session=on_session,
+            session_terms=terms,
+        )
+
+    step = build_step(run_id, step_id)
+    assert step.session_terms is terms
+    error = "mail decision session requires issued step terms"
+    with pytest.raises(ValueError, match=error):
+        build_step(uuid.uuid4(), step_id)
+    with pytest.raises(ValueError, match=error):
+        build_step(run_id, uuid.uuid4())
+    with pytest.raises(ValueError, match=error):
+        replace(step, workflow_step_id=uuid.uuid4())
+    forged = object.__new__(StepSessionTerms)
+    object.__setattr__(forged, "_execution", WorkflowExecution(run_id, execution_id))
+    object.__setattr__(forged, "_step_id", step_id)
+    with pytest.raises(ValueError, match=error):
+        replace(step, session_terms=forged)
+    assert "content_free" not in {f.name for f in fields(StepTurn)}
+    assert not hasattr(StepTurn, "content_free")
+    assert "mail_deciding" not in inspect.signature(create_session).parameters
 
 
 _ENDPOINT = "https://daimon.example/mcp"

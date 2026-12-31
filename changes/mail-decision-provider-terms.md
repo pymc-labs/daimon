@@ -1,0 +1,1 @@
+- **Mail decisions stay within their mail tools.** A mail-deciding workflow step now gets a new session built only from its two mail tools and one signed credential, and that session is never continued. It runs on Managed Agents; any other provider stops the step before the mail is read and says how an admin can change it.

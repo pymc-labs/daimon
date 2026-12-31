@@ -1019,6 +1019,9 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ("core/daimon/core/sessions.py", "create_isolated_session", "create_session_record"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),
+    ("core/daimon/core/sessions.py", "_mail_decision_session", "create_session_record"): Row(
+        1, frozenset(["policy helper"]), "Creates a deciding session with no key file resources."
+    ),
     ("core/daimon/core/sessions.py", "create_session", "create_session_record"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),

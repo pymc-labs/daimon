@@ -111,9 +111,11 @@ A later message from an address already associated with a lead still on record j
 
 When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
 
-`lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit unreadable records; health reports aggregate counts. Every submission that stores nothing receives a reason code.
+`lead_intake_submit` records work, `lead_intake_resume` recovers it, and `lead_intake_resolve` records an authorized person's evidence and CRM choices. `lead_intake_get` and `lead_intake_list` show readable records; paginate with `after_id`. `lead_intake_health` shows totals. Submissions that store nothing return a reason code.
 
-`lead_intake_decide` ends mail steps on Managed Agents. The run view omits plan prose, arguments, output and summary; its reason stays in the intake record. The model reads mail; provider logs and later error reports are outside this limit. Other providers and self-hosted harnesses stop the step before reading mail. Both `lead_intake_read_source` and `lead_intake_decide` return the same fixed sentence for malformed arguments to every caller, preventing quoted mail content.
+`lead_intake_decide` ends the step. The intake record keeps the reason. Run views omit plan prose, arguments, output and summary. The model reads mail. Unmarked logs and later error reports are outside this limit.
+
+The step runs on Managed Agents. Other providers, self-hosted harnesses, channels limited to themselves and isolated agents refuse before reading mail. A step whose worker was lost never continues its session: it finishes from the decision it had recorded, or its next attempt starts a new one. Mail tools return fixed argument errors.
 
 Research stores up to five dossier lines.
 
@@ -126,7 +128,7 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A shared-inbox message needs review. | Review it in Gmail. Intake leaves it unread. |
 | A lead needs review. | Open its private thread from the notice and ask Daimon to review it. If there is no thread, use `/leads` in the configured channel. |
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
-| Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
+| Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. Undecided mail awaits the next run. |
 
 Named held-mail delivery spends one of five attempts at claim; the count never falls. Stopping or dying before send still spends one; a stop releases the claim immediately, while stale recovery handles a lost release. The first claim makes an identifier kept through retries. Five unconfirmed claims end refused and listed, and a final refusal is listed at once; mail stays unread and the person sees notice or failure. Ordinary intake notices use a separate queue; list named-delivery failures:
 
@@ -141,7 +143,7 @@ daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
 daimon workflows redrive RUN_UUID --tenant TENANT_UUID
 ```
 
-Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Undecided mail can be picked up by a later run until its record expires.
+Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Later runs pick up undecided mail until expiry.
 
 ## Who can read a lead
 

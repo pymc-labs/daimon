@@ -312,10 +312,16 @@ async def test_a_failed_step_lookup_fails_the_listing() -> None:
 
 
 async def test_a_step_lists_no_named_tool_its_allowlisting_agent_leaves_off() -> None:
-    """Only an allowlist says what is off; a default-on agent's single switched-off tool is
-    the recorded difference (`recorded_offers`)."""
     without = frozenset(_NAMES_ALL - {"lead_intake_decide"})
-    assert await _listed(_step(without), _DECIDE) == {"lead_intake_read_source"}
+    assert await _listed(_step(without), _DECIDE) == {
+        "lead_intake_read_source",
+        "lead_intake_decide",
+    }
+    ordinary = StepTools(
+        tool_allowlist=frozenset({ServerTool("daimon-mcp", "list_agents")}),
+        own_tools=OWN_TOOLS,
+    )
+    assert "list_agents" not in await _listed(_step(frozenset({"where_am_i"})), ordinary)
 
 
 async def test_a_provider_turn_step_keeps_the_listing_its_turn_captured() -> None:

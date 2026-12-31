@@ -58,10 +58,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.private_job import private_tools
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
+    ServerTool,
     StepTools,
     recorded_offers,
     step_daimon_names,
@@ -76,6 +78,9 @@ if TYPE_CHECKING:
     from fastmcp.server.transforms.search.base import SearchResultSerializer
 
 __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
+
+
+_DECIDING = frozenset(ServerTool(*name.split("/", 1)) for name in DECIDE_STEP_TOOLS)
 
 
 class PrivateRoutine(Protocol):
@@ -229,7 +234,10 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         )
         if step is None:
             return None
-        return step_daimon_names(step, recorded_offers(auth.daimon_tools))
+        # A deciding step's session is built from its terms whatever its agent's recorded list
+        # says (`step_session_terms`); its creator already asked the agent's own definition.
+        offered = None if step.tool_allowlist == _DECIDING else auth.daimon_tools
+        return step_daimon_names(step, recorded_offers(offered))
 
     async def _enabled_by_name(self, tools: Sequence[Tool], names: frozenset[str]) -> list[Tool]:
         """`names` listed directly, with the search proxies only when `names` holds them."""

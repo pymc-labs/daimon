@@ -31,10 +31,6 @@ NUDGE: Final = (
 RESEARCH_NUDGE: Final = (
     "You stopped without storing research. Call lead_intake_set_research with your lines."
 )
-#: The nudge of a step that decides lead intake mail, which ends only with its decision.
-DECIDE_NUDGE: Final = (
-    "You stopped without deciding this mail. Call lead_intake_decide with your decision."
-)
 
 
 def _text(value: str) -> str:

@@ -19,7 +19,8 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -357,7 +358,11 @@ def edge(monkeypatch: pytest.MonkeyPatch) -> Edge:
     faked = Edge()
     _EDGES[:] = [faked]
 
-    async def out(_transport: httpx.AsyncHTTPTransport, sent: httpx.Request) -> httpx.Response:
+    transport_request = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def out(transport: httpx.AsyncHTTPTransport, sent: httpx.Request) -> httpx.Response:
+        if sent.url.host == "127.0.0.1":
+            return await transport_request(transport, sent)
         return await faked.handle(sent)
 
     monkeypatch.setattr(discord.http.HTTPClient, "request", request)
@@ -950,10 +955,9 @@ async def _bind_flow(
 
 @contextlib.asynccontextmanager
 async def _running_step(
-    world: World, flow_id: uuid.UUID, owner: uuid.UUID, name: str, inputs: dict[str, Any]
+    world: World, flow_id: uuid.UUID, owner: uuid.UUID, name: str | None, inputs: dict[str, Any]
 ) -> AsyncIterator[tuple[Any, Any, Any]]:
-    """A live run over `inputs`, its one item claimed, and a step credential for it as
-    `name`: what the scheduler hands the step's session."""
+    """Claim the run's one item and open its lane grant, minting a credential when named."""
     from daimon.core.lead_intake_execution import current_intake_execution
     from daimon.core.stores import workflow_runs
     from daimon.core.stores.lead_intake import workflow_execution
@@ -984,19 +988,143 @@ async def _running_step(
     async with workflow_execution(
         sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
     ):
+        if name is not None:
+            async with sessions() as session:
+                token, _, _ = await mint_chat_mcp_token(
+                    session,
+                    account_id=owner,
+                    agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                    secret=SECRET,
+                    chat_session_id=f"session-{name}",
+                    now=dt.datetime.now(dt.UTC),
+                    routine_execution=current_intake_execution.get(),
+                )
+                await session.commit()
+            world.tokens[name] = token
+            yield run, claimed, attempt
+            return
+    yield run, claimed, attempt
+
+
+async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail_tools(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+) -> None:
+    import jwt
+    from daimon.core.lead_intake_execution import current_intake_execution, lane_grant
+    from daimon.core.mcp_auth import ISOLATED_CLAIM
+    from daimon.core.mcp_hold import HOLD_CLAIM
+    from daimon.core.session_seal import SEAL_CLAIM
+    from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
+    from daimon.core.stores.workflow_run_events import step_events
+    from daimon.core.workflows import runs, step_tools
+    from daimon.core.workflows.spec import AgentNode
+    from daimon.core.workflows.step_session_terms import for_step
+    from daimon.testing.asgi import mcp_session
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    node = {**DECIDES, "agent": "helper", "instructions": "Decide this mail."}
+    flow_id = await _bind_flow(world, owner, node, ORIGIN, "mails", "mail")
+    config, credentials = await world.store.configuration()
+    await world.store.configure(config, {**credentials, "gmail_access_token": "synthetic"})
+    message_id = "18c2f0a1b2c3d4e5"
+    edge.messages[message_id] = NEWSLETTER
+    digest = world.store.source_digest(config, message_id)
+    await world.store.record_discovered(config, [message_id], uuid.uuid4())
+    async with _running_step(
+        world,
+        flow_id,
+        owner,
+        None,
+        {"mails": [{"mail": digest}]},
+    ) as (run, claimed, attempt):
+        terms = for_step(
+            AgentNode.model_validate(node),
+            run_id=run.id,
+            step_id=claimed.step.id,
+            execution_id=lane_grant(run.id, claimed.step.lane),
+        )
+        assert terms is not None
+        assert current_intake_execution.get() is None
         async with sessions() as session:
             token, _, _ = await mint_chat_mcp_token(
                 session,
                 account_id=owner,
                 agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
                 secret=SECRET,
-                chat_session_id=f"session-{name}",
+                chat_session_id=str(uuid.uuid4()),
                 now=dt.datetime.now(dt.UTC),
-                routine_execution=current_intake_execution.get(),
+                workflow_execution=terms.execution,
+                content_free=True,
             )
             await session.commit()
-        world.tokens[name] = token
-        yield run, claimed, attempt
+
+        claims = jwt.decode(token, SECRET, algorithms=["HS256"])
+        assert claims["content_free"] is True
+        assert claims["workflow_run_id"] == str(run.id)
+        assert claims["execution_id"] == str(terms.execution.execution_id)
+        assert not {HOLD_CLAIM, SEAL_CLAIM, ISOLATED_CLAIM} & claims.keys()
+
+        world.tokens["terms"] = token
+        await record_enabled_daimon_tools(
+            sessions,
+            tenant_id=world.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+            tools=[
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": "daimon-mcp",
+                    "default_config": {"enabled": False},
+                    "configs": [{"name": "where_am_i", "enabled": True}],
+                }
+            ],
+        )
+        listing = await mcp_session(world.app, token=token, method="tools/list", params={})
+        tools = cast("dict[str, list[dict[str, str]]]", listing["result"])["tools"]
+        assert len(tools) == 2
+        assert {tool["name"] for tool in tools} == {
+            "lead_intake_read_source",
+            "lead_intake_decide",
+        }
+        refused, text = await world.mcp("terms", "where_am_i")
+        assert refused, text
+
+        args = {"mail": digest, "step": str(attempt.id)}
+        refused, text = await world.mcp("terms", "lead_intake_read_source", **args)
+        assert not refused, text
+        read = json.loads(text)
+        assert read["read"] and read["text"]
+        refused, text = await world.mcp(
+            "terms",
+            "lead_intake_decide",
+            **args,
+            read=read["read"],
+            draft=NOT_A_LEAD,
+        )
+        assert not refused, text
+        reply = json.loads(text)
+        assert reply["status"] == "rejected"
+        intake_id = uuid.UUID(reply["intake_id"])
+
+        key = runs.key_of(claimed.step)
+        async with sessions() as session:
+            done = await step_tools.recorded(
+                session,
+                run_id=run.id,
+                key=key,
+                attempt_id=attempt.id,
+            )
+            events = await step_events(session, run.id, step_key=key, types=[step_tools.RECORDED])
+        assert done is not None and done.result == "complete", done
+        assert done.output is None and done.summary is None
+        assert len(events) == 1
+        mail = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message_id
+        )
+        decided = await world.store.existing(mail)
+        assert decided is not None and decided.status == "rejected"
+        assert decided.id == intake_id
 
 
 @pytest.mark.parametrize(
@@ -1999,41 +2127,229 @@ class _InProcess:
         return await self.handlers[tool](work)
 
 
-@pytest.mark.parametrize("lost", [None, "cancelled", "reclaimed"])
-async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_holds(
-    sessions: async_sessionmaker[AsyncSession], edge: Edge, lost: str | None
+@pytest.mark.parametrize("path", ["managed-agents", "provider-lane-selfhosted"])
+async def test_a_mail_decision_gets_one_model_message(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
 ) -> None:
-    """The published template as the scheduler runs it, its decide step through the
-    registered read and decide tools, Gmail at the network edge: the scan lists its window,
-    the step reads the one mail whole, and delivery marks it read and archives it. A delivery
-    whose run is cancelled, or whose step is reclaimed and taken up by another worker, once
-    Gmail answered its first profile asks Gmail nothing more."""
-    from pathlib import Path
+    from daimon.adapters.scheduler.workflows import HeadlessLaneTurn, ProviderLaneTurn
+    from daimon.core.ma_resolver import new_resolver_cache
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import accounts, tenants
+    from daimon.core.stores.workflow_run_events import list_events
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.workflows import mail_step_storage, runs, step_tools
+    from daimon.core.workflows.agent_step import AgentStepExecutor
+    from daimon.testing.mcp_sign_ins import SignInVaults
+    from daimon.testing.turn_router import MODEL_ID, build_turn_router
+    from daimon.testing.workflows import make_world
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+    from mux.testing.drivers.anthropic.ma_models import (
+        DEFAULT_ENV_NAME,
+        ma_session,
+        ma_session_agent,
+    )
+    from mux.testing.fake_model_server import say
 
+    from .selfhosted_e2e import CHANNEL, MODEL, replying, selfhosted_e2e
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    marker = "PRIVATE_MAIL_TEXT_375E"
+    bodies: list[dict[str, Any]] = []
+    unexpected: list[str] = []
+    first_message = "Decide this mail."
+
+    async with contextlib.AsyncExitStack() as stack:
+        hosted = None
+        if path == "provider-lane-selfhosted":
+            hosted = await stack.enter_async_context(
+                selfhosted_e2e(sessions, tmp_path, monkeypatch)
+            )
+            hosted.pi.script(replying(marker))
+            hosted.gateway.script([say(marker)])
+            node = {**DECIDES, "agent": "e2e", "model": MODEL, "instructions": first_message}
+            async with sessions() as session:
+                tenant = await tenants.get_tenant(session, hosted.tenant_id)
+            assert tenant is not None
+        else:
+            node = {**DECIDES, "agent": "test-agent", "instructions": first_message}
+            tenant = None
+        nodes = {
+            "each": {
+                "kind": "for_each",
+                "items": "${{ inputs.mails }}",
+                "as": "mail",
+                "do": node,
+                "next": "done",
+            },
+            "done": {"kind": "finish"},
+        }
+        async with sessions() as session:
+            world = await make_world(
+                session,
+                nodes,
+                "each",
+                tenant=tenant,
+                home=CHANNEL if hosted else None,
+                platform="slack",
+            )
+            tenant = await tenants.get_tenant(session, world.tenant_id)
+            owner = await accounts.get_account(session, world.owner)
+            assert tenant is not None and owner is not None
+            await make_platform_principal(
+                session, tenant=tenant, account=owner, platform="slack", external_id="U2"
+            )
+            await session.commit()
+        await world.grant_all()
+        cache = new_resolver_cache()
+        settings = world.settings
+        if hosted is not None:
+            client = hosted.deps.anthropic
+            provider = ProviderLaneTurn(hosted.deps)
+        else:
+            vaults = SignInVaults()
+            build_turn_router(
+                str(world.tenant_id),
+                agent_text=marker,
+                sent_event_bodies=bodies,
+                router=vaults.router,
+                fresh_event_ids=True,
+            )
+
+            def create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+                body = json.loads(request.content)
+                agent = body["agent"]
+                session = ma_session(
+                    id="ses_mail",
+                    agent=ma_session_agent(
+                        id=agent["id"],
+                        model=MODEL_ID,
+                        mcp_servers=agent["mcp_servers"],
+                        tools=agent["tools"],
+                        skills=agent["skills"],
+                    ),
+                    environment_id=body["environment_id"],
+                    metadata=body["metadata"],
+                    vault_ids=body["vault_ids"],
+                )
+                vaults.router.add_session(session, with_archive=True)
+                snapshot = session.model_dump(mode="json")
+                vaults.router.add(
+                    "POST",
+                    r"/v1/sessions/ses_mail",
+                    lambda _r, _m: httpx.Response(200, json=snapshot),
+                )
+                return httpx.Response(200, json=snapshot)
+
+            vaults.router.add("POST", r"/v1/sessions", create)
+
+            def dispatch(request: httpx.Request) -> httpx.Response:
+                try:
+                    return vaults.router.dispatch(request)
+                except AssertionError as error:
+                    unexpected.append(
+                        f"{request.method} {request.url.path}?{request.url.query}: {error}"
+                    )
+                    raise
+
+            client = await stack.enter_async_context(
+                build_fake_anthropic(dispatch).copy(max_retries=0)
+            )
+            provider = None
+            settings = settings.model_copy(
+                update={
+                    "mcp": McpSettings(
+                        public_url=HttpUrl("https://daimon.example/mcp"),
+                        jwt_secret=SecretStr(SECRET.decode()),
+                    )
+                }
+            )
+        turn = HeadlessLaneTurn(
+            client,
+            world.sm,
+            settings,
+            DeploymentDefault(environment_name=DEFAULT_ENV_NAME),
+            cache,
+            provider=provider,
+        )
+        executor = AgentStepExecutor(world.sm, settings, turn)
+        mail_input = "digest-1"
+        ledger = config = None
+        if hosted is not None:
+            ledger = IntakeStore(sessions, build_multifernet((FERNET_KEY,)), world.tenant_id)
+            config = IntakeConfig(
+                agent_id=uuid.uuid4(),
+                guild_id=GUILD,
+                channel_id=A,
+                source_connection_id="gmail",
+                gmail_mailbox="fixture@example.test",
+                crm_connection_id="crm",
+                portal_id="3",
+                reconciliation_start=dt.datetime.now(dt.UTC),
+            )
+            await ledger.configure(config, {"hubspot_access_token": "synthetic"})
+            await ledger.record_discovered(config, ["mail-1"], uuid.uuid4())
+            mail_input = ledger.source_digest(config, "mail-1")
+        run = await world.run(inputs={"mails": [{"mail": mail_input}]})
+        claimed = await world.claim(run.id, "each[0]", now=dt.datetime.now(dt.UTC))
+        await runs.execute(world.sm, settings, {"agent": executor}, claimed)
+        await drain_outcomes()
+        if hosted is not None:
+            messages = [str(request.body) for request in hosted.gateway.requests]
+        else:
+            messages = [
+                str(event)
+                for body in bodies
+                for event in body["events"]
+                if event["type"] == "user.message"
+            ]
+        item = (await world.items(run.id))["each[0]"]
+        async with world.sm() as session:
+            events = await list_events(session, run.id)
+
+    assert not unexpected, unexpected
+    if hosted is not None:
+        assert item.status == "failed"
+        assert item.error_message == mail_step_storage.PATH_UNSUPPORTED_MESSAGE
+        assert messages == []
+        assert not any(event.type in {step_tools.BRIEF_SENT, "step.nudged"} for event in events)
+        assert ledger is not None and config is not None
+        assert await ledger.is_discovered(config, "mail-1")
+        assert await ledger.decided(mail_input) is None
+        return
+    assert messages, repr([(event.type, event.data) for event in events])
+    assert (item.status, item.error_class, item.error_message) == (
+        "failed",
+        "contract",
+        "Mail decision failed.",
+    ), repr([(event.type, event.data) for event in events])
+    assert [
+        event.data.get("reason")
+        for event in events
+        if event.step_key == "each[0]" and event.type == "step.failed"
+    ] == ["no_result"]
+    assert len(messages) == 1
+    assert "Decide this mail." in messages[0]
+    assert not any(event.type == "step.nudged" for event in events)
+    assert marker not in str(events) and marker not in item.model_dump_json()
+
+
+async def _publish_intake_workflow(world: World, owner: uuid.UUID) -> uuid.UUID:
     import yaml
-    from daimon.core.authz import AgentRef
-    from daimon.core.lead_intake_workflow import lead_intake_handlers
     from daimon.core.stores import workflow_publish_requests as publish_requests
-    from daimon.core.stores import workflow_runs
-    from daimon.core.workflows import engine, runs
-    from daimon.core.workflows.action_step import ActionStepExecutor
+    from daimon.core.stores.tenants import set_funding_mode
     from daimon.core.workflows.spec import parse_spec
     from daimon.core.workflows.validate import grant_pins, validate_spec
-    from daimon.testing.workflows import (
-        _publish,  # pyright: ignore[reportPrivateUsage]
-        make_settings,
-    )
-    from sqlalchemy import text as sql
+    from daimon.testing.workflows import _publish  # pyright: ignore[reportPrivateUsage]
 
-    world = await _world(sessions, reconfigure=False)
-    owner = world.accounts[BOTH]
     root = Path(__file__).resolve().parents[2]
     text = (root / "defaults/workflows/lead_intake.yaml").read_text()
     spec = yaml.safe_load(text.replace("<AGENT>", "helper").replace("<DECIDE>", "Decide it."))
     spec.pop("triggers")
-    async with sessions() as session:
-        from daimon.core.stores.tenants import set_funding_mode
-
+    async with world.sessions.begin() as session:
         await set_funding_mode(session, tenant_id=world.tenant_id, funding_mode="operator_funded")
         flow_id = await _publish(session, world.tenant_id, owner, spec, None)
         # The owner approves, at publish, every grant the version needs.
@@ -2050,7 +2366,199 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
             approved_by=owner,
             now=dt.datetime.now(dt.UTC),
         )
-        await session.commit()
+    return flow_id
+
+
+@pytest.mark.parametrize("stop", ["missing-receipt", "unreadable-source"])
+async def test_undecided_mail_waits_for_the_next_workflow_run(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    stop: str,
+) -> None:
+    from daimon.core.authz import AgentRef
+    from daimon.core.headless_runner import StepTurn
+    from daimon.core.lead_intake_workflow import lead_intake_handlers
+    from daimon.core.stores import workflow_runs
+    from daimon.core.stores.workflow_deliveries import unsent_routine_posts
+    from daimon.core.stores.workflow_run_events import list_events
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.core.workflows import runs
+    from daimon.core.workflows.action_step import ActionStepExecutor
+    from daimon.core.workflows.agent_step import AgentStepExecutor, LaneReply
+    from daimon.core.workflows.place import StepPlace
+    from daimon.testing.workflows import make_settings
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _publish_intake_workflow(world, owner)
+    config, _ = await world.store.configuration()
+    config = config.model_copy(
+        update={"workflow_id": flow_id, "revision": config.revision + 1, "mode": "crm_paused"}
+    )
+    await world.store.configure(
+        config, {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"}
+    )
+    mail = "18c2f0a1b2c3d4e5"
+    digest = world.store.source_digest(config, mail)
+    edge.listed.append(mail)
+    edge.messages[mail] = NEWSLETTER
+    settings = make_settings()
+    settings.discord = DiscordSettings(bot_token=SecretStr("parity-bot-token"))  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def no_agent(*_args: object) -> AgentRef:
+        return AgentRef.none()
+
+    handlers = lead_intake_handlers(sessions, settings, build_multifernet((FERNET_KEY,)), no_agent)
+    action = ActionStepExecutor(sessions, settings, _InProcess(handlers))
+    attempts: list[str] = []
+    can_decide = False
+
+    class Model:
+        async def admit(self, work: runs.StepWork) -> StepPlace:
+            return StepPlace()
+
+        async def __call__(
+            self,
+            work: runs.StepWork,
+            *,
+            place: StepPlace,
+            message: str,
+            session_id: str | None,
+            step: StepTurn,
+            policy: ToolSafetyPolicy,
+        ) -> LaneReply:
+            assert work.step.lane is not None
+            async with sessions() as session:
+                attempt = await workflow_runs.running_attempt(session, work.step.id)
+            assert attempt is not None
+            attempts.append(work.step.inputs["item"]["mail"])
+            name = f"turn-{len(attempts)}"
+            await step.on_session(name)
+            async with _step_credential(world, work.run.id, work.step.lane, owner, name):
+                call = {"mail": digest, "step": str(attempt.id)}
+                if can_decide:
+                    refused, payload = await world.mcp(name, "lead_intake_read_source", **call)
+                    assert not refused, payload
+                    refused, payload = await world.mcp(
+                        name,
+                        "lead_intake_decide",
+                        **call,
+                        read=json.loads(payload)["read"],
+                        draft=NOT_A_LEAD,
+                    )
+                    assert not refused, payload
+                elif stop == "unreadable-source":
+                    refused, payload = await world.mcp(
+                        name, "lead_intake_read_source", step=str(attempt.id)
+                    )
+                    assert refused, payload
+                else:
+                    for _ in range(2):
+                        refused, payload = await world.mcp(
+                            name, "lead_intake_decide", **call, draft=NOT_A_LEAD
+                        )
+                        assert (
+                            refused
+                            and "Read this mail with lead_intake_read_source first" in payload
+                        )
+            return LaneReply()
+
+    executors = {"action": action, "agent": AgentStepExecutor(sessions, settings, Model())}
+
+    async def run_workflow() -> workflow_runs.RunRow:
+        run = await runs.start_run(
+            sessions,
+            settings,
+            tenant_id=world.tenant_id,
+            start=runs.Start(flow_id, run_as_account_id=owner, triggered_by={"kind": "person"}),
+            now=dt.datetime.now(dt.UTC),
+        )
+        assert isinstance(run, workflow_runs.RunRow), run
+        for _ in range(12):
+            async with sessions() as session:
+                steps = await workflow_runs.list_steps(session, run.id)
+                items = await workflow_runs.list_items(session, run_id=run.id)
+                ended = await workflow_runs.get_run(session, run.id, tenant_id=world.tenant_id)
+            ready = next((step for step in [*steps, *items] if step.status == "ready"), None)
+            if ready is None:
+                assert ended is not None
+                return ended
+            claimed = await runs.claim(
+                sessions,
+                step_id=ready.id,
+                owner="w1",
+                lease=dt.timedelta(minutes=5),
+                now=dt.datetime.now(dt.UTC),
+            )
+            assert claimed is not None
+            await runs.execute(sessions, settings, executors, claimed)
+        pytest.fail("The workflow did not settle")
+
+    for _ in range(2):
+        failed = await run_workflow()
+        assert (failed.status, failed.failure_message) == (
+            "failed",
+            "1 mail could not be decided. The next run tries it again. "
+            "If this keeps happening, ask an admin.",
+        )
+        async with sessions() as session:
+            [item] = await workflow_runs.list_items(session, run_id=failed.id)
+            events = await list_events(session, failed.id)
+            deliveries = await unsent_routine_posts(session, flow_id)
+            holds = await session.scalar(
+                sql_text("SELECT count(*) FROM lead_named_holds WHERE tenant_id = :tenant"),
+                {"tenant": world.tenant_id},
+            )
+            assert holds == 0
+        assert (item.status, item.error_class, item.error_message) == (
+            "failed",
+            "contract",
+            "Mail decision failed.",
+        )
+        assert [
+            event.data.get("reason")
+            for event in events
+            if event.step_key == "each[0]" and event.type == "step.failed"
+        ] == ["no_result"]
+        assert not any(event.type == "step.nudged" for event in events)
+        assert [d.kind for d in deliveries if d.kind == "notice"] == ["notice"]
+        assert await world.store.is_discovered(config, mail)
+        assert await world.store.decided(digest) is None
+        assert not any(path.endswith("/modify") for _, path, _, _ in edge.sent)
+
+    assert attempts == [digest, digest]
+    can_decide = True
+    edge.messages[mail] = NEWSLETTER
+    recovered = await run_workflow()
+    assert (recovered.status, recovered.failure_message) == ("succeeded", None)
+    assert attempts == [digest, digest, digest]
+    record = await world.store.decided(digest)
+    assert record is not None and record.status == "rejected"
+    assert [body for _, path, _, body in edge.sent if path.endswith("/modify")] == [
+        {"removeLabelIds": ["INBOX", "UNREAD"]}
+    ]
+
+
+@pytest.mark.parametrize("lost", [None, "cancelled", "reclaimed"])
+async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_holds(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge, lost: str | None
+) -> None:
+    """The published template as the scheduler runs it, its decide step through the
+    registered read and decide tools, Gmail at the network edge: the scan lists its window,
+    the step reads the one mail whole, and delivery marks it read and archives it. A delivery
+    whose run is cancelled, or whose step is reclaimed and taken up by another worker, once
+    Gmail answered its first profile asks Gmail nothing more."""
+    from daimon.core.authz import AgentRef
+    from daimon.core.lead_intake_workflow import lead_intake_handlers
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import engine, runs
+    from daimon.core.workflows.action_step import ActionStepExecutor
+    from daimon.testing.workflows import make_settings
+    from sqlalchemy import text as sql
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _publish_intake_workflow(world, owner)
     config, _ = await world.store.configuration()
     await world.store.configure(
         config.model_copy(

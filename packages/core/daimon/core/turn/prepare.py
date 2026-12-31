@@ -121,6 +121,7 @@ from daimon.core.turn.runtimes import hosted_backend, scope_channel_runtimes
 from daimon.core.turn_origin import SessionState
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.core.usage_recording import record_turn_usage
+from daimon.core.workflows.step_session_terms import StepSessionTerms
 from mux.contracts.ids import ResourceRef, Revision, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import AgentSpec, SessionSpec
@@ -304,6 +305,7 @@ class ProviderPreparationRequest:
     transfer: WorkspaceTransfer | None
     deadline: dt.datetime
     now: Callable[[], dt.datetime]
+    session_terms: StepSessionTerms | None = field(default=None, kw_only=True)
     counterpart: AgentRevision | None = field(default=None, kw_only=True)
     verified_counterpart: AgentRevision | None = field(
         default=None, kw_only=True, compare=False, repr=False
@@ -1188,6 +1190,7 @@ async def bind_session(
     thread_id: str,
     session_account_id: uuid.UUID,
     reuse_existing: bool,
+    session_terms: StepSessionTerms | None = None,
     capabilities: MaCapabilities = DEFAULT_MA_CAPABILITIES,
     transfer: WorkspaceTransfer | None = None,
     deadline: dt.datetime | None = None,
@@ -1278,6 +1281,7 @@ async def bind_session(
                 thread_id=thread_id,
                 session_account_id=session_account_id,
                 reuse_existing=reuse_existing,
+                session_terms=session_terms,
                 capabilities=capabilities,
                 transfer=transfer,
                 deadline=deadline,
@@ -1500,6 +1504,7 @@ async def bind_session_impl(
     thread_id: str,
     session_account_id: uuid.UUID,
     reuse_existing: bool,
+    session_terms: StepSessionTerms | None = None,
     capabilities: MaCapabilities = DEFAULT_MA_CAPABILITIES,
     transfer: WorkspaceTransfer | None = None,
     deadline: dt.datetime | None = None,
@@ -1553,6 +1558,15 @@ async def bind_session_impl(
         raise TypeError(
             f"bind_session requires an Admission instance, got {type(admission).__name__}"
         )
+    if session_terms is not None:
+        revision = admission.backend_revision
+        if revision is None or not (
+            (backend := hosted_backend(revision.profile)) and backend.mail_session_terms
+        ):
+            raise AdmissionDenied(reason="backend_unsupported")
+        if reuse_existing:
+            # The workflow executor settles an undecided mail step without continuing its turn.
+            raise ValueError("a mail decision must start its own session")
 
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
 
@@ -1572,6 +1586,7 @@ async def bind_session_impl(
         transfer,
         effective_deadline,
         now,
+        session_terms=session_terms,
     )
     deps, effective_deadline = request.deps, request.deadline
 

@@ -34,7 +34,6 @@ import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
     BetaManagedAgentsAgent,
-    BetaManagedAgentsCustomSkill,
     FileMetadata,
 )
 from anthropic.types.beta.sessions import (
@@ -76,7 +75,11 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
 from daimon.core.errors import TurnError
-from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, current_intake_execution
+from daimon.core.lead_intake_execution import (
+    DECIDE_STEP_TOOLS,
+    DECIDE_TOOL,
+    current_intake_execution,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.stores.domain import FeatureTarget
@@ -87,6 +90,7 @@ from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.core.workflows.agent_step import tools_of
 from daimon.core.workflows.spec import AgentNode
+from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -102,7 +106,7 @@ from mux.testing.drivers.anthropic.ma import (
     session_response,
     sse_response,
 )
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -206,6 +210,25 @@ def _register_session_vault_routes(router: MARouter) -> None:
         r"/v1/vaults/[^/]+/credentials",
         lambda _r, _m: httpx.Response(200, json={"data": [], "has_more": False}),
     )
+    router.add(
+        "POST",
+        r"/v1/vaults/[^/]+/credentials",
+        lambda request, _m: httpx.Response(
+            200,
+            json={
+                "id": "vcrd_mail",
+                "type": "vault_credential",
+                "vault_id": "vlt_session",
+                "metadata": json.loads(request.content)["metadata"],
+                "created_at": "2026-05-20T00:00:00Z",
+                "updated_at": "2026-05-20T00:00:00Z",
+                "auth": {
+                    "type": "static_bearer",
+                    "mcp_server_url": json.loads(request.content)["auth"]["mcp_server_url"],
+                },
+            },
+        ),
+    )
 
 
 def _build_client(
@@ -217,6 +240,8 @@ def _build_client(
     session_create_capture: list[dict[str, Any]] | None = None,
     terminal_less_script: bool = False,
     agent: BetaManagedAgentsAgent | None = None,
+    echo_session_create: bool = False,
+    request_capture: list[tuple[str, str]] | None = None,
 ) -> AsyncAnthropic:
     """Build transport-level client with session create + stream + send handlers.
 
@@ -239,8 +264,27 @@ def _build_client(
     event_dicts = [e.model_dump(mode="json") for e in events]
 
     def handle_create(request: httpx.Request, match: Any) -> httpx.Response:
+        body = json.loads(request.content)
         if session_create_capture is not None:
-            session_create_capture.append(json.loads(request.content))
+            session_create_capture.append(body)
+        if echo_session_create:
+            override = body["agent"]
+            return httpx.Response(
+                200,
+                json=ma_session(
+                    id=session_id,
+                    agent=ma_session_agent(
+                        id=override["id"],
+                        model=model_id,
+                        mcp_servers=override["mcp_servers"],
+                        tools=override["tools"],
+                        skills=override.get("skills", []),
+                    ),
+                    environment_id=body["environment_id"],
+                    metadata=body["metadata"],
+                    vault_ids=body["vault_ids"],
+                ).model_dump(mode="json"),
+            )
         return httpx.Response(200, json=session_json)
 
     def handle_stream(request: httpx.Request, match: Any) -> httpx.Response:
@@ -270,29 +314,33 @@ def _build_client(
     # The unattended gate reads the session before each send.
     router.add("GET", r"/v1/sessions/[^/]+$", lambda _r, _m: httpx.Response(200, json=session_json))
     _register_agent_environment_routes(router, model_id=model_id, agent=agent)
-    return build_fake_anthropic(router.dispatch)
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        if request_capture is not None:
+            request_capture.append((request.method, request.url.path))
+        return router.dispatch(request)
+
+    return build_fake_anthropic(dispatch)
 
 
 async def test_deciding_step_creation_offers_only_its_mail_server_tools(
     run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
 ) -> None:
     """The provider's session create payload, before any run-time refusal, has no
     third-party server or tool that could carry text from the mail."""
+    from anthropic.types.beta import BetaManagedAgentsCustomSkill
+    from daimon.core.ma_metadata_keys import MA_METADATA_KEY_CHAT_SESSION
+
     tools: list[dict[str, Any]] = [
         {
-            "type": "agent_toolset_20260401",
-            "configs": [],
+            "type": "mcp_toolset",
+            "mcp_server_name": name,
             "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-        },
-        *[
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": name,
-                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-                "configs": [],
-            }
-            for name in ("daimon-mcp", "github", "docs")
-        ],
+            "configs": [],
+        }
+        for name in ("daimon-mcp", "github", "docs")
     ]
     agent = ma_agent(
         id="agent_x",
@@ -308,110 +356,61 @@ async def test_deciding_step_creation_offers_only_its_mail_server_tools(
         skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
     )
     sent: list[dict[str, Any]] = []
-    deciding_tools = tools_of(
-        AgentNode.model_validate(
-            {"kind": "agent", "instructions": "Decide the mail", "tools": sorted(DECIDE_STEP_TOOLS)}
-        )
+    run_id, step_id, execution_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    terms = for_step(
+        AgentNode(kind="agent", instructions="Decide the mail.", tools=[DECIDE_TOOL]),
+        run_id=run_id,
+        step_id=step_id,
+        execution_id=execution_id,
     )
-    step = headless_runner.StepTurn(
-        tools=deciding_tools,
-        decide=lambda base: base,
-        workflow_run_id=uuid.uuid4(),
-        workflow_step_id=uuid.uuid4(),
-        on_session=AsyncMock(return_value=None),
-        content_free=True,
-        skills=(
-            BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_channel", version="latest"),
-        ),
-    )
+    assert terms is not None
     await run_turn(
-        anthropic=_build_client(_idle_events(), session_create_capture=sent, agent=agent),
+        anthropic=_build_client(
+            _idle_events(), session_create_capture=sent, agent=agent, echo_session_create=True
+        ),
         agent_id="agent_x",
         environment_id="env_x",
         trigger_message="Decide the mail",
-        step=step,
+        session_factory=db_session_factory,
+        agent_uuid=derive_agent_uuid(tenant_id=headless_identity.tenant_id, ma_agent_id="agent_x"),
+        mcp_settings=McpSettings(
+            jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+        ),
+        step=headless_runner.StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=run_id,
+            workflow_step_id=step_id,
+            on_session=AsyncMock(return_value=None),
+            skills=(
+                BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_channel", version="1"),
+            ),
+            session_terms=terms,
+        ),
     )
-    offered = sent[0]["agent"]
-    assert offered == {
+    assert len(sent) == 1
+    grant = sent[0]["metadata"][MA_METADATA_KEY_CHAT_SESSION]
+    assert sent[0]["agent"] == {
         "type": "agent_with_overrides",
         "id": "agent_x",
         "skills": [],
-        "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://x/mcp"}],
+        "mcp_servers": [
+            {"type": "url", "name": "daimon-mcp", "url": f"https://x/mcp?daimon_session={grant}"}
+        ],
         "tools": [
             {
                 "type": "mcp_toolset",
                 "mcp_server_name": "daimon-mcp",
-                "default_config": {
-                    "enabled": False,
-                    "permission_policy": {"type": "always_allow"},
-                },
+                "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
                 "configs": [
-                    {
-                        "name": name.split("/", 1)[1],
-                        "enabled": True,
-                        "permission_policy": {"type": "always_allow"},
-                    }
-                    for name in sorted(DECIDE_STEP_TOOLS)
+                    {"name": name, "enabled": True, "permission_policy": {"type": "always_allow"}}
+                    for name in ("lead_intake_decide", "lead_intake_read_source")
                 ],
             }
         ],
     }
-
-    from daimon.core.features.session_identity import SessionIdentity
-    from daimon.core.sessions import create_session
-
-    await create_session(
-        _build_client(_idle_events(), session_create_capture=sent, agent=agent),
-        agent=agent,
-        environment=ma_environment(id="env_x", name="test-env", created_at=_NOW.isoformat()),
-        channel_skills=step.skills,
-        identity=SessionIdentity(
-            {"agent_skills": "dynamic", "channel_skills": "dynamic"}, loads_skills=True
-        ),
-        mail_deciding=True,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
-    assert sent[1]["agent"] == offered
-
-    # The stateful stand-in enforces the provider's skills/read constraint at
-    # session creation and again if the unattended gate updates the session.
-    state = FakeSessionsState(ma=FakeMAState())
-    state.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
-    await run_turn(
-        anthropic=client,
-        agent_id=agent.id,
-        environment_id="env_x",
-        trigger_message="Decide the mail",
-        step=step,
-        mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
-    )
-    assert len(state.sessions) == 1
-    session = next(iter(state.sessions.values()))
-    assert state.sent_batches, "the turn reached the unattended send gate"
-    assert session.agent.skills == []
-    assert [server.name for server in session.agent.mcp_servers] == ["daimon-mcp"]
-    assert [tool.mcp_server_name for tool in session.agent.tools] == ["daimon-mcp"]
-    assert len(session.agent.tools[0].configs) == len(DECIDE_STEP_TOOLS)
-    assert {config.name for config in session.agent.tools[0].configs if config.enabled is True} == {
-        name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS
-    }
-    assert session.resources == [] and session.vault_ids == []
-    assert session.agent.tools[0].model_dump(mode="json")["default_config"][
-        "permission_policy"
-    ] == {"type": "always_ask"}, "the gate updated the session without adding skills or read"
-    await run_turn(
-        anthropic=client,
-        agent_id=agent.id,
-        environment_id="env_x",
-        trigger_message="Continue the decision",
-        session_id=session.id,
-        step=replace(step, resume=True),
-        mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
-    )
-    assert len(state.sessions) == 1 and len(state.sent_batches) == 1
+    assert sent[0]["resources"] == []
+    assert sent[0]["vault_ids"] == ["vlt_session"]
 
 
 def _skilled_mail_agent() -> BetaManagedAgentsAgent:
@@ -439,91 +438,160 @@ def _skilled_mail_agent() -> BetaManagedAgentsAgent:
 
 
 def _resumed_deciding_step() -> headless_runner.StepTurn:
+    run_id, step_id = uuid.uuid4(), uuid.uuid4()
+    node = AgentNode(kind="agent", instructions="Decide", tools=sorted(DECIDE_STEP_TOOLS))
     return headless_runner.StepTurn(
-        tools=tools_of(
-            AgentNode.model_validate(
-                {"kind": "agent", "instructions": "Decide", "tools": sorted(DECIDE_STEP_TOOLS)}
-            )
-        ),
+        tools=tools_of(node),
         decide=lambda base: base,
-        workflow_run_id=uuid.uuid4(),
-        workflow_step_id=uuid.uuid4(),
+        workflow_run_id=run_id,
+        workflow_step_id=step_id,
         on_session=AsyncMock(return_value=None),
-        content_free=True,
+        session_terms=for_step(node, run_id=run_id, step_id=step_id, execution_id=uuid.uuid4()),
         resume=True,
     )
 
 
-async def test_deciding_step_refuses_an_old_session_before_it_receives_mail(
+async def test_deciding_step_session_keeps_the_ordinary_session_facts(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
     headless_identity: HeadlessIdentity,
 ) -> None:
-    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_BILLING_EXEMPT
+    from daimon.core.ma_metadata_keys import MA_METADATA_KEY_CHAT_SESSION
 
+    sent: list[dict[str, Any]] = []
     agent = _skilled_mail_agent()
-    state = FakeSessionsState(ma=FakeMAState())
-    state.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
-    old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
     step = _resumed_deciding_step()
-    with pytest.raises(AdmissionDenied) as refused:
-        await headless_runner.run_turn(
-            anthropic=client,
+    for current in (
+        replace(step, session_terms=None, resume=False),
+        replace(step, resume=False),
+        replace(step, resume=False),
+    ):
+        await run_turn(
+            anthropic=_build_client(
+                _idle_events(), session_create_capture=sent, agent=agent, echo_session_create=True
+            ),
             agent_id=agent.id,
             environment_id="env_x",
             trigger_message="Decide the mail",
-            session_id=old.id,
-            step=step,
+            session_factory=db_session_factory,
+            agent_uuid=derive_agent_uuid(
+                tenant_id=headless_identity.tenant_id, ma_agent_id=agent.id
+            ),
+            mcp_settings=McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+            ),
+            model_override="claude-haiku-4-5",
+            origin_place=RoutineOrigin("C1", "T1", frozenset({"C1"}), "dm-test"),
+            step=current,
+        )
+    ordinary, deciding, exempt = sent
+    assert deciding["agent"]["model"] == ordinary["agent"]["model"]
+    model = deciding["agent"]["model"]
+    assert (model if isinstance(model, str) else model["id"]) == "claude-haiku-4-5"
+    assert {k: v for k, v in deciding["metadata"].items() if k != MA_METADATA_KEY_CHAT_SESSION} == {
+        k: v for k, v in ordinary["metadata"].items() if k != MA_METADATA_KEY_CHAT_SESSION
+    }
+    for saved in (ordinary, deciding):
+        assert saved["metadata"]["daimon_channel"] == "C1"
+        assert saved["metadata"]["daimon_thread"] == "T1"
+        assert saved["metadata"]["daimon_sealed"] == "C1"
+    assert (
+        exempt["metadata"][MA_METADATA_KEY_BILLING_EXEMPT]
+        == ordinary["metadata"][MA_METADATA_KEY_BILLING_EXEMPT]
+        == "headless-unrecorded"
+    )
+
+
+@pytest.mark.parametrize("place", ["held", "isolated", "isolated-no-db", "multiagent", "tool_off"])
+async def test_deciding_step_is_refused_where_its_tools_would_be(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+    place: str,
+) -> None:
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn_hold import TurnHold
+
+    sent: list[dict[str, Any]] = []
+    requests: list[tuple[str, str]] = []
+    agent = _skilled_mail_agent()
+    data = agent.model_dump(mode="json")
+    if place.startswith("isolated"):
+        data["metadata"][MA_METADATA_KEY_ISOLATED] = "true"
+    if place == "multiagent":
+        data["multiagent"] = {
+            "type": "coordinator",
+            "agents": [{"type": "agent", "id": "agent_child", "version": 1}],
+        }
+    if place == "tool_off":
+        data["tools"] = [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
+                "configs": [
+                    {
+                        "name": "lead_intake_read_source",
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                ],
+            }
+        ]
+    agent = BetaManagedAgentsAgent.model_validate(data)
+    with pytest.raises(AdmissionDenied) as refused:
+        await run_turn(
+            anthropic=_build_client(
+                _idle_events(), session_create_capture=sent, agent=agent, request_capture=requests
+            ),
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message="Decide the mail",
+            session_factory=None if place == "isolated-no-db" else db_session_factory,
+            agent_uuid=derive_agent_uuid(
+                tenant_id=headless_identity.tenant_id, ma_agent_id=agent.id
+            ),
+            mcp_settings=McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+            ),
+            hold=TurnHold("discord", "C1", client=False) if place == "held" else None,
+            step=replace(_resumed_deciding_step(), resume=False),
+        )
+    assert refused.value.reason == "backend_unsupported"
+    assert sent == []
+    assert [path for _, path in requests if path.startswith("/v1/vaults")] == []
+    assert ("POST", "/v1/sessions") not in requests
+
+
+@pytest.mark.parametrize("resume", [True, False], ids=["resume", "no_resume"])
+async def test_a_deciding_step_never_continues_a_saved_session(
+    headless_identity: HeadlessIdentity,
+    resume: bool,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    requests: list[httpx.Request] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(404, json={"type": "error", "error": {"message": "missing"}})
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await headless_runner.run_turn(
+            anthropic=build_fake_anthropic(record),
+            agent_id="agent_old",
+            environment_id="env_x",
+            trigger_message="Decide the mail",
+            session_id="sesn_saved",
+            step=replace(_resumed_deciding_step(), resume=resume),
             tenant_id=headless_identity.tenant_id,
             account_id=headless_identity.account_id,
             tool_safety=OPEN_TOOL_SAFETY,
-            mcp_settings=McpSettings(public_url=HttpUrl("https://x/mcp")),
         )
     assert refused.value.cause == "session_lost"
-    assert not state.sent_batches
-    step.on_session.assert_not_awaited()
-
-
-async def test_deciding_step_resumes_a_saved_session_with_only_its_mail_tools(
-    headless_identity: HeadlessIdentity,
-) -> None:
-    from daimon.core.sessions import create_session
-
-    agent = _skilled_mail_agent()
-    state = FakeSessionsState(ma=FakeMAState())
-    state.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
-    )
-    mcp_settings = McpSettings(public_url=HttpUrl("https://x/mcp"))
-    saved = await create_session(
-        client,
-        agent=agent,
-        environment=ma_environment(id="env_x", name="test-env", created_at=_NOW.isoformat()),
-        mail_deciding=True,
-        mcp_settings=mcp_settings,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
-    assert saved.agent.skills == []
-    assert [tool.mcp_server_name for tool in saved.agent.tools] == ["daimon-mcp"]
-    step = _resumed_deciding_step()
-
-    await headless_runner.run_turn(
-        anthropic=client,
-        agent_id=agent.id,
-        environment_id="env_x",
-        trigger_message="Continue the decision",
-        session_id=saved.id,
-        step=step,
-        tenant_id=headless_identity.tenant_id,
-        account_id=headless_identity.account_id,
-        tool_safety=OPEN_TOOL_SAFETY,
-        mcp_settings=mcp_settings,
-    )
-
-    assert len(state.sessions) == 1
-    step.on_session.assert_awaited_once_with(saved.id)
+    assert requests == []
 
 
 @pytest.mark.parametrize("origin", ["chat", "routine", "relay", "handoff"])
@@ -2302,6 +2370,49 @@ async def test_routine_receives_shared_repo_memory_only(
         "a routine never adopts its owner's directives"
     )
     assert "Shared rule" in sent[0]["events"][0]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("deciding", [False, True], ids=["ordinary", "deciding"])
+async def test_repository_memory_only_prefixes_an_ordinary_step(
+    deciding: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+    run_turn: RunTurn,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import daimon.core.repo_memory as memory
+    from daimon.core.config import RepoMemorySettings
+
+    await db_session.commit()
+    prefix = AsyncMock(return_value="MEMORY_MARKER_41c7")
+    monkeypatch.setattr(memory, "turn_memory_prefix", prefix)
+    sent: list[dict[str, Any]] = []
+    step = replace(_resumed_deciding_step(), resume=False)
+    if not deciding:
+        step = replace(step, session_terms=None)
+    await run_turn(
+        anthropic=_build_client(_idle_events(), send_capture=sent, echo_session_create=deciding),
+        agent_id="agent_x",
+        agent_uuid=derive_agent_uuid(tenant_id=headless_identity.tenant_id, ma_agent_id="agent_x"),
+        environment_id="env_x",
+        origin="routine",
+        trigger_message="Read the brief",
+        session_factory=db_session_factory,
+        mcp_settings=McpSettings(
+            jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+        ),
+        repo_memory=RepoMemorySettings(enabled=True),
+        step=step,
+    )
+    assert len(sent) == 1
+    message = sent[0]["events"][0]["content"][0]["text"]
+    if deciding:
+        assert message == "Read the brief"
+        prefix.assert_not_awaited()
+    else:
+        assert "MEMORY_MARKER_41c7" in message
+        prefix.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

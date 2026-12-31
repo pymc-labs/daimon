@@ -116,6 +116,7 @@ HOLD_METADATA_KEY = "daimon_chat_hold"
 SEAL_METADATA_KEY = "daimon_chat_seals"
 #: Credential metadata key that marks an isolated agent's credential (`ISOLATED_CLAIM`).
 ISOLATED_METADATA_KEY: Final = "daimon_chat_isolated"
+CONTENT_FREE_METADATA_KEY: Final = "daimon_chat_content_free"
 DOOR_METADATA_KEY: Final = "daimon_door"
 _SESSION_RECEIVER = "daimon_receiver_name"
 _MANAGED_CHAT_METADATA: Final = frozenset(
@@ -124,6 +125,7 @@ _MANAGED_CHAT_METADATA: Final = frozenset(
         HOLD_METADATA_KEY,
         SEAL_METADATA_KEY,
         ISOLATED_METADATA_KEY,
+        CONTENT_FREE_METADATA_KEY,
         "daimon_chat_session",
         "daimon_session_kind",
         _SESSION_RECEIVER,
@@ -302,6 +304,8 @@ async def chat_mcp_credential(
     relay: RelayBinding | None = None,
     seal_ids: Collection[str] = (),
     isolated: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
+    content_free: bool = False,
 ) -> dict[str, Any]:
     """Build one vault payload and register its individually revocable JWT.
 
@@ -309,7 +313,11 @@ async def chat_mcp_credential(
     reads inside its room, or an agent's ``isolated`` mark is signed into the JWT and
     recorded in the credential's metadata, where a refresh finds it again.
     """
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = (
+        (workflow_execution or routine_execution or current_intake_execution.get())
+        if chat_session_id
+        else None
+    )
     started_private = (
         routine_start_private(execution)
         if routine_started_private == "from_fire"
@@ -331,6 +339,7 @@ async def chat_mcp_credential(
         relay=relay,
         seal_ids=seal_ids,
         isolated=isolated,
+        content_free=content_free,
     )
     metadata = {
         "daimon_chat_identity": str(agent_id),
@@ -339,6 +348,8 @@ async def chat_mcp_credential(
     }
     if execution is not None:
         metadata.update(execution_metadata(execution, started_private=started_private))
+    if content_free:
+        metadata[CONTENT_FREE_METADATA_KEY] = "true"
     if receiver_name is not None:
         metadata[_SESSION_RECEIVER] = receiver_name
     if chat_session_id is not None:
@@ -421,6 +432,7 @@ async def _refresh_chat_credential_locked(
     session_kind: SessionKind | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     routine_started_private: bool | None | Literal["from_fire"] = "from_fire",
+    content_free: bool = False,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     preserve_context: bool = False,
@@ -489,6 +501,8 @@ async def _refresh_chat_credential_locked(
                 execution, saved_execution, started_private, metadata
             )
             execution = saved_execution
+        if chat_session_id and metadata.get(CONTENT_FREE_METADATA_KEY) == "true":
+            content_free = True
         if chat_session_id is None:
             execution = None
         if preserve_context and metadata.get("daimon_chat_context") is not None:
@@ -528,6 +542,7 @@ async def _refresh_chat_credential_locked(
             and row.expires_at > now + CHAT_TOKEN_REFRESH_MARGIN
             and metadata.get("daimon_chat_identity") == str(agent_id)
             and metadata.get("daimon_chat_session") == chat_session_id
+            and metadata.get(CONTENT_FREE_METADATA_KEY) == ("true" if content_free else None)
             and metadata.get("daimon_session_kind") == session_kind
             and metadata.get(_SESSION_RECEIVER) == receiver_name
             and metadata.get("daimon_chat_context")
@@ -600,6 +615,7 @@ async def _refresh_chat_credential_locked(
             hold=hold,
             seal_ids=seal_ids,
             isolated=ISOLATED_METADATA_KEY in metadata,
+            content_free=content_free,
         )
         # A running session can observe the provider write before its response
         # returns. Commit first, then re-lock and re-read so another refresh or
@@ -621,6 +637,7 @@ async def _refresh_chat_credential_locked(
             session_kind=session_kind,
             routine_execution=execution,
             routine_started_private=started_private,
+            content_free=content_free,
             hold=hold,
             seal_ids=seal_ids,
             registered_payload=payload,
@@ -873,6 +890,8 @@ async def _ensure_agent_mcp_vault_locked(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     isolated: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
+    content_free: bool = False,
     scope: Scope,
     initialize: bool = True,
 ) -> str:
@@ -903,6 +922,8 @@ async def _ensure_agent_mcp_vault_locked(
             session_kind=session_kind,
             hold=hold,
             seal_ids=seal_ids,
+            routine_execution=workflow_execution,
+            content_free=content_free,
         )
         return oldest.id
     vault = await create_vault(client, display_name, scope=scope)
@@ -919,6 +940,8 @@ async def _ensure_agent_mcp_vault_locked(
         hold=hold,
         seal_ids=seal_ids,
         isolated=isolated,
+        workflow_execution=workflow_execution,
+        content_free=content_free,
     )
     await store_credential(client, vault.id, payload, scope=scope)
     return vault.id
@@ -1465,6 +1488,8 @@ async def ensure_agent_mcp_vault(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     isolated: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
+    content_free: bool = False,
     scope: Scope | None = None,
     initialize: bool = True,
 ) -> str:
@@ -1548,6 +1573,8 @@ async def ensure_agent_mcp_vault(
             hold=hold,
             seal_ids=seal_ids,
             isolated=isolated,
+            workflow_execution=workflow_execution,
+            content_free=content_free,
             scope=scope,
             initialize=initialize,
         )
