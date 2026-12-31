@@ -281,7 +281,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="provision",
         doc=(
-            "Instructions atop the agent's prompt: where its keys, repo, memory and files are"
+            "Instructions atop the agent's prompt: where its keys, repo and files are"
             " and what it may share. Off leaves its own prompt and the safety rules. Applies "
             "when the agent is next saved."
         ),

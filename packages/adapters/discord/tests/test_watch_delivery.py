@@ -22,11 +22,12 @@ from daimon.core.config import DirectMessagePolicy
 from daimon.core.continuity.wakes import list_dispatchable_wakes, list_due_wake_threads
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import watches
-from daimon.core.stores.domain import TaskContinuationRow, WatchFiringRow, WatchRow
+from daimon.core.stores.domain import TaskContinuationRow, WatchDelivery, WatchFiringRow, WatchRow
 from daimon.core.stores.task_continuations import get_continuation, list_due_watch_report_rows
 from daimon.core.stores.thread_sessions import get_live_thread_session, mark_dead
 from daimon.core.turn.errors import AdmissionDenied
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .watch_fixtures import WatchDiscordRest, enrolled_page_watch
 
@@ -549,19 +550,26 @@ async def test_report_wake_is_never_listed_by_the_thread_path(
 
 @pytest.mark.fresh_schema
 @pytest.mark.parametrize("delivery", ["thread", "dm", "new_thread"])
-async def test_seed_says_the_turn_has_no_memory_tools(db_session_factory, monkeypatch, delivery):
-    # A DM or new-thread report starts a fresh session that mounts the agent's
-    # memory but cannot read it; told nothing, the model typed tool calls as text.
+async def test_seed_tells_the_agent_to_report_from_events(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: WatchDelivery,
+) -> None:
     factory, *_rest, key = await enrolled_page_watch(
         db_session_factory, monkeypatch, source="poll", delivery=delivery
     )
+    assert key is not None
     async with factory() as db:
         row = await get_continuation(db, idempotency_key=key)
         assert row is not None
         seed = await watches.watch_seed(db, row, now=datetime.now(UTC))
     assert seed is not None
-    assert watches.WATCH_TURN_TOOLS in seed
-    assert seed.index(watches.WATCH_TURN_TOOLS) < seed.index("<untrusted_content")
+    expected = (
+        "This report has no file or shell tools. Use only the tools listed for it, "
+        "never write a tool call as text, and report from the events below."
+    )
+    assert expected in seed
+    assert seed.index(expected) < seed.index("<untrusted_content")
 
 
 @pytest.mark.fresh_schema
