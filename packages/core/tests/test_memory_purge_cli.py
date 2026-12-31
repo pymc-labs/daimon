@@ -2206,7 +2206,7 @@ async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
     await db_session.commit()
     rt = _runtime(db_session_factory, FakeMemoryStoreState())
     for selected, key, expected in (
-        (other.id, "file-owner", {"own_stores": 0, "own_files": 1, "misplaced_files": 1}),
+        (other.id, "file-owner", {"own_stores": 0, "own_files": 0, "misplaced_files": 1}),
         (owner.id, "store-owner", {"own_stores": 1, "own_files": 1, "misplaced_files": 1}),
     ):
         path = tmp_path / f"{key}.json"
@@ -2235,3 +2235,64 @@ async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
             await verify(rt, path, workspace_id=selected, all_workspaces=False)
         result = json.loads(str(failure.value).removeprefix("Verification failed: "))
         assert {field: result[field] for field in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_apply_removes_own_store_and_leaves_misplaced_file_for_review(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    other = await make_tenant(db_session, workspace_id="purge-other-store")
+    selected = await make_tenant(db_session, workspace_id="purge-selected-store")
+    other_store, own_store = uuid.uuid4(), uuid.uuid4()
+    misplaced_file, own_file = uuid.uuid4(), uuid.uuid4()
+    for store_id, workspace_id in ((other_store, other.id), (own_store, selected.id)):
+        db_session.add(
+            SelfHostedMemoryStore(
+                id=store_id, tenant_id=workspace_id, agent_id=uuid.uuid4(), scope="shared"
+            )
+        )
+    await db_session.flush()
+    for file_id, store_id in ((misplaced_file, other_store), (own_file, own_store)):
+        db_session.add(
+            SelfHostedMemory(
+                id=file_id,
+                tenant_id=selected.id,
+                store_id=store_id,
+                path="/PLANTED-PATH",
+                content="PLANTED-CONTENT",
+                content_sha256="0" * 64,
+            )
+        )
+    await db_session.commit()
+
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    path = tmp_path / "approved.json"
+    report = await inventory(rt, path, workspace_id=selected.id, all_workspaces=False)
+    assert json.loads(path.read_text())["own_counts"] == [
+        {"workspace_id": str(selected.id), "stores": 1, "files": 1}
+    ]
+    assert report["for_person"] == [
+        {
+            "store_id": str(other_store),
+            "workspace_id": str(selected.id),
+            "kind": "selfhosted",
+            "reason": "another workspace's store holds this workspace's files",
+        }
+    ]
+
+    with pytest.raises(PurgeRefused, match=r"Work remains\."):
+        await apply(rt, path, workspace_id=selected.id, all_workspaces=False)
+    assert all(note["event"] != "apply_finished" for note in json.loads(path.read_text())["notes"])
+    async with db_session_factory() as session:
+        assert await session.get(SelfHostedMemoryStore, own_store) is None
+        assert await session.get(SelfHostedMemory, own_file) is None
+        assert await session.get(SelfHostedMemoryStore, other_store) is not None
+        assert await session.get(SelfHostedMemory, misplaced_file) is not None
+
+    with pytest.raises(PurgeRefused, match="^Verification failed: ") as failure:
+        await verify(rt, path, workspace_id=selected.id, all_workspaces=False)
+    result = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    assert result["own_stores"] == 0
+    assert result["own_files"] == 0
+    assert result["misplaced_files"] == 1
+    assert result["review_stores"] == 1

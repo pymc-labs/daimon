@@ -1140,6 +1140,7 @@ async def verify(
         for store in second
     )
     own_stores, own_files = await memory_table_counts(rt.sessionmaker, selected)
+    misplaced_files = await misplaced_file_count(rt.sessionmaker, selected)
     erasures, retirements = await pending_work(rt.sessionmaker)
     result: dict[str, Any] = {
         "approved_still_found": found,
@@ -1150,7 +1151,7 @@ async def verify(
         "review_stores": len(final["review_store_ids"]),
         "own_stores": own_stores,
         "own_files": own_files,
-        "misplaced_files": await misplaced_file_count(rt.sessionmaker, selected),
+        "misplaced_files": misplaced_files,
         "erasure_jobs": erasures,
         "workspace_retirements": retirements,
         "derived_not_approved": _drift(data, final),
@@ -1162,6 +1163,7 @@ async def verify(
         or result["review_stores"]
         or own_stores
         or own_files
+        or misplaced_files
         or erasures
         or retirements
         or any(result["derived_not_approved"].values())

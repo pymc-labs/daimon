@@ -334,12 +334,7 @@ async def memory_table_counts(
         if selected is not None:
             tenant_uuid = uuid.UUID(selected)
             store_query = store_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
-            memory_query = memory_query.where(
-                or_(
-                    SelfHostedMemoryStore.tenant_id == tenant_uuid,
-                    SelfHostedMemory.tenant_id == tenant_uuid,
-                )
-            )
+            memory_query = memory_query.where(SelfHostedMemoryStore.tenant_id == tenant_uuid)
         stores = await session.scalar(store_query)
         memories = await session.scalar(memory_query)
         return stores or 0, memories or 0
