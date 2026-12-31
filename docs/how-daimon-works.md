@@ -106,8 +106,7 @@ Forget on your profile.
 <!-- /knowledge -->
 
 **Repository memory** holds notes about a GitHub repo that every agent working on
-it shares. See [Isolation](isolation.md#agent-memory) and
-[Repository memory](context.md#what-it-holds).
+it shares. See [Repository memory](context.md#what-it-holds).
 
 ## Keys and MCP servers
 

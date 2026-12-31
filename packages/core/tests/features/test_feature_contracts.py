@@ -535,23 +535,84 @@ def test_every_chat_listing_of_features_hides_the_not_set_up_ones() -> None:
         assert any(p.as_posix().endswith(rel) for p in _PRODUCT), f"{rel} moved: update the list"
 
 
+def _guidance_memory_references(source: str) -> set[str]:
+    forbidden = {
+        "memory_applies",
+        "MEMORY_KEYS",
+        "memory_shared",
+        "memory_personal",
+        "memory_channel",
+    }
+    names: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        match node:
+            case ast.alias(name=name) | ast.Attribute(attr=name) | ast.Name(id=name):
+                names.add(name)
+            case ast.Constant(value=str() as value):
+                names.add(value)
+            case _:
+                pass
+    return names & forbidden
+
+
+def test_guidance_scan_follows_aliases_helpers_and_other_callers() -> None:
+    assert _guidance_memory_references(
+        "from somewhere import memory_applies as has_notes\n"
+        "def helper(features): return has_notes(features)\n"
+        "def other_caller(features): return helper(features)"
+    ) == {"memory_applies"}
+    assert _guidance_memory_references(
+        "from somewhere import rules as r\n"
+        "def keys(): return ('guidance', *r.MEMORY_KEYS)\n"
+        "def other_caller(): return resolve(keys=keys())"
+    ) == {"MEMORY_KEYS"}
+    assert _guidance_memory_references(
+        "def keys(): return ('guidance', 'memory_personal')\n"
+        "def other_caller(): return resolve(keys=keys())"
+    ) == {"memory_personal"}
+
+
+def test_memory_mount_path_is_only_in_mount_and_archive_code() -> None:
+    allowed = {
+        "packages/core/daimon/core/checkpoint_prompt.py": "excludes the mount from archives",
+        "packages/core/daimon/core/memory_resource.py": "documents the retained mount",
+    }
+    product = [
+        *_PRODUCT,
+        *(_ROOT / "packages/mux/mux").rglob("*.py"),
+        *(_ROOT / "apps").glob("*/src/**/*.py"),
+        *(_ROOT / "defaults").rglob("*.yaml"),
+    ]
+    found = {
+        path.relative_to(_ROOT).as_posix() for path in product if "/mnt/memory" in path.read_text()
+    }
+    assert found == allowed.keys()
+
+
 def test_every_guidance_writer_asks_the_one_predicate() -> None:
     """Each writer of the guidance block decides with `guidance_applies`, never alone."""
     writers = {
         path: calls
         for path in _PRODUCT
+        if "apply_credential_guidance" in path.read_text()
         if (calls := _named_calls(path, "apply_credential_guidance"))
     }
-    assert writers, "the guidance writers moved; point this test at them"
+    assert {path.name: len(calls) for path, calls in writers.items()} == {
+        "agent_editing.py": 1,
+        "agent_fork.py": 2,
+        "backfill_guidance.py": 1,
+        "neutral_resources.py": 1,
+        "reconcile_agents.py": 1,
+    }
     for path, calls in writers.items():
         assert "guidance_applies" in _calls(path), f"{path.name} must use guidance_applies"
-        assert "memory_applies" in _calls(path), f"{path.name} must use memory_applies"
+        assert not _guidance_memory_references(path.read_text()), path.name
         for call in calls:
             assert any(k.arg == "guidance" for k in call.keywords), (
                 f"{path.name}:{call.lineno} must pass guidance="
             )
-            assert any(k.arg == "memory" for k in call.keywords), (
-                f"{path.name}:{call.lineno} must pass memory= (the agent's memory features)"
+            assert all(k.arg != "memory" for k in call.keywords), (
+                f"{path.name}:{call.lineno} must omit memory="
             )
 
 

@@ -260,3 +260,41 @@ async def test_guidance_update_refuses_unbound_resource_before_io(violation: str
             )
     trace.assert_consumed()
     assert not trace.requests
+
+
+async def test_boot_refresh_upgrades_only_the_legacy_memory_prompt() -> None:
+    expected = f"{SAFETY_BLOCK}\n\nMy own instructions\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    legacy = expected.replace(
+        "Your keys and mounted files (/mnt/session/uploads)",
+        "Your memory store\n(/mnt/memory) and your keys and mounted files (/mnt/session/uploads)",
+    )
+    agents = [
+        _agent("legacy", legacy, version=7),
+        _agent("current", expected, version=7),
+    ]
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _req, _match: list_response(agents))
+    writes: list[str] = []
+
+    def update(req: httpx.Request, match: Any) -> httpx.Response:
+        agent_id = match.group(1)
+        agent = next(agent for agent in agents if agent["id"] == agent_id)
+        body = json_body(req)
+        assert body["version"] == 7
+        writes.append(agent_id)
+        agent.update(system=body["system"], version=8)
+        return httpx.Response(200, json=agent)
+
+    router.add("POST", r"/v1/agents/([^/]+)", update)
+    await backfill_credential_guidance(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=TENANT,
+        seeded_agent_ids=set(),
+        seeded_agent_names=set(),
+        seeded_account_id=None,
+    )
+    assert writes == ["legacy"]
+    assert [(agent["version"], agent["system"]) for agent in agents] == [
+        (8, expected),
+        (7, expected),
+    ]

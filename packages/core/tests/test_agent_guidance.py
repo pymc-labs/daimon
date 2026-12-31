@@ -19,17 +19,16 @@ import pytest
 from daimon.core.agent_guidance import (
     CREDENTIAL_GUIDANCE_BLOCK,
     NEW_TOOLS_GUIDANCE_BLOCK,
-    NO_MEMORY_GUIDANCE_BLOCK,
-    NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK,
     SAFETY_BLOCK,
     apply_credential_guidance,
+    guidance_block,
     has_new_own_tools_in,
     without_credential_guidance,
 )
-from daimon.core.features.model_input import MEMORY_KEYS, memory_applies
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.own_tools import REPLACED_OWN_TOOLS
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def test_github_helper_guidance_adds_exactly_one_static_paragraph() -> None:
@@ -46,7 +45,7 @@ def test_github_helper_guidance_adds_exactly_one_static_paragraph() -> None:
     assert CREDENTIAL_GUIDANCE_BLOCK.count(paragraph) == 1
     before = CREDENTIAL_GUIDANCE_BLOCK.replace(paragraph, "")
     assert hashlib.sha256(before.encode()).hexdigest() == (
-        "b93a4f628308bc94aaa6b6416447f9ec698b7b76b576cc71ba5fcbc5a90d9ad8"
+        "b779f95eb9d431f43f2f92f6ff131c5abb091fd520cc7d5f944a668d716d6312"
     )
     assert apply_credential_guidance("base prompt").count(paragraph) == 1
 
@@ -371,10 +370,9 @@ def test_pre_authorises_the_workspace_checkpoint() -> None:
     assert "output delivery skips that name" in section, (
         "and say what makes it the carve-out, not just assert it"
     )
-    assert (
-        "Your memory store (/mnt/memory) and your keys and mounted files "
-        "(/mnt/session/uploads) are not in the archive" in section
-    ), "the mounts that belong to the workspace, not the task, are never packed"
+    assert "Your keys and mounted files (/mnt/session/uploads) are not in the archive" in section, (
+        "the mounts that belong to the workspace, not the task, are never packed"
+    )
     assert "daimon remounts them on the new workspace" in section, (
         "and leaving them out costs the agent nothing, which is why it need not argue"
     )
@@ -572,7 +570,7 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
         return agent
 
     async def features(*_args: object, **_kwargs: object) -> FeatureSnapshot:
-        return _agent_features(guidance=True, memory=True)
+        return _agent_features(guidance=True)
 
     monkeypatch.setattr(agent_editing, "update_agent_with_version_retry", retry)
     monkeypatch.setattr(agent_editing, "ma_update_agent", update)
@@ -597,74 +595,23 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
     assert payload["system"] == apply_credential_guidance("My own instructions", new_tools=after)
 
 
-def _agent_features(*, guidance: bool, memory: bool) -> FeatureSnapshot:
-    """A snapshot as `resolve_agent_features` gives: the guidance and the three memory keys."""
-    on = {"guidance": guidance, **{key: memory for key in MEMORY_KEYS}}
+def _agent_features(*, guidance: bool) -> FeatureSnapshot:
     return FeatureSnapshot(
         FeaturePlace(uuid.uuid4(), ""),
         0,
-        {key: ResolvedFeature(key, "on" if value else "off", "agent") for key, value in on.items()},
+        {"guidance": ResolvedFeature("guidance", "on" if guidance else "off", "agent")},
     )
 
 
-_MEMORY_PATH = "/mnt/memory"
-# The text of an agent with memory on, as shipped before the memory wording was chosen per
-# agent: its prompt, and so its spec hash, must not move.
-_SHIPPED_SHA256 = {
-    "old tools": "396201107a0f81a9dbc16b66e62005bd49b96e51a2d62c22507980d8c2f149b9",
-    "new tools": "0149b04e88d2c0f83c56bc64505588bec6921eb970e6a2a6b022c6b1e161948b",
-}
-
-
-def test_an_agent_with_memory_keeps_its_exact_guidance_text() -> None:
-    sha = {
-        "old tools": hashlib.sha256(CREDENTIAL_GUIDANCE_BLOCK.encode()).hexdigest(),
-        "new tools": hashlib.sha256(NEW_TOOLS_GUIDANCE_BLOCK.encode()).hexdigest(),
-    }
-    assert sha == _SHIPPED_SHA256
-    for new_tools in (False, True):
-        with_memory = apply_credential_guidance("Mine", new_tools=new_tools, memory=True)
-        assert with_memory == apply_credential_guidance("Mine", new_tools=new_tools)
-        assert _MEMORY_PATH in with_memory
-
-
-@pytest.mark.parametrize("new_tools", [False, True])
-def test_an_agent_without_memory_is_not_told_about_a_memory_store(new_tools: bool) -> None:
-    without = apply_credential_guidance("Mine", new_tools=new_tools, memory=False)
-    assert _MEMORY_PATH not in without and "memory store" not in without
-    # Only that clause differs: the rest of the block is the memory-on text.
-    block = NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK if new_tools else NO_MEMORY_GUIDANCE_BLOCK
-    assert block in without
-    assert "your keys and mounted files (/mnt/session/uploads)" not in without
-    assert "Your keys and mounted files (/mnt/session/uploads) are not in" in without
-    assert apply_credential_guidance(without, new_tools=new_tools, memory=False) == without
-
-
-def test_switching_memory_on_or_off_rewrites_the_block_the_next_time_it_is_written() -> None:
-    """The block is the agent's: it follows memory when the agent is next saved, reconciled
-    or backfilled, and a prompt written either way converges, never stacks."""
-    off = apply_credential_guidance("Mine", memory=False)
-    on = apply_credential_guidance(off, memory=True)
-    assert on == apply_credential_guidance("Mine")
-    assert apply_credential_guidance(on, memory=False) == off
-    assert off.count("<!-- daimon:credential-guidance") == 1, "never stacked"
-
-
 @pytest.mark.parametrize(
-    ("keys", "applies"),
+    ("new_tools", "digest"),
     [
-        ({"memory_shared"}, True),
-        ({"memory_personal"}, True),
-        ({"memory_channel"}, True),
-        (set[str](), False),
+        (False, "4d7c8ed4b5c39536b0cd0225a0382b79b3b483e9b38b9493a7f19452611f269b"),
+        (True, "d4c9a4705bc420a56cf502fa3677e29518d9491b42476376a6a29b41c9409925"),
     ],
 )
-def test_memory_applies_when_any_store_can_be_mounted(keys: set[str], applies: bool) -> None:
-    found = {
-        key: ResolvedFeature(key, "on" if key in keys else "off", "agent") for key in MEMORY_KEYS
-    }
-    snapshot = FeatureSnapshot(FeaturePlace(uuid.uuid4(), ""), 0, found)
-    assert memory_applies(snapshot) is applies
+def test_guidance_bytes_match_the_prior_memory_off_release(new_tools: bool, digest: str) -> None:
+    assert hashlib.sha256(guidance_block(new_tools=new_tools).encode()).hexdigest() == digest
 
 
 def test_guidance_blocks_contain_no_em_or_en_dashes() -> None:
@@ -672,8 +619,6 @@ def test_guidance_blocks_contain_no_em_or_en_dashes() -> None:
     for name, block in (
         ("CREDENTIAL_GUIDANCE_BLOCK", CREDENTIAL_GUIDANCE_BLOCK),
         ("NEW_TOOLS_GUIDANCE_BLOCK", NEW_TOOLS_GUIDANCE_BLOCK),
-        ("NO_MEMORY_GUIDANCE_BLOCK", NO_MEMORY_GUIDANCE_BLOCK),
-        ("NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK", NO_MEMORY_NEW_TOOLS_GUIDANCE_BLOCK),
         ("SAFETY_BLOCK", SAFETY_BLOCK),
     ):
         assert "—" not in block, f"{name} must not contain em dashes"
@@ -929,3 +874,74 @@ async def test_backfill_layout_re_materializes_openai_and_gemini_counterparts() 
         assert new_target.system is not None and updated.system is not None
         assert new_target.system.startswith(updated.system)
         assert old_target.system != new_target.system
+
+
+def test_handoff_notice_names_the_receiving_agents_keys_and_connections() -> None:
+    from daimon.core.turn.agent_notices import HANDED_OVER_NOTICE
+
+    assert HANDED_OVER_NOTICE == (
+        "Someone here handed this conversation over to you. "
+        "You answer with your own keys and connections."
+    )
+
+
+async def test_saving_the_same_instructions_keeps_the_agent_and_conversation(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentPatch, write_agent_patch
+    from daimon.core.authz import Subject, Surface
+    from daimon.core.turn.prepare import PreparedTurn
+    from daimon.testing.factories import make_account, make_tenant
+    from daimon.testing.ma_models import ma_agent
+
+    from .test_session_preparation import (
+        _admission,  # pyright: ignore[reportPrivateUsage]
+        _deps,  # pyright: ignore[reportPrivateUsage]
+        _prepare,  # pyright: ignore[reportPrivateUsage]
+        _register,  # pyright: ignore[reportPrivateUsage]
+        _Transport,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    system = f"{SAFETY_BLOCK}\n\nKeep my instructions.\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    agent = ma_agent(id="ag_current", tenant_id=tenant.id, system=system, version=7)
+    transport = _Transport()
+    _register(transport.state, agent)
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(
+        deps, _admission(account=account, agent=agent), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn)
+    assert first.reused is False
+
+    result = await write_agent_patch(
+        AgentEditDeps(
+            settings=None,
+            client=deps.anthropic,
+            session_factory=db_session_factory,
+            public_url=None,
+        ),
+        actor=AgentActor(
+            tenant_id=tenant.id,
+            account_id=account.id,
+            subject=Subject(is_admin=True),
+            surface=Surface.CONFIG,
+        ),
+        agent=agent,
+        patch=AgentPatch(system="Keep my instructions."),
+        label="current",
+    )
+
+    assert result.version == 7
+    assert result.system == system
+    assert transport.paths("POST", "/v1/agents/ag_current") == []
+    second = await _prepare(
+        deps, _admission(account=account, agent=result), tenant=tenant, account=account
+    )
+    assert isinstance(second, PreparedTurn)
+    assert second.reused is True
+    assert second.ma_session_id == first.ma_session_id
+    assert transport.creates == 1
