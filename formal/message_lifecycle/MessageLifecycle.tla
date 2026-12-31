@@ -57,7 +57,8 @@ VARIABLES
     rel,      \* the queue is settling after an error or for shutdown
     owe,      \* decided, notice not yet sent
     conf,     \* notice sent, confirmation not yet written
-    rt,       \* the retry list: live failures told (2) or not told (1) whose record is not written yet
+    rt,       \* the retry list: live failures told (2) or not told (1) whose record is not written yet;
+              \* 3, only without "sametx": recorded, but not yet as shown
     jr,       \* taken inputs the event pump has processed this turn
     ohold,    \* an old-release process's memory of a message
     arrived,
@@ -195,13 +196,14 @@ Select(p) ==
 Look(p, m) ==
     /\ alive[p] /\ ~rel[p] /\ phase[p] = "idle" /\ m \in fly[p] /\ Mine(p, m) /\ row[m].off # 0
     /\ LET c == row[m].off IN
-       \/ /\ tookIn[m] = c                                    \* processed: record it
+       \/ /\ tookIn[m] = c /\ On("takenretry")                \* processed: record it
           /\ row' = [row EXCEPT ![m] = [Decided(m, "taken") EXCEPT !.card = c]]
           /\ fly' = [fly EXCEPT ![p] = @ \ {m}] /\ hold' = Drop(p, {m}) /\ led' = LedTaken(m)
        \/ /\ tookIn[m] # c /\ tend[c]                         \* the reply is over without it
           /\ row' = [row EXCEPT ![m].off = 0]
           /\ UNCHANGED <<fly, hold, led>>
-       \/ /\ tookIn[m] # c /\ ~tend[c]                        \* undecided: leave it to the pass
+       \/ /\ (tookIn[m] # c /\ ~tend[c]) \/ (tookIn[m] = c /\ ~On("takenretry"))
+                                                              \* undecided: leave it to the pass
           /\ fly' = [fly EXCEPT ![p] = @ \ {m}] /\ hold' = Drop(p, {m})
           /\ row' = row /\ led' = led
     /\ UNCHANGED <<cst, cown, ncard, truth, procs, intake, pending, cur, ccard, phase, rel, jr,
@@ -354,18 +356,29 @@ LiveTell(p) ==
 \* The record call, first right after the telling and then once per pass round until it
 \* answers.  What it decides is confirmed with it when the person was told, and left to the
 \* ordinary notice when the telling failed.  Told and recorded is no longer a lost confirmation.
+\* The store has no call that does both: its record leaves the notice unshown, so a caller that
+\* told the person must confirm in the same transaction.  That is this one step.  Without
+\* "sametx" the record commits alone and ConfirmLate follows, with room to stop in between.
 Reconcile(p, m) ==
-    /\ alive[p] /\ rt[p][m] # 0
+    /\ alive[p] /\ rt[p][m] \in {1, 2}
     /\ LET told == rt[p][m] = 2
-       IN IF CallEnds(p, m)
-          THEN /\ row' = [row EXCEPT ![m] = [Decided(m, "failed") EXCEPT !.shown = told]]
-               /\ owe' = IF told THEN owe ELSE [owe EXCEPT ![p] = @ \cup {m}]
-               /\ hold' = IF told THEN Drop(p, {m}) ELSE hold
-               /\ led' = [led EXCEPT ![m].norec = FALSE,       \* the telling now has its record
-                                      ![m].gap = IF told /\ @ > 0 THEN @ - 1 ELSE @]
-          ELSE /\ hold' = Drop(p, {m}) /\ UNCHANGED <<row, owe, led>>
-    /\ rt' = [rt EXCEPT ![p][m] = 0]
+           late == told /\ CallEnds(p, m) /\ ~On("sametx")
+       IN /\ IF CallEnds(p, m)
+             THEN /\ row' = [row EXCEPT ![m] = [Decided(m, "failed") EXCEPT !.shown = told /\ ~late]]
+                  /\ owe' = IF told THEN owe ELSE [owe EXCEPT ![p] = @ \cup {m}]
+                  /\ hold' = IF told /\ ~late THEN Drop(p, {m}) ELSE hold
+                  /\ led' = [led EXCEPT ![m].norec = FALSE,       \* the telling now has its record
+                                         ![m].gap = IF told /\ @ > 0 THEN @ - 1 ELSE @]
+             ELSE /\ hold' = Drop(p, {m}) /\ UNCHANGED <<row, owe, led>>
+          /\ rt' = [rt EXCEPT ![p][m] = IF late THEN 3 ELSE 0]
     /\ UNCHANGED <<cst, cown, ncard, truth, procs, intake, queue, conf, ohold, arrived, budget>>
+
+\* The broken caller's second transaction ("sametx" off; never enabled in the design).
+ConfirmLate(p, m) ==
+    /\ alive[p] /\ rt[p][m] = 3
+    /\ row' = IF row[m].owner = p THEN [row EXCEPT ![m].shown = TRUE] ELSE row
+    /\ hold' = Drop(p, {m}) /\ rt' = [rt EXCEPT ![p][m] = 0]
+    /\ UNCHANGED <<cst, cown, ncard, truth, procs, intake, queue, owe, conf, ohold, hist, budget>>
 
 ---------------------------------------------------------------------------
 \* Offers to the running reply
@@ -563,7 +576,7 @@ PassWaiting(p, m) ==
            deadOld == o \in Procs /\ ~New(o) /\ o # p /\ Dead(o)
            asNew == mine \/ deadNew \/ (deadOld /\ ~On("workers"))
        IN /\ row[m].off = 0 \/ (deadOld /\ On("void"))
-          /\ \/ /\ (New(p) /\ (mine \/ deadNew \/ deadOld)) \/ (Dark(p) /\ deadOld)
+          /\ \/ /\ (New(p) /\ (mine \/ deadNew \/ deadOld)) \/ (Dark(p) /\ deadOld /\ On("readold"))
                 /\ Replays \/ (Platform = "discord" /\ ReplayOn)
                 /\ ~Contained(p, m) /\ m \notin ohold[p]
                 /\ row' = [row EXCEPT ![m].owner = p, ![m].off = 0]
@@ -586,7 +599,7 @@ PassOffered(p, m) ==
     /\ Passes(p) /\ Waiting(m) /\ row[m].off # 0 /\ New(row[m].owner) /\ hold[p][m] = 0
     /\ LET c == row[m].off
            o == row[m].owner
-       IN \/ /\ o = p /\ tookIn[m] = c
+       IN \/ /\ o = p /\ tookIn[m] = c /\ On("takenretry")
              /\ row' = [row EXCEPT ![m] = [Decided(m, "taken") EXCEPT !.card = c]]
              /\ led' = LedTaken(m) /\ UNCHANGED <<owe, hold>>
           \/ /\ o = p /\ tookIn[m] # c /\ tend[c]
@@ -759,7 +772,7 @@ Prog ==
           \/ PostFailSettle(p) \/ LiveTell(p) \/ AnswerDecide(p) \/ AnswerSend(p) \/ AnswerDone(p) \/ Cancel(p) \/ RelDone(p) \/ Exit(p) \/ Boot(p)
           \/ \E m \in Msgs :
                 \/ Arrive(p, m) \/ Claim(p, m) \/ Enqueue(p, m) \/ Look(p, m) \/ Journal(p, m)
-                \/ SettleOne(p, m) \/ Send(p, m) \/ Confirm(p, m) \/ Reconcile(p, m)
+                \/ SettleOne(p, m) \/ Send(p, m) \/ Confirm(p, m) \/ Reconcile(p, m) \/ ConfirmLate(p, m)
                 \/ PassWaiting(p, m) \/ PassOffered(p, m) \/ PassOwed(p, m)
           \/ \E c \in Cards : PassCard(p, c) \/ MainCard(p, c)
 
@@ -795,7 +808,7 @@ TypeOK ==
                         /\ cvis[c] \in {"none", "working", "answer", "failed", "interrupted"}
     /\ \A p \in Procs : /\ phase[p] \in {"idle", "prep", "unsure", "committed", "posting", "postfail",
                                          "running", "delivering", "sent"}
-                        /\ \A m \in Msgs : rt[p][m] \in 0..2
+                        /\ \A m \in Msgs : rt[p][m] \in 0..3
                         /\ Len(pending[p]) <= Cardinality(Msgs)
                         /\ \A m \in Msgs : hold[p][m] \in 0..3
     /\ \A m \in Msgs : led[m].ans \in 0..3 /\ led[m].fail \in 0..4 /\ led[m].unk \in 0..4 /\ led[m].ci \in 0..4 /\ led[m].run \in 0..6
@@ -851,6 +864,9 @@ NoAnswerAndNotice ==
         ~(led[m].ans >= 1 /\ led[m].fail + (IF led[m].jmiss THEN 0 ELSE led[m].unk) >= 1)
 \* The exempted pair itself, pinned as a leftover in its own config.
 NeverMissThenUnknown == \A m \in Msgs : ~(led[m].jmiss /\ led[m].ans >= 1 /\ led[m].unk >= 1)
+\* When the design has no step left, no record of a taken message is still missing.  Only
+\* for one process that never stops: a stop before the retry loses the record.
+MissRecorded == (~ENABLED Prog) => \A m \in Msgs : ~led[m].jmiss
 \* At most one notice, plus one for each lost confirmation.
 NoticeOnce == \A m \in Msgs : Strict(m) => led[m].fail + led[m].unk <= 1 + led[m].gap
 \* When the design has no step left, every message it answers for was handed to a reply
@@ -884,12 +900,23 @@ NoSilentEnd == (~ENABLED Prog) => \A m \in Msgs : Answerable(m) => Resolved(m)
 HandedOrTold == (~ENABLED Prog) => \A m \in Msgs : Answerable(m) => Handed(m) \/ Told(m)
 LiveA == \A m \in Msgs : (row[m].st # "none") ~> (Handed(m) \/ Told(m))
 
-\* On Teams, when no step is left, a process of this design is available and no old
-\* release runs, nothing stays waiting under a dead owner, whoever owned it.
+\* Where messages are replayed (Teams, Discord with startup replay), when no step is left, a
+\* process of this design is available and no old release runs, nothing stays waiting under
+\* a dead owner, whoever owned it.  Written the other way round (while something does, a step
+\* is left), so that TLC works out ENABLED only in the states where it matters.
 NoStranded ==
-    (Replays /\ ~ENABLED Prog /\ (\E p \in Procs : alive[p] /\ Plan(p) /\ ~lockLost[p] /\ ~draining[p])
-        /\ \A p \in Procs : alive[p] => Plan(p))
-    => \A m \in Msgs : ~(Waiting(m) /\ Dead(row[m].owner))
+    ((Replays \/ (Platform = "discord" /\ ReplayOn))
+        /\ (\E p \in Procs : alive[p] /\ Plan(p) /\ ~lockLost[p] /\ ~draining[p])
+        /\ (\A p \in Procs : alive[p] => Plan(p))
+        /\ \E m \in Msgs : Waiting(m) /\ Dead(row[m].owner))
+    => ENABLED Prog
+
+\* Once a reader has started and before any writer has: no notice of this design was sent, and
+\* no row has an ending, a mark or a confirmation of this design.
+ReaderLeavesOldRows ==
+    ((\E p \in Procs : Dark(p) /\ started[p]) /\ (\A p \in Procs : started[p] => ~New(p)))
+    => \A m \in Msgs : /\ led[m].fail = 0 /\ led[m].unk = 0
+                       /\ row[m].ending \in {"-", "legacy", "old"} /\ row[m].off = 0 /\ ~row[m].shown
 
 \* Where nothing replays, old and new releases together send at most one notice, plus one
 \* for each lost confirmation.
