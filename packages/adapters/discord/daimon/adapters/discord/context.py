@@ -206,12 +206,14 @@ async def _reply_target_lines(
     ties each reply to its target. Never
     raises: a reply target is a convenience, not a reason to fail a turn.
     """
+    if not query_messages:
+        return []
+    asker = newest_message(query_messages).author
     query_ids = {m.id for m in query_messages}
     composite = len(query_messages) > 1
     body: list[str] = []
     for replying in query_messages:
         try:
-            asker = newest_message(query_messages).author
             target_id = _reply_target_id(replying)
             if target_id is None:
                 continue
