@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from qa.live.config import Alerts, Config, Pricing, Target
+from qa.live.config import Alerts, Config, Pricing
 from qa.live.cost import Ledger
 from qa.live.discord import DiscordBackend
 from qa.live.model_probe import ModelEvidence
@@ -14,7 +14,7 @@ from qa.live.models import STAGING_LEGACY_MODEL
 from qa.live.report import Alerter, Result, report
 from qa.live.runner import Executor
 from qa.live.schema import Scenario
-from qa.live.tests.conftest import FakeBackend, FakeJudge
+from qa.live.tests.conftest import FakeBackend, FakeJudge, staging_target
 from qa.live.tests.test_discord import FakeDriver
 from qa.live.types import Check
 
@@ -50,7 +50,7 @@ def test_model_probe_retries_transient_transport_but_not_wrong_model(
     monkeypatch: pytest.MonkeyPatch,
     pricing: Pricing,
 ) -> None:
-    target = Target(enabled=True, qa_agent_name="haiku-qa", model_probe=["fake-probe"])
+    target = staging_target(qa_agent_name="haiku-qa", model_probe=["fake-probe"])
     backend = DiscordBackend(
         Config(pricing=pricing, staging=target), "staging", driver=FakeDriver()
     )

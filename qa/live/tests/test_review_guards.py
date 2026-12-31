@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from qa.live.config import Alerts, Config, Pricing, Target
+from qa.live.config import Alerts, Config, Pricing
 from qa.live.cost import Ledger
 from qa.live.discord import CHANNEL_MARKER, DiscordBackend
 from qa.live.evaluate import evaluate
@@ -18,7 +18,7 @@ from qa.live.models import STAGING_LEGACY_MODEL
 from qa.live.report import Alerter, Result
 from qa.live.runner import Executor
 from qa.live.schema import Assertion, Scenario
-from qa.live.tests.conftest import FakeBackend, FakeJudge
+from qa.live.tests.conftest import FakeBackend, FakeJudge, prod_target, staging_target
 from qa.live.tests.test_discord import FakeDriver
 from qa.live.types import Message, Pending, Turn, Usage, WatchTimeout, utcnow
 
@@ -138,10 +138,7 @@ def test_prod_probe_requires_matching_live_channel_and_haiku_pin(
     monkeypatch: pytest.MonkeyPatch,
     pricing: Pricing,
 ) -> None:
-    target = Target(
-        enabled=True,
-        guild_id="745261709622771773",
-        guild_allowlist=["745261709622771773"],
+    target = prod_target(
         qa_agent_name="haiku-qa",
         model_probe=["fake-probe"],
     )
@@ -174,7 +171,7 @@ def test_delete_retries_and_sweep_only_stale_marked_qa_channels(
     monkeypatch: pytest.MonkeyPatch,
     pricing: Pricing,
 ) -> None:
-    config = Config(pricing=pricing, staging=Target(enabled=True))
+    config = Config(pricing=pricing, staging=staging_target())
     driver = FakeDriver()
     backend = DiscordBackend(config, "staging", driver=driver)
 
@@ -246,11 +243,11 @@ def test_log_delay_and_wrapped_numeric_scope(
     monkeypatch: pytest.MonkeyPatch, pricing: Pricing
 ) -> None:
     backend = DiscordBackend(
-        Config(pricing=pricing, staging=Target(enabled=True)), "staging", driver=FakeDriver()
+        Config(pricing=pricing, staging=staging_target()), "staging", driver=FakeDriver()
     )
     waits: list[float] = []
     monkeypatch.setattr("qa.live.discord.time.sleep", waits.append)
-    turn = Turn(1, "1", "parent", utcnow(), ended_at=utcnow(), thread_id="1558189294282219552")
+    turn = Turn(1, "1", "parent", utcnow(), ended_at=utcnow(), thread_id="100000000000000009")
     queries: list[list[str]] = []
 
     def read(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -271,7 +268,7 @@ def test_log_delay_and_wrapped_numeric_scope(
         == []
     )
     assert 30 <= waits[0] <= 45
-    assert "jsonPayload.thread_id=1558189294282219552" in queries[0][3]
+    assert "jsonPayload.thread_id=100000000000000009" in queries[0][3]
     assert 'jsonPayload.message:"thread_id"' in queries[0][3]
     assert "qa-rid" in queries[1][3]
 
@@ -299,7 +296,7 @@ def test_enabled_and_scenario_b_budget_cadence(ledger: Ledger, pricing: Pricing)
 def test_usage_database_is_required_before_loading_credentials(
     pricing: Pricing, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = Config(pricing=pricing, staging=Target(enabled=True))
+    config = Config(pricing=pricing, staging=staging_target())
     monkeypatch.delenv(config.staging.database_env, raising=False)
     backend = DiscordBackend(config, "staging")
     with pytest.raises(Pending, match="database is required"):
@@ -311,7 +308,7 @@ def test_invalid_log_record_shape_cannot_prove_absence(
     monkeypatch: pytest.MonkeyPatch, pricing: Pricing
 ) -> None:
     backend = DiscordBackend(
-        Config(pricing=pricing, staging=Target(enabled=True)), "staging", driver=FakeDriver()
+        Config(pricing=pricing, staging=staging_target()), "staging", driver=FakeDriver()
     )
     monkeypatch.setattr(
         subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "{}")
@@ -385,7 +382,7 @@ async def test_model_probe_reads_actual_cascade_and_agent_metadata(
     monkeypatch.setattr(ma_index, "find_agent_by_daimon_tag", agent)
     evidence = await probe(
         ProbeRequest(
-            guild_id="745261709622771773", channel_id="qa-channel", category_id="qa-category"
+            guild_id="200000000000000001", channel_id="qa-channel", category_id="qa-category"
         )
     )
     assert evidence.model == STAGING_LEGACY_MODEL and evidence.channel_pinned

@@ -344,9 +344,9 @@ def test_same_turn_running_card_delivery_uses_its_answer_edit() -> None:
 @pytest.mark.parametrize(
     "args",
     [
-        "daimon tenants credit discord 1435062989119295640 -999 --note qa",
-        "uv run daimon tenants credit discord 1435062989119295640 -999 --note qa",
-        "daimon --env staging tenants credit discord 1435062989119295640 -999 --note qa",
+        "daimon tenants credit discord 100000000000000001 -999 --note qa",
+        "uv run daimon tenants credit discord 100000000000000001 -999 --note qa",
+        "daimon --env staging tenants credit discord 100000000000000001 -999 --note qa",
     ],
 )
 def test_shared_guild_credit_is_refused_before_any_mutation(
@@ -359,7 +359,7 @@ def test_shared_guild_credit_is_refused_before_any_mutation(
             args=args,
         )
     ]
-    scenario.steps[0].guild = "1435062989119295640"
+    scenario.steps[0].guild = "100000000000000001"
     backend = FakeBackend()
     result = Executor(backend, FakeJudge(), ledger, pricing, "staging").run(scenario)
     assert result.status == "PENDING" and not backend.events

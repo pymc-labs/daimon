@@ -14,7 +14,7 @@ from qa.live.discord import DiscordBackend
 from qa.live.evaluate import evaluate
 from qa.live.runner import Executor
 from qa.live.schema import Assertion, Scenario, Step
-from qa.live.tests.conftest import FakeBackend, FakeJudge
+from qa.live.tests.conftest import FakeBackend, FakeJudge, staging_target
 from qa.live.tests.test_discord import FakeDriver
 from qa.live.types import Turn, utcnow
 
@@ -84,12 +84,12 @@ def test_late_poll_uses_message_creation_or_reused_card_edit(
     pricing: Pricing,
     judge: FakeJudge,
 ) -> None:
-    from qa.live.config import Config, Target
+    from qa.live.config import Config
 
     origin = datetime(2026, 10, 10, 8, 0, tzinfo=UTC)
     driver = FakeDriver()
     config = Config(
-        pricing=pricing, staging=Target(enabled=True), settle_s=0.001, poll_interval_s=0.001
+        pricing=pricing, staging=staging_target(), settle_s=0.001, poll_interval_s=0.001
     )
     backend = DiscordBackend(config, "staging", driver=driver)
     backend.owned.add("parent")

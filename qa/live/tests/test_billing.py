@@ -13,7 +13,7 @@ from qa.live.discord import DiscordBackend
 from qa.live.evaluate import evaluate
 from qa.live.models import ModelPolicy
 from qa.live.schema import Assertion
-from qa.live.tests.conftest import FakeBackend, FakeJudge
+from qa.live.tests.conftest import FakeBackend, FakeJudge, staging_target
 from qa.live.types import Message, Pending, Turn, utcnow
 
 
@@ -152,7 +152,8 @@ def test_backend_reads_exact_refs_and_scoped_debits(
     config = Config(
         pricing=Pricing(
             per_turn_usd=0.02, judge_input_per_million=0.1, judge_output_per_million=0.5
-        )
+        ),
+        staging=staging_target(enabled=False),
     )
     config.staging.enabled = True
     config.staging.billing_probe = ["read-only-markup"]
@@ -170,7 +171,7 @@ def test_backend_reads_exact_refs_and_scoped_debits(
         guild_id=config.staging.guild_id,
         settled=True,
     )
-    tenant = "449f4dc5-5990-52c0-96e0-45a4ab3bf0e4"
+    tenant = "25fcbc37-248e-5942-8fe8-f8fd7ecfe77c"
     e = example()
     e.outcome.update(
         tenant_id=tenant,
