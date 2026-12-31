@@ -362,7 +362,6 @@ async def test_lost_picker_edit_failure_posts_one_fallback_notice(real_slack_dm)
 
 async def test_expired_picker_edit_failure_posts_one_fallback_notice(real_slack_dm, monkeypatch):
     world = real_slack_dm
-    monkeypatch.setattr(dm_module, "PICK_SECONDS", 0)
     burst = world.runtime.dm_bursts.open(KEY, event("first", "1.1"))
     delivered: list[str] = []
     attempted: list[str] = []
@@ -382,7 +381,9 @@ async def test_expired_picker_edit_failure_posts_one_fallback_notice(real_slack_
 
     respond_with(world.fake, "chat.postMessage", post)
     respond_with(world.fake, "chat.update", update)
-    await dm_module._pick(world.runtime, world.client, burst, KEY, ("daimon", "maya"), react)  # pyright: ignore[reportPrivateUsage]
+    with monkeypatch.context() as scoped:
+        scoped.setattr(dm_module, "PICK_SECONDS", 0)
+        await dm_module._pick(world.runtime, world.client, burst, KEY, ("daimon", "maya"), react)  # pyright: ignore[reportPrivateUsage]
     assert burst.closed and not burst.refused
     assert attempted == [dm_module.PICK_EXPIRED]
     assert delivered == [dm_module.PICK_EXPIRED]
