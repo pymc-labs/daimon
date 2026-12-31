@@ -57,6 +57,9 @@ BURST_SETTLEMENTS = Counter(
         f"{DEBOUNCE}:DmBursts.detach:burst.refuse()": 1,
         f"{DEBOUNCE}:DmBursts.detach:burst.end()": 1,
         f"{DEBOUNCE}:DmBursts.detach_card:burst.refuse()": 1,
+        f"{DEBOUNCE}:DmBurst.refuse:self.end()": 1,
+        f"{DEBOUNCE}:DmBurst.close:self.end()": 1,
+        f"{DEBOUNCE}:DmBurst._take:self.end()": 1,
     }
 )
 
@@ -420,7 +423,9 @@ def _settlement_calls(calls: list[Call]) -> Counter[str]:
             continue
         receiver = ast.unparse(func.value)
         manager = receiver.endswith(("bursts", "_bursts"))
-        object_call = receiver in {"burst", "detached"}
+        object_call = receiver in {"burst", "detached"} or (
+            receiver == "self" and call.owner.startswith(f"{DEBOUNCE}:DmBurst.")
+        )
         settling = manager and func.attr in {
             "end",
             "detach",
