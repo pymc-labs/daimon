@@ -88,6 +88,8 @@ class DispatchCompletion:
     """Keep a post-acceptance failure until the driver records the provider id."""
 
     error: Exception | asyncio.CancelledError | None = None
+    before_post: Callable[[], Awaitable[None]] | None = None
+    identity_only: bool = False
 
     def finish(self) -> None:
         if self.error is not None:
@@ -97,6 +99,22 @@ class DispatchCompletion:
 _dispatch_completion: ContextVar[DispatchCompletion | None] = ContextVar(
     "dispatch_completion", default=None
 )
+
+
+@contextmanager
+def settling_dispatch() -> Iterator[DispatchCompletion]:
+    """Keep acceptance errors outside the attempt's refusal handlers."""
+    existing = _dispatch_completion.get()
+    if existing is not None:
+        yield existing
+        return
+    completion = DispatchCompletion()
+    token = _dispatch_completion.set(completion)
+    try:
+        yield completion
+        completion.finish()
+    finally:
+        _dispatch_completion.reset(token)
 
 
 @contextmanager
@@ -1191,6 +1209,11 @@ class SDKTransport:
             bounded = {**body, **bounded}
             await self.dispatch_check.request(bounded)
 
+        completion = _dispatch_completion.get()
+        if completion is not None and completion.before_post is not None:
+            reserve, completion.before_post = completion.before_post, None
+            await reserve()
+
         async def create() -> Object:
             if capped:
                 response = await provider_call(
@@ -1214,9 +1237,33 @@ class SDKTransport:
                         extra_headers={"Api-Revision": API_REVISION},
                     )
                 )
-            if protected:
+            created: Object | None = None
+            if self.dispatch_check is not None:
+                # Learn the id before interpreting any other response fields.
+                http_response = response.http_response
+                try:
+                    answer = object_value(cast(JsonValue, http_response.json()))
+                except ValueError:
+                    answer = {}  # Let the normal decoder report a malformed reply.
+                accepted_id = answer.get("id")
+                secrets = self._storage_tokens | self._mcp_tokens
+                api_key = http_response.request.headers.get("x-goog-api-key")
+                if (
+                    isinstance(accepted_id, str)
+                    and accepted_id
+                    and not any(secret in accepted_id for secret in secrets)
+                    and (not api_key or api_key not in accepted_id)
+                ):
+                    await self._made("interaction", accepted_id, http_response)
+                    acceptance = _dispatch_completion.get()
+                    assert acceptance is not None, "checked create owns a completion"
+                    if acceptance.error is not None:
+                        # The accepted id is enough to account and journal the send.
+                        acceptance.identity_only = True
+                        created = {"id": accepted_id}
+            if created is None and protected:
                 created = self._protected_interaction(response.http_response)
-            else:
+            elif created is None:
                 parsed = await response.parse()
                 created = object_value(
                     cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
@@ -1230,7 +1277,6 @@ class SDKTransport:
                 self._mount_echoes.add(
                     identity, {mcp_header_digest("Bearer " + t) for t in mcp_sent}
                 )
-                await self._made("interaction", identity, response.http_response)
             return created
 
         return await self._finish_create(create())

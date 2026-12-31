@@ -15,11 +15,13 @@ from mux.contracts.resources import Agent
 from mux.drivers.gemini.mcp_auth import model_request
 from mux.drivers.gemini.transport import (
     DispatchCheck,
+    DispatchCompletion,
     EnvironmentListing,
     EnvironmentTransport,
     Object,
     Transport,
     object_value,
+    settling_dispatch,
     string,
 )
 from mux.errors import ContainmentRefused, ProviderError, UnsupportedCapability
@@ -61,6 +63,18 @@ class FlashAccounting(Protocol):
 
     async def before_attempt(self, *, model: ModelRef, attempt: int) -> None: ...
     async def after_attempt(self, *, receipt: FlashAttempt) -> None: ...
+
+
+@dataclass
+class _AttemptReservation:
+    accounting: FlashAccounting
+    model: ModelRef
+    attempt: int
+    held: bool = False
+
+    async def reserve(self) -> None:
+        await self.accounting.before_attempt(model=self.model, attempt=self.attempt)
+        self.held = True
 
 
 _DEFINITE = ("invalid_request", "auth", "permission", "not_found")
@@ -119,6 +133,12 @@ class FlashTransport:
         return getattr(self.source, "dispatch_check", None)
 
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
+        with settling_dispatch() as completion:
+            return await self._create(request, completion)
+
+    async def _create(
+        self, request: Mapping[str, JsonValue], completion: DispatchCompletion
+    ) -> Object:
         request = deepcopy(dict(request))
         capped = model_request(dict(request))
         original = {} if capped else object_value(request["agent_config"])
@@ -151,41 +171,62 @@ class FlashTransport:
                 )
             # A retained native definition cannot be replaced by the inline fallback chain.
             models = (self._native_agent.spec.model.id,)
+        overloaded: ProviderError | None = None
         for index, name in enumerate(models):
             model = ModelRef(provider="gemini", id=name)
+            attempt = index + 1
             bounded = dict(request)
             if capped:
                 bounded["model"] = name
             else:
                 bounded["agent_config"] = {**original, "model": name}
+            reservation = _AttemptReservation(self.accounting, model, attempt)
             try:
-                # A 503 here skips this model, unsent, like Google's own.
-                await self.accounting.before_attempt(model=model, attempt=index + 1)
-                return await self._dispatch(bounded, model, index + 1)
+                if overloaded is not None and self.dispatch_check is not None:
+                    # A refused fallback has no attempt to account for. Reserve
+                    # only after the SDK checks its final, refreshed request.
+                    completion.before_post = reservation.reserve
+                else:
+                    await reservation.reserve()
+                return await self._dispatch(bounded, reservation, completion)
+            except ContainmentRefused:
+                if overloaded is None:
+                    raise
+                log.warning("gemini_fallback_dispatch_refused attempt=%s", attempt)
+                raise overloaded from None
             except ProviderError as error:
                 # Only a 503 moves down the chain; a rejected request is the answer.
                 if error.category != "overloaded" or error.native_code != "503":
                     raise
                 if index + 1 == len(models):
                     raise
+                if reservation.held:
+                    overloaded = error
+            finally:
+                completion.before_post = None
         raise ProviderError("upstream", retryable=False, native_code="flash_chain_exhausted")
 
     async def _dispatch(
-        self, request: Mapping[str, JsonValue], model: ModelRef, attempt: int
+        self,
+        request: Mapping[str, JsonValue],
+        reservation: _AttemptReservation,
+        completion: DispatchCompletion,
     ) -> Object:
-        """One create against its reserved hold, always followed by exactly one receipt.
+        """Publish one receipt for each reserved hold.
 
         However the create ends, the receipt is published: a timeout, a cancel or a
         malformed reply after the send stays `unknown` (Google may have accepted it),
         so the hold is never left without an outcome and the next attempt in this
         context is never refused for a missing receipt.
         """
+        model, attempt = reservation.model, reservation.attempt
         receipt = FlashAttempt(model=model, attempt=attempt, outcome="unknown")
         try:
             reply = await self.source.create(request)
             # No fallback on malformed/lost acceptance or persistence failure.
             interaction = string(reply["id"])
-            string(reply["status"])
+            if not completion.identity_only:
+                string(reply["status"])
             self._models[interaction] = model
             receipt = FlashAttempt(
                 model=model, attempt=attempt, outcome="accepted", interaction_id=interaction
@@ -213,12 +254,15 @@ class FlashTransport:
             # create cancelled once still completes this await.
             unwinding = sys.exc_info()[1]
             try:
-                await self.accounting.after_attempt(receipt=receipt)
+                if reservation.held:
+                    await self.accounting.after_attempt(receipt=receipt)
             except Exception:
                 # A failed receipt never replaces a cancel or timeout in flight (the
-                # hold stays for the TTL); beside a provider error, or on success,
-                # it still stops the chain.
-                if unwinding is None or isinstance(unwinding, ProviderError):
+                # hold stays for the TTL). Preserve a deferred acceptance error
+                # so the driver still receives the id and can save it.
+                if completion.error is None and (
+                    unwinding is None or isinstance(unwinding, ProviderError)
+                ):
                     raise
                 log.warning(
                     "gemini_attempt_receipt_failed attempt=%s outcome=%s",

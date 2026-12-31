@@ -21,7 +21,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.gemini import GeminiManagedAgents
-from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashTransport
+from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt, FlashTransport
 from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
     DispatchFacts,
@@ -29,8 +29,9 @@ from mux.drivers.gemini.transport import (
     SDKTransport,
     Transport,
     dispatch_facts,
+    dispatching,
 )
-from mux.errors import ContainmentRefused, HistoryNotFound
+from mux.errors import ContainmentRefused, HistoryNotFound, ProviderError
 from mux.profiles.gemini import CONTAINED_TOOLS, SESSION_NAMESPACE
 from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.gemini.accounting import Accounting
@@ -454,7 +455,7 @@ async def test_private_file_checks_match_environment_and_archive_bytes(harness: 
 
 @pytest.mark.parametrize("refuse_fallback", [False, True])
 async def test_fallback_is_checked_with_its_rewritten_model(
-    harness: Harness, refuse_fallback: bool
+    harness: Harness, refuse_fallback: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     edge, check, sdk, _, _ = harness
     accounting = Accounting()
@@ -464,14 +465,14 @@ async def test_fallback_is_checked_with_its_rewritten_model(
     if refuse_fallback:
         check.refuse = "request"
         check.refuse_request_number = 2
-        with pytest.raises(ContainmentRefused):
-            await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+        receipt = await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+        assert receipt.status == "outcome_unknown"
         assert len(edge.posts) == 1
-        assert [(r.outcome, r.sent) for r in accounting.receipts] == [
-            ("refused", True),
-            ("refused", False),
+        assert [(r.attempt, r.outcome, r.sent, r.http_status) for r in accounting.receipts] == [
+            (1, "refused", True, 503)
         ]
-        await assert_failed(harness, "send", session.ref.id)
+        assert [model.id for model in accounting.held] == ["gemini-3.8-flash"]
+        assert "gemini_fallback_dispatch_refused attempt=2" in caplog.text
     else:
         edge.responses.append(native())
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
@@ -490,6 +491,94 @@ async def test_fallback_is_checked_with_its_rewritten_model(
         "gemini-flash-latest",
     ]
     assert [facts for facts, _ in check.requests] == [DispatchFacts(session.ref.id, None, None)] * 2
+
+
+async def test_refused_fallback_returns_the_provider_503(harness: Harness) -> None:
+    edge, check, sdk, _, _ = harness
+    accounting = Accounting()
+    check.refuse = "request"
+    check.refuse_request_number = 2
+    edge.responses.append(503)
+    with dispatching(DispatchFacts("session", None, None)), pytest.raises(ProviderError) as error:
+        await FlashTransport(sdk, accounting).create(direct_request())
+    assert (error.value.category, error.value.native_code, error.value.retryable) == (
+        "overloaded",
+        "503",
+        True,
+    )
+    assert len(edge.posts) == 1
+    assert [(r.attempt, r.outcome, r.sent, r.http_status) for r in accounting.receipts] == [
+        (1, "refused", True, 503)
+    ]
+
+
+def direct_request() -> Object:
+    return {"agent": "agent", "agent_config": {"type": "antigravity", "model": FLASH_PRIMARY}}
+
+
+async def test_standalone_made_refusal_reaches_caller_after_accepted_receipt(
+    harness: Harness,
+) -> None:
+    edge, check, sdk, _, _ = harness
+
+    class OrderedAccounting(Accounting):
+        async def after_attempt(self, *, receipt: FlashAttempt) -> None:
+            assert check.objects == [("interaction", "i1", "002566d0de0c598e")]
+            await super().after_attempt(receipt=receipt)
+
+    accounting = OrderedAccounting()
+    check.refuse = "made"
+    edge.responses.append(native())
+    token = dispatch_facts.set(DispatchFacts("session", None, None))
+    try:
+        with pytest.raises(ContainmentRefused) as refused:
+            await FlashTransport(sdk, accounting).create(direct_request())
+    finally:
+        dispatch_facts.reset(token)
+    assert refused.value.resource_id == "i1"
+    assert len(edge.posts) == 1
+    assert check.objects == [("interaction", "i1", "002566d0de0c598e")]
+    assert [(r.outcome, r.interaction_id, r.sent) for r in accounting.receipts] == [
+        ("accepted", "i1", True)
+    ]
+
+
+async def test_made_precedes_validation_of_other_reply_fields(harness: Harness) -> None:
+    edge, check, _, _, _ = harness
+    # The protected decoder refuses a transform in an unexpected position.
+    edge.responses.append(native(network={"transform": {"Authorization": "fixture"}}))
+    with build_gemini_client(
+        transport=httpx.MockTransport(edge.handle), api_key="dispatch-fixture-key"
+    ) as client:
+        async with client.aio:
+            checked = SDKTransport(client, protect_storage_credentials=True, dispatch_check=check)
+            with (
+                dispatching(DispatchFacts("session", None, None)),
+                pytest.raises(ProviderError) as error,
+            ):
+                await checked.create(direct_request())
+    assert error.value.category == "permission"
+    assert check.objects == [("interaction", "i1", "002566d0de0c598e")]
+
+
+async def test_made_refusal_persists_id_even_if_status_is_malformed(harness: Harness) -> None:
+    edge, check, sdk, storage, state = harness
+    accounting = Accounting()
+    ma = driver(harness, transport=FlashTransport(sdk, accounting))
+    session = await ma.sessions.create(SCOPE, session_spec(await agent_for(ma)), key="session")
+    edge.responses.append(native(status=""))
+    check.refuse = "made"
+    with pytest.raises(ContainmentRefused):
+        await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
+    assert len(edge.posts) == 1
+    assert check.objects == [("interaction", "i1", "002566d0de0c598e")]
+    assert [(r.outcome, r.interaction_id, r.sent) for r in accounting.receipts] == [
+        ("accepted", "i1", True)
+    ]
+    operation = await state.get_operation(SCOPE, "send")
+    assert operation is not None and operation.operation.status == "accepted"
+    async with storage.read() as records:
+        assert records.sessions[session.ref.id].current == "i1"
 
 
 async def test_unopened_connection_reports_no_created_interaction(harness: Harness) -> None:

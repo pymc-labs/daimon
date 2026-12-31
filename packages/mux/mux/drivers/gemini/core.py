@@ -1494,7 +1494,13 @@ class GeminiEvents(Base):
         self._model_for_interaction = model_for_interaction
 
     def _accept(
-        self, record: SessionRecord, raw: Object, root: str, events: Sequence[InputEvent]
+        self,
+        record: SessionRecord,
+        raw: Object,
+        root: str,
+        events: Sequence[InputEvent],
+        *,
+        observe: bool = True,
     ) -> None:
         interaction = string(raw["id"])
         if self._model_for_interaction is not None:
@@ -1527,7 +1533,8 @@ class GeminiEvents(Base):
                         ),
                     ),
                 )
-        self._observe(record, raw, root)
+        if observe:
+            self._observe(record, raw, root)
 
     async def send(
         self,
@@ -1776,9 +1783,11 @@ class GeminiEvents(Base):
                     ("Gemini reused environment expired or history was lost.",),
                 ) from None
             raise
+        observe = not completion.identity_only
         try:
             string(raw["id"])
-            string(raw["status"])
+            if observe:
+                string(raw["status"])
         except (KeyError, ValueError, TypeError):
             raise ProviderError(
                 "upstream", retryable=False, native_code="malformed_interaction"
@@ -1813,7 +1822,7 @@ class GeminiEvents(Base):
             dispatched = getattr(self._transport, "mount_echo_digests", None)
             if dispatched is not None and (sent := dispatched(interaction)):
                 record.mount_echo_digests[interaction] = sorted(sent)
-            self._accept(record, raw, root, events)
+            self._accept(record, raw, root, events, observe=observe)
             record.unknown_delivery = False
             record.sends[key] = scope.principal_id, digest, receipt
         completion.finish()
