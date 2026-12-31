@@ -301,13 +301,26 @@ async def test_claimed_job_keeps_its_agent_name_after_the_agent_is_recreated(
     )
 
 
-@pytest.mark.parametrize(("backend", "allowed"), [("openai", False), ("anthropic", True)])
-@pytest.mark.parametrize("channel_choices", [True, False])
+@pytest.mark.parametrize(
+    ("backend", "channel_choices", "enabled", "expected_job", "expected_creation"),
+    [
+        ("openai", True, True, "breaks", "breaks"),
+        ("openai", False, True, "unknown", "breaks"),
+        ("anthropic", True, True, "unknown", "listed"),
+        ("anthropic", False, True, "unknown", "listed"),
+        ("openai", True, False, "listed", "breaks"),
+        ("openai", False, False, "listed", "breaks"),
+        ("anthropic", True, False, "listed", "listed"),
+        ("anthropic", False, False, "listed", "listed"),
+    ],
+)
 async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     db_session: AsyncSession,
     backend: str,
-    allowed: bool,
     channel_choices: bool,
+    enabled: bool,
+    expected_job: str,
+    expected_creation: str,
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
@@ -322,6 +335,7 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
             created_by_user_id="owner-1",
             source_provenance_known=True,
             source_channel_id="room",
+            enabled=enabled,
         )
     )
     proposed = AgentBackendRevision(
@@ -356,10 +370,12 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     assert saved_rows, [item for item in items if item.section == "jobs"]
     saved = saved_rows[0]
     creation = next(item for item in items if item.section == "private_job_creation")
-    assert creation.verdict == ("listed" if allowed else "breaks")
-    assert saved.verdict == ("breaks" if not allowed and channel_choices else "unknown")
+    assert creation.verdict == expected_creation
+    assert saved.verdict == expected_job
     assert "can save a private job" in creation.reason
-    if not allowed and channel_choices:
+    if not enabled:
+        assert "this private job is switched off." in saved.reason
+    if expected_job == "breaks":
         assert "starts a new private conversation" in saved.reason
         assert not accepted_items([saved], {"private-job-create", "private_job"})[0].accepted
         assert check_blocks([saved])

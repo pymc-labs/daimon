@@ -617,6 +617,17 @@ async def check_backend(
             f"{routine.destination_id or 'place not set'}"
         )
         subject = routine_subject(routine)
+        if routine.private and not routine.enabled:
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "listed",
+                    f"{routine.name}; {place}; this private job is switched off.",
+                )
+            )
+            continue
         if is_routine_parent_unknown(subject):
             parent_unknown.add(routine.id)
             jobs.append(
