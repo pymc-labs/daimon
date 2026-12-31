@@ -234,7 +234,9 @@ def register_repo_memory_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Save only at the person's request. References appear in a catalog;
         directives are standing rules included in turns, within a size budget.
         Personal preferences use kind=directive, scope=user. Other people cannot
-        see them. Shared entries can be updated by anyone using this repo.
+        see them. Shared entries can be updated by anyone using this repo. Some
+        repos keep references in Git: saving a reference there is refused; open
+        a PR instead.
         Titles become slugs (64 characters); re-saving a slug replaces content
         and cannot change scope. Restricted conversations and routines refuse.
         Use this reply's origin_context_id. Do not put repo memories in MA files.
