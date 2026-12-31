@@ -10,10 +10,11 @@ import asyncio
 import os
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from time import monotonic
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -33,12 +34,17 @@ from mux.state.store import SESSION_REF, is_released
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+
+class ScanTransport(DeleteTransport, Protocol):
+    async def cancel(self, interaction_id: str) -> object: ...
+
+
 Decision = Literal["keep", "stub", "delete"]
 BATCH = 200
 DELETE_BATCH = 500
 DELETE_DEADLINE_S = 30.0
 DELETE_PASS_BUDGET_S = 600.0
-DeleteTransportFactory = Callable[[str], DeleteTransport]
+DeleteTransportFactory = Callable[[str], ScanTransport]
 log = structlog.get_logger(__name__)
 
 Kept = dict[tuple[UUID, UUID, str, str, str], tuple[int, SessionFacts, frozenset[str]]]
@@ -87,14 +93,25 @@ def _delete_key(owner: Owner) -> str | None:
     return secret if secret and secret.strip() else None
 
 
-def _delete_transport(key: str) -> DeleteTransport:
+def _delete_transport(key: str) -> ScanTransport:
     from mux.drivers.gemini import configured_transport
 
-    return cast(DeleteTransport, configured_transport(api_key=key))
+    return cast(ScanTransport, configured_transport(api_key=key))
 
 
 def _retry_after(attempts: int) -> timedelta:
     return timedelta(hours=min(2 ** min(attempts, 5), 24))
+
+
+async def _remove(transport: ScanTransport, row: pending_store.PendingDelete) -> None:
+    if row.kind == "environment":
+        await transport.delete_environment(row.provider_id)
+        return
+    if row.session_id is not None:
+        # Best effort: it stops a run that is still generating. The delete decides the row.
+        with suppress(ProviderError):
+            await transport.cancel(row.provider_id)
+    await transport.delete_interaction(row.provider_id)
 
 
 async def retry_pending_deletes(
@@ -113,27 +130,46 @@ async def retry_pending_deletes(
     changed: Counter[tuple[UUID, str, str]] = Counter()
     changed_causes: dict[tuple[UUID, str, str], list[dict[str, object]]] = {}
     stop_at = clock() + pass_budget_s
-    for row in await pending_store.due(sessions, now=now, limit=DELETE_BATCH):
-        if clock() >= stop_at:
-            counts["pending_budget_exhausted"] += 1
-            break
-        if now > row.created_at + timedelta(days=pending_retention_days):
-            if await pending_store.leave_to_retention(sessions, row, at=now):
-                counts["pending_left_to_retention"] += 1
-            continue
-        until = now + _retry_after(row.attempts)
-        if row.kind == "environment":
-            # The provider_environment_id column arrives with claims. Without it,
-            # older session rows cannot prove that no other conversation uses this id.
-            await pending_store.defer(sessions, row, until=until)
-            counts["pending_waiting"] += 1
-            continue
-        if row.owner not in keys:
+    try:
+        for row in await pending_store.due(sessions, now=now, limit=DELETE_BATCH):
+            if clock() >= stop_at:
+                counts["pending_budget_exhausted"] += 1
+                break
+            if now > row.created_at + timedelta(days=pending_retention_days):
+                if await pending_store.leave_to_retention(sessions, row, at=now):
+                    counts["pending_left_to_retention"] += 1
+                continue
+            until = now + _retry_after(row.attempts)
+            if row.kind == "environment" and row.session_id is None:
+                # The provider_environment_id column arrives with claims. Without it,
+                # older session rows cannot prove that no other conversation uses this id.
+                await pending_store.defer(sessions, row, until=until)
+                counts["pending_waiting"] += 1
+                continue
+            if row.owner not in keys:
+                try:
+                    keys[row.owner] = _delete_key(row.owner)
+                except Exception as error:
+                    log.warning(
+                        "provider.delete_key_unavailable",
+                        tenant_id=str(row.owner[0]),
+                        account_id=str(row.owner[1]),
+                        project=row.owner[2],
+                        kind=row.kind,
+                        provider_id=row.provider_id,
+                        causes=backend_refusal_causes(error),
+                    )
+                    keys[row.owner] = None
+            key = keys[row.owner]
+            if key is None:
+                await pending_store.defer(sessions, row, until=until)
+                counts["pending_waiting"] += 1
+                continue
             try:
-                keys[row.owner] = _delete_key(row.owner)
+                transport = transport_factory(key)
             except Exception as error:
                 log.warning(
-                    "provider.delete_key_unavailable",
+                    "provider.delete_transport_unavailable",
                     tenant_id=str(row.owner[0]),
                     account_id=str(row.owner[1]),
                     project=row.owner[2],
@@ -141,103 +177,84 @@ async def retry_pending_deletes(
                     provider_id=row.provider_id,
                     causes=backend_refusal_causes(error),
                 )
-                keys[row.owner] = None
-        key = keys[row.owner]
-        if key is None:
-            await pending_store.defer(sessions, row, until=until)
-            counts["pending_waiting"] += 1
-            continue
-        try:
-            transport = transport_factory(key)
-        except Exception as error:
-            log.warning(
-                "provider.delete_transport_unavailable",
-                tenant_id=str(row.owner[0]),
-                account_id=str(row.owner[1]),
-                project=row.owner[2],
-                kind=row.kind,
-                provider_id=row.provider_id,
-                causes=backend_refusal_causes(error),
-            )
-            await pending_store.defer(sessions, row, until=until)
-            counts["pending_waiting"] += 1
-            continue
-        try:
-            await asyncio.wait_for(
-                transport.delete_interaction(row.provider_id), timeout=delete_deadline_s
-            )
-        except ProviderError as error:
-            if error.category == "not_found":
-                # Assume a stored run id is unique across provider projects; this is unverified.
-                if key_digest(key) != row.key_digest:
-                    await pending_store.defer(sessions, row, until=until)
-                    counts["pending_waiting"] += 1
-                    issue = (row.owner[0], row.owner[2], row.kind)
-                    changed[issue] += 1
-                    changed_causes.setdefault(issue, backend_refusal_causes(error))
-                    continue
-            else:
-                if error.category in ("auth", "permission"):
-                    status = "401" if error.category == "auth" else "403"
-                    log.warning(
-                        "provider.delete_refused_row",
-                        tenant_id=str(row.owner[0]),
-                        account_id=str(row.owner[1]),
-                        project=row.owner[2],
-                        kind=row.kind,
-                        provider_id=row.provider_id,
-                        status=status,
-                        causes=backend_refusal_causes(error),
-                    )
-                    report_ops_event(
-                        sessions,
-                        OpsEvent(
-                            "provider.delete_refused",
-                            row.owner[0],
-                            reason=status,
-                            subject_key=f"{row.owner[2]}:{row.kind}",
-                        ),
-                        logged=False,
-                    )
                 await pending_store.defer(sessions, row, until=until)
                 counts["pending_waiting"] += 1
                 continue
-        except Exception as error:
+            try:
+                await asyncio.wait_for(_remove(transport, row), timeout=delete_deadline_s)
+            except ProviderError as error:
+                if error.category == "not_found":
+                    # Assume a stored run id is unique across provider projects; this is unverified.
+                    if key_digest(key) != row.key_digest:
+                        await pending_store.defer(sessions, row, until=until)
+                        counts["pending_waiting"] += 1
+                        issue = (row.owner[0], row.owner[2], row.kind)
+                        changed[issue] += 1
+                        changed_causes.setdefault(issue, backend_refusal_causes(error))
+                        continue
+                else:
+                    if error.category in ("auth", "permission"):
+                        status = "401" if error.category == "auth" else "403"
+                        log.warning(
+                            "provider.delete_refused_row",
+                            tenant_id=str(row.owner[0]),
+                            account_id=str(row.owner[1]),
+                            project=row.owner[2],
+                            kind=row.kind,
+                            provider_id=row.provider_id,
+                            status=status,
+                            causes=backend_refusal_causes(error),
+                        )
+                        report_ops_event(
+                            sessions,
+                            OpsEvent(
+                                "provider.delete_refused",
+                                row.owner[0],
+                                reason=status,
+                                subject_key=f"{row.owner[2]}:{row.kind}",
+                            ),
+                            logged=False,
+                        )
+                    await pending_store.defer(sessions, row, until=until)
+                    counts["pending_waiting"] += 1
+                    continue
+            except Exception as error:
+                log.warning(
+                    "provider.delete_failed",
+                    tenant_id=str(row.owner[0]),
+                    account_id=str(row.owner[1]),
+                    project=row.owner[2],
+                    kind=row.kind,
+                    provider_id=row.provider_id,
+                    causes=backend_refusal_causes(error),
+                )
+                await pending_store.defer(sessions, row, until=until)
+                counts["pending_waiting"] += 1
+                continue
+            if await pending_store.complete(sessions, row):
+                counts["pending_deleted"] += 1
+    finally:
+        for (tenant, project, kind), count in changed.items():
             log.warning(
-                "provider.delete_failed",
-                tenant_id=str(row.owner[0]),
-                account_id=str(row.owner[1]),
-                project=row.owner[2],
-                kind=row.kind,
-                provider_id=row.provider_id,
-                causes=backend_refusal_causes(error),
+                "provider.delete_key_changed",
+                tenant_id=str(tenant),
+                project=project,
+                kind=kind,
+                count=count,
+                status="404",
+                causes=changed_causes[(tenant, project, kind)],
             )
-            await pending_store.defer(sessions, row, until=until)
-            counts["pending_waiting"] += 1
-            continue
-        if await pending_store.complete(sessions, row):
-            counts["pending_deleted"] += 1
-    for (tenant, project, kind), count in changed.items():
-        log.warning(
-            "provider.delete_key_changed",
-            tenant_id=str(tenant),
-            project=project,
-            kind=kind,
-            count=count,
-            status="404",
-            causes=changed_causes[(tenant, project, kind)],
-        )
-        for _ in range(count):
-            report_ops_event(
-                sessions,
-                OpsEvent(
-                    "provider.delete_key_changed",
-                    tenant,
-                    reason="404",
-                    subject_key=f"{project}:{kind}",
-                ),
-                logged=False,
-            )
+            for _ in range(count):
+                report_ops_event(
+                    sessions,
+                    OpsEvent(
+                        "provider.delete_key_changed",
+                        tenant,
+                        reason="404",
+                        subject_key=f"{project}:{kind}",
+                    ),
+                    logged=False,
+                )
     return dict(counts)
 
 
