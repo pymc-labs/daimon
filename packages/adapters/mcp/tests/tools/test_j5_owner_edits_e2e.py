@@ -32,7 +32,7 @@ from mux.testing.drivers.anthropic.ma import list_response
 
 from .test_j2_gemini_root_e2e import fresh_chat as fresh_chat
 
-NAME = "carlos-notes"
+NAME = "sam-notes"
 SKILL_ID = "skill_notes"
 
 
