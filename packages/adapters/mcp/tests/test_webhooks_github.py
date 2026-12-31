@@ -82,7 +82,7 @@ def _build_app(
             mcp=McpSettings(jwt_secret=SecretStr("a" * 32), public_url=HttpUrl("https://x/mcp")),
             github_app=GithubAppSettings(
                 app_id="123456",
-                app_slug="pymc-daimon",
+                app_slug="example-daimon",
                 private_key=SecretStr("stub-pem-not-used-in-these-tests"),
                 webhook_secret=SecretStr(_WEBHOOK_SECRET),
             ),
@@ -896,7 +896,7 @@ async def test_a_stop_comment_passes_the_off_switch(
     )
     response = await _post_github(
         app,
-        payload_dict=comment_event(repo="acme/model", body="@pymc-daimon stop"),
+        payload_dict=comment_event(repo="acme/model", body="@example-daimon stop"),
         event="issue_comment",
     )
     assert response.status_code == 200

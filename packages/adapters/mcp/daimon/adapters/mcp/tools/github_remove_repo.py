@@ -95,7 +95,7 @@ async def remove_repo_impl(
         )
         if repo_id is None:
             raise ToolError("That repo is not on this agent's list.")
-        # A clear ask is enough (Derick, 2026-10-10): no separate "say yes" turn.
+        # A clear ask is enough (2026-10-10): no separate "say yes" turn.
         removed = await remove_agent_repo(
             session,
             tenant_id=auth.tenant_id,

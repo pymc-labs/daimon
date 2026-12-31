@@ -2,7 +2,7 @@
   "schema_version": 1,
   "cell": "F2-A",
   "result": "PAID_PASS_UNGATED",
-  "classification": "UNGATED Carlos-directed paid run; no completed preflight gate/readiness/paid approval column claimed",
+  "classification": "UNGATED operator-directed paid run; no completed preflight gate/readiness/paid approval column claimed",
   "observed_date": "2026-10-16",
   "source_head": "1929c97f65456aac391388ec59e99ec38f14fd50",
   "image_digest": "sha256:8760151927a9f522ef96f8336167a0caa050954328ea0c0a1dda792991236836",
@@ -80,7 +80,7 @@
   ],
   "evidence": [
     {
-      "path": "inbox/20261016T151933Z-LEAD-CARLOS-PAID-F2A-NOW.md",
+      "path": "inbox/20261016T151933Z-LEAD-OPERATOR-PAID-F2A-NOW.md",
       "sha256": "509277e1e88dde557b6a33fe760f0d2578c31d0f6a3215d4fc621f39f41d0123"
     },
     {
@@ -96,39 +96,39 @@
       "sha256": "1e9ab600a86467fee6188a731b37dda2664fe3dfa9198b90b0d4b23b8caa6049"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/START.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/START.json",
       "sha256": "e4a28c14e75b6b7afd59cb89fadad37a1cd6daf0837697e973d3c722610b33ea"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/EVENTS.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/EVENTS.json",
       "sha256": "36f60d585be72989406499ec66e0404c5b24132be318a9521bf3601769736503"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/QA-TURN-FINISHED.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/QA-TURN-FINISHED.json",
       "sha256": "a08c9e13b744cdda4b7213dc6e060e087863647d540fd30fa578ab086cb66f3a"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/NATIVE-AFTER-STOP.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/NATIVE-AFTER-STOP.json",
       "sha256": "04054e44129d31de711c29fa6f5bbcb209aaae20eb2bade4cb2e0984166bf6a0"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/NATIVE-ARCHIVE-ACK.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/NATIVE-ARCHIVE-ACK.json",
       "sha256": "b2b722f91ac0ecedb70a94101fe8114be85d56a8e7749ff638e26270e0789aef"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/OWNED-PROVIDER-CLEANUP.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/OWNED-PROVIDER-CLEANUP.json",
       "sha256": "8582fc9f317854234438934e2dc455aaf7e0fbc462e8a8113b0e836db732672b"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/ACTUAL-ACCOUNTING.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/ACTUAL-ACCOUNTING.json",
       "sha256": "3c382f468c9f9fb32daf992222cc1fb46110d6e21c1f43e4153814560708dbec"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/ACTUAL-SPEND.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/ACTUAL-SPEND.json",
       "sha256": "dfb39ba63635889bfb42d5b5c1780feac289313edf8c36ec92b4c6a1d090157d"
     },
     {
-      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-carlos-paid/USAGE-JOIN.json",
+      "path": "lanes/N9-qa/overnight-20261016-r12/05-f2a/08-operator-paid/USAGE-JOIN.json",
       "sha256": "f26e18573f87777bd65c96fc917ab579fb6930612aa0e5f94320712f1c5fadc7"
     }
   ]

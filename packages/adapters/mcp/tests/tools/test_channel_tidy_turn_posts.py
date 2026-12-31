@@ -1,6 +1,6 @@
 """Discord tidy tools on a turn's own posts: replies, status cards and the auto-opened thread.
 
-Carlos's scenario: a mention opens a thread, turns post status cards (some
+Sam's scenario: a mention opens a thread, turns post status cards (some
 left empty) and replies, then "tidy this thread". The rows are written the
 way the Discord adapter writes them (`record_turn_post`), with the turn's
 card intent retired or still running, and tidied through the tidy impls
@@ -414,7 +414,7 @@ async def test_an_admin_archives_an_auto_opened_thread_someone_else_opened(
 async def test_tidy_this_thread_removes_the_agents_settled_posts_and_nothing_else(
     committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
 ) -> None:
-    """Carlos's thread: two empty cards, two answers, his messages, and the running turn."""
+    """Sam's thread: two empty cards, two answers, his messages, and the running turn."""
     world = await _world(committing_sessionmaker)
     await _auto_thread(world, opener=_CALLER)
     empty_card_1 = await _turn_post(world, fake, card=True)

@@ -385,7 +385,7 @@ def test_discord_github_panels_are_read_only() -> None:
         runtime=MagicMock(),
         allowed_user_id=7,
         agent_counts=((agent, 2),),
-        linked_login="carlos",
+        linked_login="example-user",
         platform_admin=True,
     )
     assert "helper: 2 repos" in _embed_text(home)

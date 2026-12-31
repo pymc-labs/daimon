@@ -1484,7 +1484,7 @@ async def test_oversized_history_image_is_marked_and_warned() -> None:
     """A history image over the pixel cap must not look like a safe URL.
 
     The agent otherwise curls it, ``read``s it at full size, and MA terminates
-    the session — which is how staging thread 1535185295245582356 died.
+    the session — which is how a staging thread died.
     """
     huge = _make_attachment(
         filename="huge.jpg", content_type="image/jpeg", width=12000, height=4000
