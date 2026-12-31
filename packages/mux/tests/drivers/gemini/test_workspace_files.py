@@ -541,3 +541,37 @@ async def test_an_open_chat_is_not_sent_again_what_it_got_before_files_had_stamp
     assert [a.filename for a in page.data] == ["outputs/new.csv", "outputs/sent.csv"]
     assert {a.turn_id for a in page.data} == {None}, "an earlier turn may have made them"
     assert list(await talk.list()) == ["outputs/new.csv", "outputs/sent.csv"]
+
+
+async def test_seeing_an_environment_tells_a_held_one_from_one_this_key_cannot_reach() -> None:
+    asked: list[tuple[str, str]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        asked.append((request.method, request.url.path.rsplit("/environments/", 1)[1]))
+        if "/held/" in request.url.path:
+            return httpx.Response(200, json={"files": []})
+        if "/odd/" in request.url.path:
+            return httpx.Response(204)
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "gone"}})
+
+    with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
+        async with client.aio:
+            transport = SDKTransport(client)
+            assert await transport.see_environment("held") is None
+            with pytest.raises(ProviderError) as missing:
+                await transport.see_environment("other")
+            with pytest.raises(ProviderError) as odd:
+                await transport.see_environment("odd")
+    assert missing.value.category == "not_found"
+    assert (odd.value.category, odd.value.retryable, odd.value.native_code) == (
+        "upstream",
+        True,
+        "204",
+    )
+    assert asked == [("GET", "held/files"), ("GET", "other/files"), ("GET", "odd/files")]
+    fake = FakeTransport()
+    fake.environment_files["held"] = {}
+    assert await fake.see_environment("held") is None
+    with pytest.raises(ProviderError) as missing:
+        await fake.see_environment("other")
+    assert missing.value.category == "not_found"

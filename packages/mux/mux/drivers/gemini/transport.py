@@ -1016,6 +1016,27 @@ class SDKTransport:
         await get("", {"page_size": "1"}, False)  # not found too: the environment is gone
         raise ProviderError("not_found", retryable=False, native_code=PATH_NOT_FOUND)
 
+    async def see_environment(self, environment_id: str) -> None:
+        """Raise `not_found` unless this key reaches the environment.
+
+        Observed: a delete answers 200 whether or not the key holds the environment. Its
+        file root answers 200 when the key holds it and 404 once it is deleted or when the
+        key never made it."""
+        response: object = await provider_call(
+            self._raw.get(
+                f"{self._environment_path(environment_id)}/files",
+                cast_to=httpx.Response,
+                options={
+                    "headers": {"Api-Revision": API_REVISION},
+                    "params": {"page_size": "1"},
+                    "timeout": FILES_TIMEOUT,
+                },
+            )
+        )
+        assert isinstance(response, httpx.Response), "asked for the raw response"
+        if response.status_code != 200:
+            raise ProviderError("upstream", retryable=True, native_code=str(response.status_code))
+
     async def delete_environment(self, environment_id: str) -> None:
         await provider_call(
             self._raw.delete(

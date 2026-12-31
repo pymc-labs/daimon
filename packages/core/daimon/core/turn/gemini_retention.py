@@ -20,7 +20,7 @@ from uuid import UUID
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import PENDING_DELETE_RETENTION_DAYS_DEFAULT
-from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.ops_events import OpsEvent, record_ops_counts, report_ops_event
 from daimon.core.stores import gemini_pending_deletes as pending_store
 from daimon.core.stores import gemini_retention as store
 from daimon.core.stores.gemini_retention import ListedRow, Owner, RowId, SessionFacts, StoredRow
@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 class ScanTransport(DeleteTransport, Protocol):
     async def cancel(self, interaction_id: str) -> object: ...
+    async def see_environment(self, environment_id: str) -> None: ...
 
 
 Decision = Literal["keep", "stub", "delete"]
@@ -103,14 +104,20 @@ def _retry_after(attempts: int) -> timedelta:
     return timedelta(hours=min(2 ** min(attempts, 5), 24))
 
 
-async def _remove(transport: ScanTransport, row: pending_store.PendingDelete) -> None:
+async def _remove(
+    transport: ScanTransport, row: pending_store.PendingDelete, *, deadline_s: float
+) -> None:
     if row.kind == "environment":
+        # A delete answers 200 for an environment this key cannot reach, so the read
+        # decides: its `not_found` is handled as a stored run's is.
+        await transport.see_environment(row.provider_id)
         await transport.delete_environment(row.provider_id)
         return
     if row.session_id is not None:
-        # Best effort: it stops a run that is still generating. The delete decides the row.
-        with suppress(ProviderError):
-            await transport.cancel(row.provider_id)
+        # Best effort: it stops a run that is still generating. The delete decides the row,
+        # so a cancel that does not answer gets a third of the row's time and no more.
+        with suppress(ProviderError, TimeoutError):
+            await asyncio.wait_for(transport.cancel(row.provider_id), timeout=deadline_s / 3)
     await transport.delete_interaction(row.provider_id)
 
 
@@ -181,10 +188,13 @@ async def retry_pending_deletes(
                 counts["pending_waiting"] += 1
                 continue
             try:
-                await asyncio.wait_for(_remove(transport, row), timeout=delete_deadline_s)
+                await asyncio.wait_for(
+                    _remove(transport, row, deadline_s=delete_deadline_s),
+                    timeout=delete_deadline_s,
+                )
             except ProviderError as error:
                 if error.category == "not_found":
-                    # Assume a stored run id is unique across provider projects; this is unverified.
+                    # Assume a stored id is unique across provider projects; this is unverified.
                     if key_digest(key) != row.key_digest:
                         await pending_store.defer(sessions, row, until=until)
                         counts["pending_waiting"] += 1
@@ -244,17 +254,22 @@ async def retry_pending_deletes(
                 status="404",
                 causes=changed_causes[(tenant, project, kind)],
             )
-            for _ in range(count):
-                report_ops_event(
-                    sessions,
+        # Written now, not queued: the queue drops a group past its limit.
+        await record_ops_counts(
+            sessions,
+            [
+                (
                     OpsEvent(
                         "provider.delete_key_changed",
                         tenant,
                         reason="404",
                         subject_key=f"{project}:{kind}",
                     ),
-                    logged=False,
+                    count,
                 )
+                for (tenant, project, kind), count in changed.items()
+            ],
+        )
     return dict(counts)
 
 

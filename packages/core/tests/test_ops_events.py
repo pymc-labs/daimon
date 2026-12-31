@@ -17,7 +17,13 @@ import pytest
 from daimon.core import ops_events
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.ops_catalog import clean_note, clean_reason, fingerprint_of
-from daimon.core.ops_events import OpsEvent, drain_ops_events, record_of, report_ops_event
+from daimon.core.ops_events import (
+    OpsEvent,
+    drain_ops_events,
+    record_of,
+    record_ops_counts,
+    report_ops_event,
+)
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.ops_overview import (
     attention_of,
@@ -386,6 +392,18 @@ async def test_commit_interruption_is_logged_once(
         for entry in logs
         if entry["event"].startswith("ops.")
     ] == [("ops.event_commit_uncertain", error_class)]
+
+
+async def test_counted_events_never_raise_and_name_what_was_lost() -> None:
+    tenant_id = uuid.uuid4()
+    unknown = OpsEvent("no.such.code", tenant_id)  # pyright: ignore[reportArgumentType]
+    with capture_logs() as logs:
+        await record_ops_counts(async_sessionmaker(), [(unknown, 2)])
+        await record_ops_counts(async_sessionmaker(), [(_event(tenant_id), 2)])
+    assert [(entry["event"], entry["code"], entry["error_class"]) for entry in logs] == [
+        ("ops.event_unrecorded", "no.such.code", "KeyError"),
+        ("ops.event_unrecorded", "turn.failed", "UnboundExecutionError"),
+    ]
 
 
 async def test_full_queue_coalesces_repeats_and_shutdown_drains(

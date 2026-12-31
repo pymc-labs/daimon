@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Final
@@ -40,6 +41,7 @@ log = structlog.get_logger(__name__)
 #: Repeats of one issue within this long share a row.
 COALESCE_S: Final = 10.0
 _MAX_PENDING: Final = 256
+_COUNT_BATCH: Final = 100
 # The writer is detached from its caller; a wedged database must not hold it forever.
 _WRITE_TIMEOUT_S: Final = 10.0
 
@@ -233,6 +235,34 @@ def report_ops_event(
     except Exception as exc:
         # Boundary: reporting must never break the failure path that called it.
         log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
+
+
+async def record_ops_counts(
+    sm: async_sessionmaker[AsyncSession], counted: Sequence[tuple[OpsEvent, int]]
+) -> None:
+    """Write events a caller already counted, now and in bounded batches. Never raises.
+
+    For a caller that holds the counts when it ends: the queue takes a bounded number of
+    groups and drops the rest."""
+    for start in range(0, len(counted), _COUNT_BATCH):
+        batch = counted[start : start + _COUNT_BATCH]
+        try:
+            at = datetime.now(UTC)
+            rows = [
+                (event.tenant_id, replace(record_of(event, at=at), count=count))
+                for event, count in batch
+                if event.tenant_id is not None and count > 0
+            ]
+            async with asyncio.timeout(_WRITE_TIMEOUT_S):
+                async with sm() as session, session.begin():
+                    for tenant_id, row in rows:
+                        await record_ops_events(session, tenant_id=tenant_id, events=[row])
+        except Exception as exc:
+            # Boundary: reporting must never break the path that called it.
+            # Never log DB exception strings: SQL parameters can contain identifiers.
+            log.warning(
+                "ops.event_unrecorded", code=batch[0][0].code, error_class=type(exc).__name__
+            )
 
 
 async def drain_ops_events() -> None:

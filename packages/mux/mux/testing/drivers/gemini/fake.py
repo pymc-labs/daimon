@@ -245,6 +245,10 @@ class FakeTransport:
             raise found
         return found
 
+    async def see_environment(self, environment_id: str) -> None:
+        if environment_id not in self.environment_files:
+            raise ProviderError("not_found", retryable=False)
+
     async def delete_environment(self, environment_id: str) -> None:
         self.deleted_environments.append(environment_id)
         if errors := self.delete_errors.get(("environment", environment_id)):

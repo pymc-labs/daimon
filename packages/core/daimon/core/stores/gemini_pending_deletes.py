@@ -40,6 +40,8 @@ async def enqueue(
     A session id is the caller's statement that the object was made for that one
     session and that no other conversation uses it.
     """
+    if session_id is not None and not session_id.strip():
+        raise ValueError("session_id must be non-empty when set")
     tenant, account, project = owner
     row = insert(GeminiPendingDelete).values(
         tenant_id=tenant,
