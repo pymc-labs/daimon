@@ -317,6 +317,12 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
         await asyncio.wait_for(entered.wait(), 5)
         await policy(change)
         assert not task.done()
+        if change == "seal":
+            # Each failed try for the lock decides the turn again before the next try. The
+            # second try from here belongs to an attempt that began after the seal.
+            for _ in range(2):
+                entered.clear()
+                await asyncio.wait_for(entered.wait(), 5)
     if change == "seal" and not stored:
         adopted = await task
         assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
