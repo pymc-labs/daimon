@@ -6935,3 +6935,36 @@ async def test_ordinary_skill_retry_preserves_unavailable_repo_notice(
         record_property("persisted_snapshot", row.effective_config.model_dump_json())
     finally:
         await deps.anthropic.close()
+
+
+async def test_a_live_session_with_a_retired_identity_key_is_reused(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    agent = _agent_with_read()
+    _register(transport.state, agent)
+    deps = _deps(db_session_factory, transport)
+    admission = _with_features(_admission(account=account, agent=agent), channel_skills="off")
+
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = jsonb_set("
+                "effective_config, '{identity_features}', CAST(:features AS jsonb)) "
+                "WHERE id = :id"
+            ),
+            {"id": row.id, "features": '[["channel_skills","off"],["no_such_feature","x"]]'},
+        )
+
+    kept = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(kept, PreparedTurn)
+    assert kept.ma_session_id == first.ma_session_id
+    assert kept.mapping_id == first.mapping_id

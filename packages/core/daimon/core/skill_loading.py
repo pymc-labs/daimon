@@ -185,8 +185,8 @@ def recorded_identity(native_refs: Mapping[str, str]) -> SessionIdentity:
     `CARRIES_REF` started without the platform's and capabilities' skills and keeps going
     without them, so this change never replaces it."""
     raw = native_refs.get(IDENTITY_REF)
-    values = {} if raw is None else {k: v for k, v in json.loads(raw)}
-    return SessionIdentity(values, carries_platform=CARRIES_REF in native_refs)
+    stored = () if raw is None else json.loads(raw)
+    return replace(SessionIdentity.frozen(stored), carries_platform=CARRIES_REF in native_refs)
 
 
 def loadable_digest(loadable: Sequence[MaSkill]) -> str:
