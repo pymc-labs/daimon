@@ -109,6 +109,7 @@ from daimon.core.turn.admission import (
     is_direct_mention_admission,
     reauthorize,
     restrict_inherited_memory,
+    room_call,
 )
 from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
@@ -659,34 +660,11 @@ async def room_space_for_turn(
     now: Callable[[], dt.datetime],
 ) -> str | None:
     """The Space this room's data access belongs to; None when Spaces do not decide it."""
-    from daimon.core.access_policy import place_thread_id
-    from daimon.core.call_place import CallPlace
     from daimon.core.place_decision import room_space_binding
 
-    grant = admission.grant
-    if (
-        platform != "discord"
-        or grant is None
-        or grant.platform != platform
-        or grant.tenant_id != tenant_id
-        or grant.surface != Surface.CHANNEL
-        or grant.is_dm
-        or not grant.channel_id
-    ):
+    caller = room_call(admission, tenant_id=tenant_id, platform=platform)
+    if caller is None:
         return None
-    caller = CallPlace(
-        tenant_id,
-        "turn",
-        "discord",
-        "channel",
-        admission.account_id,
-        grant.subject.platform_user_id,
-        grant.channel_id,
-        place_thread_id(grant.thread_id),
-        public_thread=grant.public_thread,
-        held=admission.hold.channel_id if admission.hold else None,
-        attended=True,
-    )
     return await room_space_binding(deps.sessionmaker, caller, clock=now)
 
 

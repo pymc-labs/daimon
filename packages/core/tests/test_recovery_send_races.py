@@ -34,9 +34,10 @@ from daimon.testing.room_spaces import put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .test_action_time_races import give_writable_store, setup
+from .test_action_time_races import _SPACE_ROOM, give_writable_store, setup
 from .test_session_compat import make_snapshot
 from .test_session_preparation import (
     _agent,
@@ -215,6 +216,23 @@ async def _dead_session_turn(
     return tenant, db_session_factory, deps, prepared, bodies, batches
 
 
+async def _in_space(factory, tenant, prepared, space):
+    """The turn in a Discord room that stored facts put in `space`; None: they have lapsed."""
+    grant = replace(prepared.admission.grant, platform="discord")
+    async with factory.begin() as db:
+        await put_room_in_space(
+            db,
+            tenant_id=tenant.id,
+            guild_id=tenant.external_id,
+            room=grant.channel_id,
+            space=space or "south",
+            people=["user-1"],
+            threads=[grant.thread_id],
+            now=datetime.now(UTC) - timedelta(hours=space is None),
+        )
+    return replace(prepared, admission=replace(prepared.admission, grant=grant))
+
+
 @pytest.mark.parametrize(
     ("current", "carries", "binding"),
     [("north", True, "north"), (None, True, "north"), ("south", False, "south")],
@@ -226,7 +244,8 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
         db_session,
         db_committing_engine,
         thread_id="thread-recovery-space",
-        vault=False,
+        vault=True,
+        channel=_SPACE_ROOM,
         replay=True,
     )
     old = make_snapshot(space_binding="north")
@@ -246,14 +265,15 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
             user_prefix="old Space context",
             system_blocks=(),
         )
+    prepared = await _in_space(factory, tenant, prepared, current)
     prepared = replace(prepared, snapshot=old, space_binding="north")
     checks = 0
 
-    async def room_space():
+    def count(_conn, _cursor, statement, *_rest):
         nonlocal checks
-        checks += 1
-        return current
+        checks += "FROM discord_guild_facts" in statement
 
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", count)
     recovered = await _replace_dead_session_locked(
         deps,
         prepared,
@@ -262,8 +282,8 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
         thread_id="thread-recovery-space",
         dead_session_id="sess_old",
         dead_mapping_id=prepared.mapping_id,
-        space_check=room_space,
     )
+    event.remove(db_committing_engine.sync_engine, "before_cursor_execute", count)
     assert checks == 1
     assert (recovered.previous_session is not None) is carries
     if carries:
@@ -290,7 +310,11 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     from daimon.core.turn_origin import turn_origin
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-clean-recovery", vault=True
+        db_session,
+        db_committing_engine,
+        thread_id="thread-clean-recovery",
+        vault=True,
+        channel=_SPACE_ROOM,
     )
     old = make_snapshot(space_binding="north")
     async with factory.begin() as db:
@@ -305,7 +329,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             db,
             tenant_id=tenant.id,
             platform="discord",
-            parent_channel_id="vault",
+            parent_channel_id=_SPACE_ROOM,
             thread_id="thread-clean-recovery",
             responder_ma_agent_id=prepared.admission.agent.id,
             responder_name="daimon",
@@ -316,7 +340,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             db,
             tenant_id=tenant.id,
             platform="discord",
-            parent_channel_id="vault",
+            parent_channel_id=_SPACE_ROOM,
             thread_id="thread-clean-recovery",
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
@@ -324,17 +348,14 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             summary="Private details from north Space.",
             space_binding=summary_space,
         )
+    prepared = await _in_space(factory, tenant, prepared, "south")
     prepared = replace(prepared, snapshot=old, space_binding="north")
-
-    async def current_space() -> str:
-        return "south"
-
     async with turn_origin(
         factory,
         tenant_id=tenant.id,
         account_id=prepared.admission.account_id,
         platform="discord",
-        parent_channel_id="vault",
+        parent_channel_id=_SPACE_ROOM,
         thread_id="thread-clean-recovery",
         responder_ma_agent_id=prepared.admission.agent.id,
         responder_name=prepared.admission.agent.name,
@@ -356,7 +377,6 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
                     "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"},
                 }
             ],
-            recovery_space_check=current_space,
         )
     assert outcome.recovered and outcome.state.error is None
     assert outcome.continuity.crossed_space
@@ -503,7 +523,12 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
     from daimon.core.turn.mutation_gate import send_prefix
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-calls", vault=True, archived=True
+        db_session,
+        db_committing_engine,
+        thread_id="thread-calls",
+        vault=True,
+        channel=_SPACE_ROOM,
+        archived=True,
     )
     async with factory.begin() as db:
         await record_snapshot(
@@ -514,8 +539,7 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
             mutable_fingerprint="old",
         )
 
-    async def space() -> str:
-        return room_now
+    prepared = await _in_space(factory, tenant, prepared, room_now)
 
     async def ran() -> str:
         return results
@@ -527,7 +551,6 @@ async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_spa
             tenant_id=tenant.id,
             thread_id="thread-calls",
             request_text="hello",
-            recovery_space_check=space,
         )
     assert outcome.recovered and outcome.state.error is None
     (sent,) = _texts(batches, "sess_1")
@@ -698,7 +721,11 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
     from daimon.core.stores.thread_session_lineage import mark_superseded
 
     tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-adopt-space", vault=False
+        db_session,
+        db_committing_engine,
+        thread_id="thread-adopt-space",
+        vault=True,
+        channel=_SPACE_ROOM,
     )
     old = make_snapshot(space_binding="north")
     async with factory.begin() as db:
@@ -723,9 +750,7 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
         )
         await mark_superseded(db, id=prepared.mapping_id, replaced_by_id=successor.id)
 
-    async def current_space() -> str:
-        return "south"
-
+    prepared = await _in_space(factory, tenant, prepared, "south")
     recovery = await _replace_dead_session_locked(
         deps,
         replace(prepared, snapshot=old, space_binding="north"),
@@ -734,7 +759,6 @@ async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
         thread_id="thread-adopt-space",
         dead_session_id="sess_old",
         dead_mapping_id=prepared.mapping_id,
-        space_check=current_space,
     )
     assert recovery.adopted and recovery.crossed_space
     assert recovery.snapshot is not None and recovery.snapshot.space_binding == "south"

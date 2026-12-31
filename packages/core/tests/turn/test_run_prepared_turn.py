@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -71,6 +72,7 @@ from mux.testing.drivers.anthropic.ma import (
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from sqlalchemy import event as sa_event
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
@@ -4739,6 +4741,7 @@ async def binding_clock(
     ],
 )
 async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
+    request: pytest.FixtureRequest,
     db_session: AsyncSession,
     binding_clock: OriginClock | None,
     db_committing_engine: AsyncEngine,
@@ -5018,7 +5021,22 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 raise session_fence_retry.FenceUnavailable(asyncio.get_running_loop().time() + 1)
             await lock_preparation(db, **kwargs)
             authorization.append("locked")
+            holder.append((await db.connection()).sync_connection)
 
+        holder: list[Any] = []
+
+        def snapshot(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+            if "REPEATABLE READ" in statement:
+                authorization.append("snapshot")
+
+        def unlocked(conn: Any) -> None:
+            if conn in holder:
+                authorization.append("unlocked")
+
+        engine = committing_sessionmaker.kw["bind"].sync_engine
+        for name, heard in (("before_cursor_execute", snapshot), ("commit", unlocked)):
+            sa_event.listen(engine, name, heard)
+            request.addfinalizer(functools.partial(sa_event.remove, engine, name, heard))
         monkeypatch.setattr(run_module, "lock_preparation", observe_preparation_lock)
         monkeypatch.setattr(session_fence_retry.random, "uniform", lambda _low, _high: 0.0)
 
@@ -6035,7 +6053,10 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             assert observed == [("recovery-grant", replacement_lease.fence)]
         locked = authorization.index("locked")
         assert "authorized" in authorization[:locked], "authorization precedes the lock"
-        assert "authorized" in authorization[locked + 1 :], "adoption reauthorizes under the lock"
+        unlocked_at = authorization.index("unlocked", locked)
+        assert "snapshot" in authorization[locked + 1 : unlocked_at], (
+            "adoption reauthorizes under the lock"
+        )
         assert attempts == ["session-recovered"]
         if kind == "superseded-after-lease-queue":
             assert waits == [session_id]

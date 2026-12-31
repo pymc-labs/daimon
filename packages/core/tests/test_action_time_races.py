@@ -2,11 +2,19 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.authz import (
+    Place,
+    Surface,
+    build_agent_ref,
+    build_subject,
+    build_turn_place,
+)
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
@@ -16,12 +24,18 @@ from daimon.core.stores.thread_sessions import (
     mark_turn_active,
     read_session_seals,
 )
-from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
+from daimon.core.turn.admission import (
+    AdmissionDenied,
+    AdmissionGrant,
+    reauthorize,
+    reauthorize_in_room,
+)
 from daimon.core.turn.errors import SessionBusyError
-from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.prepare import bind_session, room_space_for_turn
 from daimon.core.turn.run import _replace_dead_session
+from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_session_preparation import (
@@ -35,8 +49,11 @@ from .test_session_preparation import (
     _Transport,
 )
 
+#: A room stored facts can place: Spaces name rooms by numeric id.
+_SPACE_ROOM = "720000000000000001"
 
-async def setup(db_session, db_committing_engine):
+
+async def setup(db_session, db_committing_engine, *, room="vault"):
     from daimon.testing.factories import make_account, make_tenant
 
     tenant = await make_tenant(db_session)
@@ -48,7 +65,7 @@ async def setup(db_session, db_committing_engine):
 
     def admitted(agent=None, *, is_dm=False, memory_read_only=False):
         agent = agent or _agent()
-        place = build_turn_place(channel_id="vault", thread_id="thread-1")
+        place = build_turn_place(channel_id=room, thread_id="thread-1")
         grant = AdmissionGrant(
             tenant_id=tenant.id,
             subject=build_subject(is_admin=False, platform_user_id="user-1"),
@@ -56,7 +73,7 @@ async def setup(db_session, db_committing_engine):
             turn_place=place,
             agent=build_agent_ref(agent.name, agent.metadata, "daimon"),
             run_place=place,
-            channel_id="vault",
+            channel_id=room,
             thread_id="thread-1",
             is_dm=is_dm,
             human_invocation=True,
@@ -64,7 +81,7 @@ async def setup(db_session, db_committing_engine):
         )
         return replace(
             _admission(account=account, agent=agent),
-            origin_channel_id="vault",
+            origin_channel_id=room,
             origin_thread_id="thread-1",
             memory_read_only=memory_read_only,
             grant=grant,
@@ -324,10 +341,16 @@ async def test_recovery_adoption_checks_private_shared_memory(
     if private == "dm":
         current = _in_dm(current)
     elif private == "web":
+        place = build_turn_place(channel_id="web:person", thread_id="thread-1")
         current = replace(
             current,
             grant=replace(
-                current.grant, platform="web", surface=Surface.WEB, channel_id="web:person"
+                current.grant,
+                platform="web",
+                surface=Surface.WEB,
+                turn_place=place,
+                run_place=place,
+                channel_id="web:person",
             ),
             origin_channel_id="web:person",
         )
@@ -359,11 +382,29 @@ _SHARED, _PERSONAL = (
 )
 
 
-async def _raced_turns(db_session, db_committing_engine):
+async def _put_in_space(factory, tenant, space):
+    """Stored facts put the room in `space`; they are fresh for the fixture's clock and ours."""
+    async with factory.begin() as session:
+        await put_room_in_space(
+            session,
+            tenant_id=tenant.id,
+            guild_id=tenant.external_id,
+            room=_SPACE_ROOM,
+            space=space,
+            people=["user-1"],
+            threads=["thread-1"],
+            now=_NOW,
+            fresh_for=datetime.now(UTC) - _NOW + timedelta(hours=1),
+        )
+
+
+async def _raced_turns(db_session, db_committing_engine, *, space=None):
     """A turn still bound to `first` after another turn replaced it with `second`."""
     tenant, account, factory, transport, deps, admitted, bind, _ = await setup(
-        db_session, db_committing_engine
+        db_session, db_committing_engine, room="vault" if space is None else _SPACE_ROOM
     )
+    if space is not None:
+        await _put_in_space(factory, tenant, space)
     first = await bind(admitted())
     moved = _agent(model_id="claude-opus-4-6")
     _register(transport.state, moved)
@@ -373,7 +414,12 @@ async def _raced_turns(db_session, db_committing_engine):
             session, id=first.mapping_id, active_turn_message_id="card-1", now=_NOW
         )
 
-    async def recover(admission, space_check=None):
+    async def recover(admission, *, before_reading=None, deps=deps):
+        async def decide_in_room(*args, **kwargs):
+            if before_reading is not None:
+                await before_reading()
+            return await reauthorize_in_room(*args, **kwargs)
+
         return await _replace_dead_session(
             deps,
             replace(first, admission=admission),
@@ -383,7 +429,7 @@ async def _raced_turns(db_session, db_committing_engine):
             dead_session_id=first.ma_session_id,
             dead_mapping_id=first.mapping_id,
             active_turn_message_id="card-1",
-            space_check=space_check,
+            decide_in_room=decide_in_room,
         )
 
     async def rows():
@@ -396,19 +442,30 @@ async def _raced_turns(db_session, db_committing_engine):
     return tenant, account, factory, transport, deps, admitted, bind, first, second, recover, rows
 
 
-async def _mark_shared(factory, tenant):
+async def _mark_shared(factory, tenant, room="vault"):
     async with factory.begin() as session:
         await mark_channel_shared(
-            session, tenant_id=tenant.id, platform="discord", channel_id="vault", source="client"
+            session, tenant_id=tenant.id, platform="discord", channel_id=room, source="client"
         )
 
 
 def _in_dm(admission):
-    """The same person's turn in a Discord DM, with its own recorded grant."""
+    """The same person's turn in a Discord DM, with the grant and places of one."""
+    grant = replace(
+        admission.grant,
+        is_dm=True,
+        surface=Surface.DM,
+        turn_place=build_turn_place(channel_id="dm-1", thread_id="dm:thread-1"),
+        run_place=Place(),
+        channel_id="dm-1",
+        thread_id="dm:thread-1",
+    )
     return replace(
         admission,
-        grant=replace(admission.grant, is_dm=True, surface=Surface.DM),
+        grant=grant,
         private_dm_id="dm:thread-1",
+        origin_channel_id="dm-1",
+        origin_thread_id="dm:thread-1",
     )
 
 
@@ -475,11 +532,10 @@ async def test_recovery_leaves_a_replacement_with_memory_to_preparation(
     assert before[0].active_turn_message_id == "card-1"
 
 
-async def test_recovery_refuses_a_room_marked_shared_during_the_space_lookup(
+async def test_recovery_refuses_a_room_marked_shared_before_it_decides_again(
     db_session, db_committing_engine
 ):
-    """The authorization is read after the lookup. There is no opposite case: a hold is never
-    relaxed."""
+    """There is no opposite case: a hold is never relaxed."""
     tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
         db_session, db_committing_engine
     )
@@ -487,17 +543,123 @@ async def test_recovery_refuses_a_room_marked_shared_during_the_space_lookup(
     assert second.snapshot.memory_store_id is second.snapshot.personal_memory_store_id is None
     before, calls = await rows(), len(transport.calls)
 
-    async def space():
+    async def mark():
         await _mark_shared(factory, tenant)
-        return second.snapshot.space_binding
 
     with pytest.raises(SessionBusyError) as busy:
-        await recover(first.admission, space)
+        await recover(first.admission, before_reading=mark)
 
     assert busy.value.pending_reasons == ("seal",)
     assert transport.calls[calls:] == []
     assert await rows() == before
     assert before[0].active_turn_message_id == "card-1"
+
+
+async def test_recovery_refuses_a_replacement_of_the_space_its_room_just_left(
+    db_session, db_committing_engine
+):
+    tenant, _, factory, transport, _, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="team"
+    )
+    assert second.snapshot.space_binding == "team"
+    before, calls = await rows(), len(transport.calls)
+
+    with pytest.raises(SessionBusyError) as busy:
+        await recover(
+            first.admission, before_reading=lambda: _put_in_space(factory, tenant, "south")
+        )
+
+    assert busy.value.pending_reasons == ("space_binding",)
+    assert transport.calls[calls:] == []
+    assert await rows() == before
+    assert before[0].active_turn_message_id == "card-1"
+
+
+async def test_recovery_does_not_see_a_space_change_made_during_a_later_membership_lookup(
+    db_session, db_committing_engine
+):
+    """The documented limit: hold, seals and Space agree with each other, and a change
+    committed after their snapshot is not seen. The next turn's preparation applies a Space;
+    the check before sending covers a hold or a seal."""
+    tenant, _, factory, _, deps, _, _, first, second, recover, rows = await _raced_turns(
+        db_session, db_committing_engine, space="team"
+    )
+    lookups = []
+
+    async def fetch(*_key):
+        lookups.append("lookup")
+        if len(lookups) == 2:
+            await _put_in_space(factory, tenant, "south")
+        return Membership(is_member=True, role_ids=(TEAM_ROLE,))
+
+    # Each lookup outlives the resolver's cache, so deciding again asks Discord again.
+    resolver = CachedMembershipResolver(fetch, clock=lambda: 60.0 * len(lookups))
+    grant = first.admission.grant
+    member = replace(grant.subject, verified_membership=True)
+
+    adopted = await recover(
+        replace(first.admission, grant=replace(grant, subject=member)),
+        deps=replace(deps, membership_resolver=resolver),
+    )
+
+    assert len(lookups) == 2
+    assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
+    old, live = await rows()
+    assert (old.active_turn_message_id, live.active_turn_message_id) == (None, "card-1")
+    space = await room_space_for_turn(
+        deps,
+        first.admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        now=lambda: datetime.now(UTC),
+    )
+    assert space == "south"
+
+
+@pytest.mark.parametrize("place", ["open", "held", "dm"])
+async def test_deciding_again_in_a_room_is_one_decision_from_one_snapshot(
+    db_session, db_committing_engine, place
+):
+    tenant, _, factory, _, deps, admitted, _, _ = await setup(
+        db_session, db_committing_engine, room=_SPACE_ROOM
+    )
+    await _put_in_space(factory, tenant, "team")
+    if place == "held":
+        await _mark_shared(factory, tenant, _SPACE_ROOM)
+    admission = _in_dm(admitted()) if place == "dm" else admitted()
+    alone = await reauthorize(deps, admission)
+    seen = []
+
+    def record(conn, _cursor, statement, *_rest):
+        seen.append((conn.connection.driver_connection, conn.get_transaction(), statement))
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        decided, space = await reauthorize_in_room(
+            deps,
+            admission,
+            tenant_id=tenant.id,
+            platform="discord",
+            now=lambda: datetime.now(UTC),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert decided == alone
+    assert (decided.hold is not None) is (place == "held")
+    assert space == (None if place == "dm" else "team")
+
+    def reads(table):
+        return [(conn, tx) for conn, tx, statement in seen if f"FROM {table}" in statement]
+
+    snapshots = [(conn, tx) for conn, tx, statement in seen if "REPEATABLE READ" in statement]
+    policies = reads("tenant_access_policies")
+    assert len(snapshots) == 1 and policies == snapshots, "one policy read, in the one snapshot"
+    if place != "dm":
+        assert reads("shared_channels") == snapshots
+        assert reads("discord_guild_facts") == snapshots
+        assert reads("space_rooms") == snapshots
 
 
 @pytest.mark.parametrize("place", ["room", "held", "dm"])

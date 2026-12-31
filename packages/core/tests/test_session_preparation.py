@@ -7006,32 +7006,6 @@ async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
         await deps.anthropic.close()
 
 
-async def test_a_room_marked_shared_keeps_its_space(committing_sessionmaker, monkeypatch) -> None:
-    """Recovery looks the Space up on the earlier authorization, so a hold must not change it."""
-    from daimon.core.stores.shared_channels import mark_channel_shared
-    from daimon.core.turn.admission import reauthorize
-
-    deps, create, _, _, _ = await _receiver_creation_world(committing_sessionmaker, monkeypatch)
-    before, tenant_id = create.args[1], create.keywords["tenant_id"]
-    space = partial(
-        room_space_for_turn, deps, tenant_id=tenant_id, platform="discord", now=lambda: _NOW
-    )
-    try:
-        async with committing_sessionmaker.begin() as db:
-            await mark_channel_shared(
-                db,
-                tenant_id=tenant_id,
-                platform="discord",
-                channel_id=_RECEIVER_ROOM,
-                source="client",
-            )
-        after = await reauthorize(deps, before)
-        assert before.hold is None and after.hold is not None
-        assert [await space(before), await space(after)] == ["team", "team"]
-    finally:
-        await deps.anthropic.close()
-
-
 def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
     state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
     assert state.lost == (
