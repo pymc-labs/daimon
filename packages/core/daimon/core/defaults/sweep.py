@@ -19,7 +19,6 @@ from collections.abc import Collection
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import SkillListResponse
-from daimon.core.agent_space_references import require_agent_unclaimed_by_spaces
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
     list_environments_by_tenant,
@@ -72,6 +71,9 @@ async def sweep_removed_agents(
             continue
         try:
             if dry_run:
+                # The archive guard reads ownership metadata from defaults.
+                from daimon.core.agent_space_references import require_agent_unclaimed_by_spaces
+
                 if session is None:
                     raise AccessPolicyUnreadable(tenant_id=tenant_id)
                 await require_agent_unclaimed_by_spaces(

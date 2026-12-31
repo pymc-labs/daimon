@@ -67,7 +67,7 @@ from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.errors import SpecError, StoreError
+from daimon.core.errors import SpecError, StoreError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
@@ -869,7 +869,7 @@ async def agents_update(
     # account_id: reconcile rebuilds the full metadata dict on every update, so
     # the guild account must be re-stamped here — passing the personal CLI
     # principal would silently flip guild-owned agents to personal ownership.
-    await reconcile_agent(
+    outcome = await reconcile_agent(
         rt.anthropic,
         spec,
         tenant_id=tenant_id,
@@ -881,6 +881,8 @@ async def agents_update(
         references=rt.sessionmaker,
         sessions=rt.sessionmaker,
     )
+    if outcome.action is Action.DEFERRED:
+        raise UserFacingError(outcome.error or "The agent update is on hold.")
     console.print(f"[green]✓ updated agent {spec.name!r}[/green]")
     await _apply_model_flag(
         rt=rt,

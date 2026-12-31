@@ -860,6 +860,42 @@ async def test_agents_update_passes_version(
     )
 
 
+async def test_agents_update_reports_when_space_protects_duplicate(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="cli", workspace_id="local")
+        await get_or_create_cli_principal(session, tenant_id=tenant.id, os_user="testuser")
+        named = from_yaml_spaces(
+            {"clients": {"guest_roles": ["456"], "agent": "my-agent"}}, strict_ids=False
+        )
+        await set_access_policy(
+            session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(named)
+        )
+    agents = [
+        _agent_json(agent_id=agent_id, name="my-agent", tenant_id=tenant.id)
+        for agent_id in ("ag_canonical", "ag_duplicate")
+    ]
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda _req, _match: list_response(agents))
+    # No POST is allowed for this deferred update.
+    output = StringIO()
+    console = Console(file=output, force_terminal=False, highlight=False, width=120)
+    rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text("name: my-agent\nmodel: claude-sonnet-4-6\nsystem: hello\n")
+
+    with pytest.raises(UserFacingError) as refused:
+        await agents_update(rt=rt, console=console, name="my-agent", path=spec_path)
+
+    assert str(refused.value) == (
+        "Kept an extra agent named my-agent. "
+        "my-agent answers for clients. Give those Spaces another agent first."
+    )
+    assert "updated agent" not in output.getvalue()
+
+
 @pytest.mark.asyncio
 async def test_agents_update_keeps_guild_account_stamp(
     db_session_factory: async_sessionmaker[AsyncSession],

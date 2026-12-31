@@ -400,7 +400,8 @@ async def delete_entire_workspace_for_testing(
         if agent_id == sentinel.id:
             continue
         try:
-            await archive_agent(client, agent_id, scope=scope, deleting_tenant=True)
+            # The disposable workspace has no tenant record store.
+            await archive_agent(client, agent_id, scope=scope, records=None, deleting_tenant=True)
         except APIStatusError as err:
             if err.status_code != 404:
                 errors.append(err)

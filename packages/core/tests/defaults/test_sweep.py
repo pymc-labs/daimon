@@ -102,8 +102,12 @@ async def test_sweep_archives_removed_agents() -> None:
         client, present_names={"kept"}, tenant_id=TENANT_ID, dry_run=False
     )
     assert [o.name for o in outcomes] == ["gone"]
-    assert outcomes[0].action is Action.ARCHIVED
-    assert archived == ["ag_1"], "agents.archive must have been called with ag_1"
+    assert outcomes[0].action is Action.DEFERRED
+    assert archived == [], "the agent is kept"
+    assert outcomes[0].error == (
+        "Kept gone. the access settings here can't be read, "
+        "so Daimon can't reply; ask an admin to fix them"
+    )
 
 
 async def test_sweep_preserves_user_fork_agents() -> None:
@@ -568,7 +572,11 @@ async def test_sweep_dry_run_agents() -> None:
         client, present_names=set(), tenant_id=TENANT_ID, dry_run=True
     )
     assert [o.name for o in outcomes] == ["gone"]
-    assert outcomes[0].action is Action.ARCHIVED
+    assert outcomes[0].action is Action.DEFERRED
+    assert outcomes[0].error == (
+        "Kept gone. the access settings here can't be read, "
+        "so Daimon can't reply; ask an admin to fix them"
+    )
 
 
 async def test_sweep_noop_when_all_present(db_session: AsyncSession) -> None:

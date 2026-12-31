@@ -648,7 +648,9 @@ async def archive_agent(
         if scope.authorization_id != "tenant-retirement" and scope.platform_reason != (
             "sentinel cleanup: explicit destructive opt-in, enumerates all tenants"
         ):
-            raise UserFacingError("This archive needs authorization to remove the whole workspace.")
+            raise UserFacingError(
+                "You need permission to remove the whole team to archive this agent."
+            )
         await commit(records)
         return
 

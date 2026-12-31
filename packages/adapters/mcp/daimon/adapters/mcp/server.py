@@ -691,7 +691,7 @@ def create_mcp_app(
     register_connection_message_tools(mcp, runtime)
     register_connection_use_tools(mcp, runtime)
     register_setup_target_tools(mcp, runtime)
-    register_task_continuity_tools(mcp, runtime)  # hand off a task / start fresh
+    register_task_continuity_tools(mcp, runtime)  # start fresh
     register_helper_tools(mcp, runtime)  # ask helper agents inside this turn
     register_thread_model_tools(mcp, runtime)  # switch this conversation's model
     register_github_app_tools(mcp, runtime)

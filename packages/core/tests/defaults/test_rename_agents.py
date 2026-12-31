@@ -720,12 +720,13 @@ async def test_rename_user_agent_when_replacing_seeded_then_keeps_id_and_retires
     archived: dict[str, dict[str, object]] = {}
     result = await _rename_own(db_session_factory, state, replace_seeded=True, archived=archived)
 
-    assert result.unarchived == (), "the retired agents archived cleanly"
+    assert result.unarchived == ("ag_seeded",), "report the agent kept because policy is unreadable"
     live = _live(state)
     retired = "default-seeded-retired-20261121"
-    assert set(live) == {"default", "default-reader", f"{retired}-reader"}, (
-        f"the renamed pair and the seeded reader are live: {live}"
+    assert set(live) == {"default", "default-reader", retired, f"{retired}-reader"}, (
+        f"the renamed pair and both retired agents are live: {live}"
     )
+    assert live[retired]["id"] == "ag_seeded"
     assert live["default"]["id"] == "ag_internal", "the agent keeps its id"
     metadata = live["default"]["metadata"]
     assert isinstance(metadata, dict)
@@ -738,9 +739,7 @@ async def test_rename_user_agent_when_replacing_seeded_then_keeps_id_and_retires
     assert isinstance(kept_metadata, dict)
     assert kept_metadata[MA_METADATA_KEY_NAME] == f"{retired}-reader", "its tag follows its name"
     assert kept_metadata[MA_METADATA_KEY_READER_SOURCE] == retired, "and names the retired source"
-    assert {a["id"] for a in archived.values()} == {"ag_seeded"}, (
-        "only the seeded source is archived"
-    )
+    assert archived == {}, "an unreadable policy prevents every archive request"
     rows = dict(
         (await db_session.execute(text("SELECT id, agent_name FROM routines"))).tuples().all()
     )

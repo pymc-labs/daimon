@@ -465,12 +465,7 @@ async def test_reconcile_agent_does_not_duplicate_mcp_toolset_when_already_in_sp
 
 
 async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
-    """R5 dedup: when MA returns multiple agents with the same daimon_name,
-    the canonical match (max created_at) is updated and the duplicates are
-    archived inline. Without this, the duplicates accumulate forever — the
-    smoke run found two live daimon agents in the staging tenant
-    (2026-05-21).
-    """
+    """Keep the canonical match and report the duplicate when policy cannot be read."""
     spec = _agent_spec()
     archived: list[str] = []
     canonical = _tagged_agent(
@@ -513,13 +508,12 @@ async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
     client = build_fake_anthropic_http(router.dispatch)
 
     outcome = await _reconcile_agent(client, spec)
-    assert outcome.action is Action.UPDATED, (
-        "canonical (max created_at) is updated, not the duplicate"
-    )
+    assert outcome.action is Action.DEFERRED
     assert outcome.anthropic_id == "ag_canonical"
-    assert archived == ["ag_dup"], (
-        "the duplicate must be archived inline by reconcile, not left for the sweep "
-        "(sweep can't tell duplicates apart by name)"
+    assert archived == [], "the duplicate is kept"
+    assert outcome.error == (
+        "Kept an extra agent named daimon. the access settings here can't be read, "
+        "so Daimon can't reply; ask an admin to fix them"
     )
 
 
