@@ -56,6 +56,7 @@ from daimon.core.stores.github_access import (
     remove_grant,
     stage_grant,
 )
+from daimon.core.stores.github_access_requests import resume_settled
 from daimon.core.stores.github_asks import SpendBy
 from daimon.core.stores.github_connect import (
     admin_account_for_platform_user,
@@ -421,11 +422,17 @@ def _run_grant_command(
         try:
             sessionmaker = build_session_factory(engine)
             async with sessionmaker.begin() as session:
+                editing = action in ("add", "remove")
+                if editing and repo is None:
+                    raise ValueError("provide a repository ID")
                 account_id = await cli_account_id(
-                    session, tenant_id=tenant, os_user=getpass.getuser()
+                    session,
+                    tenant_id=tenant,
+                    os_user=getpass.getuser(),
+                    grant_target=(agent, repo) if editing and repo is not None else None,
                 )
                 account = (
-                    await get_account_with_tenant(session, account_id=account_id)
+                    await get_account_with_tenant(session, account_id=account_id, lock_role=editing)
                     if account_id is not None
                     else None
                 )
@@ -795,6 +802,8 @@ def _run_people_command(
                     login=login,
                     made_by=admin_id,
                 )
+            if target is not None:
+                await resume_settled(sessionmaker, settings, None, tenant, target)
             console.print(f"Paired GitHub account @{login} ({github_id}).")
         finally:
             await engine.dispose()

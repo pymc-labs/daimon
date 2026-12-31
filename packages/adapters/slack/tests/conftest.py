@@ -88,16 +88,33 @@ class FakeSlackWebClient:
     client: AsyncWebClient
     mock: AioResponsesMock  # aioresponses.core.aioresponses — ships py.typed
 
+    def _forget(self, method: str) -> yarl.URL:
+        """Drop the canned answer of a Slack method, for a test's own; its URL."""
+        url = yarl.URL(f"{_SLACK_API_BASE}/{method}")
+        for key, found in list(self.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
+            if getattr(found, "url_or_pattern", None) == url:
+                del self.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+        return url
+
+    def fail(self, method: str, error: Exception) -> None:
+        """Every call of `method` ends in this transport error instead of an answer."""
+        self.mock.post(self._forget(method), exception=error, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+
+    def answer(
+        self, method: str, payload: object, *, content_type: str = "application/json"
+    ) -> None:
+        """Every call of `method` gets this answer instead of the canned one."""
+        self.mock.post(  # pyright: ignore[reportUnknownMemberType]
+            self._forget(method), payload=payload, content_type=content_type, repeat=True
+        )
+
     def hold_post_answers(self) -> asyncio.Event:
         """Answer `chat.postMessage` only once the returned event is set.
 
         synthetic: Slack shows a posted message at once and a person can press its buttons
         while the poster still waits for the answer to the post call. This is the only
         delay the stand-in invents; the hang it exposes was never seen outside CI."""
-        url = yarl.URL(f"{_SLACK_API_BASE}/chat.postMessage")
-        for key, found in list(self.mock._matches.items()):  # pyright: ignore[reportPrivateUsage]
-            if getattr(found, "url_or_pattern", None) == url:
-                del self.mock._matches[key]  # pyright: ignore[reportPrivateUsage]
+        url = self._forget("chat.postMessage")
         release = asyncio.Event()
 
         async def late(_url: object, **_: object) -> CallbackResult:

@@ -149,6 +149,8 @@ const defaults: ChannelDefaults = {
   participation: sw("off", "deployment"), progress_plans: sw("on", "workspace", "on"),
   approvals: ap("on", "default"), cost_footer: { shown: true, editable: true },
 }
+/** The agent that answers where nothing else is chosen: the workspace's, else the installation's. */
+export const fallbackAgent = () => refOf(defaults.agent.value ?? "default")
 const confirmNeeded = () => HttpResponse.json({ detail: "This channel is sealed and that sandbox has open network access. Confirm to go ahead." }, { status: 428 })
 
 const manage = () => me()?.capabilities.includes("channels.manage") ?? false

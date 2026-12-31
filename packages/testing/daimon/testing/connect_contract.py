@@ -65,6 +65,7 @@ from daimon.testing.connection_server import (
     ready_turns,
 )
 from daimon.testing.factories import make_ledger_entry
+from daimon.testing.shared_helpers import vault_obj
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_router import ENV_ID, build_turn_router, turn_events
 from mux.testing.drivers.anthropic.ma import (
@@ -516,6 +517,46 @@ async def private_turns(
         return httpx.Response(200, json=kept.model_dump(mode="json"))
 
     turns.add("POST", r"/v1/files", keep_file)
+
+    def create_vault(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        body = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json=vault_obj(f"vlt_{uuid.uuid4().hex}", body["display_name"], "2026-04-24T00:00:00Z"),
+        )
+
+    def store_vault_credential(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        body = json.loads(request.content)
+        auth = dict(body["auth"])
+        auth.pop("token", None)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"vcrd_{uuid.uuid4().hex}",
+                "type": "vault_credential",
+                "vault_id": match.group(1),
+                "metadata": body.get("metadata") or {},
+                "auth": auth,
+                "created_at": "2026-04-24T00:00:00Z",
+                "updated_at": "2026-04-24T00:00:00Z",
+            },
+        )
+
+    turns.add("POST", r"/v1/vaults", create_vault)
+    turns.add(
+        "GET",
+        r"/v1/vaults/(vlt_[^/]+)/credentials",
+        lambda _request, _match: httpx.Response(200, json={"data": [], "has_more": False}),
+    )
+    turns.add("POST", r"/v1/vaults/(vlt_[^/]+)/credentials", store_vault_credential)
+    turns.add(
+        "POST",
+        r"/v1/vaults/(vlt_[^/]+)/archive",
+        lambda _request, match: httpx.Response(
+            200,
+            json={"id": match.group(1), "type": "vault", "archived_at": "2026-04-24T00:00:00Z"},
+        ),
+    )
     stores = make_fake_memory_store_handler()
 
     async def member(_tenant: uuid.UUID, _workspace: str, user: str) -> Membership:

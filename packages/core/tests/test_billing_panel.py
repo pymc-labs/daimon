@@ -151,7 +151,10 @@ def test_the_month_summary_and_own_use_lines() -> None:
     assert caller_line(0.0, Decimal("25"), 0) == "Nothing used this month"
     assert lookup_line(14.02, 88) == "$14.02 this month"
     assert lookup_line(0.0, 0) == "Nothing used this month"
-    assert spender_line(2, "derwells", cost=11.5, is_caller=True) == "2. derwells (you)  $11.50"
+    assert (
+        spender_line(2, "example-user", cost=11.5, is_caller=True)
+        == "2. example-user (you)  $11.50"
+    )
 
 
 def _budget(

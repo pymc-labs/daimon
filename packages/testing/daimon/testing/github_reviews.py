@@ -15,7 +15,7 @@ DIFF = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n one\n+two\n"
 
 
 def comment_event(
-    body: str = "@pymc-daimon review",
+    body: str = "@example-daimon review",
     *,
     event: str = "issue_comment",
     repo: str = "acme/model",
@@ -171,7 +171,8 @@ class GitHub:
             if self.refuse_commit and "commit_id" in body:
                 return httpx.Response(422, json={"message": "Unprocessable Entity"})
             self.reviews.append(
-                body | {"user": {"id": 1, "login": "pymc-daimon[bot]"}, "html_url": "https://r/1"}
+                body
+                | {"user": {"id": 1, "login": "example-daimon[bot]"}, "html_url": "https://r/1"}
             )
             if self.fail_posts:
                 self.fail_posts -= 1

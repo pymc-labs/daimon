@@ -7,21 +7,21 @@ The model has one message, two workers, one crash, one connection loss, and one 
 | Model action | Code source |
 | --- | --- |
 | `Restart`, `Replay`, `Gateway` | `packages/adapters/discord/daimon/adapters/discord/bot.py:1695,1782,2176` |
-| `Claim` | `packages/core/daimon/core/stores/discord_message_admissions.py:14-72`; `packages/core/daimon/core/stores/worker_ownership.py:13-37` |
+| `Claim` | `packages/core/daimon/core/stores/discord_message_admissions.py:14-72`; `packages/core/daimon/core/stores/worker_ownership.py:36-42, 60-100` |
 | `Start` | `packages/adapters/discord/daimon/adapters/discord/bot.py:2451,2617`; `packages/core/daimon/core/stores/discord_message_admissions.py:75-96` |
-| `Crash` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:68-117`; `packages/core/daimon/core/stores/worker_ownership.py:23-47` |
+| `Crash` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:68-117`; `packages/core/daimon/core/stores/worker_ownership.py:60-100` |
 | `ConnectionLoss` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:130-146` (failed owner probe, lock may already be gone) |
 | `Recover` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:77-91,146-163` (check unexpired heartbeat before refreshing it) |
 | `RetryExpired` | `packages/adapters/discord/daimon/adapters/discord/runtime.py:146-166` |
 | `Stop` | `packages/adapters/discord/daimon/adapters/discord/__main__.py:29-38`; `packages/adapters/discord/daimon/adapters/discord/bot.py:797-847` |
-| `GraceElapsed` | `packages/core/daimon/core/stores/worker_ownership.py:14-45` (database clock and persisted heartbeat) |
+| `GraceElapsed` | `packages/core/daimon/core/stores/worker_ownership.py:36-42, 60-100` (database clock and persisted heartbeat) |
 
 | Bound or assumption | Value and source |
 | --- | --- |
 | Workers | Two, minimum for takeover; production has no two-worker cap. |
 | Message and redelivery | One each; enough for duplicate execution. |
 | Crash and connection loss | At most one of each; `ConnectionLoss` does not imply `Stop`. Recovery and expiry are alternate outcomes. |
-| Grace | Logical ordering in TLC. Production constants: 5 s probe interval, 5 s timeout, B = 30 s reconnect budget, 100 s hard exit, 40 s scheduling margin (`worker_ownership.py:6-20`). G = 5 + 5 + 30 + 100 + 40 = 180 s, so G > probe interval + timeout + B + stop = 140 s. The extra 40 s covers event-loop scheduling and teardown under a bounded scheduling assumption. |
+| Grace | Logical ordering in TLC. Production constants: 5 s probe interval, 5 s timeout, B = 30 s reconnect budget, 100 s hard exit, 40 s scheduling margin (`worker_ownership.py:28-42`). G = 5 + 5 + 30 + 100 + 40 = 180 s, so G > probe interval + timeout + B + stop = 140 s. The extra 40 s covers event-loop scheduling and teardown under a bounded scheduling assumption. |
 | Replay | Enabled and covers the message; production default remains 0 minutes. |
 
 | Config | Verdict | States | Meaning |

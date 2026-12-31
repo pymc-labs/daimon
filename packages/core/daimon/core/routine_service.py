@@ -327,7 +327,7 @@ async def _missing(
     return RoutineNotFound()
 
 
-def _require_allowed(caller: RoutineCaller) -> None:
+def require_allowed(caller: RoutineCaller) -> None:
     """A held credential or a client saves, changes and reads no routine.
 
     Decided before any policy lookup, so no rule or empty policy relaxes it.
@@ -566,7 +566,7 @@ def _private_save(
 
 async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine) -> RoutineRow:
     """Save a routine for the caller, after every check."""
-    _require_allowed(caller)
+    require_allowed(caller)
     if caller.user_id is None:
         raise RoutineRefused("creating a routine requires a platform user identity")
     if new.private:
@@ -688,7 +688,7 @@ def readable_routines(
 
 async def list_routines(env: RoutineEnv, caller: RoutineCaller) -> list[RoutineRow]:
     """The routines the caller may see: their own, or every one for an admin."""
-    _require_allowed(caller)
+    require_allowed(caller)
     viewer = (await _view(env)).viewer
     async with env.sessionmaker() as session:
         rows = await routines_store.list_routines_for_tenant(session, tenant_id=caller.tenant_id)
@@ -696,7 +696,7 @@ async def list_routines(env: RoutineEnv, caller: RoutineCaller) -> list[RoutineR
 
 
 async def get_routine(env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID) -> RoutineRow:
-    _require_allowed(caller)
+    require_allowed(caller)
     async with env.sessionmaker() as session:
         row = await routines_store.get_routine(session, routine_id, tenant_id=caller.tenant_id)
         if row is None:
@@ -712,7 +712,7 @@ async def update_routine(
     env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID, change: RoutineChange
 ) -> RoutineRow:
     """Change the fields given on a routine the caller owns (any, for an admin)."""
-    _require_allowed(caller)
+    require_allowed(caller)
     if change.private is True and (refusal := private_platform_refusal(caller.platform)):
         raise RoutineRefused(refusal)
     tenant_id = caller.tenant_id
@@ -900,7 +900,7 @@ async def set_enabled(
     env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID, *, enabled: bool
 ) -> RoutineRow:
     """Pause a routine or resume it from its next slot."""
-    _require_allowed(caller)
+    require_allowed(caller)
     viewer = (await _view(env)).viewer
     async with env.sessionmaker() as session, session.begin():
         row = await routines_store.get_routine(session, routine_id, tenant_id=caller.tenant_id)
@@ -940,7 +940,7 @@ async def run_now(env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID)
     The owner or an admin, like any change. A paused routine is refused: resuming is
     the person's call. The routine's own schedule continues after the run.
     """
-    _require_allowed(caller)
+    require_allowed(caller)
     viewer = (await _view(env)).viewer
     async with env.sessionmaker() as session, session.begin():
         row = await routines_store.get_routine(session, routine_id, tenant_id=caller.tenant_id)
@@ -964,7 +964,7 @@ async def run_now(env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID)
 
 
 async def delete_routine(env: RoutineEnv, caller: RoutineCaller, routine_id: uuid.UUID) -> None:
-    _require_allowed(caller)
+    require_allowed(caller)
     viewer = (await _view(env)).viewer
     async with env.sessionmaker() as session, session.begin():
         row = await routines_store.get_routine(session, routine_id, tenant_id=caller.tenant_id)

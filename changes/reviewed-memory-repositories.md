@@ -1,0 +1,1 @@
+- **You choose which repositories take reference notes only by pull request.** Set `DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES`. No repository is listed by default.

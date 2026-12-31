@@ -84,6 +84,7 @@ from daimon.adapters.slack.boot_sweep import (
 from daimon.adapters.slack.budget_notice import slack_budget_alerter, with_budget_notifier
 from daimon.adapters.slack.channel_listing import list_all_once
 from daimon.adapters.slack.channel_reads import load_channel_read_policy
+from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS
 from daimon.adapters.slack.connection_cards import retire_lapsed_sign_ins
 from daimon.adapters.slack.context import (
     build_channel_context_xml,
@@ -297,6 +298,7 @@ from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.fire.delivery import routine_poster
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
+from daimon.core.github_request_cards import slack_dm_card_text
 from daimon.core.github_request_expiry import run_request_expiry_poller
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -948,6 +950,14 @@ class SlackApp:
         client = await resolve_web_client(self.runtime, team_id=tenant.external_id)
         if client is None:
             return False
+        text = notice.text
+        if (notice.origin_thread_id or "").startswith(DM_SCOPE_PREFIX):
+            # Only a repo the link itself was made for is named beside the connected ones.
+            repo = notice.requested_repo
+            connected = {row["name"].casefold() for row in notice.connected_repos}
+            asked = [] if repo is None or repo.casefold() in connected else [repo]
+            server = await self._workspace_name(tenant.external_id, client)
+            text = slack_dm_card_text(text, server=server, repo_names=asked)
         try:
             if (
                 notice.encrypted_origin_followup is not None
@@ -963,7 +973,7 @@ class SlackApp:
                     followup_client.post(
                         response_url,
                         json={
-                            **notice_fields(notice.text, neutral=True),
+                            **notice_fields(text, neutral=True),
                             "response_type": "ephemeral",
                         },
                         timeout=aiohttp.ClientTimeout(total=10),
@@ -990,7 +1000,7 @@ class SlackApp:
                 channel=notice.origin_parent_channel_id,
                 user=notice.requester_platform_user_id,
                 thread_ts=real_thread_id(notice.origin_thread_id),
-                **notice_fields(notice.text, neutral=True),
+                **notice_fields(text, neutral=True),
             )
             return True
         except aiohttp.ClientError:
@@ -999,6 +1009,8 @@ class SlackApp:
             return cast(str, error.response["error"]) in ("user_not_found", "account_inactive")
 
     async def _post_github_request_expiry(self, request: AccessRequest) -> bool:
+        from daimon.adapters.slack.agent_setup.github_requests import request_card_text
+
         try:
             async with self.runtime.sessionmaker() as session:
                 tenant = await get_tenant(session, request.tenant_id)
@@ -1010,7 +1022,14 @@ class SlackApp:
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                 channel=request.parent_channel_id,
                 thread_ts=real_thread_id(request.thread_id),
-                **notice_fields("Stopped waiting for GitHub access. Ask again any time."),
+                **notice_fields(
+                    await request_card_text(
+                        client,
+                        request,
+                        "Stopped waiting for GitHub access. Ask again any time.",
+                        name=functools.partial(self._workspace_name, tenant.external_id, client),
+                    )
+                ),
             )
             return True
         except SlackApiError as error:
@@ -2156,11 +2175,20 @@ class SlackApp:
             return bot_user_id
         auth_resp = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
         bot_user_id = str(auth_resp.get("user_id") or "")
-        if workspace_name := str(auth_resp.get("team") or ""):
+        workspace_name: object = auth_resp.get("team")
+        if isinstance(workspace_name, str) and workspace_name:
             self._workspace_names[team_id] = workspace_name
         if bot_user_id:
             self._bot_user_ids[team_id] = bot_user_id
         return bot_user_id
+
+    async def _workspace_name(self, team_id: str, client: AsyncWebClient) -> str | None:
+        """The workspace's name, or None when Slack does not give it: never its id."""
+        if team_id not in self._workspace_names:
+            # The SDK raises the last two for a 200 that is not a JSON object.
+            with contextlib.suppress(*CLICK_REPLY_ERRORS, AttributeError, ValueError):
+                await self._bot_user_id(team_id, client)
+        return self._workspace_names.get(team_id)
 
     def _history_page_limit(self) -> int:
         slack_settings = self.runtime.settings.slack
@@ -4140,7 +4168,12 @@ class SlackApp:
         """
         if thread_id.startswith(DM_SCOPE_PREFIX):
             await go_on_in_private(
-                self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
+                self.runtime,
+                web_client,
+                tenant_id=tenant_id,
+                team_id=team_id,
+                scope_id=thread_id,
+                workspace_name=functools.partial(self._workspace_name, team_id, web_client),
             )
             async with self.runtime.sessionmaker() as session:
                 over = await private_chat_over(

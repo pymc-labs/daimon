@@ -1834,7 +1834,7 @@ async def test_a_key_or_a_note_a_rule_made_ask_runs_after_the_press(rig: Rig, to
             note = new_entry(
                 tenant_id=rig.tenant_id, repo_id=_REPO, repo_name="acme/site",
                 account_id=rig.account_id, title="Note", body="stored", kind="reference",
-                scope="repo",
+                scope="repo", reviewed_repositories=(),
             )  # fmt: skip
             await save_entry(session, entry=note)
     _attach(rig, safety=_RULES_ON, host_call_gate="on", secret_sharing="on")

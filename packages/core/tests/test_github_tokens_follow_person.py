@@ -63,7 +63,6 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access import (
     NoPerson,
     admissible_grant_rows,
-    lock_tenant_grants,
     request_repositories,
 )
 from daimon.core.stores.github_connect import RepoConfirmation, write_repo_confirmation
@@ -75,6 +74,7 @@ from daimon.core.stores.github_issued_tokens import (
     tokens_too_wide,
     tokens_wider,
 )
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.testing.builders import plain_turn_deps
@@ -1311,7 +1311,7 @@ async def move_second_repo(world: World) -> None:
     """GitHub moves R2 from the first installation to the second, still at write."""
     now = datetime.now(UTC)
     async with world.sm.begin() as db:
-        await lock_tenant_grants(db, tenant_id=world.tenant.id)
+        await acquire_github_locks(db, tenant_id=world.tenant.id, grants=True, workspace="share")
         await write_repo_confirmation(
             db,
             tenant_id=world.tenant.id,

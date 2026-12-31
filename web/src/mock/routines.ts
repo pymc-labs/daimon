@@ -3,6 +3,9 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { CatchUp, Choices, Destination, NewRoutine, Routine, RoutineChange } from "@/modules/routines/types"
 import { fromCron } from "@/modules/routines/cron"
+import { chosen, onWebForMe } from "./admin"
+import { roster } from "./agents"
+import { fallbackAgent } from "./channels"
 import { forbidden, notFound, unauthorized, wait } from "./util"
 import { AGENTS, me } from "./world"
 
@@ -12,6 +15,9 @@ const DESTINATIONS: Destination[] = [
   { id: "d_mmm", name: "mmm-larkspur" }, { id: "d_pricing", name: "pricing" }, { id: "d_eng", name: "eng-review" },
   { id: "d_promo", name: "Promo test", kind: "thread" as const },
 ]
+
+/** Threads keep the routines they have; a new one posts to a channel. */
+const CHANNELS = DESTINATIONS.filter((d) => d.kind !== "thread")
 
 type Stored = Omit<Routine, "title"> & { owner_id: string }
 const titleOf = (name: string | null, message: string) => name || (message.split("\n")[0] ?? "").slice(0, 60)
@@ -43,7 +49,7 @@ const view = (r: Stored): Routine => {
 }
 const visible = () => {
   const m = me()
-  return m ? routines.filter((r) => m.role === "owner" || m.role === "admin" || r.owner_id === m.id) : []
+  return m ? routines.filter((r) => admin() || r.owner_id === m.id) : []
 }
 const next = (cron: string) => (fromCron(cron).kind === "custom" ? hours(6) : hours(18))
 const words = (cron: string, tz: string) => {
@@ -54,6 +60,30 @@ const words = (cron: string, tz: string) => {
   return s.kind === "custom" ? text : `${text} ${tz}`
 }
 const dest = (id: string | null | undefined) => (id ? DESTINATIONS.find((d) => d.id === id) ?? null : null)
+const admin = () => me()?.role === "owner" || me()?.role === "admin"
+/** The agent of the place a member's new routine posts to, as the server picks it; null when it isn't theirs to use here. */
+function placeAgent(b: NewRoutine): { id: string; name: string } | null {
+  type Rec = ReturnType<typeof roster.all>[number]
+  const config = (r: Rec) => r.versions.at(-1)!.config
+  const named = (test: (r: Rec) => boolean) => {
+    const r = roster.all().find(test)
+    return r && { id: r.id, name: config(r).name }
+  }
+  const gone = { id: null, name: null }
+  const channel = dest(b.destination)?.name
+  // A default kept as a name is one agent only when exactly one carries it, however it is capitalised.
+  const same = (x: string, y: string) => x.trim().toLowerCase() === y.trim().toLowerCase()
+  const byName = (name: string) => {
+    const found = roster.all().filter((r) => same(config(r).name, name))
+    return found.length === 1 ? { id: found[0]!.id, name: config(found[0]!).name } : gone
+  }
+  const own = b.dm ? chosen.dm() && byName(chosen.dm()!)
+    : channel ? named((r) => !!config(r).places?.some((p) => p.kind === "channel" && p.default && p.name === channel))
+      : named((r) => r.id === chosen.web()) ?? gone
+  const { id, name } = own || fallbackAgent()
+  return id && name && onWebForMe(id) ? { id, name } : null
+}
+const offered = (b: { destination?: string | null; dm?: boolean }) => b.dm || b.destination == null || CHANNELS.some((d) => d.id === b.destination)
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
 
 export const routinesHandlers: HttpHandler[] = [
@@ -66,7 +96,7 @@ export const routinesHandlers: HttpHandler[] = [
     const m = me()
     if (!m) return unauthorized()
     const body: Choices = {
-      agents: AGENTS.map((a) => ({ id: a.id, name: a.name })), destinations: DESTINATIONS,
+      can_pick_agent: admin(), agents: admin() ? AGENTS.map((a) => ({ id: a.id, name: a.name })) : [], destinations: CHANNELS,
       can_create: m.capabilities.includes("routines.manage"), can_dm: m.workspace.platform === "discord", platform: m.workspace.platform,
     }
     return HttpResponse.json(body)
@@ -77,8 +107,10 @@ export const routinesHandlers: HttpHandler[] = [
     if (!m?.capabilities.includes("routines.manage")) return forbidden()
     const b = (await request.json()) as NewRoutine
     if (!b.cron.trim() || b.cron.trim().split(/\s+/).length !== 5) return invalid("That schedule or time zone isn't valid.")
-    const a = AGENTS.find((x) => x.id === b.agent_id)
-    if (!a) return invalid("Pick an agent from the list.")
+    if (!offered(b)) return invalid("Pick a channel from the list.")
+    const a = admin() ? AGENTS.find((x) => x.id === b.agent_id) : placeAgent(b)
+    if (!a) return invalid(admin() ? "Pick an agent from the list." : "Daimon picks the agent for a routine from where it posts, and that agent isn't available to you here. Ask an admin.")
+    if (!admin() && b.agent_id != null && b.agent_id !== a.id) return invalid("Daimon now chooses the agent for a new routine. Reload the page and try again.")
     const r: Stored = {
       id: `r${Date.now()}`, name: b.name?.trim() || null, owner_id: m.id, owner: m.name, mine: true, agent: { id: a.id, name: a.name }, cron: b.cron, timezone: b.timezone,
       schedule: words(b.cron, b.timezone), message: b.message, enabled: true, catch_up: b.catch_up as CatchUp, destination: b.dm ? null : dest(b.destination), dm: !!b.dm, sandbox_tools: false,
@@ -95,7 +127,11 @@ export const routinesHandlers: HttpHandler[] = [
     if (!r) return notFound()
     if (r.workflow) return invalid(MOVED)
     const b = (await request.json()) as RoutineChange
-    if (b.agent_id) {
+    if (b.clear_destination && (b.dm || b.destination != null)) return invalid("clear_destination cannot be combined with a new destination")
+    if (!offered(b)) return invalid("Pick a channel from the list.")
+    if (b.agent_id != null && !admin()) {
+      if (b.agent_id !== r.agent.id) return invalid("You can't change this routine's agent. Ask an admin.")
+    } else if (b.agent_id != null) {
       const a = AGENTS.find((x) => x.id === b.agent_id)
       if (!a) return invalid("Pick an agent from the list.")
       r.agent = { id: a.id, name: a.name }

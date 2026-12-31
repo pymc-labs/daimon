@@ -41,7 +41,9 @@ numbers"), or use a panel:
 <!-- knowledge: web -->
 - **Web app** Routines page: members manage their own, admins all. Changing one
   needs a linked chat account. **Run now** makes an active routine
-  due at once.
+  due at once. A member's new routine uses the channel's agent, the default
+  direct message agent, or the web chat agent when it posts nowhere. Without
+  one, Daimon uses the workspace default, then the installation default.
 <!-- /knowledge -->
 
 `daimon routines list --tenant TENANT_UUID` shows destinations and schedules.
