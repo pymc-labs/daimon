@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
+from typing import cast
 
 import discord
+from aiohttp import ClientError
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.discord._card import card_edit, card_rows, card_view
@@ -30,6 +33,7 @@ from daimon.core.stores.github_access_requests import (
 )
 from fastmcp.exceptions import ToolError
 from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
 
 _DECISIONS = {
     "Add repo": "approve",
@@ -47,6 +51,20 @@ _LINK_LABELS = frozenset(
 def _card_parts(text: str) -> tuple[str, str]:
     title, _, detail = text.partition("\n")
     return title, detail
+
+
+async def _slack_dm_request_card(
+    client: AsyncWebClient, card: RequestCard, repo_names: list[str]
+) -> RequestCard:
+    try:
+        identity = await client.auth_test()  # pyright: ignore[reportUnknownMemberType]
+        name = cast(object, identity.get("team"))  # pyright: ignore[reportUnknownMemberType]
+    except (SlackApiError, ClientError, TimeoutError):
+        name = None
+    title, detail = dm_card_parts(
+        card.text, server=name if isinstance(name, str) else None, repo_names=repo_names
+    )
+    return replace(card, text=f"{title}\n{detail}" if detail else title)
 
 
 def _discord_card(
@@ -198,6 +216,8 @@ async def deliver_personal_denial_card(
             return await post_or_edit(None)
         if platform == "slack":
             client = await slack_web_client(runtime, team_id=workspace_id)
+            if thread_id.startswith(DM_SCOPE_PREFIX) and repo_name is not None:
+                card = await _slack_dm_request_card(client, card, [repo_name])
             await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                 channel=parent_channel_id,
                 thread_ts=real_thread_id(thread_id),
@@ -489,6 +509,8 @@ async def deliver_private_request_card(
                     message_id = str(message.id)
             elif platform == "slack":
                 client = await slack_web_client(runtime, team_id=workspace_id)
+                if request.waits_for == "person" and request.thread_id.startswith(DM_SCOPE_PREFIX):
+                    card = await _slack_dm_request_card(client, card, request.repo_names)
                 blocks = _slack_blocks(card, request_id=request_id, link_url=link_url)
                 sent = await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
                     channel=request.parent_channel_id,

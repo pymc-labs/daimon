@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
@@ -170,6 +171,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     pause_at: str,
     wait_kind: str | None,
     record_callback: Callable[[], AbstractContextManager[object]] | None = None,
+    agent_only_mode: str | None = None,
 ) -> None:
     flip_requested = mode_change != "none"
     decision_is_on = (
@@ -229,8 +231,16 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
         await upsert(
             session, installation_id=71, account_login="sample", repo_full_names=["sample/repo"]
         )
+        agent_only = f"{agent_only_mode}-agent" if agent_only_mode is not None else None
         await make_tenant_github_repo(
-            session, tenant_id=tenant.id, repo_id=101, full_name="sample/repo", installation_id=71
+            session,
+            tenant_id=tenant.id,
+            repo_id=101,
+            full_name="sample/repo",
+            installation_id=71,
+            scope_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_only)
+            if agent_only is not None
+            else None,
         )
         await make_github_repo_facts(
             session, tenant_id=tenant.id, repo_id=101, checked_at=datetime.now(UTC)
@@ -246,7 +256,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                 level="write",
             )
         agents = ("off-agent",) if flip_requested else ("off-agent", "shadow-agent", "on-agent")
-        for name in agents:
+        for name in (agent_only,) if agent_only is not None else agents:
             await make_agent_github_grant(
                 session,
                 tenant_id=tenant.id,
@@ -263,7 +273,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                 ("on-admin", None),
             )
         )
-        for name, kind in cases:
+        for name, kind in ((agent_only, None),) if agent_only is not None else cases:
             row = await request_access(
                 session,
                 tenant_id=tenant.id,
@@ -461,7 +471,9 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                     "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
                 )
         assert linked.status_code == 200
-        if flip_requested and wait_kind == "person":
+        if agent_only is not None:
+            page = "This GitHub account doesn't have access to what this request needs."
+        elif flip_requested and wait_kind == "person":
             page = (
                 "checking your access"
                 if decision_is_on and not stored_access
@@ -469,7 +481,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             )
         else:
             page = "Ask again in your thread" if decision_is_on else "request is continuing"
-        assert page in linked.text
+        assert page in html.unescape(linked.text)
         repeated = await browser.get(
             "/oauth/github/callback", params={"state": github_state, "code": "github-code"}
         )
@@ -479,6 +491,10 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             name: (await get_request(session, tenant_id=tenant.id, request_id=row_id)).status
             for name, row_id in saved.items()
         }
+        if agent_only is not None:
+            assert statuses == {agent_only: "open"}
+            assert await get_continuation(session, idempotency_key=saved[agent_only]) is None
+            return
         if flip_requested and decision_is_on and wait_kind is None:
             assert statuses == {"off-agent": "open"}
             assert await get_continuation(session, idempotency_key=saved["off-agent"]) is None
@@ -520,3 +536,23 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
             )
             == 1
         ), "the callback did not mint another link"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_legacy_sign_in_leaves_agent_only_write_request_open(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    await test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
+        committing_sessionmaker,
+        db_committing_engine,
+        monkeypatch,
+        mode_change="none",
+        stored_access=True,
+        pause_at="before_workspace",
+        wait_kind=None,
+        agent_only_mode=mode,
+    )

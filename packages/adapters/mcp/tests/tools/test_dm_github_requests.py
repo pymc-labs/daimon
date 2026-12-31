@@ -12,7 +12,8 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -51,6 +52,7 @@ from daimon.core.stores.github_person_identity import pair, unpair_person
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.factories import (
     make_account,
@@ -913,6 +915,8 @@ async def test_a_slack_direct_message_is_named_as_no_thread(
     ("case", "sentence", "expected_buttons"),
     [
         ("no_tie", "Link GitHub so Daimon can check", {"Link GitHub", "Cancel request"}),
+        ("no_tie_thread", "Link GitHub so Daimon can check", {"Link GitHub", "Cancel request"}),
+        ("no_tie_two_repos", "Link GitHub so Daimon can check", {"Link GitHub", "Cancel request"}),
         ("broken", "Your GitHub link stopped working", {"Link GitHub", "Cancel request"}),
         ("checking", "Daimon is checking your GitHub access", {"Cancel request"}),
         ("checking_then_ready", "Daimon is checking your GitHub access", {"Cancel request"}),
@@ -930,6 +934,9 @@ async def test_slack_person_rows_reach_a_direct_message(
     can_post: bool,
 ) -> None:
     initial_case, _, settled_outcome = case.partition("_then_")
+    in_thread = case == "no_tie_thread"
+    second_origin = None
+    now = datetime.now(UTC)
     async with committing_sessionmaker() as session:
         _auth, origin = await _turn(session)
     async with committing_sessionmaker.begin() as session:
@@ -945,10 +952,34 @@ async def test_slack_person_rows_reach_a_direct_message(
         await session.execute(
             text(
                 "UPDATE turn_origins SET tenant_id = :tenant, account_id = :account, "
-                "platform = 'slack', parent_channel_id = 'D1' WHERE id = :id"
+                "platform = 'slack', parent_channel_id = :channel, thread_id = :thread "
+                "WHERE id = :id"
             ),
-            {"tenant": tenant.id, "account": maya.account_id, "id": origin.id},
-        )
+            {
+                "tenant": tenant.id, "account": maya.account_id, "id": origin.id,
+                "channel": "C1" if in_thread else "D1",
+                "thread": "1234.5678" if in_thread else origin.thread_id,
+            },
+        )  # fmt: skip
+        if case == "no_tie_two_repos":
+            second_origin = await create_origin(
+                session,
+                tenant_id=tenant.id,
+                account_id=maya.account_id,
+                platform="slack",
+                parent_channel_id="D1",
+                thread_id=f"dm:{uuid.uuid4()}",
+                responder_ma_agent_id=origin.responder_ma_agent_id,
+                responder_name="Researcher",
+                configuration_target_ma_agent_id=None,
+                configuration_target_name=None,
+                role=Role.USER,
+                expires_at=now + timedelta(minutes=10),
+                now=now,
+                sender_foreign=False,
+                shared_channel=False,
+                chat_session_id=_auth.chat_session_id,
+            )
         await set_feature_value(
             session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
             key="github_user_access", value="on", set_by=None, surface="cli",
@@ -977,7 +1008,6 @@ async def test_slack_person_rows_reach_a_direct_message(
                 ),
                 baseline_access="none", ceiling_access="write", granted_by_account_id=None,
             )  # fmt: skip
-            now = datetime.now(UTC)
             await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=701, checked_at=now)
             if initial_case == "refused":
                 await make_github_account_access(
@@ -999,15 +1029,50 @@ async def test_slack_person_rows_reach_a_direct_message(
             else {"ok": False, "error": "channel_not_found"}
         )
 
-    with aioresponses() as slack:
-        mock: Any = slack
-        mock.post("https://slack.com/api/chat.postEphemeral", callback=posted, repeat=True)
+    @contextmanager
+    def slack_posts() -> Iterator[None]:
+        with aioresponses() as slack:
+            mock: Any = slack
+            mock.post(
+                "https://slack.com/api/auth.test",
+                payload={"ok": True, "team": "Acme Studio", "team_id": "T1", "user_id": "BOT"},
+                repeat=True,
+            )
+            mock.post("https://slack.com/api/chat.postEphemeral", callback=posted, repeat=True)
+            yield
+
+    with slack_posts():
         result = await Dm(runtime, auth, origin).ask()
+        if second_origin is not None:
+            second = await Dm(runtime, auth, second_origin).ask("acme/docs")
+            assert second.status == "waiting"
     assert posts, result
-    [post] = posts
-    assert (post["channel"], post["user"]) == ("D1", "U1")
-    assert not post.get("thread_ts"), post
-    assert sentence in str(post)
+    post = posts[0]
+    assert post["user"] == "U1"
+    words = str(post["blocks"])
+    if in_thread:
+        assert (post["channel"], post["thread_ts"]) == ("C1", "1234.5678")
+        assert "Acme Studio" not in words
+        assert "acme/site" not in words
+    else:
+        assert post["channel"] == "D1" and not post.get("thread_ts"), post
+        assert "Server: Acme Studio" in words
+        assert "Repo: acme/site" in words
+    if second_origin is not None:
+        assert len(posts) == 2
+        assert "acme/docs" not in words
+        second_words = str(posts[1]["blocks"])
+        assert "Server: Acme Studio" in second_words
+        assert "Repo: acme/docs" in second_words
+        assert "acme/site" not in second_words
+        async with committing_sessionmaker() as session:
+            pending = await list_asker_requests(
+                session, tenant_id=tenant.id, account_id=maya.account_id
+            )
+        assert sorted(row.repo_names for row in pending) == [["acme/docs"], ["acme/site"]]
+    else:
+        assert len(posts) == 1
+    assert sentence in words
     labels = {
         action["text"]["text"]
         for block in post["blocks"]
@@ -1047,9 +1112,7 @@ async def test_slack_person_rows_reach_a_direct_message(
                     ),
                     {"tenant": tenant.id},
                 )
-        with aioresponses() as slack:
-            mock: Any = slack
-            mock.post("https://slack.com/api/chat.postEphemeral", callback=posted, repeat=True)
+        with slack_posts():
             second = await Dm(runtime, auth, origin).ask()
         assert second.status == ("ready" if settled_outcome == "ready" else "unavailable")
         expected = (
