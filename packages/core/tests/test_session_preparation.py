@@ -6948,7 +6948,7 @@ async def test_a_live_session_with_a_retired_identity_key_is_reused(
     agent = _agent_with_read()
     _register(transport.state, agent)
     deps = _deps(db_session_factory, transport)
-    admission = _with_features(_admission(account=account, agent=agent), channel_skills="off")
+    admission = _with_features(_admission(account=account, agent=agent), **_NO_MEMORY)
 
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
@@ -6961,10 +6961,26 @@ async def test_a_live_session_with_a_retired_identity_key_is_reused(
                 "effective_config, '{identity_features}', CAST(:features AS jsonb)) "
                 "WHERE id = :id"
             ),
-            {"id": row.id, "features": '[["channel_skills","off"],["no_such_feature","x"]]'},
+            {
+                "id": row.id,
+                "features": (
+                    '[["memory_channel","off"],["memory_personal","off"],'
+                    '["memory_shared","off"],["no_such_feature","x"]]'
+                ),
+            },
         )
 
     kept = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(kept, PreparedTurn)
     assert kept.ma_session_id == first.ma_session_id
     assert kept.mapping_id == first.mapping_id
+
+    saved = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert saved is not None and saved.effective_config is not None
+    # Older builds still consult the recorded values when deciding what memory to mount.
+    assert saved.effective_config.identity_features == (
+        ("memory_channel", "off"),
+        ("memory_personal", "off"),
+        ("memory_shared", "off"),
+        ("no_such_feature", "x"),
+    )
