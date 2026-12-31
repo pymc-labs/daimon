@@ -144,7 +144,7 @@ async def _listed(identity: AuthIdentity, running: StepTools | None = None) -> s
     mcp.add_middleware(_SetAuth(identity))
     async with Client(mcp) as client:
         names = {tool.name for tool in await client.list_tools()}
-    if identity.workflow_run_id is None or identity.server_decides_step:
+    if identity.workflow_run_id is None or identity.server_decides_step or identity.content_free:
         assert asked == [], "only a Managed Agents step's credential reads its running step"
     else:
         lane = {"tenant_id": identity.tenant_id, "run_id": identity.workflow_run_id}
@@ -314,17 +314,34 @@ async def test_a_failed_step_lookup_fails_the_listing() -> None:
 async def test_a_step_lists_no_named_tool_its_allowlisting_agent_leaves_off() -> None:
     without = frozenset(_NAMES_ALL - {"lead_intake_decide"})
     assert await _listed(_step(without), _DECIDE) == {"lead_intake_read_source"}
-    # The creator that marks a credential asked the agent's own definition already.
-    for recorded in (without, frozenset({"where_am_i"})):
-        assert await _listed(_step(recorded, content_free=True), _DECIDE) == {
-            "lead_intake_read_source",
-            "lead_intake_decide",
-        }
     ordinary = StepTools(
         tool_allowlist=frozenset({ServerTool("daimon-mcp", "list_agents")}),
         own_tools=OWN_TOOLS,
     )
     assert "list_agents" not in await _listed(_step(frozenset({"where_am_i"})), ordinary)
+
+
+@pytest.mark.parametrize("provider_turn", [False, True], ids=["managed", "provider_turn"])
+@pytest.mark.parametrize(
+    "running",
+    [
+        _DECIDE,
+        None,
+        StepTools(
+            tool_allowlist=frozenset({ServerTool("daimon-mcp", "where_am_i")}), own_tools=OWN_TOOLS
+        ),
+        StepTools(own_tools=OWN_TOOLS),
+    ],
+    ids=["deciding", "none", "ordinary", "inherits"],
+)
+async def test_a_marked_credential_lists_exactly_the_two_mail_tools_whatever_runs(
+    running: StepTools | None, provider_turn: bool
+) -> None:
+    """They are all it may call (`step_refusal`), also once its step ended or was replaced."""
+    for recorded in (None, _NAMES_ALL, frozenset({"where_am_i", "list_agents"})):
+        marked = _step(recorded, content_free=True, no_confirmation_surface=provider_turn)
+        assert marked.server_decides_step is provider_turn
+        assert await _listed(marked, running) == {"lead_intake_read_source", "lead_intake_decide"}
 
 
 async def test_a_provider_turn_step_keeps_the_listing_its_turn_captured() -> None:

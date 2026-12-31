@@ -63,7 +63,6 @@ from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_rea
 from daimon.core.private_job import private_tools
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
-    ServerTool,
     StepTools,
     recorded_offers,
     step_daimon_names,
@@ -80,7 +79,7 @@ if TYPE_CHECKING:
 __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
 
 
-_DECIDING = frozenset(ServerTool(*name.split("/", 1)) for name in DECIDE_STEP_TOOLS)
+_DECIDE_NAMES = frozenset(name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS)
 
 
 class PrivateRoutine(Protocol):
@@ -190,6 +189,9 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if auth.content_free:
+            # Exactly what it may call (`step_refusal`), whatever runs in its lane.
+            return [tool for tool in tools if tool.name in _DECIDE_NAMES]
         if (private := await self._private_names(auth)) is not None:
             return await self._enabled_by_name(tools, private)
         if auth.isolated:
@@ -234,12 +236,7 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         )
         if step is None:
             return None
-        # A marked credential's deciding step is built from its terms whatever its agent's
-        # recorded list says (`step_session_terms`); the creator that marks it asked the agent's
-        # own definition.
-        deciding = auth.content_free and step.tool_allowlist == _DECIDING
-        offered = None if deciding else auth.daimon_tools
-        return step_daimon_names(step, recorded_offers(offered))
+        return step_daimon_names(step, recorded_offers(auth.daimon_tools))
 
     async def _enabled_by_name(self, tools: Sequence[Tool], names: frozenset[str]) -> list[Tool]:
         """`names` listed directly, with the search proxies only when `names` holds them."""

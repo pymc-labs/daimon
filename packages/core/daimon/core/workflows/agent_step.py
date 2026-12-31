@@ -126,6 +126,7 @@ from daimon.core.workflows.preflight import Refusal, check
 from daimon.core.workflows.runs import (
     ENGINE,
     MAY_HAVE_CHANGED,
+    WORKER_STOPPED,
     Park,
     Sessions,
     StepWork,
@@ -1214,12 +1215,12 @@ class AgentStepExecutor:
                 self.sm, self.settings, self.tools, work, held, self.clock()
             )
         key = _key(work)
+        attempt_left = DECIDING_ATTEMPT_LEFT if is_decide_step(node) else WORKER_STOPPED
         async with self.sm.begin() as s:
             attempt = await workflow_runs.running_attempt(s, work.step.id)
-            assert attempt is not None, "a claimed step has a running attempt"
-            if attempt.number != work.attempt:
-                # This claim was lost and another opened the running attempt: not this worker's.
-                return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
+            if attempt is None or attempt.number != work.attempt:
+                # This claim was lost, whether or not another opened an attempt since.
+                return engine.Failed("retryable", attempt_left, "restarted")
             await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
             session_id = attempt.session_id
@@ -1279,8 +1280,8 @@ class AgentStepExecutor:
                     now=self.clock(),
                     first_only=terms is not None,
                 )
-                if terms is not None and not saved:
-                    raise Restart(DECIDING_ATTEMPT_LEFT)
+                if not saved:
+                    raise Restart(attempt_left)
                 if not is_decide_step(node):
                     await workflow_runs.put_lane(
                         s,

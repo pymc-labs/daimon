@@ -115,6 +115,7 @@ _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 QUEUE_LIMIT: Final = 100
 #: How many runs deep a chain of event or call starts may go.
 MAX_CHAIN_DEPTH: Final = workflow_runs.MAX_CHAIN_DEPTH
+WORKER_STOPPED: Final = "The worker stopped"
 MAY_HAVE_CHANGED: Final = (
     "This step sent a change to company data and then stopped. Check what changed before you "
     "run it again."
@@ -1713,10 +1714,6 @@ async def _execute(
             )
             if claimed.content_free:
                 capture_exception_with_scope(err)
-    if isinstance(outcome, engine.Failed | engine.Unknown):
-        # The turn failed after its decision was recorded: the decision stands, never blocked.
-        async with sm() as session:
-            outcome = await _decided(session, loaded.run, claimed.step, node) or outcome
     if isinstance(outcome, engine.Succeeded | engine.Failed | engine.Unknown):
         outcome = mail_step_storage.outcome(node, outcome)
     if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
@@ -1826,50 +1823,64 @@ async def settle(
             return False
         run, step = held
         node = node_of(await spec_of(session, run), step)
-        if isinstance(outcome, engine.Failed | engine.Unknown):
-            # Under the lock a decision is recorded under: one made just before this wins.
-            outcome = await _decided(session, run, step, node) or outcome
-        outcome = mail_step_storage.outcome(node, outcome)
-        cap = settings.workflows.run_output_max_bytes
-        if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
-            size = len(json.dumps(outcome.output, default=str).encode())
-            if await workflow_runs.output_bytes(session, run.id) + size > cap:
-                # A result past the run's cap fails the step rather than fill the database.
-                outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
-        attempts = await workflow_runs.list_attempts(session, step_id)
-        number = attempts[-1].number if attempts else 1
-        loaded = await _load(session, settings, run, now)
-        node = node_of(loaded.spec, step)
-        delay = _retry_delay_s(settings, node, number, outcome, loaded.catalog)
-        if delay is not None and attempts and await maybe_changed(session, step, attempts[-1].id):
-            # A new attempt knows nothing of the change, so a person decides.
-            outcome, delay = engine.Unknown(MAY_HAVE_CHANGED), None
-        failed = isinstance(outcome, engine.Failed)
-        await workflow_runs.finish_attempt(
+        return await _settle_locked(session, settings, run, step, node, outcome, now=now)
+
+
+async def _settle_locked(
+    session: AsyncSession,
+    settings: Settings,
+    run: RunRow,
+    step: StepRow,
+    node: AnyNode,
+    outcome: Outcome,
+    *,
+    now: datetime,
+) -> bool:
+    """`settle` for a caller that holds the lock of the running step."""
+    if isinstance(outcome, engine.Failed | engine.Unknown):
+        # Under the lock a decision is recorded under: one made just before this wins.
+        outcome = await _decided(session, run, step, node) or outcome
+    outcome = mail_step_storage.outcome(node, outcome)
+    cap = settings.workflows.run_output_max_bytes
+    if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
+        size = len(json.dumps(outcome.output, default=str).encode())
+        if await workflow_runs.output_bytes(session, run.id) + size > cap:
+            # A result past the run's cap fails the step rather than fill the database.
+            outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
+    attempts = await workflow_runs.list_attempts(session, step.id)
+    number = attempts[-1].number if attempts else 1
+    loaded = await _load(session, settings, run, now)
+    node = node_of(loaded.spec, step)
+    delay = _retry_delay_s(settings, node, number, outcome, loaded.catalog)
+    if delay is not None and attempts and await maybe_changed(session, step, attempts[-1].id):
+        # A new attempt knows nothing of the change, so a person decides.
+        outcome, delay = engine.Unknown(MAY_HAVE_CHANGED), None
+    failed = isinstance(outcome, engine.Failed)
+    await workflow_runs.finish_attempt(
+        session,
+        step_id=step.id,
+        status="abandoned"
+        if isinstance(outcome, engine.Unknown)
+        else "failed"
+        if failed
+        else "succeeded",
+        now=now,
+        error_class=outcome.error_class if isinstance(outcome, engine.Failed) else None,
+        error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
+    )
+    if delay is not None and isinstance(outcome, engine.Failed):
+        await _retry_later(
             session,
-            step_id=step_id,
-            status="abandoned"
-            if isinstance(outcome, engine.Unknown)
-            else "failed"
-            if failed
-            else "succeeded",
+            loaded,
+            step,
             now=now,
-            error_class=outcome.error_class if isinstance(outcome, engine.Failed) else None,
-            error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
+            delay=timedelta(seconds=delay),
+            message=outcome.message,
+            error_class=outcome.error_class,
         )
-        if delay is not None and isinstance(outcome, engine.Failed):
-            await _retry_later(
-                session,
-                loaded,
-                step,
-                now=now,
-                delay=timedelta(seconds=delay),
-                message=outcome.message,
-                error_class=outcome.error_class,
-            )
-            return True
-        await _resolve(session, loaded, step, outcome, now=now)
         return True
+    await _resolve(session, loaded, step, outcome, now=now)
+    return True
 
 
 async def _retry_later(
@@ -1929,6 +1940,12 @@ async def _park(
         run, step = held
         kind = park.kind
         if blocked:
+            node = node_of(await spec_of(session, run), step)
+            left = await _decided(session, run, step, node)
+            if left is not None:
+                # Decided before this lock was taken: the decision stands, nothing waits.
+                await _settle_locked(session, settings, run, step, node, left, now=now)
+                return
             attempt = await workflow_runs.running_attempt(session, step.id)
             changed = attempt is not None and await maybe_changed(session, step, attempt.id)
             await workflow_runs.finish_attempt(
@@ -2152,7 +2169,7 @@ async def reclaim(sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: 
         again = _runs_again(settings, node, loaded.catalog)
         if not sent or again:
             await _retry_later(
-                session, loaded, step, now=now, delay=timedelta(0), message="The worker stopped"
+                session, loaded, step, now=now, delay=timedelta(0), message=WORKER_STOPPED
             )
             return
         tool = node.tool if isinstance(node, ActionNode) else "the step"

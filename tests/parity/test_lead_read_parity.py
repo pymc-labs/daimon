@@ -1023,6 +1023,7 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
     from daimon.core.workflows.spec import AgentNode
     from daimon.core.workflows.step_session_terms import for_step
     from daimon.testing.asgi import mcp_session
+    from daimon.testing.workflows import make_settings
 
     world = await _world(sessions, reconfigure=False)
     owner = world.accounts[BOTH]
@@ -1102,6 +1103,9 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
         assert not refused, text
         for tool in ("now", "where_am_i"):
             assert await world.mcp("terms", tool) == (True, "Tool call failed (ToolError).")
+        # A search names no other tool either.
+        found = await world.mcp("terms", "search_tools", query="list agents")
+        assert found == (True, "Tool call failed (ToolError).")
 
         args = {"mail": digest, "step": str(attempt.id)}
         refused, text = await world.mcp("terms", "lead_intake_read_source", **args)
@@ -1138,6 +1142,20 @@ async def test_the_deciding_session_credential_lists_and_calls_only_its_two_mail
         decided = await world.store.existing(mail)
         assert decided is not None and decided.status == "rejected"
         assert decided.id == intake_id
+
+        await runs.cancel_run(
+            sessions,
+            make_settings(),
+            run_id=run.id,
+            account_id=owner,
+            now=dt.datetime.now(dt.UTC),
+        )
+        listing = await mcp_session(world.app, token=token, method="tools/list", params={})
+        tools = cast("dict[str, list[dict[str, str]]]", listing["result"])["tools"]
+        assert {tool["name"] for tool in tools} == {
+            "lead_intake_read_source",
+            "lead_intake_decide",
+        }, "the listing does not follow the step"
 
 
 @pytest.mark.parametrize(
@@ -4049,3 +4067,224 @@ async def test_a_step_decides_only_under_the_configuration_that_admitted_it(
         assert not refused, text
         assert record is not None and record.destination is not None
         assert record.destination.channel_id == B
+
+
+@contextlib.asynccontextmanager
+async def _step_about_to_decide(
+    world: World, *, held: bool
+) -> AsyncIterator[tuple[Any, Any, Any, dict[str, object], LeadSource]]:
+    """A running deciding step that read its mail, its decide call and the mail."""
+    from daimon.core.lead_intake import IntakePolicy
+    from daimon.core.stores import workflow_runs
+
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    if held:
+        await world.store.set_policy(IntakePolicy(held_user_ids={"legal": ("43",)}))
+    message = "18c2f0a1b2c3d4e5"
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
+    digest = world.store.source_digest(config, message)
+    async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": digest}]}) as (
+        run,
+        claimed,
+        attempt,
+    ):
+        async with world.sessions.begin() as session:
+            await workflow_runs.set_attempt_session(
+                session, attempt_id=attempt.id, session_id="ses_1", now=dt.datetime.now(dt.UTC)
+            )
+        call: dict[str, object] = {"mail": digest, "step": str(attempt.id)}
+        refused, text = await world.mcp("step", "lead_intake_read_source", **call)
+        assert not refused, text
+        call["read"] = json.loads(text)["read"]
+        call["draft"] = (
+            {"classification": "needs_person", "held_kind": "legal"} if held else NOT_A_LEAD
+        )
+        yield run, claimed, attempt, call, source
+
+
+async def _stored_for(world: World, source: LeadSource) -> tuple[int, int, str]:
+    """How many records and private holds there are for the mail, and its ledger row."""
+    digest = {"digest": world.store.digest_of(source)}
+    counts: list[int] = []
+    async with world.sessions() as session:
+        for table in ("lead_intakes", "lead_named_holds"):
+            query = f"SELECT count(*) FROM {table} WHERE source_digest = :digest"
+            counts.append(int(await session.scalar(sql_text(query), digest) or 0))
+        query = "SELECT disposition FROM lead_mailbox_messages WHERE source_digest = :digest"
+        disposition = str(await session.scalar(sql_text(query), digest))
+    return counts[0], counts[1], disposition
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["record", "named_hold"])
+@pytest.mark.parametrize("refused_by", ["claim", "completion"])
+async def test_a_decision_its_step_cannot_end_with_is_not_stored(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    monkeypatch: pytest.MonkeyPatch,
+    refused_by: str,
+    held: bool,
+) -> None:
+    """The step stopped running after the call was admitted, or already has a result."""
+    from daimon.core.workflows import runs, step_tools
+    from daimon.testing.workflows import make_settings
+
+    edge.messages["18c2f0a1b2c3d4e5"] = NEWSLETTER
+    world = await _world(sessions, reconfigure=False)
+    async with _step_about_to_decide(world, held=held) as (run, claimed, attempt, call, source):
+        stops = 0
+
+        async def stop_first() -> None:
+            nonlocal stops
+            stops += 1
+            now = dt.datetime.now(dt.UTC)
+            if refused_by == "claim":
+                assert claimed.step.lease_expires_at is not None
+                expired = claimed.step.lease_expires_at + dt.timedelta(seconds=1)
+                await runs.reclaim(sessions, make_settings(), step_id=claimed.step.id, now=expired)
+                return
+            async with sessions.begin() as session:
+                grant = await step_tools.grant(
+                    session,
+                    attempt_id=attempt.id,
+                    account_id=world.accounts[BOTH],
+                    tenant_id=world.tenant_id,
+                    lock=True,
+                )
+                await step_tools.complete(
+                    session, grant, output=None, summary="", route=None, reason=None, now=now
+                )
+
+        name = "capture_named_hold" if held else "accept"
+        store_it = getattr(IntakeStore, name)
+
+        async def stopped(store: IntakeStore, *args: Any, **kwargs: Any) -> Any:
+            await stop_first()
+            return await store_it(store, *args, **kwargs)
+
+        monkeypatch.setattr(IntakeStore, name, stopped)
+        reply = await world.mcp("step", "lead_intake_decide", **call)
+        assert stops == 1
+        assert await _stored_for(world, source) == (0, 0, "discovered")
+        assert reply == (
+            True,
+            refusal_words("workflow_not_authorized")
+            if refused_by == "claim"
+            else "This step already has a result. Stop here.",
+        )
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["record", "named_hold"])
+async def test_a_worker_lost_right_after_its_decision_is_stored_leaves_a_finished_step(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    monkeypatch: pytest.MonkeyPatch,
+    held: bool,
+) -> None:
+    """The decision and the step's end commit together, so no attempt decides the mail again."""
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import runs
+    from daimon.core.workflows.agent_step import AgentStepExecutor
+    from daimon.testing.workflows import make_settings
+
+    edge.messages["18c2f0a1b2c3d4e5"] = NEWSLETTER
+    world = await _world(sessions, reconfigure=False)
+    settings = make_settings()
+    async with _step_about_to_decide(world, held=held) as (_, claimed, _, call, source):
+        decide = IntakeService.decide_in_step
+
+        async def lost(service: IntakeService, *args: Any) -> None:
+            await decide(service, *args)
+            raise RuntimeError("the worker is lost")
+
+        monkeypatch.setattr(IntakeService, "decide_in_step", lost)
+        refused, _ = await world.mcp("step", "lead_intake_decide", **call)
+        assert refused
+        assert await _stored_for(world, source) == (
+            (0, 1, "expired") if held else (1, 0, "rejected")
+        )
+        assert claimed.step.lease_expires_at is not None
+        expired = claimed.step.lease_expires_at + dt.timedelta(seconds=1)
+        await runs.reclaim(sessions, settings, step_id=claimed.step.id, now=expired)
+        again = await runs.claim(
+            sessions,
+            step_id=claimed.step.id,
+            owner="w2",
+            lease=dt.timedelta(minutes=5),
+            now=expired,
+        )
+        assert again is not None
+        # Its turn is never asked: the step's end is already recorded.
+        executor = AgentStepExecutor(sessions, settings, cast("Any", None), clock=lambda: expired)
+        await runs.execute(sessions, settings, {"agent": executor}, again, clock=lambda: expired)
+        async with sessions() as session:
+            step = await workflow_runs.get_step(session, claimed.step.id)
+            attempts = await workflow_runs.list_attempts(session, claimed.step.id)
+        assert step is not None
+        assert step.status == "succeeded"
+        assert [a.status for a in attempts] == ["succeeded"]
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["record", "named_hold"])
+@pytest.mark.parametrize("stored_by", ["this_call", "another_call"])
+async def test_a_step_ends_once_with_its_decisions_words_whichever_call_stored_it(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_by: str,
+    held: bool,
+) -> None:
+    from daimon.adapters.mcp.tools import lead_intake as lead_tool
+    from daimon.core.lead_intake import HeldKind, LeadClassification
+    from daimon.core.workflows import runs, step_tools
+
+    edge.messages["18c2f0a1b2c3d4e5"] = NEWSLETTER
+    world = await _world(sessions, reconfigure=False)
+    words = "A person must see this mail." if held else "Not a lead."
+    summaries: list[str] = []
+    late_ends: list[object] = []
+    complete, end_step = step_tools.complete, lead_tool._end_step  # pyright: ignore[reportPrivateUsage]
+
+    async def completes(*args: Any, summary: str, **kwargs: Any) -> str:
+        summaries.append(summary)
+        return await complete(*args, summary=summary, **kwargs)
+
+    async def ends(*args: Any, **kwargs: Any) -> None:
+        late_ends.append(kwargs.get("decided"))
+        await end_step(*args, **kwargs)
+
+    monkeypatch.setattr(step_tools, "complete", completes)
+    monkeypatch.setattr(lead_tool, "_end_step", ends)
+    async with _step_about_to_decide(world, held=held) as (run, claimed, attempt, call, source):
+        if stored_by == "another_call":
+            config, _ = await world.store.configuration()
+            if held:
+                await world.store.capture_named_hold(config, source, HeldKind.LEGAL)
+            else:
+                await world.store.accept(
+                    config,
+                    LeadSubmission(
+                        source=source,
+                        evidence=LeadEvidence(original_text="A newsletter."),
+                        classification=LeadClassification.OTHER,
+                        opportunity_description="A newsletter",
+                        thread_title="A newsletter",
+                        thread_content="A newsletter",
+                    ),
+                    BOTH,
+                )
+        refused, text = await world.mcp("step", "lead_intake_decide", **call)
+        assert not refused, text
+        assert json.loads(text)["status"] == ("held" if held else "rejected")
+        assert summaries == [words]
+        assert late_ends == ([] if stored_by == "this_call" else [words])
+        async with sessions() as session:
+            done = await step_tools.recorded(
+                session, run_id=run.id, key=runs.key_of(claimed.step), attempt_id=attempt.id
+            )
+        assert done is not None and done.result == "complete"
+        assert await _stored_for(world, source) == (
+            (0, 1, "expired") if held else (1, 0, "rejected")
+        )
