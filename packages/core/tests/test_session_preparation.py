@@ -3352,6 +3352,128 @@ async def test_an_unknown_session_never_serves_a_private_chat_while_its_turn_run
 
 
 @pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+@pytest.mark.parametrize(
+    ("place", "reasons", "mcp_hold"),
+    [
+        ("held-channel", ("credential_hold",), "slack:C-SYN-1:member"),
+        ("held-shared-thread", ("credential_hold",), None),
+        ("relay-without-hold", ("memory_access",), None),
+    ],
+    ids=["held-channel", "held-shared-thread", "relay-without-hold"],
+)
+async def test_a_turn_never_runs_on_an_unknown_session_it_replaces(
+    place: str,
+    reasons: tuple[str, ...],
+    mcp_hold: str | None,
+    active: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A row with no snapshot, whose session cannot be read, may differ from the turn in
+    anything: the turn waits while it runs, and gets a fresh session once it is idle."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    unreadable: list[bool] = []
+
+    async def fail_one_read(request: httpx.Request) -> None:
+        reads = request.method == "GET" and request.url.path.startswith("/v1/sessions/")
+        transport.retrieve_error = 400 if reads and unreadable and unreadable.pop() else None
+
+    transport.before_request = fail_one_read
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = NULL, budget_channel_id = '' "
+                "WHERE id = :id"
+            ),
+            {"id": first.mapping_id},
+        )
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+    turn = {
+        "held-channel": replace(admission, hold=_HELD),
+        "held-shared-thread": replace(admission, hold=_HELD, shared_owner=account.id),
+        "relay-without-hold": replace(admission, relay_scoped=True),
+    }[place]
+    unreadable.append(True)
+    before = len(transport.calls)
+
+    async def forbidden_checkpoint(**kwargs: Any) -> Any:
+        pytest.fail("an unknown session must not execute a checkpoint")
+
+    second = await _prepare(
+        deps, turn, tenant=tenant, account=account, transfer=forbidden_checkpoint
+    )
+
+    assert unreadable == [], "the provider read failed"
+    if active:
+        assert isinstance(second, PreparationBusy), second
+        assert second.pending_reasons == reasons
+        assert transport.creates == 1
+        assert [call for call in transport.calls[before:] if call[0] != "GET"] == []
+        return
+    assert isinstance(second, PreparedTurn)
+    assert not second.reused and second.ma_session_id != first.ma_session_id
+    assert second.continuity == ContinuityOutcome(
+        state="replaced", applied=reasons, predecessor_session_id=first.ma_session_id
+    ), "no transcript, files or prefix; only the id of the replaced session"
+    assert second.snapshot is not None and second.snapshot.mcp_hold == mcp_hold
+    old = await get_thread_session_by_id(db_session, id=first.mapping_id)
+    assert old is not None and old.status == "superseded"
+
+
+@pytest.mark.parametrize(
+    ("change", "reasons"),
+    [
+        ("hold", ("credential_hold", "session_active")),
+        ("model", ("model", "session_active")),
+    ],
+    ids=["hold", "model"],
+)
+async def test_a_replacement_the_provider_still_runs_is_refused_with_its_own_reasons(
+    change: str,
+    reasons: tuple[str, ...],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """No turn is marked on the row, but the provider says the session still runs."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    member = replace(_admission(account=account), hold=_HELD)
+    first = await _prepare(deps, member, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    sessions = transport.state.sessions
+    sessions[first.ma_session_id] = sessions[first.ma_session_id].model_copy(
+        update={"status": "running"}
+    )
+    changed = (
+        replace(member, hold=replace(_HELD, client=True))
+        if change == "hold"
+        else replace(member, agent=_agent(model_id="claude-opus-5"))
+    )
+    _register(transport.state, changed.agent)
+
+    with pytest.raises(SessionBusyError) as busy:
+        await _prepare(deps, changed, tenant=tenant, account=account)
+
+    assert busy.value.pending_reasons == reasons
+    assert transport.creates == 1
+    live = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert live is not None and live.ma_session_id == first.ma_session_id
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
 async def test_a_private_handoff_never_runs_the_old_agents_writable_shared_store(
     active: bool,
     db_session: AsyncSession,
@@ -6507,10 +6629,11 @@ async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_
         return now_contained
 
     monkeypatch.setattr(prepare_module, "reauthorize", contained)
-    with pytest.raises(SessionBusyError):
+    with pytest.raises(SessionBusyError) as busy:
         await prepare_module._decide_reuse_again(  # pyright: ignore[reportPrivateUsage]
             deps, reused, now=lambda: datetime.now(UTC)
         )
+    assert busy.value.pending_reasons == ("audience",)
 
     async def unchanged(_deps: object, admission: object) -> object:
         return admission

@@ -495,8 +495,9 @@ def render_current_work_must_finish(target_name: str, *, handoff: bool) -> str:
 
 
 #: Why a refused turn's access changed (`SessionBusyError.pending_reasons`): a seal landed,
-#: or the conversation runs under another credential hold of the room.
-ACCESS_CHANGED_REASONS: Final = frozenset({"seal", "credential_hold"})
+#: the conversation runs under another credential hold of the room, or the room's hold or
+#: identity servers changed after the conversation was chosen for the turn (`audience`).
+ACCESS_CHANGED_REASONS: Final = frozenset({"seal", "credential_hold", "audience"})
 
 
 def access_changed(pending_reasons: Collection[str]) -> bool:

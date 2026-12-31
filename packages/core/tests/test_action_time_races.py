@@ -15,6 +15,7 @@ from daimon.core.authz import (
     build_subject,
     build_turn_place,
 )
+from daimon.core.continuity.messages import access_changed
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.mcp_hold import hold_key
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -1172,6 +1173,42 @@ async def test_recovery_never_adopts_across_an_isolating_reason(
     )
     replacement = await recover(first.admission)
     assert replacement.adopted and replacement.ma_session_id == second.ma_session_id
+
+
+async def test_a_hold_changed_after_the_conversation_was_chosen_asks_to_send_again(
+    db_session, db_committing_engine
+):
+    """The requester is marked foreign after preparation read the hold under its lock and
+    before the reuse is authorized."""
+    tenant, _, factory, transport, _, admitted, bind, _ = await setup(
+        db_session, db_committing_engine
+    )
+    await _mark_shared(factory, tenant)
+    first = await bind(admitted())
+    assert hold_key(first.admission.hold) == _MEMBER
+    seen = []
+
+    def mark(_conn, _cursor, statement, *_rest):
+        if "advisory_xact_lock(" in statement and not seen:
+            seen.append("locked")
+        elif "FROM shared_channels" in statement and seen == ["locked"]:
+            seen.append("hold read")
+        elif "FROM thread_sessions" in statement and seen == ["locked", "hold read"]:
+            seen.append("marked")
+            await_only(_mark_foreign(factory, tenant))  # commits on its own connection
+
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", mark)
+    try:
+        with pytest.raises(SessionBusyError) as busy:
+            await bind(admitted())
+    finally:
+        event.remove(engine, "before_cursor_execute", mark)
+
+    assert seen == ["locked", "hold read", "marked"]
+    assert busy.value.pending_reasons == ("audience",)
+    assert access_changed(busy.value.pending_reasons), "the person is asked to send again"
+    assert transport.creates == 1
 
 
 @pytest.mark.parametrize(
