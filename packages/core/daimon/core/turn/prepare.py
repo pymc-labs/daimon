@@ -95,7 +95,6 @@ from daimon.core.skill_loading import fetch_loadable_skills_within, session_iden
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
 from daimon.core.stores.thread_sessions import (
@@ -900,21 +899,14 @@ async def create_ma_session(
 
     # `create_session` archives its own session on any failure up to its return.
     # From here until `CreatedSession` is returned no row names the session and
-    # no caller holds its id, so a cancel (Stop, the ceiling) or a database error
-    # in the personal-memory lookup below would leave it live upstream for good.
+    # no caller holds its id, so a cancel (Stop, the ceiling) or an error
+    # here would leave it live upstream for good.
     loadable = identity.loadable_skills(
         admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
     )
     try:
         skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
         left_out = await left_out_notice(deps, admission, tenant_id, fit.over)
-        async with deps.sessionmaker() as session:
-            personal_memory_store_id = await get_personal_memory_store_id(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_uuid,
-                account_id=admission.account_id,
-            )
         has_repo = any(
             isinstance(resource, BetaManagedAgentsGitHubRepositoryResource)
             for resource in ma_session.resources
@@ -950,9 +942,7 @@ async def create_ma_session(
             loadable_skills=loadable,
             sent_system=identity.system(admission.agent.system, platform),
             github_mode=github_mode,
-            personal_memory_store_ids=(
-                () if personal_memory_store_id is None else (personal_memory_store_id,)
-            ),
+            personal_memory_store_ids=(),
             mcp_hold=None if admission.shared_owner is not None else hold_key(admission.hold),
             memory_scope=memory_scope(admission.hold),
             identity_features=identity.stored(),

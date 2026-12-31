@@ -33,11 +33,6 @@ _HANDOFFS: dict[str, dict[str, tuple[int, str]]] = {
     "packages/core/daimon/core/memory_store.py": {
         "memory_creation_locked_off": (1, "settings"),
     },
-    "packages/core/daimon/core/sessions.py": {
-        "ensure_channel_memory_store_and_mount": (1, "settings"),
-        "ensure_personal_memory_store_and_mount": (1, "settings"),
-        "ensure_memory_store_and_mount": (1, "settings"),
-    },
     "packages/core/daimon/core/turn/prepare.py": {"create_session": (1, "deps.settings")},
 }
 

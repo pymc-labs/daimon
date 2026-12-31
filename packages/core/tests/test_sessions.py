@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
     BetaEnvironment,
     BetaManagedAgentsAgent,
@@ -32,15 +31,6 @@ from daimon.core.github_app_auth import BotIdentity
 from daimon.core.github_app_session import AppSessionAccess, AppToken
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding
-from daimon.core.memory_resource import (
-    CHANNEL_MEMORY_INSTRUCTIONS,
-    MEMORY_INSTRUCTIONS,
-    PERSONAL_MEMORY_INSTRUCTIONS,
-    READ_ONLY_CHANNEL_MEMORY_INSTRUCTIONS,
-    READ_ONLY_MEMORY_INSTRUCTIONS,
-    READ_ONLY_PERSONAL_MEMORY_INSTRUCTIONS,
-    SHARED_ONLY_MEMORY_INSTRUCTIONS,
-)
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import credential_requests as requests_store
@@ -1518,382 +1508,82 @@ def _warm_vault_copilot_500_handler(
 # --- Agent memory: per-agent memory store attach -----------------------------
 
 
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_create_session_attaches_memory_store(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """resources[] gains a memory_store entry alongside the existing mounts."""
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    agent_uuid = uuid.uuid4()
-    mem_state = FakeMemoryStoreState()
-    captured: dict[str, Any] = {}
-
-    agent = _make_agent(anthropic_id="ag_memory", name="daimon-memtest")
-    env = _make_env(anthropic_id="env_memory")
-
-    def capture_session_create(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path.endswith("/v1/sessions"):
-            body = json_body(request)
-            captured.update(body)
-            return httpx.Response(
-                200,
-                json=_session_body(
-                    session_id="sess_memory",
-                    agent_id=body["agent"],
-                    environment_id=body["environment_id"],
-                ),
-            )
-        raise NotHandled
-
-    client = build_fake_anthropic_http(
-        combine_handlers(capture_session_create, make_fake_memory_store_handler(mem_state))
-    )
-
-    await create_session(
-        client,
-        agent=agent,
-        environment=env,
-        tenant_id=tenant.id,
-        agent_uuid=agent_uuid,
-        session_factory=db_session_factory,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
-
-    memory_resources = [r for r in captured.get("resources", []) if r.get("type") == "memory_store"]
-    assert len(memory_resources) == 1, (
-        "session-create body must carry exactly one memory_store resource"
-    )
-    assert memory_resources[0]["access"] == "read_write"
-    assert memory_resources[0]["memory_store_id"] in mem_state.stores
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_create_session_degrades_when_memory_provisioning_fails(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """A memory-API outage must not block the session (degrade-not-block)."""
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    captured: dict[str, Any] = {}
-
-    agent = _make_agent(anthropic_id="ag_memory_fail")
-    env = _make_env(anthropic_id="env_memory_fail")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/memory_stores":
-            return httpx.Response(
-                500,
-                json={"type": "error", "error": {"type": "api_error", "message": "boom"}},
-            )
-        if request.method == "POST" and request.url.path.endswith("/v1/sessions"):
-            body = json_body(request)
-            captured.update(body)
-            return httpx.Response(
-                200,
-                json=_session_body(
-                    session_id="sess_memory_fail",
-                    agent_id=body["agent"],
-                    environment_id=body["environment_id"],
-                ),
-            )
-        raise AssertionError(f"unexpected call: {request.method} {request.url.path}")
-
-    client = build_fake_anthropic_http(handler)
-
-    session = await create_session(
-        client,
-        agent=agent,
-        environment=env,
-        tenant_id=tenant.id,
-        agent_uuid=uuid.uuid4(),
-        session_factory=db_session_factory,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
-    assert session is not None
-    assert all(r.get("type") != "memory_store" for r in captured.get("resources", [])), (
-        "failed memory provisioning must degrade to a memory-less session, not raise"
-    )
-
-
-def _capturing_memory_client(
-    mem_state: FakeMemoryStoreState,
-    bodies: list[dict[str, Any]],
-    *,
-    refuse_personal: bool = False,
-) -> AsyncAnthropic:
-    """Memory-store endpoints plus a session create that records its body."""
-    memory_handler = make_fake_memory_store_handler(mem_state)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if (
-            refuse_personal
-            and request.method == "POST"
-            and request.url.path == "/v1/memory_stores"
-            and str(json_body(request).get("name", "")).startswith("personal ")
-        ):
-            return httpx.Response(
-                500, json={"type": "error", "error": {"type": "api_error", "message": "boom"}}
-            )
-        try:
-            return memory_handler(request)
-        except NotHandled:
-            pass
-        if request.method == "POST" and request.url.path.endswith("/v1/sessions"):
-            body = json_body(request)
-            bodies.append(body)
-            return httpx.Response(
-                200,
-                json=_session_body(
-                    session_id=f"sess_{len(bodies)}",
-                    agent_id=body["agent"],
-                    environment_id=body["environment_id"],
-                ),
-            )
-        raise AssertionError(f"unexpected call: {request.method} {request.url.path}")
-
-    return build_fake_anthropic_http(handler)
+_HELD_PLACE = TurnHold(platform="slack", channel_id="C-SYN-1", client=False)
 
 
 def _memory_mounts(body: dict[str, Any]) -> list[dict[str, Any]]:
     return [r for r in body.get("resources", []) if r.get("type") == "memory_store"]
 
 
-@pytest.mark.usefixtures("empty_app_vault")
-@pytest.mark.parametrize("read_only", [False, True])
-async def test_personal_memory_mounts_the_callers_own_store_beside_the_shared_one(
-    read_only: bool,
+@pytest.mark.parametrize("held", [True, False], ids=["held", "unheld"])
+async def test_create_session_mounts_no_memory_store(
+    held: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Two people talking to one agent share its store and each get their own.
-    Neither session carries the other's personal store: the isolation is the
-    mount, not the prompt."""
+    from daimon.core.features.session_identity import DEFAULT_IDENTITY
+    from daimon.core.stores.agent_memory_stores import (
+        insert_channel_memory_store,
+        insert_memory_store,
+        insert_personal_memory_store,
+    )
+
     tenant = await make_tenant(db_session)
-    alice = await make_account(db_session, tenant=tenant)
-    bob = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
+    account = await make_account(db_session, tenant=tenant)
     agent_uuid = uuid.uuid4()
-    mem_state = FakeMemoryStoreState()
-    bodies: list[dict[str, Any]] = []
-    client = _capturing_memory_client(mem_state, bodies)
-
-    for account in (alice, bob):
-        await create_session(
-            client,
-            agent=_make_agent(anthropic_id="ag_personal", name="daimon-personal"),
-            environment=_make_env(anthropic_id="env_personal"),
-            account_id=account.id,
-            tenant_id=tenant.id,
-            agent_uuid=agent_uuid,
-            session_factory=db_session_factory,
-            memory_read_only=read_only,
-            personal_memory=True,
-            tool_safety=OPEN_TOOL_SAFETY,
-        )
-
-    (alice_shared, alice_personal), (bob_shared, bob_personal) = (
-        _memory_mounts(body) for body in bodies
+    await insert_memory_store(
+        db_session, tenant_id=tenant.id, agent_id=agent_uuid, memory_store_id="memstore_agent"
     )
-    assert alice_shared["memory_store_id"] == bob_shared["memory_store_id"]
-    assert alice_personal["memory_store_id"] != bob_personal["memory_store_id"]
-    assert mem_state.stores[alice_personal["memory_store_id"]]["metadata"]["daimon_account"] == (
-        str(alice.id)
-    )
-    access = "read_only" if read_only else "read_write"
-    assert {m["access"] for m in (alice_shared, alice_personal)} == {access}, (
-        "a read-only conversation keeps the personal store read-only too"
-    )
-    assert alice_shared["instructions"] == (
-        READ_ONLY_MEMORY_INSTRUCTIONS if read_only else MEMORY_INSTRUCTIONS
-    )
-    assert alice_personal["instructions"] == (
-        READ_ONLY_PERSONAL_MEMORY_INSTRUCTIONS if read_only else PERSONAL_MEMORY_INSTRUCTIONS
-    )
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_without_personal_memory_only_the_shared_store_is_mounted(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Routines, MCP and CLI sessions: the shared store alone, telling the agent
-    not to record anything personal."""
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    mem_state = FakeMemoryStoreState()
-    bodies: list[dict[str, Any]] = []
-
-    await create_session(
-        _capturing_memory_client(mem_state, bodies),
-        agent=_make_agent(anthropic_id="ag_shared_only"),
-        environment=_make_env(anthropic_id="env_shared_only"),
+    await insert_personal_memory_store(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=agent_uuid,
         account_id=account.id,
+        memory_store_id="memstore_personal",
+    )
+    await insert_channel_memory_store(
+        db_session,
         tenant_id=tenant.id,
-        agent_uuid=uuid.uuid4(),
-        session_factory=db_session_factory,
-        tool_safety=OPEN_TOOL_SAFETY,
+        agent_id=agent_uuid,
+        platform=_HELD_PLACE.platform,
+        channel_id=_HELD_PLACE.channel_id,
+        memory_store_id="memstore_channel",
     )
-
-    (shared,) = _memory_mounts(bodies[0])
-    assert shared["instructions"] == SHARED_ONLY_MEMORY_INSTRUCTIONS
-    assert len(mem_state.stores) == 1, "no personal store is provisioned"
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_a_personal_store_outage_degrades_to_shared_only(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     bodies: list[dict[str, Any]] = []
+    memory_requests: list[str] = []
 
-    await create_session(
-        _capturing_memory_client(FakeMemoryStoreState(), bodies, refuse_personal=True),
-        agent=_make_agent(anthropic_id="ag_personal_down"),
-        environment=_make_env(anthropic_id="env_personal_down"),
-        account_id=account.id,
-        tenant_id=tenant.id,
-        agent_uuid=uuid.uuid4(),
-        session_factory=db_session_factory,
-        personal_memory=True,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
+    def record_memory_requests(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/memory_stores"):
+            memory_requests.append(request.url.path)
+        raise NotHandled
 
-    (shared,) = _memory_mounts(bodies[0])
-    assert shared["instructions"] == SHARED_ONLY_MEMORY_INSTRUCTIONS, (
-        "with no personal store the shared one must not point personal facts anywhere"
-    )
-
-
-_HELD_PLACE = TurnHold(platform="slack", channel_id="C-SYN-1", client=False)
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-@pytest.mark.parametrize("read_only", [False, True])
-async def test_a_held_session_mounts_its_channel_store_alone(
-    read_only: bool,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Held, a session mounts only its channel's store: no agent-wide store, no
-    personal one even though the caller asked for it, and a second channel gets
-    its own. The same caller unheld still gets agent-wide plus personal."""
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    agent_uuid = uuid.uuid4()
-    mem_state = FakeMemoryStoreState()
-    bodies: list[dict[str, Any]] = []
-    client = _capturing_memory_client(mem_state, bodies)
-
-    for hold in (
-        _HELD_PLACE,
-        TurnHold(platform="slack", channel_id="C-SYN-2", client=False),
-        None,
-    ):
-        await create_session(
-            client,
-            agent=_make_agent(anthropic_id="ag_held", name="daimon-held"),
-            environment=_make_env(anthropic_id="env_held"),
-            account_id=account.id,
-            tenant_id=tenant.id,
-            agent_uuid=agent_uuid,
-            session_factory=db_session_factory,
-            memory_read_only=read_only,
-            personal_memory=True,
-            memory_hold=hold,
-            tool_safety=OPEN_TOOL_SAFETY,
-        )
-
-    (first,), (second,), unheld = (_memory_mounts(body) for body in bodies)
-    assert first["memory_store_id"] != second["memory_store_id"]
-    assert first["instructions"] == (
-        READ_ONLY_CHANNEL_MEMORY_INSTRUCTIONS if read_only else CHANNEL_MEMORY_INSTRUCTIONS
-    )
-    assert first["access"] == ("read_only" if read_only else "read_write")
-    assert first["memory_store_id"] not in {m["memory_store_id"] for m in unheld}
-    assert len(unheld) == 2, "an unheld session mounts the agent-wide and the personal store"
-    assert {mem_state.stores[m["memory_store_id"]]["name"] for m in (first, second)} == {
-        "channel slack C-SYN-1",
-        "channel slack C-SYN-2",
-    }
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_a_held_session_without_a_caller_still_mounts_the_channel_store(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """A shared thread's session has no caller account, hence no credential hold,
-    but its memory is the place's."""
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    bodies: list[dict[str, Any]] = []
-
-    await create_session(
-        _capturing_memory_client(FakeMemoryStoreState(), bodies),
-        agent=_make_agent(anthropic_id="ag_thread"),
-        environment=_make_env(anthropic_id="env_thread"),
-        tenant_id=tenant.id,
-        agent_uuid=uuid.uuid4(),
-        session_factory=db_session_factory,
-        memory_hold=_HELD_PLACE,
-        tool_safety=OPEN_TOOL_SAFETY,
-    )
-
-    (mounted,) = _memory_mounts(bodies[0])
-    assert mounted["instructions"] == CHANNEL_MEMORY_INSTRUCTIONS
-
-
-@pytest.mark.usefixtures("empty_app_vault")
-async def test_a_channel_store_outage_leaves_a_held_session_without_memory_not_with_agent_wide(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    bodies: list[dict[str, Any]] = []
-    memory_handler = make_fake_memory_store_handler(FakeMemoryStoreState())
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/memory_stores":
-            return httpx.Response(
-                500, json={"type": "error", "error": {"type": "api_error", "message": "boom"}}
-            )
-        try:
-            return memory_handler(request)
-        except NotHandled:
-            pass
-        body = json_body(request)
-        bodies.append(body)
-        return httpx.Response(
-            200,
-            json=_session_body(
-                session_id="sess_1", agent_id=body["agent"], environment_id=body["environment_id"]
+    client = build_fake_anthropic_http(
+        combine_handlers(
+            record_memory_requests,
+            _files_and_session_handler(
+                file_id="file_unused",
+                session_id="sess_memory",
+                session_create_bodies=bodies,
             ),
         )
-
+    )
     await create_session(
-        build_fake_anthropic_http(handler),
-        agent=_make_agent(anthropic_id="ag_outage"),
-        environment=_make_env(anthropic_id="env_outage"),
+        client,
+        agent=_make_agent(anthropic_id="ag_memory"),
+        environment=_make_env(anthropic_id="env_memory"),
         account_id=account.id,
         tenant_id=tenant.id,
-        agent_uuid=uuid.uuid4(),
+        agent_uuid=agent_uuid,
         session_factory=db_session_factory,
+        memory_hold=_HELD_PLACE if held else None,
+        identity=DEFAULT_IDENTITY,
         personal_memory=True,
-        memory_hold=_HELD_PLACE,
         tool_safety=OPEN_TOOL_SAFETY,
     )
-
-    assert _memory_mounts(bodies[0]) == [], "nothing agent-wide or personal fills in for it"
+    (body,) = bodies
+    assert _memory_mounts(body) == []
+    assert memory_requests == []
 
 
 # --- Agent-scoped external MCP credentials mirror into the caller's vault ----

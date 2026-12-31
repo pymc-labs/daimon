@@ -1961,7 +1961,7 @@ async def test_run_turn_creates_a_fresh_session_per_fire_and_never_reuses_one(
 
 
 @pytest.mark.parametrize("origin", ["chat", "routine", "relay", "handoff"])
-async def test_memory_access_per_headless_origin(
+async def test_headless_origins_open_without_memory_stores(
     origin,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1989,8 +1989,8 @@ async def test_memory_access_per_headless_origin(
         origin=origin,
         tool_safety=OPEN_TOOL_SAFETY,
     )
-    memory = next(r for r in bodies[0]["resources"] if r["type"] == "memory_store")
-    assert memory["access"] == ("read_only" if origin == "routine" else "read_write")
+    (body,) = bodies
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
 
 
 @pytest.mark.parametrize("reason", ["completed", "interrupted", "upstream", "ceiling"])
@@ -2011,14 +2011,12 @@ async def test_headless_result_callback_only_receives_completed_turns(reason):
 
 
 @pytest.mark.parametrize("case", ["private", "posted", "routine-off", "workflow-off"])
-async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
+async def test_routine_and_workflow_sessions_open_without_memory_stores(
     case: str,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     run_turn: RunTurn,
 ) -> None:
-    """A routine that posts where others read runs on the shared store alone; one
-    whose result reaches only its owner also reads the owner's store, read-only."""
     from daimon.core.stores.agent_memory_stores import (
         insert_memory_store,
         insert_personal_memory_store,
@@ -2090,25 +2088,16 @@ async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
             else RoutineOrigin("room", None, frozenset(), "routine:r1", reads_inside=True)
         ),
     )
-    mounts = {
-        r["memory_store_id"]: r["access"]
-        for r in bodies[0].get("resources", [])
-        if r["type"] == "memory_store"
-    }
-    expected = {"memstore_shared": "read_only"}
-    if answers_only_owner:
-        expected["memstore_owner"] = "read_only"
-    assert mounts == ({} if memory_off else expected)
+    (body,) = bodies
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
 
 
-async def test_a_held_routine_fire_reads_only_its_channels_store_read_only(
+async def test_a_held_routine_opens_without_memory_stores(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     run_turn: RunTurn,
     headless_identity: HeadlessIdentity,
 ) -> None:
-    """A routine firing into a shared channel mounts that channel's store, read-only
-    like every routine's memory, and neither the agent-wide nor the owner's store."""
     from daimon.core.stores.agent_memory_stores import (
         insert_channel_memory_store,
         insert_memory_store,
@@ -2155,12 +2144,8 @@ async def test_a_held_routine_fire_reads_only_its_channels_store_read_only(
         personal_memory=True,
     )
 
-    mounts = {
-        r["memory_store_id"]: r["access"]
-        for r in bodies[0]["resources"]
-        if r["type"] == "memory_store"
-    }
-    assert mounts == {"memstore_channel": "read_only"}
+    (body,) = bodies
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
 
 
 async def test_headless_role_gated_target_is_refused_before_session_creation(
