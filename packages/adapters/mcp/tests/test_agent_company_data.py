@@ -660,7 +660,7 @@ async def test_only_an_agent_chat_finds_the_tools_and_no_list_changes(chat: Setu
     assert seen[0][1] == seen[1][1] and company_tools.isdisjoint(seen[0][1])
 
     bearer = await chat.token()
-    for platform, workspace in (("slack", GUILD), ("discord", "832624952598019001")):
+    for platform, workspace in (("slack", GUILD), ("discord", "100000000000000001")):
         await chat.room.write(
             "UPDATE tenants SET platform=:platform, external_id=:workspace WHERE id=:tenant",
             platform=platform,
