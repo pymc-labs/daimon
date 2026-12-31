@@ -15,7 +15,7 @@ import anyio
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import SkillListResponse
+from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -31,10 +31,10 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
+from daimon.adapters.mcp.tools.setup_target import resolve_setup_agent
 from daimon.core import agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
-from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.config import McpIdentitySettings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
@@ -47,9 +47,8 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.skills.ingest import bundle_from_markdown
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.specs import AgentSpec, SkillRef, SkillRepo
+from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    PolicyBusyError,
     load_access_policy,
     set_access_policy,
 )
@@ -57,7 +56,12 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
 from daimon.testing.asgi import call_mcp_tool
-from daimon.testing.db import build_test_engine, isolated_test_schema
+from daimon.testing.db import (
+    archive_policy_condition,
+    build_test_engine,
+    isolated_test_schema,
+    make_policy_unreadable,
+)
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -1909,31 +1913,56 @@ async def test_archive_agent_tool_names_a_blocking_space(
     assert archived == []
 
 
-@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        (
+            "unreadable",
+            "The access settings here could not be read, so daimon can't tell which agents this conversation may reach. Nothing was changed.",
+        ),
+        (
+            "after-resolution",
+            "The access settings here could not be read, so nothing was changed. Ask an admin to check them.",
+        ),
+        ("busy", "policy is busy, try again"),
+    ],
+)
 async def test_archive_agent_tool_refuses_an_unavailable_policy(
     kind: str,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    message: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with db_session_factory.begin() as session:
+    async with committing_sessionmaker.begin() as session:
         tenant = await make_tenant(session)
     account_id = uuid.uuid4()
-    client = build_fake_anthropic(_archive_router(tenant.id, account_id).dispatch)
-    error = (
-        AccessPolicyUnreadable(tenant_id=tenant.id) if kind == "unreadable" else PolicyBusyError()
-    )
+    router = _archive_router(tenant.id, account_id)
 
-    async def unavailable(*_args: Any, **_kwargs: Any) -> None:
-        raise error
+    def serve(request: httpx.Request) -> httpx.Response:
+        assert not request.url.path.endswith("/archive")
+        return router.dispatch(request)
 
-    monkeypatch.setattr(agents_mod, "archive_agent_and_cleanup", unavailable)
-    with pytest.raises(ToolError) as refused:
-        await _archive_agent_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth_identity(account_id, tenant.id),
-            "doomed",
-        )
-    assert str(refused.value) == (POLICY_UNREADABLE_REFUSAL if kind == "unreadable" else str(error))
+    runtime = _runtime(build_fake_anthropic(serve), session_factory=committing_sessionmaker)
+    auth = auth_identity(account_id, tenant.id)
+    if kind == "after-resolution":
+
+        async def resolve_then_damage(*args: Any, **kwargs: Any) -> BetaManagedAgentsAgent:
+            agent = await resolve_setup_agent(*args, **kwargs)
+            await make_policy_unreadable(committing_sessionmaker, tenant_id=tenant.id)
+            return agent
+
+        monkeypatch.setattr(agents_mod, "resolve_setup_agent", resolve_then_damage)
+        with pytest.raises(ToolError) as refused:
+            await _archive_agent_impl(runtime, auth, "doomed")
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
+            async with archive_policy_condition(
+                committing_sessionmaker, tenant_id=tenant.id, kind=kind
+            ):
+                with pytest.raises(ToolError) as refused:
+                    await _archive_agent_impl(runtime, auth, "doomed")
+    assert str(refused.value) == message
 
 
 async def test_archive_agent_impl_succeeds_when_store_archive_fails(

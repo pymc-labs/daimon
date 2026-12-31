@@ -25,6 +25,7 @@ from daimon.core.agent_names import same_configured_agent
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
+    archive_names_are_locked,
     own_agent_names,
 )
 from daimon.core.agent_pins import agent_pin_names
@@ -110,40 +111,40 @@ class ArchivedCopy:
 def archive_refusal(
     *,
     name: str,
+    names: Sequence[str],
     metadata: Mapping[str, str],
     policy: TenantAccessPolicy,
     tenant: TenantConfigRow | None,
     channels: Sequence[ChannelConfigRow],
     default: DeploymentDefault,
     closing_channel_id: str | None,
-) -> ArchiveRefusal | None:
+) -> ChannelCopyArchiveRefused | None:
     """Why the copy can't be archived now; None when it can. Pure."""
     made_for = metadata.get(MA_METADATA_KEY_CHANNEL_COPY)
     if not made_for or metadata.get(MA_METADATA_KEY_MANAGED) == "true":
-        return "not_channel_copy"
+        return ChannelCopyArchiveRefused("not_channel_copy")
     if closing_channel_id is not None and closing_channel_id != made_for:
-        return "other_channel"
-    names = {n for n in agent_pin_names(name, metadata) if n}
-    if space_archive_refusal(policy, name=name, aliases=names) is not None:
-        return "space_agent"
+        return ChannelCopyArchiveRefused("other_channel")
+    if message := space_archive_refusal(policy, name=name, aliases=names):
+        return ChannelCopyArchiveRefused("space_agent", message=message)
     if any(
         same_configured_agent(alias, configured)
         for alias in names
         for configured in (tenant.agent_name if tenant is not None else None, default.agent_name)
     ):
-        return "default_agent"
+        return ChannelCopyArchiveRefused("default_agent")
     closing: set[str] = {closing_channel_id} if closing_channel_id is not None else set()
     for each in names:
         rule = policy.agent_rules.get(each)
         runs_in = rule.runs_in if rule is not None else None
         if runs_in is not None and (not closing or set(runs_in) - closing):
-            return "has_rule"
+            return ChannelCopyArchiveRefused("has_rule")
     if any(
         row.channel_id not in closing
         and any(same_configured_agent(row.agent_name, alias) for alias in names)
         for row in channels
     ):
-        return "channel_default"
+        return ChannelCopyArchiveRefused("channel_default")
     return None
 
 
@@ -196,7 +197,7 @@ async def archive_channel_copy(
         records = await agent_records_in_transaction(session)
         active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         live = next((other for other in active if other.id == agent.id), None)
-        if live is None or not set(own_agent_names("", live)).issubset(names):
+        if live is None or not archive_names_are_locked(live, names):
             raise ChannelCopyArchiveRefused("changed")
         used = {
             alias
@@ -221,6 +222,7 @@ async def archive_channel_copy(
         tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
         refusal = archive_refusal(
             name=name,
+            names=remaining,
             metadata=live.metadata,
             policy=policy,
             tenant=tenant,
@@ -229,12 +231,7 @@ async def archive_channel_copy(
             closing_channel_id=closing_channel_id,
         )
         if refusal is not None:
-            message = (
-                space_archive_refusal(policy, name=name, aliases=names)
-                if refusal == "space_agent"
-                else None
-            )
-            raise ChannelCopyArchiveRefused(refusal, message=message)
+            raise refusal
         await archive_agent(client, live.id, scope=owned_scope(tenant_id, None), records=records)
         await revoke_agent_tokens(
             session,

@@ -65,6 +65,7 @@ import os
 import re
 import secrets
 import sys
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -1425,6 +1426,42 @@ async def committing_sessionmaker(
     already pinned to the worker schema.
     """
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+
+async def make_policy_unreadable(
+    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID
+) -> None:
+    """Store invalid policy JSON without going through the validated writer."""
+    async with sessionmaker.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy) "
+                "VALUES (:id, 'null'::jsonb) "
+                "ON CONFLICT (tenant_id) DO UPDATE SET policy = EXCLUDED.policy"
+            ),
+            {"id": tenant_id},
+        )
+
+
+@asynccontextmanager
+async def archive_policy_condition(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    kind: str,
+) -> AsyncIterator[None]:
+    """Exercise an unreadable row or a policy lock held on a separate connection."""
+    from daimon.core.stores import access_policy
+
+    if kind == "unreadable":
+        await make_policy_unreadable(sessionmaker, tenant_id=tenant_id)
+        yield
+    elif kind == "busy":
+        async with sessionmaker.begin() as holder:
+            await access_policy.lock_policy_writes_exclusive(holder, tenant_id=tenant_id)
+            yield
+    else:
+        raise ValueError(kind)
 
 
 def fail_agent_checkout(

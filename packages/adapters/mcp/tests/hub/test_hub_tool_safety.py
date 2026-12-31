@@ -436,8 +436,6 @@ async def test_hub_ask_with_a_handle_resumes_then_answers_the_new_message(
 async def test_hub_picked_agent_handle_supports_multiple_asks(
     db_session: AsyncSession, db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(safety, "_REOPEN_S", 0.01)
-    monkeypatch.setattr(safety, "_CATCH_UP_GAP_S", 0.001)
     app, daimon_id, paused, _ = await _hub(
         db_session,
         db_nullpool_engine,
@@ -445,17 +443,20 @@ async def test_hub_picked_agent_handle_supports_multiple_asks(
         recorded=True,
         different_workspace_default=True,
     )
-    for message in ("first", "second"):
-        result = _payload(
-            await call_mcp_tool(
-                app,
-                token=_TOKEN,
-                name="ask",
-                arguments={"daimon_id": daimon_id, "handle": _SESSION, "message": message},
+    with monkeypatch.context() as patch:
+        patch.setattr(safety, "_REOPEN_S", 0.01)
+        patch.setattr(safety, "_CATCH_UP_GAP_S", 0.001)
+        for message in ("first", "second"):
+            result = _payload(
+                await call_mcp_tool(
+                    app,
+                    token=_TOKEN,
+                    name="ask",
+                    arguments={"daimon_id": daimon_id, "handle": _SESSION, "message": message},
+                )
             )
-        )
-        assert not result.get("isError"), result
-        await _drain()
+            assert not result.get("isError"), result
+            await _drain()
     assert [event["type"] for event in paused.sent].count("user.message") == 2
 
 

@@ -139,22 +139,22 @@ async def archive(
 
     A defaults-managed agent is refused, admins included.
     """
-    target = await load_admin_target(
-        deps, actor=actor, ma_agent_id=ma_agent_id, what="Archiving an agent"
-    )
-    agent = target.agent
-    if system_agent_rejection(agent) is not None:
-        raise AgentEditError(
-            f"{agent.name} is managed by the server and can't be archived.", kind="forbidden"
-        )
-    name = _display_name(agent)
-    async with deps.session_factory() as session:
-        refusal = await archive_sealed_refusal(
-            session, tenant_id=actor.tenant_id, name=name, agent=agent, subject=actor.subject
-        )
-    if refusal is not None:
-        raise AgentEditError(refusal, kind="forbidden")
     try:
+        target = await load_admin_target(
+            deps, actor=actor, ma_agent_id=ma_agent_id, what="Archiving an agent"
+        )
+        agent = target.agent
+        if system_agent_rejection(agent) is not None:
+            raise AgentEditError(
+                f"{agent.name} is managed by the server and can't be archived.", kind="forbidden"
+            )
+        name = _display_name(agent)
+        async with deps.session_factory() as session:
+            refusal = await archive_sealed_refusal(
+                session, tenant_id=actor.tenant_id, name=name, agent=agent, subject=actor.subject
+            )
+        if refusal is not None:
+            raise AgentEditError(refusal, kind="forbidden")
         await archive_agent_and_cleanup(
             deps.client,
             deps.session_factory,

@@ -81,6 +81,11 @@ def own_agent_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]
     return tuple(dict.fromkeys(n for n in own if n))
 
 
+def archive_names_are_locked(agent: BetaManagedAgentsAgent, names: tuple[str, ...]) -> bool:
+    """After locking, refuse if the live record needs an alias we did not lock."""
+    return set(own_agent_names("", agent)).issubset(names)
+
+
 async def agent_records_in_transaction(
     session: AsyncSession,
 ) -> async_sessionmaker[AsyncSession]:

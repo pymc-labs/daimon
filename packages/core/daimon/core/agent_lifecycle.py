@@ -29,6 +29,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
+    archive_names_are_locked,
     own_agent_names,
     record_agent_creator,
 )
@@ -420,24 +421,25 @@ async def archive_agent_and_cleanup(
         records = await agent_records_in_transaction(session)
         active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         live = next((other for other in active if other.id == agent.id), None)
-        if live is None or not set(own_agent_names("", live)).issubset(names):
+        if live is None or not archive_names_are_locked(live, names):
             raise AgentArchiveChanged()
         await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        if refusal := space_archive_refusal(policy, name=name, aliases=names):
-            raise UserFacingError(refusal)
         used = {
             alias
             for other in active
             if other.id != agent.id
             for alias in own_agent_names("", other)
         }
+        remaining = tuple(alias for alias in names if alias not in used)
+        if refusal := space_archive_refusal(policy, name=name, aliases=remaining):
+            raise UserFacingError(refusal)
         await archive_agent(client, live.id, scope=scope, records=records)
         await _forget_archived_agent(
             session,
             tenant_id=tenant_id,
-            names=tuple(alias for alias in names if alias not in used),
+            names=remaining,
             agent=live,
             keep_avatars=frozenset(map(normalize_agent_name, used)),
         )

@@ -1509,23 +1509,23 @@ async def _archive_agent_impl(
     name: str,
     expected_ma_agent_id: str | None = None,
 ) -> None:
-    _require_admin(auth, action=DelegatedAction.AGENT_LIFECYCLE)
-    agent = await resolve_setup_agent(
-        runtime, auth, name=name, expected_ma_agent_id=expected_ma_agent_id
-    )
-    _reject_system_agent(agent)
-    await require_unsealed_agent(runtime, auth, agent)
-    async with runtime.session_factory() as session:
-        refusal = await archive_sealed_refusal(
-            session,
-            tenant_id=auth.tenant_id,
-            name=name,
-            agent=agent,
-            subject=mcp_subject(auth, is_admin=auth.is_admin),
-        )
-    if refusal is not None:
-        raise ToolError(f"{refusal} Do not retry.")
     try:
+        _require_admin(auth, action=DelegatedAction.AGENT_LIFECYCLE)
+        agent = await resolve_setup_agent(
+            runtime, auth, name=name, expected_ma_agent_id=expected_ma_agent_id
+        )
+        _reject_system_agent(agent)
+        await require_unsealed_agent(runtime, auth, agent)
+        async with runtime.session_factory() as session:
+            refusal = await archive_sealed_refusal(
+                session,
+                tenant_id=auth.tenant_id,
+                name=name,
+                agent=agent,
+                subject=mcp_subject(auth, is_admin=auth.is_admin),
+            )
+        if refusal is not None:
+            raise ToolError(f"{refusal} Do not retry.")
         await archive_agent_and_cleanup(
             runtime.client,
             runtime.session_factory,

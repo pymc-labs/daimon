@@ -7,6 +7,7 @@ import re
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
+from typing import cast
 from unittest.mock import MagicMock
 
 import anthropic
@@ -14,7 +15,6 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools import channel_copies as channel_copy_tools
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.adapters.mcp.tools.channel_copies import (
     _archive_channel_copy_impl,  # pyright: ignore[reportPrivateUsage]
@@ -38,8 +38,6 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    PolicyBusyError,
     load_access_policy,
 )
 from daimon.core.stores.domain import Role
@@ -47,6 +45,7 @@ from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.db import archive_policy_condition
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
@@ -241,14 +240,29 @@ async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
     assert {row.channel_id: row.agent_name for row in channels}[ROOM] == COPY
 
 
+@pytest.mark.parametrize(
+    ("live_name", "space_name"),
+    [("channel-111111", "ＣＨＡＮＮＥＬ-１１１１１１"), ("legacy-copy", "legacy-copy")],
+)
 async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
+    live_name: str,
+    space_name: str,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     world, runtime = await _own_copy(committing_sessionmaker)
+    copy = next(agent for agent in world.state.agents.values() if agent["name"] == COPY)
+    copy["name"] = live_name
     async with committing_sessionmaker.begin() as session:
         policy = await load_access_policy(session, tenant_id=world.tenant_id)
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=world.tenant_id, channel_id=ROOM),
+            tenant_id=world.tenant_id,
+            agent_name=live_name,
+            mode="agent",
+        )
         named = from_yaml_spaces(
-            {"clients": {"guest_roles": ["456"], "agent": "ＣＨＡＮＮＥＬ-１１１１１１"}},
+            {"clients": {"guest_roles": ["456"], "agent": space_name}},
             strict_ids=False,
         )
         await access_policy.set_access_policy(
@@ -259,53 +273,60 @@ async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
             ),
         )
 
-    with pytest.raises(ToolError, match="channel-111111 answers for clients"):
+    with pytest.raises(
+        ToolError,
+        match=r"^channel-111111 answers for clients\. Give those Spaces another agent first\. Nothing was changed\.$",
+    ):
         await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
-    assert not world.archived(COPY)
+    assert copy.get("archived_at") is None
     async with committing_sessionmaker() as session:
         stored = await load_access_policy(session, tenant_id=world.tenant_id)
         tenant, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
     assert stored.spaces == named["spaces"]
-    copy = next(agent for agent in world.state.agents.values() if agent["name"] == COPY)
+    assert COPY in stored.agent_rules
+    assert {row.channel_id: row.agent_name for row in channels}[ROOM] == live_name
+    refusal = archive_refusal(
+        name=COPY,
+        names=(COPY, live_name),
+        metadata=cast("dict[str, str]", copy["metadata"]),
+        policy=stored,
+        tenant=tenant,
+        channels=channels,
+        default=runtime.deployment_default,
+        closing_channel_id=ROOM,
+    )
+    assert refusal is not None and refusal.reason == "space_agent"
     assert (
-        archive_refusal(
-            name=COPY,
-            metadata=copy["metadata"],
-            policy=stored,
-            tenant=tenant,
-            channels=channels,
-            default=runtime.deployment_default,
-            closing_channel_id=ROOM,
-        )
-        == "space_agent"
+        str(refusal) == "channel-111111 answers for clients. Give those Spaces another agent first."
     )
 
 
-@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        (
+            "unreadable",
+            "The access settings here could not be read, so nothing was changed. Ask an admin to check them.",
+        ),
+        ("busy", "policy is busy, try again"),
+    ],
+)
 async def test_archive_channel_copy_tool_refuses_an_unavailable_policy(
     kind: str,
+    message: str,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world, runtime = await _own_copy(committing_sessionmaker)
-    error = (
-        AccessPolicyUnreadable(tenant_id=world.tenant_id)
-        if kind == "unreadable"
-        else PolicyBusyError()
-    )
-
-    async def unavailable(*_args: object, **_kwargs: object) -> None:
-        raise error
-
-    monkeypatch.setattr(channel_copy_tools, "archive_channel_copy", unavailable)
-    with pytest.raises(ToolError) as refused:
-        await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
-    assert str(refused.value) == (
-        "The access settings here could not be read, so nothing was changed. "
-        "Ask an admin to check them."
-        if kind == "unreadable"
-        else str(error)
-    )
+    with monkeypatch.context() as patch:
+        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
+        async with archive_policy_condition(
+            committing_sessionmaker, tenant_id=world.tenant_id, kind=kind
+        ):
+            with pytest.raises(ToolError) as refused:
+                await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
+    assert str(refused.value) == message
+    assert not world.archived(COPY)
 
 
 async def test_a_channel_retires_only_its_own_copy(

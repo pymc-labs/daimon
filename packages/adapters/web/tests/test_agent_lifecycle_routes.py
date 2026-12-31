@@ -8,19 +8,17 @@ from typing import Any
 import httpx
 import pytest
 from daimon.adapters.web import agent_lifecycle as web_lifecycle
-from daimon.core import agent_admin
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import agent_owners, agent_tool_rules, web_audit
+from daimon.core.stores import access_policy, agent_owners, agent_tool_rules, web_audit
 from daimon.core.stores.access_policy import (
-    AccessPolicyUnreadable,
-    PolicyBusyError,
     load_access_policy,
     set_access_policy,
 )
+from daimon.testing.db import archive_policy_condition
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -119,31 +117,36 @@ async def test_archive_names_the_space_and_does_not_call_the_provider(
     assert archived == []
 
 
-@pytest.mark.parametrize("kind", ["unreadable", "busy"])
+@pytest.mark.parametrize(
+    ("kind", "detail"),
+    [
+        (
+            "unreadable",
+            "the access settings here can't be read, so Daimon can't reply; ask an admin to fix them",
+        ),
+        ("busy", "policy is busy, try again"),
+    ],
+)
 async def test_archive_policy_unavailable_is_a_web_refusal(
     kind: str,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    detail: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    agents, owner, other = await agent_people(db_session)
-    await make_admin(db_session_factory, other)
+    async with committing_sessionmaker() as session:
+        agents, owner, other = await agent_people(session)
+    await make_admin(committing_sessionmaker, other)
     archived = _archiving(agents)
-    error = (
-        AccessPolicyUnreadable(tenant_id=owner.tenant_id)
-        if kind == "unreadable"
-        else PolicyBusyError()
-    )
-
-    async def unavailable(*_args: Any, **_kwargs: Any) -> None:
-        raise error
-
-    monkeypatch.setattr(agent_admin, "archive_agent_and_cleanup", unavailable)
-    token = await sign_in_token(db_session_factory, other)
-    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
-        res = await client.post("/api/agents/ag_w/archive", headers=OWN)
+    token = await sign_in_token(committing_sessionmaker, other)
+    with monkeypatch.context() as patch:
+        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
+        async with (
+            archive_policy_condition(committing_sessionmaker, tenant_id=owner.tenant_id, kind=kind),
+            agent_client(agents, owner.tenant_id, committing_sessionmaker, token) as client,
+        ):
+            res = await client.post("/api/agents/ag_w/archive", headers=OWN)
     assert res.status_code == 503
-    assert res.json()["detail"] == str(error)
+    assert res.json()["detail"] == detail
     assert archived == []
 
 
