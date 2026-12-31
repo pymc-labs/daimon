@@ -170,6 +170,7 @@ from daimon.core.stores.worker_ownership import (
     OWNER_RETRY_BUDGET_S,
 )
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
 from daimon.core.usage_sweep import sweep_headless_usage
@@ -1036,44 +1037,53 @@ async def _sweep_github_app_tokens(
         for candidate in stale:
             if stopping():
                 return
-            async with (
-                session_mutation_fence(sm, candidate.session_id, check=False),
-                sm.begin() as session,
-            ):
-                checked = await recheck_token_revoke_due(
-                    session, token_id=candidate.token_id, now=datetime.now(UTC)
-                )
-                if checked is None:
-                    continue
-                row, naturally_expired = checked
-                if not naturally_expired:
-                    token = decrypt_issued_token(row, fernet=fernet)
-                    if token is None:
+            try:
+                async with (
+                    session_mutation_fence(sm, candidate.session_id, check=False),
+                    sm.begin() as session,
+                ):
+                    checked = await recheck_token_revoke_due(
+                        session, token_id=candidate.token_id, now=datetime.now(UTC)
+                    )
+                    if checked is None:
                         continue
-                    try:
-                        await revoke_token(github, token)
-                    except httpx.HTTPError:
-                        await record_revoke_attempt(session, token_id=row.token_id)
-                        log.exception(
-                            "scheduler.github_token_revoke.failed", token_id=str(row.token_id)
-                        )
-                        continue
-                await mark_revoked(session, token_id=row.token_id)
-                await append_github_token_event(
-                    session,
-                    tenant_id=row.tenant_id,
-                    agent_id=row.agent_id,
-                    account_id=row.requester_account_id,
-                    kind="github_token_revoke",
-                    outcome="allowed",
-                    reason="stale access",
-                    token_id=row.token_id,
-                    session_id=row.session_id,
-                    installation_id=row.installation_id,
-                    repo_ids=row.repo_ids,
-                    permissions=row.permissions,
-                    expires_at=row.expires_at,
-                    grant_versions=row.grant_versions,
+                    row, naturally_expired = checked
+                    if not naturally_expired:
+                        token = decrypt_issued_token(row, fernet=fernet)
+                        if token is None:
+                            continue
+                        try:
+                            await revoke_token(github, token)
+                        except httpx.HTTPError:
+                            await record_revoke_attempt(session, token_id=row.token_id)
+                            log.exception(
+                                "scheduler.github_token_revoke.failed", token_id=str(row.token_id)
+                            )
+                            continue
+                    await mark_revoked(session, token_id=row.token_id)
+                    await append_github_token_event(
+                        session,
+                        tenant_id=row.tenant_id,
+                        agent_id=row.agent_id,
+                        account_id=row.requester_account_id,
+                        kind="github_token_revoke",
+                        outcome="allowed",
+                        reason="stale access",
+                        token_id=row.token_id,
+                        session_id=row.session_id,
+                        installation_id=row.installation_id,
+                        repo_ids=row.repo_ids,
+                        permissions=row.permissions,
+                        expires_at=row.expires_at,
+                        grant_versions=row.grant_versions,
+                    )
+            except SessionBusyError:
+                # We could not acquire the session lock within its budget.
+                # The token stays due. Continue with the other candidates.
+                log.warning(
+                    "scheduler.github_token_revoke.deferred",
+                    token_id=str(candidate.token_id),
+                    session_id=candidate.session_id,
                 )
 
 

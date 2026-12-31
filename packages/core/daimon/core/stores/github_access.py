@@ -325,7 +325,6 @@ class NoPerson(Enum):
     NO_ACCOUNT = "no account"
     HEADLESS_SESSION = "shared conversation"
     DECLARED_REPOSITORIES = "no account"
-    TOKEN_ROTATION = "no account"
     ROUTER_SESSION = "no account"
     SKILL_TOKEN = "no account"
     AGENT_DETAILS = "no account"
