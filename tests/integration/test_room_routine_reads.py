@@ -437,11 +437,9 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     )
     (body,) = world.creates
     assert "tools" not in {server["name"] for server in body["agent"]["mcp_servers"]}
-    assert {
-        item["memory_store_id"]: item["access"]
-        for item in body["resources"]
-        if item["type"] == "memory_store"
-    } == {"memstore_shared": "read_only"}
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == [], (
+        "a new conversation gets no memory store, even where the agent already has one"
+    )
 
     member = [("member", {"integrations": ["toggl"]})]
     expected_spaces = {

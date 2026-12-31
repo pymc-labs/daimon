@@ -2,14 +2,14 @@
 before it can hand the session to its caller.
 
 `create_session` archives its own session on any failure up to its return. After
-that return `create_ma_session` still awaits the personal-memory lookup and builds
+that return `create_ma_session` still awaits the skill-notice lookup and builds
 the snapshot; a cancel (turn Stop, an expiring ceiling) or a database
 error there unwinds with no `CreatedSession` ever reaching the caller, so no
 caller cleanup runs and no row names the session. Without a cleanup in
 `create_ma_session` the upstream session stays live forever.
 
 Model: `formal/session_create_cleanup/`. Each test blocks or fails the lookup
-(`get_personal_memory_store_id`, patched in the prepare module) after the fake
+(`loadable_notice`, patched in the prepare module) after the fake
 upstream has created the session, then reads which sessions the fake saw archived.
 """
 
@@ -55,11 +55,11 @@ from daimon.testing.factories import (  # isort: skip
     make_thread_session,
 )
 
-LOOKUP = "get_personal_memory_store_id"
+LOOKUP = "loadable_notice"
 
 
 class _LookupBoom(Exception):
-    """Stands in for a database error during the personal-memory lookup."""
+    """Stands in for a database error during the skill-notice lookup."""
 
 
 class _Upstream:
@@ -107,7 +107,7 @@ async def _never() -> None:
 
 
 async def _fail() -> None:
-    raise _LookupBoom("connection lost during the personal-memory lookup")
+    raise _LookupBoom("connection lost during the skill-notice lookup")
 
 
 async def _run_until_ceiling_expires(reached: asyncio.Event, work: Awaitable[Any]) -> Any:

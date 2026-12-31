@@ -486,11 +486,6 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
         vault = SlowVault(held, display_name=display)
         client = vault.client()
 
-        async def memory_mount(*_args: Any, **_kwargs: Any) -> dict[str, str]:
-            return {"type": "memory_store", "memory_store_id": "memstore_test"}
-
-        monkeypatch.setattr(sessions, "ensure_memory_store_and_mount", memory_mount)
-
         async def turn(nth: int) -> None:
             if path == "remirror":
                 await sync_agent_mcp_credentials(
@@ -604,9 +599,6 @@ async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_
         async def vault_id(*_args: Any, **_kwargs: Any) -> str:
             return _VAULT
 
-        async def memory_mount(*_args: Any, **_kwargs: Any) -> dict[str, str]:
-            return {"type": "memory_store", "memory_store_id": "memstore_test"}
-
         async def mounted_vault(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
             return SimpleNamespace(display_name=shared_vault_name(owner, agent_id))
 
@@ -617,7 +609,6 @@ async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_
             monkeypatch.setattr(module, "ensure_agent_mcp_vault", vault_id, raising=False)
         monkeypatch.setattr(agent_mcp_credentials, "ensure_shared_mcp_vault", vault_id)
         monkeypatch.setattr(agent_mcp_credentials, "retrieve_vault", mounted_vault)
-        monkeypatch.setattr(sessions, "ensure_memory_store_and_mount", memory_mount)
 
         async def mirror() -> None:
             racer.append(asyncio.current_task())

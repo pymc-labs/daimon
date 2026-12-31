@@ -36,9 +36,14 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .test_action_time_races import setup
+from .test_action_time_races import give_writable_store, setup
 from .test_session_compat import make_snapshot
-from .test_session_preparation import _agent, _register
+from .test_session_preparation import (
+    _agent,
+    _insert_memory_pointers,
+    _register,
+    _seed_legacy_memory,
+)
 from .turn.test_run_prepared_turn import (
     _admission,
     _archived_session_log,
@@ -49,7 +54,10 @@ from .turn.test_run_prepared_turn import (
 )
 
 
-async def test_recovery_adopt_seal_present_before_recovery(db_session, db_committing_engine):
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
+async def test_recovery_adopt_seal_present_before_recovery(
+    db_session, db_committing_engine, stored
+):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
@@ -59,11 +67,12 @@ async def test_recovery_adopt_seal_present_before_recovery(db_session, db_commit
     second = await bind(admitted(moved))
     assert not second.admission.memory_read_only
     assert not transport.state.sessions[second.ma_session_id].metadata.get("daimon_sealed")
+    if stored:
+        await give_writable_store(factory, transport, second, tenant=tenant, account=account)
     await policy("seal")
-    # A stale PreparedTurn is precisely the recovery input. The existing live
-    # replacement was built before the seal, so it must never be adopted as-is.
-    with pytest.raises(SessionBusyError):
-        await _replace_dead_session(
+
+    async def recover():
+        return await _replace_dead_session(
             deps,
             first,
             tenant_id=tenant.id,
@@ -73,9 +82,23 @@ async def test_recovery_adopt_seal_present_before_recovery(db_session, db_commit
             dead_mapping_id=first.mapping_id,
         )
 
+    # A stale PreparedTurn is precisely the recovery input. The existing live
+    # replacement was built before the seal: with a writable store it must never be
+    # adopted as-is; with none it is adopted and takes the seal.
+    if stored:
+        with pytest.raises(SessionBusyError):
+            await recover()
+        return
+    recovered = await recover()
+    assert recovered.adopted and recovered.ma_session_id == second.ma_session_id
+    assert recovered.admission.memory_read_only
+    pending = transport.state.pending_agent_update[second.ma_session_id]
+    assert pending["metadata"]["daimon_sealed"] == "vault"
 
+
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 async def test_recovery_adopt_already_sealed_replacement_is_allowed(
-    db_session, db_committing_engine
+    db_session, db_committing_engine, stored
 ):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
@@ -86,9 +109,23 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     _register(transport.state, moved)
     second = await bind(admitted(moved))
     assert second.admission.memory_read_only
+    if stored:
+        async with factory.begin() as session:
+            await _seed_legacy_memory(
+                session,
+                transport,
+                second,
+                shared_id="memstore_old",
+                personal_id=None,
+                read_only=True,
+            )
+            await _insert_memory_pointers(
+                session, tenant=tenant, account=account, shared_id="memstore_old", personal_id=None
+            )
     async with factory() as session:
         row = await get_thread_session_by_id(session, id=second.mapping_id)
-    assert row.effective_config.memory_read_only
+    assert row.effective_config.memory_store_id == ("memstore_old" if stored else None)
+    assert row.effective_config.memory_read_only is stored
     assert transport.state.sessions[second.ma_session_id].metadata.get("daimon_sealed") == "vault"
     recovered = await _replace_dead_session(
         deps,
@@ -808,7 +845,7 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
 
 
 @pytest.mark.parametrize("change", ["pin", "seal"])
-@pytest.mark.parametrize("path", ["fresh", "replacement"])
+@pytest.mark.parametrize("path", ["fresh", "replacement", "replacement-store"])
 async def test_policy_change_inside_create_session(
     db_session, db_committing_engine, monkeypatch, change, path
 ):
@@ -816,8 +853,10 @@ async def test_policy_change_inside_create_session(
         db_session, db_committing_engine
     )
     agent = None
-    if path == "replacement":
-        await bind(admitted())
+    if path != "fresh":
+        first = await bind(admitted())
+        if path == "replacement-store":
+            await give_writable_store(factory, transport, first, tenant=tenant, account=account)
         agent = _agent(model_id="claude-opus-4-6")
         _register(transport.state, agent)
     original = prep_mod.create_session
@@ -850,8 +889,11 @@ async def test_policy_change_inside_create_session(
         )
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 @pytest.mark.parametrize("change", ["pin", "seal"])
-async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monkeypatch, change):
+async def test_checkpoint_after_lock_wait(
+    db_session, db_committing_engine, monkeypatch, change, stored
+):
     """Does the checkpoint (executes the OLD session) run after a policy change
     that landed during the preparation lock wait?"""
     import asyncio
@@ -863,7 +905,9 @@ async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monk
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
-    await bind(admitted())
+    first = await bind(admitted())
+    if stored:
+        await give_writable_store(factory, transport, first, tenant=tenant, account=account)
     moved = _agent(model_id="claude-opus-4-6")
     _register(transport.state, moved)
     ran = []
@@ -897,7 +941,14 @@ async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monk
         with pytest.raises(AdmissionDenied):
             await task
     else:
-        await task
+        bound = await task
+        assert (
+            transport.state.sessions[bound.ma_session_id].metadata.get("daimon_sealed") == "vault"
+        )
+    if change == "seal" and not stored:
+        # With no store the old session can write no memory, so its work is carried over.
+        assert ran == [first.ma_session_id]
+        return
     assert not ran, "checkpoint executed the old session after the policy change"
 
 

@@ -169,6 +169,16 @@ def _without(urls: tuple[str, ...], excluded: tuple[str, ...]) -> tuple[str, ...
     return tuple(url for url in urls if url not in excluded) if excluded else urls
 
 
+def has_writable_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a store it can write: an unknown record may, and a
+    record with no store has none."""
+    if recorded is None:
+        return True
+    return not recorded.memory_read_only and (
+        recorded.memory_store_id is not None or recorded.personal_memory_store_id is not None
+    )
+
+
 def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
     return desired.shared_memory_read_only and (
         recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)

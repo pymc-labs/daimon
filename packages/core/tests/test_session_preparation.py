@@ -5748,10 +5748,41 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     )
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
-    assert len(_mounted_stores(transport, first)) == 1
+    assert _mounted_stores(transport, first) == []
     assert first.snapshot is not None
     assert SessionIdentity.frozen(first.snapshot.identity_features).on(f"memory_{kind}")
     assert first.mapping_id is not None
+    # An older conversation: its record, the provider's session and its pointer row name a store.
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session,
+            transport,
+            first,
+            shared_id=None if kind == "personal" else "memstore_old",
+            personal_id="memstore_old" if kind == "personal" else None,
+        )
+        if kind == "channel":
+            await insert_channel_memory_store(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+                platform=_HELD.platform,
+                channel_id=_HELD.channel_id,
+                memory_store_id="memstore_old",
+            )
+        else:
+            await _insert_memory_pointers(
+                session,
+                tenant=tenant,
+                account=account,
+                shared_id="memstore_old" if kind == "shared" else None,
+                personal_id="memstore_old" if kind == "personal" else None,
+            )
+    assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == ["memstore_old"]
+    kept = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(kept, PreparedTurn)
+    assert kept.reused and kept.ma_session_id == first.ma_session_id
+    assert [m.memory_store_id for m in _mounted_stores(transport, kept)] == ["memstore_old"]
 
     table = {
         "shared": "agent_memory_store",
@@ -5784,14 +5815,10 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     second = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "the deleted binding replaces the session"
-    assert len(transport.paths("POST", "/v1/memory_stores")) - before_creates == (
-        0 if locked else 1
-    )
+    assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates == 0
     bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-    assert len(bound[kind]) == (0 if locked else 1)
-    if locked:
-        assert all(not ids for ids in bound.values())
-        assert _mounted_stores(transport, second) == []
+    assert all(not ids for ids in bound.values())
+    assert _mounted_stores(transport, second) == []
 
     async def answer(prepared: PreparedTurn, message: str) -> None:
         transport.state.stream_scripts[prepared.ma_session_id] = [
@@ -5823,14 +5850,13 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
         )
 
     await answer(second, "second")
-    if locked:
-        third = await _prepare_message(deps, second, tenant=tenant, account=account)
-        assert third.ma_session_id == second.ma_session_id and third.reused
-        await answer(third, "third")
-        assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
-        assert all(
-            not ids for ids in (await _bound_store_ids(db_session_factory, tenant=tenant)).values()
-        )
+    third = await _prepare_message(deps, second, tenant=tenant, account=account)
+    assert third.ma_session_id == second.ma_session_id and third.reused
+    await answer(third, "third")
+    assert len(transport.paths("POST", "/v1/memory_stores")) == 0
+    assert all(
+        not ids for ids in (await _bound_store_ids(db_session_factory, tenant=tenant)).values()
+    )
 
 
 async def test_a_relay_agents_channel_turns_never_reuse_a_session_or_carry_work(

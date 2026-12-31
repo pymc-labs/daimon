@@ -10,13 +10,23 @@ from daimon.core.features.service import set_workspace_feature
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.thread_sessions import read_session_seals
 from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _replace_dead_session
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from .test_session_preparation import _NOW, _admission, _agent, _deps, _register, _Transport
+from .test_session_preparation import (
+    _NOW,
+    _admission,
+    _agent,
+    _deps,
+    _insert_memory_pointers,
+    _register,
+    _seed_legacy_memory,
+    _Transport,
+)
 
 
 async def setup(db_session, db_committing_engine):
@@ -98,6 +108,17 @@ async def setup(db_session, db_committing_engine):
     return tenant, account, factory, transport, deps, admitted, bind, policy
 
 
+async def give_writable_store(factory, transport, prepared, *, tenant, account):
+    """An older conversation: its record, the provider's session and its pointer row name a store."""
+    async with factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, prepared, shared_id="memstore_old", personal_id=None
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id="memstore_old", personal_id=None
+        )
+
+
 @pytest.mark.parametrize("change", ["pin", "seal"])
 async def test_successor_policy_change_during_predecessor_fetch(
     db_session, db_committing_engine, change
@@ -155,14 +176,17 @@ async def test_successor_policy_change_during_predecessor_fetch(
         )
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 @pytest.mark.parametrize("change", ["pin", "seal"])
 async def test_reuse_after_real_preparation_lock_wait(
-    db_session, db_committing_engine, monkeypatch, change
+    db_session, db_committing_engine, monkeypatch, change, stored
 ):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
     )
-    await bind(admitted())
+    first = await bind(admitted())
+    if stored:
+        await give_writable_store(factory, transport, first, tenant=tenant, account=account)
     from daimon.core import session_preparation
 
     original = session_preparation.lock_preparation
@@ -189,17 +213,28 @@ async def test_reuse_after_real_preparation_lock_wait(
         with pytest.raises(AdmissionDenied):
             await task
         return
-    # Decided again inside the lock: the writable session is not reused, and the
-    # turn gets a read-only, sealed replacement.
+    # Decided again inside the lock: a session with a writable store is not reused, and
+    # the turn gets a sealed replacement. One with no store has nothing to write and is kept.
     bound = await task
     assert bound.admission.memory_read_only
-    assert not bound.reused
-    assert transport.state.sessions[bound.ma_session_id].metadata.get("daimon_sealed") == "vault"
+    assert bound.admission.origin_seal_ids == frozenset({"vault"})
+    if stored:
+        assert not bound.reused
+        assert bound.ma_session_id != first.ma_session_id
+        assert (
+            transport.state.sessions[bound.ma_session_id].metadata.get("daimon_sealed") == "vault"
+        )
+    else:
+        assert bound.reused and bound.ma_session_id == first.ma_session_id
+        # The provider applies an update from the session's next turn.
+        pending = transport.state.pending_agent_update[bound.ma_session_id]
+        assert pending["metadata"]["daimon_sealed"] == "vault"
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 @pytest.mark.parametrize("change", ["pin", "seal"])
 async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
-    db_session, db_committing_engine, monkeypatch, change
+    db_session, db_committing_engine, monkeypatch, change, stored
 ):
     tenant, account, factory, transport, deps, admitted, bind, policy = await setup(
         db_session, db_committing_engine
@@ -209,6 +244,8 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
     _register(transport.state, moved)
     second = await bind(admitted(moved))
     assert second.ma_session_id != first.ma_session_id
+    if stored:
+        await give_writable_store(factory, transport, second, tenant=tenant, account=account)
     from daimon.core.turn import run
 
     original = run.lock_preparation
@@ -241,22 +278,38 @@ async def test_recovery_adopt_rechecks_after_real_preparation_lock_wait(
         await asyncio.wait_for(entered.wait(), 5)
         await policy(change)
         assert not task.done()
+    if change == "seal" and not stored:
+        adopted = await task
+        assert adopted.adopted and adopted.ma_session_id == second.ma_session_id
+        assert adopted.admission.memory_read_only
+        assert adopted.admission.origin_seal_ids == frozenset({"vault"})
+        async with factory() as session:
+            assert await read_session_seals(
+                session, tenant_id=tenant.id, ma_session_id=second.ma_session_id
+            ) == frozenset({"vault"})
+        # The provider applies an update from the session's next turn.
+        pending = transport.state.pending_agent_update[second.ma_session_id]
+        assert pending["metadata"]["daimon_sealed"] == "vault"
+        return
     with pytest.raises(AdmissionDenied if change == "pin" else SessionBusyError):
         await task
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["store", "no-store"])
 @pytest.mark.parametrize("private", ["dm", "web", None], ids=["dm", "web", "room"])
 async def test_recovery_adoption_checks_private_shared_memory(
-    db_session, db_committing_engine, private
+    db_session, db_committing_engine, private, stored
 ):
-    tenant, account, _, transport, deps, admitted, bind, _ = await setup(
+    tenant, account, factory, transport, deps, admitted, bind, _ = await setup(
         db_session, db_committing_engine
     )
     first = await bind(admitted())
     moved = _agent(model_id="claude-opus-4-6")
     _register(transport.state, moved)
     second = await bind(admitted(moved))
-    assert second.snapshot is not None and second.snapshot.memory_store_id is not None
+    assert second.snapshot is not None and second.snapshot.memory_store_id is None
+    if stored:
+        await give_writable_store(factory, transport, second, tenant=tenant, account=account)
     assert not second.snapshot.memory_read_only and not second.snapshot.shared_memory_read_only
 
     current = replace(
@@ -277,7 +330,7 @@ async def test_recovery_adoption_checks_private_shared_memory(
             dead_mapping_id=first.mapping_id,
         )
 
-    if private is not None:
+    if stored and private is not None:
         with pytest.raises(SessionBusyError) as busy:
             await recover()
         assert busy.value.pending_reasons == ("seal",)

@@ -81,7 +81,11 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
-from daimon.core.session_compat import resolve_space_label, space_binding_changed
+from daimon.core.session_compat import (
+    has_writable_memory,
+    resolve_space_label,
+    space_binding_changed,
+)
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
@@ -1226,7 +1230,7 @@ async def _replace_dead_session_locked(
                         retry_after=datetime.now(UTC) + timedelta(seconds=1),
                     )
                 crossed_space = space_binding_changed(recorded_space, live_space)
-                writable = snapshot is None or not snapshot.memory_read_only
+                writable = has_writable_memory(snapshot)
                 if (
                     current.origin_seal_ids != admission.origin_seal_ids
                     or (current.memory_read_only and writable)

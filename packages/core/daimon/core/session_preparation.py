@@ -68,6 +68,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    has_writable_memory,
     resolve_space_label,
     space_binding_changed,
     tightens_shared_memory,
@@ -572,6 +573,11 @@ async def _run_replacement(
             space_binding=space_binding,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
+        if isinstance(error, AdmissionDenied | DmSourceSealedError | SessionBusyError):
+            # Decided again just before the successor was created: refused or deferred
+            # for a seal, not a failed preparation. Nothing is recorded, so the next turn
+            # prepares again instead of waiting out a failure's backoff.
+            raise
         async with deps.sessionmaker() as session, session.begin():
             await fail_preparation(
                 session,
@@ -588,10 +594,6 @@ async def _run_replacement(
             error=str(error),
             causes=backend_refusal_causes(error),
         )
-        if isinstance(error, AdmissionDenied | DmSourceSealedError | SessionBusyError):
-            # Decided again just before the successor was created: refused or
-            # deferred for a seal, not a failed preparation.
-            raise error
         if isinstance(error, SkillUnavailable):
             # A skill the successor mounts is gone: asking again fails the same
             # way, so the turn says which skill to detach instead.
@@ -1251,7 +1253,7 @@ async def _prepare_session_for_turn_locked(
         )
 
         tightening_memory = (
-            admission.memory_read_only and (recorded is None or not recorded.memory_read_only)
+            admission.memory_read_only and has_writable_memory(recorded)
         ) or tightens_shared_memory(recorded, desired)
         # Leaving one memory store for another is a boundary: the old session
         # has read the store it leaves, so none of its work is carried over and
