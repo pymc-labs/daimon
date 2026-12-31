@@ -549,11 +549,18 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
             item = _observation(store_id, owner, "unbound", "no pointer or move record")
             review.append(item)
         observations.append(item)
-    own = [
-        entry
-        for entry in await selfhosted_entries(rt.sessionmaker, selected)
-        if _within_scope(entry["tenant_id"], selected, local)
-    ]
+    entries = await selfhosted_entries(rt.sessionmaker, selected)
+    own = [entry for entry in entries if _within_scope(entry["tenant_id"], selected, local)]
+    for entry in entries:
+        if selected is not None and entry["tenant_id"] != selected:
+            item = _observation(
+                entry["store_id"],
+                selected,
+                "selfhosted",
+                "another workspace's store holds this workspace's files",
+            )
+            review.append(item)
+            observations.append(item)
     scope = sorted(local if selected is None else {selected})
     own_counts: dict[str, Counter[str]] = {workspace: Counter() for workspace in scope}
     for entry in own:
@@ -1116,8 +1123,10 @@ async def verify(
         if selected is None or item["workspace_id"] == selected
     }
     fetched = {store_id: await provider.fetched(store_id) for store_id in sorted(checklist)}
-    second = await provider.list()
-    second_ids = set(_unique_listing(second))
+    final = await _derive(rt, provider, selected)
+    _save_observations(path, data, final)
+    second = final["listed"]
+    second_ids = final["listed_ids"]
     outcomes = {
         store_id: memory_store_deletion_outcome(fetched=present, listed=store_id in second_ids)
         for store_id, present in fetched.items()
@@ -1137,14 +1146,14 @@ async def verify(
         "fetch_errors": errors,
         "listed_approved": listed_approved,
         "listed_move": listed_move,
-        "rows_left": len(snapshot["rows"]),
-        "review_stores": len(snapshot["review_store_ids"]),
+        "rows_left": len(final["rows"]),
+        "review_stores": len(final["review_store_ids"]),
         "own_stores": own_stores,
         "own_files": own_files,
         "misplaced_files": await misplaced_file_count(rt.sessionmaker, selected),
         "erasure_jobs": erasures,
         "workspace_retirements": retirements,
-        "derived_not_approved": _drift(data, snapshot),
+        "derived_not_approved": _drift(data, final),
     }
     if (
         any(outcome != "deleted" for outcome in outcomes.values())

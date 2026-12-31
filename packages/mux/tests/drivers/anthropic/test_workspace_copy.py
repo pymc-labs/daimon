@@ -51,7 +51,9 @@ def _reply(body: object, *, status: int = 200) -> httpx.Response:
     if body == "text":
         return httpx.Response(status, text="gateway trouble")
     return httpx.Response(
-        status, content=json.dumps(body), headers={"Content-Type": "application/json"}
+        status,
+        content=body if isinstance(body, bytes) else json.dumps(body),
+        headers={"Content-Type": "application/json"},
     )
 
 
@@ -302,6 +304,38 @@ _EVIDENCE_STORE_TWO = {"id": "memstore_2", "type": "memory_store"}
         ([{"data": [{**_EVIDENCE_STORE, "archived_at": False}]}], None, [None]),
         ([{"data": [{**_EVIDENCE_STORE, "archived_at": "yesterday"}]}], None, [None]),
         (
+            [b'{"data":[{"id":"memstore_1","type":"memory_store"}],"data":[]}'],
+            None,
+            [None],
+        ),
+        (
+            [
+                b'{"data":[{"id":"memstore_1","type":"memory_store",'
+                b'"archived_at":null,"archived_at":"2026-12-01T10:00:00Z"}]}'
+            ],
+            None,
+            [None],
+        ),
+        ([b'{"data":[],"x":NaN}'], None, [None]),
+        (
+            [{"data": [{**_EVIDENCE_STORE, "archived_at": "2026-01-01T10:00:00+00:99"}]}],
+            None,
+            [None],
+        ),
+        ([{"data": [{**_EVIDENCE_STORE, "archived_at": "2026-01-01X10Z"}]}], None, [None]),
+        ([{"data": [{**_EVIDENCE_STORE, "archived_at": "2026-02-30T10:00:00Z"}]}], None, [None]),
+        (
+            [{"data": [{**_EVIDENCE_STORE, "archived_at": "2026-12-01T10:00:00.123456Z"}]}],
+            (
+                {
+                    "id": "memstore_1",
+                    "type": "memory_store",
+                    "archived_at": "2026-12-01T10:00:00.123456Z",
+                },
+            ),
+            [None],
+        ),
+        (
             [{"data": [{**_EVIDENCE_STORE, "new_field": 1}]}],
             ({"id": "memstore_1", "type": "memory_store", "new_field": 1},),
             [None],
@@ -343,6 +377,24 @@ _INVALID_REQUEST = {"type": "error", "error": {"type": "invalid_request_error", 
         (200, {**_EVIDENCE_STORE, "error": {}}, "unknown"),
         (200, {**_EVIDENCE_STORE, "archived_at": "2026-12-01T10:00:00Z"}, "found"),
         (200, {**_EVIDENCE_STORE, "archived_at": None}, "found"),
+        (
+            200,
+            b'{"id":"memstore_1","type":"memory_store",'
+            b'"archived_at":null,"archived_at":"2026-12-01T10:00:00Z"}',
+            "unknown",
+        ),
+        pytest.param(
+            200,
+            {**_EVIDENCE_STORE, "archived_at": "2026-01-01T10:00:00+00:99"},
+            "unknown",
+            id="invalid-offset",
+        ),
+        (200, {**_EVIDENCE_STORE, "archived_at": "2026-01-01X10Z"}, "unknown"),
+        (
+            404,
+            b'{"type":"error","type":"error","error":{"type":"not_found_error","message":"x"}}',
+            "unknown",
+        ),
         (404, "<html>", "unknown"),
         (404, _INVALID_REQUEST, "unknown"),
         (400, _INVALID_REQUEST, "unknown"),
@@ -383,6 +435,15 @@ _EXACT_DELETE = {"id": "memstore_1", "type": "memory_store_deleted"}
         (200, {**_EXACT_DELETE, "id": "memstore_2"}, False, True),
         (200, {**_EXACT_DELETE, "error": {}}, False, True),
         (200, _EXACT_DELETE, True, True),
+        pytest.param(
+            200,
+            b'{"id":"memstore_other","id":"memstore_1","type":"memory_store_deleted"}',
+            False,
+            True,
+            id="repeated-delete-id",
+        ),
+        (200, b'{"id":"memstore_1","type":"x","type":"memory_store_deleted"}', False, True),
+        (200, b'{"id":"memstore_1","type":"memory_store_deleted"} x', False, True),
     ],
 )
 async def test_memory_delete_requires_exact_raw_confirmation(

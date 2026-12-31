@@ -717,6 +717,24 @@ async def test_workspace_store_reader_refuses_unproven_store_with_workspace_erro
             [],
         ),
         (
+            "repeated-delete-id",
+            "The provider did not confirm the requested store deletion.",
+            ["delete", "fetch", "list"],
+            [],
+        ),
+        (
+            "repeated-list-data",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
+            "invalid-offset",
+            "The source memory store's state could not be proven. This copy was not deleted.",
+            [],
+            [],
+        ),
+        (
             "later-source-unknown",
             "The source memory store's state could not be proven. This copy was not deleted.",
             ["delete"],
@@ -750,6 +768,12 @@ async def test_copy_deployment_requires_checked_store_evidence(
                 return httpx.Response(
                     200, json={"type": "error", "error": {"message": "unavailable"}, "data": []}
                 )
+            if scenario == "repeated-list-data" and source_requests == ["list", "list"]:
+                return httpx.Response(
+                    200,
+                    content=b'{"data":[{"id":"memstore_source","type":"memory_store"}],"data":[]}',
+                    headers={"Content-Type": "application/json"},
+                )
             return list_response([])
         if request.url.path == "/v1/memory_stores/memstore_source":
             source_requests.append("fetch")
@@ -757,6 +781,15 @@ async def test_copy_deployment_requires_checked_store_evidence(
                 return httpx.Response(
                     200,
                     json={"id": "memstore_source", "type": "memory_store", "archived_at": False},
+                )
+            if scenario == "invalid-offset":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "memstore_source",
+                        "type": "memory_store",
+                        "archived_at": "2026-01-01T10:00:00+00:99",
+                    },
                 )
             return not_found_response("x")
         if request.url.path == "/v1/memory_stores/memstore_second":
@@ -775,7 +808,22 @@ async def test_copy_deployment_requires_checked_store_evidence(
                         "type": "memory_store_deleted",
                     },
                 )
-        if scenario == "accepted" and observed_target and request.method == "GET":
+            if scenario == "repeated-delete-id":
+                store_id = request.url.path.rsplit("/", 1)[-1]
+                return httpx.Response(
+                    200,
+                    content=(
+                        '{"id":"memstore_other","id":"'
+                        + store_id
+                        + '","type":"memory_store_deleted"}'
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+        if (
+            scenario in {"accepted", "repeated-delete-id"}
+            and observed_target
+            and request.method == "GET"
+        ):
             if request.url.path.startswith("/v1/memory_stores/"):
                 observed_target.append("fetch")
                 # The exact read cannot settle the attempt. The listing still shows the store.

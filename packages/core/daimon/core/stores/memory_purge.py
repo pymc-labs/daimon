@@ -213,8 +213,14 @@ async def selfhosted_entries(
     ).join(SelfHostedMemoryStore, SelfHostedMemoryStore.id == SelfHostedMemory.store_id)
     if selected is not None:
         workspace = uuid.UUID(selected)
-        query = query.where(SelfHostedMemoryStore.tenant_id == workspace)
-        files_query = files_query.where(SelfHostedMemoryStore.tenant_id == workspace)
+        store_in_scope = or_(
+            SelfHostedMemoryStore.tenant_id == workspace,
+            SelfHostedMemoryStore.id.in_(
+                select(SelfHostedMemory.store_id).where(SelfHostedMemory.tenant_id == workspace)
+            ),
+        )
+        query = query.where(store_in_scope)
+        files_query = files_query.where(store_in_scope)
     async with sessions() as session:
         file_ids: dict[uuid.UUID, list[str]] = defaultdict(list)
         foreign_stores: set[uuid.UUID] = set()

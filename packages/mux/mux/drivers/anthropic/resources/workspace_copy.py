@@ -8,11 +8,11 @@ supplied by the host's operator authorization.
 """
 
 import json
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from json import JSONDecodeError
-from typing import Literal, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 from anthropic import (
     APIError,
@@ -43,6 +43,10 @@ from mux.state.mutation_retry import MutationFailure
 
 WORKSPACE_COPY_AUTHORIZATION = "workspace-move"
 _MAX_LIST_PAGES = 1000
+_ARCHIVED_AT: Final = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 Json = dict[str, JsonValue]
 Files = Sequence[tuple[str, bytes]]
@@ -117,6 +121,29 @@ def _json(item: BaseModel) -> Json:
     return cast(Json, item.model_dump(mode="json"))
 
 
+def _no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("repeated key")
+        out[key] = value
+    return out
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _reply(content: bytes) -> object | None:
+    """The one reading of a reply's bytes, or None when they have none or more than one."""
+    try:
+        return json.loads(
+            content.decode("utf-8"), object_pairs_hook=_no_repeats, parse_constant=_no_constant
+        )
+    except (ValueError, RecursionError):
+        return None
+
+
 def _store_evidence(body: object) -> Json | None:
     if not isinstance(body, dict):
         return None
@@ -131,11 +158,10 @@ def _store_evidence(body: object) -> Json | None:
         return None
     archived = store.get("archived_at")
     if archived is not None:
-        if not isinstance(archived, str):
+        if not isinstance(archived, str) or _ARCHIVED_AT.fullmatch(archived) is None:
             return None
         try:
-            if datetime.fromisoformat(archived).tzinfo is None:
-                return None
+            datetime.fromisoformat(archived)
         except ValueError:
             return None
     metadata = store.get("metadata")
@@ -265,7 +291,7 @@ class AnthropicWorkspaceCopy:
             response = raw.http_response
             if response.status_code != 200 or response.history:
                 return MemoryStoreRead("unknown")
-            store = _store_evidence(json.loads(response.content))
+            store = _store_evidence(_reply(response.content))
             if store is not None:
                 if store["id"] == store_id:
                     return MemoryStoreRead("found", store=store)
@@ -273,10 +299,7 @@ class AnthropicWorkspaceCopy:
         except NotFoundError as error:
             response = error.response
             if response.status_code == 404 and not response.history:
-                try:
-                    body: object = json.loads(response.content)
-                except ValueError:
-                    return MemoryStoreRead("unknown")
+                body = _reply(response.content)
                 if isinstance(body, dict):
                     envelope = cast(Json, body)
                     detail = envelope.get("error")
@@ -308,7 +331,7 @@ class AnthropicWorkspaceCopy:
                 response = raw.http_response
                 if response.status_code != 200 or response.history:
                     return None
-                body: object = json.loads(response.content)
+                body = _reply(response.content)
                 if not isinstance(body, dict):
                     return None
                 page = cast(Json, body)
@@ -359,9 +382,6 @@ class AnthropicWorkspaceCopy:
         try:
             client = self._evidence_client()
             raw = await client.beta.memory_stores.with_raw_response.delete(store_id)
-        except JSONDecodeError:
-            # The SDK received a response, but its body did not confirm an ID.
-            return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=True)
         except APIError as error:
             failure = classify_mutation_failure(error)
             replied = isinstance(error, APIStatusError)
@@ -379,10 +399,7 @@ class AnthropicWorkspaceCopy:
         except Exception:
             return MemoryStoreDeleteAttempt(confirmed=False, transmission_confirmed=False)
         response = raw.http_response
-        try:
-            body: object = json.loads(response.content)
-        except ValueError:
-            body = None
+        body = _reply(response.content)
         answer = cast(Json, body) if isinstance(body, dict) else None
         return MemoryStoreDeleteAttempt(
             confirmed=(

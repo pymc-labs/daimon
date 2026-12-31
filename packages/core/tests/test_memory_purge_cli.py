@@ -1526,6 +1526,49 @@ async def test_verify_rejects_manually_cleared_id_only_on_second_listing(
 
 
 @pytest.mark.asyncio
+async def test_verify_reviews_unbound_store_only_on_second_listing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    await apply(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert not state.stores
+    assert not await _pointer_exists(db_session_factory, store_id)
+
+    created = await rt.anthropic.beta.memory_stores.create(
+        name="LATE", metadata={"daimon_tenant": str(tenant)}
+    )
+    late = state.stores.pop(created.id)
+    base = make_fake_memory_store_handler(state)
+    listings: list[str] = []
+
+    def appears_on_second_listing(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/memory_stores":
+            if listings:
+                state.stores[created.id] = late
+                listings.append("present")
+            else:
+                listings.append("absent")
+        return base(request)
+
+    rt = _runtime(db_session_factory, state, appears_on_second_listing)
+    with pytest.raises(PurgeRefused, match="^Verification failed: ") as failure:
+        await verify(rt, path, workspace_id=tenant, all_workspaces=False)
+    assert listings == ["absent", "present"]
+    result = json.loads(str(failure.value).removeprefix("Verification failed: "))
+    assert result["review_stores"] == 1
+    assert json.loads(path.read_text())["observations"] == [
+        {
+            "store_id": created.id,
+            "workspace_id": str(tenant),
+            "kind": "unbound",
+            "reason": "no pointer or move record",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_manual_clear_reports_committed_row_on_checkpoint_failure(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -2079,7 +2122,7 @@ async def test_mutation_wait_finishes_before_opening_ownership_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["error-envelope", "accepted"])
+@pytest.mark.parametrize("scenario", ["error-envelope", "accepted", "repeated-delete-id"])
 async def test_purge_does_not_clear_pointer_on_unproven_evidence(
     scenario: str,
     db_session: AsyncSession,
@@ -2101,6 +2144,16 @@ async def test_purge_does_not_clear_pointer_on_unproven_evidence(
         if request.method == "DELETE":
             requests.append("delete")
             assert request.url.path == f"/v1/memory_stores/{store_id}"
+            if scenario == "repeated-delete-id":
+                return httpx.Response(
+                    200,
+                    content=(
+                        '{"id":"memstore_other","id":"'
+                        + store_id
+                        + '","type":"memory_store_deleted"}'
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
             return httpx.Response(202, json={"id": store_id, "type": "memory_store_deleted"})
         if requests and request.url.path == f"/v1/memory_stores/{store_id}":
             requests.append("fetch")
@@ -2133,7 +2186,7 @@ async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
 ) -> None:
     owner = await make_tenant(db_session, workspace_id="purge-store-owner")
     other = await make_tenant(db_session, workspace_id="purge-file-owner")
-    store_id = uuid.uuid4()
+    store_id, file_id = uuid.uuid4(), uuid.uuid4()
     db_session.add(
         SelfHostedMemoryStore(
             id=store_id, tenant_id=owner.id, agent_id=uuid.uuid4(), scope="shared"
@@ -2142,7 +2195,7 @@ async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
     await db_session.flush()
     db_session.add(
         SelfHostedMemory(
-            id=uuid.uuid4(),
+            id=file_id,
             tenant_id=other.id,
             store_id=store_id,
             path="/PLANTED-PATH",
@@ -2157,7 +2210,27 @@ async def test_verify_counts_misplaced_selfhosted_file_in_either_workspace(
         (owner.id, "store-owner", {"own_stores": 1, "own_files": 1, "misplaced_files": 1}),
     ):
         path = tmp_path / f"{key}.json"
-        await inventory(rt, path, workspace_id=selected, all_workspaces=False)
+        report = await inventory(rt, path, workspace_id=selected, all_workspaces=False)
+        if selected == other.id:
+            assert report["for_person"] == [
+                {
+                    "store_id": str(store_id),
+                    "workspace_id": str(other.id),
+                    "kind": "selfhosted",
+                    "reason": "another workspace's store holds this workspace's files",
+                }
+            ]
+            assert json.loads(path.read_text())["own_counts"] == [
+                {"workspace_id": str(other.id), "stores": 0, "files": 0}
+            ]
+            with pytest.raises(PurgeRefused, match=r"Work remains\."):
+                await apply(rt, path, workspace_id=selected, all_workspaces=False)
+            assert all(
+                note["event"] != "apply_finished" for note in json.loads(path.read_text())["notes"]
+            )
+            async with db_session_factory() as session:
+                assert await session.get(SelfHostedMemoryStore, store_id) is not None
+                assert await session.get(SelfHostedMemory, file_id) is not None
         with pytest.raises(PurgeRefused, match="^Verification failed: ") as failure:
             await verify(rt, path, workspace_id=selected, all_workspaces=False)
         result = json.loads(str(failure.value).removeprefix("Verification failed: "))
