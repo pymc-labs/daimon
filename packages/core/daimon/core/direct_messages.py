@@ -131,7 +131,7 @@ from daimon.core.turn_origin import (
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
@@ -141,6 +141,7 @@ DM_AGENT_REFUSED = (
     "You can't have a private conversation with this agent here.\n\n"
     "Ask an admin if you think you should have access."
 )
+COLD_DM_START_LOST = "Your message wasn't answered. Send it again."
 
 
 class DirectMessageAccessRevoked(UserFacingError):
@@ -759,6 +760,27 @@ async def start_cold_dm(
             kind="handoff",
         )
     return conversation
+
+
+async def winning_cold_dm(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    route_key: str,
+    external_user_id: str,
+) -> DirectMessageRow | None:
+    """Re-read a lost cold start, using its winner only in the same workspace.
+
+    A route can change while a first message discovers its agent. The winning
+    conversation may answer that message if it belongs to the workspace that
+    admitted it; a different workspace must get a refusal from the adapter.
+    """
+    async with sessions() as session:
+        current = await get_conversation(
+            session, platform=platform, route_key=route_key, external_user_id=external_user_id
+        )
+    return current if current is not None and current.tenant_id == tenant_id else None
 
 
 #: Builds the progress card for an admitted DM turn from its admission and the

@@ -25,7 +25,12 @@ from daimon.adapters.slack import direct_messages as dm_module
 from daimon.adapters.slack.blockkit import ERROR_COLOR, NEUTRAL_COLOR
 from daimon.adapters.slack.runtime import new_dm_bursts
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
-from daimon.core.direct_messages import ColdDmNotices, DirectMessageReply, start_cold_dm
+from daimon.core.direct_messages import (
+    COLD_DM_START_LOST,
+    ColdDmNotices,
+    DirectMessageReply,
+    start_cold_dm,
+)
 from daimon.core.errors import TurnError
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.output_runtime import ArtifactOutputRuntime
@@ -111,7 +116,7 @@ async def test_reply_in_dm_thread_stays_in_that_thread(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_THREAD"
@@ -151,7 +156,7 @@ async def test_error_in_dm_thread_stays_in_that_thread(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_THREAD_ERROR"
@@ -185,6 +190,23 @@ async def test_error_in_dm_thread_stays_in_that_thread(
     )
 
     assert client.chat_postMessage.await_args.kwargs["thread_ts"] == "1.1"
+
+
+async def test_lost_first_dm_notice_stays_in_that_thread() -> None:
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    client = MagicMock()
+    client.chat_postMessage = AsyncMock()
+    key = (_TEAM, "D_THREAD", "U1")
+    burst = runtime.dm_bursts.open(key, {"ts": "2.1", "text": "first"})
+
+    await dm_module._tell_lost_cold_start(  # pyright: ignore[reportPrivateUsage]
+        runtime, client, key, burst=burst, thread={"thread_ts": "1.1"}
+    )
+
+    sent = client.chat_postMessage.await_args.kwargs
+    assert sent["thread_ts"] == "1.1"
+    assert shown_text(sent) == COLD_DM_START_LOST
 
 
 @pytest.mark.parametrize("over_budget", [True, False])
@@ -238,7 +260,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D1"
@@ -277,7 +299,7 @@ async def test_dm_uses_ordinary_identity_when_excluded_or_lookup_fails(
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D2"
@@ -332,7 +354,7 @@ async def test_a_failed_dm_turn_never_shows_the_provider_text(
 ) -> None:
     """A turn error carrying a provider body is shown as its cause lines and a Ref."""
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_PROVIDER_ERROR"
@@ -413,7 +435,7 @@ async def _burst_setup(
     seconds: float,
 ) -> tuple[MagicMock, MagicMock, AsyncMock]:
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_BURST"
@@ -654,7 +676,7 @@ async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts
 
 def _slow_lookup(monkeypatch: pytest.MonkeyPatch, *, fails: bool = False) -> asyncio.Event:
     """Hold the conversation lookup until the returned event is set; then run it or fail."""
-    real = dm_module.get_conversation
+    real = dm_module._find_conversation
     release = asyncio.Event()
 
     async def lookup(*args: Any, **kwargs: Any) -> Any:
@@ -663,7 +685,9 @@ def _slow_lookup(monkeypatch: pytest.MonkeyPatch, *, fails: bool = False) -> asy
             raise OperationalError("SELECT", {}, Exception("connection lost"))
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(dm_module, "get_conversation", lookup)
+    monkeypatch.setattr(
+        dm_module, "_find_conversation", lookup
+    )  # patch-ok: delay then pass through or raise
     return release
 
 
@@ -806,7 +830,7 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     from mux.contracts.ids import ResourceRef
 
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="slack")
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
         account = await make_account(session, tenant=tenant)
         row = await _dm_conversation(
             session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_FILES"
