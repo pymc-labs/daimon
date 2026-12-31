@@ -60,12 +60,13 @@ from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, TypedDict, cast
+from typing import Any, TypedDict, cast
 
 import httpx
 import jwt
 from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
 from mux.drivers.gemini.mcp_auth import native_server_name
+from mux.drivers.gemini.step_surface import PROVIDER_STEP_SURFACE
 from mux.drivers.gemini.transport import API_REVISION
 from starlette.types import Receive, Scope, Send
 
@@ -87,27 +88,6 @@ GATE_FACTS = (
 OBSERVATION_FACTS = ("ii_network_setting", "vi_file_available_to_staging")
 
 
-class ProviderStepSurface(NamedTuple):
-    step_types: frozenset[str]
-    file_tools: frozenset[str]
-
-
-# The observed provider surface has one owner so the driver can later export it.
-PROVIDER_STEP_SURFACE = ProviderStepSurface(
-    step_types=frozenset(
-        {
-            "function_call",
-            "function_result",
-            "mcp_server_tool_call",
-            "mcp_server_tool_result",
-            "model_output",
-            "thought",
-        }
-    ),
-    file_tools=frozenset(
-        {"view_file", "write_to_file", "replace_file_content", "list_dir", "find_by_name"}
-    ),
-)
 CONTROL_KINDS = {
     "code": "code_execution_call",
     "search": "google_search_call",
