@@ -51,7 +51,7 @@ from mux.state.lease import Lease
 from mux.state.memory import MemoryStateStore
 from mux.state.operations import OperationRecord
 from mux.testing.drivers.gemini.accounting import Accounting
-from mux.testing.drivers.gemini.edge import Edge, agent_config
+from mux.testing.drivers.gemini.edge import Edge, agent_config, run_reply
 from mux.testing.drivers.gemini.fake import MemoryStorage
 from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
@@ -630,8 +630,10 @@ async def protected(edge: Edge, check: DispatchCheck | None) -> AsyncIterator[SD
             yield SDKTransport(
                 client,
                 protect_storage_credentials=True,
-                storage_tokens={RedactedCredential("storage-fixture-token")},
-                mcp_tokens={RedactedCredential("mcp-fixture-token")},
+                storage_tokens={
+                    RedactedCredential(t) for t in ("storage-fixture-token", LONG_TOKENS[0])
+                },
+                mcp_tokens={RedactedCredential(t) for t in ("mcp-fixture-token", LONG_TOKENS[1])},
                 dispatch_check=check,
             )
 
@@ -1390,6 +1392,15 @@ async def test_an_acceptance_known_only_by_id_is_a_running_turn(
 
 
 SECRETS = ["dispatch-fixture-key", "storage-fixture-token", "mcp-fixture-token"]
+#: Longer than any id we record, as real storage tokens and signed MCP tokens are.
+LONG_TOKENS = ["storage-" + "s" * 600, "mcp-" + "m" * 1_500]
+#: What an id that echoes a secret looks like; `inline` is a run's `environment_id`.
+ECHOES = [
+    *(pytest.param(f"id-{secret}", secret, id=secret) for secret in SECRETS),
+    *(pytest.param(token, token, id=f"long-{token[:3]}") for token in LONG_TOKENS),
+    *(pytest.param(f"{secret}\x00", secret, id=f"nul-{secret}") for secret in SECRETS),
+    *(pytest.param(f"{secret}\ud800", secret, id=f"surrogate-{secret}") for secret in SECRETS),
+]
 
 
 async def created(sdk: SDKTransport, kind: str) -> object:
@@ -1404,24 +1415,27 @@ async def created(sdk: SDKTransport, kind: str) -> object:
     return made
 
 
-@pytest.mark.parametrize("secret", SECRETS)
-@pytest.mark.parametrize("kind", ["interaction", "environment", "self_hosted"])
+@pytest.mark.parametrize(("echo", "secret"), ECHOES)
+@pytest.mark.parametrize("kind", ["interaction", "environment", "self_hosted", "inline"])
 async def test_an_id_holding_a_secret_is_refused_and_never_reported(
-    harness: Harness, kind: str, secret: str, caplog: pytest.LogCaptureFixture
+    harness: Harness, kind: str, echo: str, secret: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     edge, check, _, _, _ = harness
-    edge.responses.append(native(f"id-{secret}"))
-    edge.environment = {"id": f"id-{secret}", "environment_key": "worker-fixture-key"}
+    run = native(environment_id=echo) if kind == "inline" else native(echo)
+    # As the wire carries it: a lone surrogate exists only as an ASCII escape.
+    edge.responses.append(json.dumps(run).encode())
+    edge.environment = json.dumps({"id": echo, "environment_key": "worker-fixture-key"}).encode()
     async with protected(edge, check) as sdk:
         with pytest.raises(ProviderError) as error:
-            await created(sdk, kind)
+            await created(sdk, "interaction" if kind == "inline" else kind)
     assert (error.value.category, error.value.retryable, error.value.native_code) == (
         "upstream",
         False,
         "unsafe_identity",
     )
     assert secret not in str(error.value) and secret not in caplog.text
-    assert check.objects == []
+    # Only the run itself is known, when just its environment is unsafe.
+    assert check.objects == ([I1] if kind == "inline" else [])
 
 
 @pytest.mark.parametrize("refuse", [False, True])
@@ -1549,7 +1563,11 @@ async def test_an_unsafe_inline_environment_id_keeps_the_acceptance(harness: Har
     assert record.session.state == "running"
 
 
-@pytest.mark.parametrize("unusable", ["", ".", ".."])
+@pytest.mark.parametrize(
+    "unusable",
+    ["", ".", "..", "\ud800", "e\x002", "e" * 513],
+    ids=["empty", "dot", "dots", "surrogate", "nul", "too-long"],
+)
 async def test_an_empty_environment_id_is_a_defect_and_not_another_environment(
     harness: Harness, unusable: str
 ) -> None:
@@ -1557,7 +1575,11 @@ async def test_an_empty_environment_id_is_a_defect_and_not_another_environment(
     ma = driver(harness)
     spec = session_spec(await agent_for(ma), allowed={})
     session = await ma.sessions.create(SCOPE, spec, key="session")
-    edge.responses.append(native(status="in_progress", environment_id=unusable))
+    # As the wire carries it: a lone surrogate exists only as an ASCII escape.
+    reply = json.dumps(native(status="in_progress", environment_id=unusable)).encode()
+    edge.responses.append(reply)
+    edge.reads["i1"] = reply
+    edge.cancel_replies["i1"] = run_reply("i1")
     with pytest.raises(ProviderError) as error:
         await ma.events.send(SCOPE, session.ref, (MESSAGE,), key="send")
     assert (error.value.category, error.value.native_code) == ("upstream", "malformed_interaction")

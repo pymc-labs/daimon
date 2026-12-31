@@ -160,6 +160,14 @@ def _reply_fields(response: httpx.Response) -> Object:
 
 
 @dataclass(frozen=True)
+class Judged:
+    """One id a checked reply gave: the id when it passed, else why it did not."""
+
+    id: str | None = None
+    fault: Literal["absent", "not_text", "unsafe", "refused"] | None = None
+
+
+@dataclass(frozen=True)
 class ReplyIdentities:
     """What one checked create's reply named, read once, beside what its request named.
 
@@ -1057,6 +1065,31 @@ class SDKTransport:
         secrets = {*self._storage_tokens, *self._mcp_tokens, *([api_key] if api_key else [])}
         return any(secret in identity for secret in secrets)
 
+    def _judge(
+        self,
+        identity: JsonValue,
+        sent: httpx.Request,
+        asks: Literal["admit", "match", "defer"],
+        held: str | None = None,
+    ) -> Judged:
+        """The one order for every id a checked reply gives: is it text; does it hold a
+        secret; only then the entrance's question. A secret too long or too odd to be an id
+        is so still named as one.
+
+        `match`: is it the held id? `admit`: or else, may we record it as a new one?
+        `defer`: the driver asks, since only it knows what the session holds.
+        """
+        if identity is None:
+            return Judged(fault="absent")
+        given = _given(identity)
+        if given is None:
+            return Judged(fault="not_text")
+        if self._holds_secret(given, sent):
+            return Judged(fault="unsafe")
+        if asks == "defer" or given == held or (asks == "admit" and admitted_id(given) is not None):
+            return Judged(given)
+        return Judged(fault="refused")
+
     def _admit(
         self,
         reply: Object,
@@ -1069,23 +1102,20 @@ class SDKTransport:
 
         Never raises. The environment the request itself named is held, not new.
         """
-        named = reply.get("id" if makes_environment else "environment_id")
         asked = request or {}
         held, config = named_environment(asked), asked.get("agent_config")
-        interaction = None if makes_environment else admitted_id(reply.get("id"))
-        echoed = held is not None and named == held
-        environment = held if echoed else admitted_id(named)
-        unsafe_interaction = interaction is not None and self._holds_secret(interaction, sent)
-        unsafe_environment = environment is not None and self._holds_secret(environment, sent)
+        run = Judged() if makes_environment else self._judge(reply.get("id"), sent, "admit")
+        named = reply.get("id" if makes_environment else "environment_id")
+        environment = self._judge(named, sent, "admit", held)
         model = _given(asked.get("model") or (isinstance(config, dict) and config.get("model")))
         return ReplyIdentities(
-            interaction=None if unsafe_interaction else interaction,
-            environment=None if unsafe_environment else environment,
+            interaction=run.id,
+            environment=environment.id,
             requested_environment=held,
             model=None if model is None else ModelRef(provider="gemini", id=model),
-            unsafe_interaction=unsafe_interaction,
-            unsafe_environment=unsafe_environment,
-            malformed_environment=environment is None and named is not None,
+            unsafe_interaction=run.fault == "unsafe",
+            unsafe_environment=environment.fault == "unsafe",
+            malformed_environment=environment.fault in ("not_text", "refused"),
         )
 
     def _match(self, reply: Object, sent: httpx.Request, held: str) -> None:
@@ -1093,28 +1123,29 @@ class SDKTransport:
 
         A stream event is no such reply: the driver takes nothing of a run from one.
         """
-        named = _given(reply.get("id"))
-        if named is None:
-            raise _malformed_interaction()
-        if self._holds_secret(named, sent):
-            raise _unsafe_identity()
-        if named != held:
-            raise ProviderError(
-                "upstream", retryable=False, native_code="interaction_identity_mismatch"
-            )
+        match self._judge(reply.get("id"), sent, "match", held).fault:
+            case None:
+                return
+            case "unsafe":
+                raise _unsafe_identity()
+            case "refused":
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="interaction_identity_mismatch"
+                )
+            case _:
+                raise _malformed_interaction()
 
     def _sound_environment(self, reply: Object, sent: httpx.Request) -> None:
         """A checked read names its environment safely, or not at all.
 
         Whether it is the one the session holds, or a new one, only the driver knows."""
-        named = reply.get("environment_id")
-        if named is None:
-            return
-        given = _given(named)
-        if given is None:
-            raise _malformed_interaction()
-        if self._holds_secret(given, sent):
-            raise _unsafe_identity()
+        match self._judge(reply.get("environment_id"), sent, "defer").fault:
+            case "unsafe":
+                raise _unsafe_identity()
+            case "not_text":
+                raise _malformed_interaction()
+            case _:
+                return
 
     async def _read_reply(
         self,

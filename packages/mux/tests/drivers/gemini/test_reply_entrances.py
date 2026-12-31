@@ -2,12 +2,14 @@
 
 `CALLS` and `RAW_READS` are the literal lists: a new provider call, or a new read of a reply's
 identity outside the transport's two checks, fails here until it is listed with the reason it
-is safe. An id is asked one of two questions. One new to our records is admitted, once. One we
-hold is only compared with the held one, whatever it looks like.
+is safe. `_judge` reads every id in one order: is it text; does it hold a secret; then one of
+two questions. One new to our records is admitted, once. One we hold is only compared with the
+held one, whatever it looks like.
 """
 
 import ast
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from copy import deepcopy
@@ -159,8 +161,16 @@ def test_every_provider_call_and_every_read_of_an_identity_is_listed() -> None:
 QUESTIONS = {
     # New ids. Both of a create's, unless the environment is the one its request named.
     "self._admit": {"SDKTransport._create_environment": 1, "SDKTransport.create": 1},
-    # The rule itself. A read can name an environment too: new if the session holds none.
-    "admitted_id": {"SDKTransport._admit": 2, "Base._get": 1},
+    # Every id of a checked reply, in one order: text, secret, question.
+    "self._judge": {
+        "SDKTransport._admit": 2,
+        "SDKTransport._match": 1,
+        "SDKTransport._sound_environment": 1,
+    },
+    "self._holds_secret": {"SDKTransport._judge": 1},
+    # The rule itself. A read can name an environment too: new if the session holds none. Only
+    # the driver knows that, so it asks after the transport has judged text and secret.
+    "admitted_id": {"SDKTransport._judge": 1, "Base._get": 1},
     # Held ids.
     "self._match": {"SDKTransport.get": 1, "SDKTransport.cancel": 1},
     "self._sound_environment": {"SDKTransport.get": 1},
@@ -170,6 +180,55 @@ QUESTIONS = {
         "GeminiEvents._observe_stop": 1,
     },
 }
+
+
+#: Every comparison of an id outside `_judge`, and why it can't skip its order.
+COMPARED = {
+    "transport.py SDKTransport._judge": (1, "the one place"),
+    # After it: these read only ids that `_judge` passed.
+    "transport.py ReplyIdentities.new_environment": (1, "passed"),
+    "transport.py ReplyIdentities.replaces": (1, "passed"),
+    "core.py Base._get": (1, "passed, or no check"),
+    "core.py Base._same_workspace": (1, "passed, or no check"),
+    "core.py GeminiEvents._send": (1, "no check"),
+    # Which echo of our own headers to clear from a body.
+    "transport.py scrub_mcp_echo": (1, "our own echo"),
+    "transport.py scrub_mount_echo": (1, "our own echo"),
+    # Between ids of our own records.
+    "core.py Base._apply_fetched": (1, "our own record"),
+    "core.py Base._mcp_request": (1, "our own record"),
+    "core.py Base._observe": (1, "our own record"),
+    "core.py Base._reconciled": (1, "our own record"),
+    "core.py Base._regresses": (1, "our own record"),
+    "core.py GeminiEvents._observe_stop": (1, "our own record"),
+    "core.py GeminiSessions._facts_now": (1, "our own record"),
+    "core.py GeminiSessions._prepare": (1, "our own record"),
+    "core.py GeminiSessions.place_file": (2, "our own record"),
+}
+AN_ID = re.compile(
+    r"\b(held|interaction|interaction_id|\w*environment|environment_id|named|given|expected|actual)\b"
+    r"|'id'|'environment_id'"
+)
+
+
+def is_literal(node: ast.expr) -> bool:
+    if isinstance(node, ast.Tuple):
+        return all(is_literal(item) for item in node.elts)
+    return isinstance(node, ast.Constant)
+
+
+def test_no_reply_id_is_compared_outside_the_one_order() -> None:
+    found = Counter(
+        f"{path.name} {name}"
+        for path in (SOURCE / "core.py", SOURCE / "transport.py")
+        for name, scope in scopes(ast.parse(path.read_text()))
+        for node in ast.walk(scope)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.ops[0], ast.Eq | ast.NotEq | ast.In | ast.NotIn)
+        and not any(is_literal(side) for side in (node.left, *node.comparators))
+        and AN_ID.search(ast.unparse(node))
+    )
+    assert found == {place: count for place, (count, _) in COMPARED.items()}
 
 
 #: Which environment a session holds is decided in `_held_environment` only: from the record,
@@ -323,6 +382,10 @@ REPLIES: dict[str, str | int | None | bytes] = {
     "longest": LONGEST,
     "too-long": LONGEST + "i",
     "unsafe": "id-dispatch-fixture-key",
+    # A secret in an id we would refuse anyway is still named as one.
+    "unsafe-long": "id-dispatch-fixture-key" + "i" * 512,
+    "unsafe-nul": "id-dispatch-fixture-key\x00",
+    "unsafe-surrogate": "id-dispatch-fixture-key\ud800",
     "too-deep": UNREADABLE,
     "unrenderable": "i1",
 }
@@ -336,13 +399,14 @@ RUNNING = ("i1", "e1", "running", False)
 NO_ID = ("missing", "empty", "too-deep")
 #: An id, but none we may record. Where one is held, it is only another one.
 NOT_ADMITTED = ("dot", "dots", "surrogate", "nul", "too-long")
+HOLDS_SECRET = ("unsafe", "unsafe-long", "unsafe-nul", "unsafe-surrogate")
 #: question, entrances, reply ids -> the literal result
 TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
     ("admits", ("create",), ("equal",), Result("queued", [], ["accepted"], RUNNING)),
     (
         "admits",
         ("create",),
-        (*NO_ID, *NOT_ADMITTED, "unsafe"),
+        (*NO_ID, *NOT_ADMITTED, *HOLDS_SECRET),
         Result("outcome_unknown", [], ["unknown"], (None, None, "idle", True)),
     ),
     # Readable JSON that the SDK can't render: the run is known, so it is saved by its id.
@@ -376,7 +440,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
         (*NO_ID, *NOT_ADMITTED),
         Result(MALFORMED_ENVIRONMENT, [], [], (None, None, "idle", False)),
     ),
-    ("admits", ("environment",), ("unsafe",), Result(UNSAFE, [], [], (None, None, "idle", False))),
+    ("admits", ("environment",), HOLDS_SECRET, Result(UNSAFE, [], [], (None, None, "idle", False))),
     (
         "admits",
         ("self-hosted",),
@@ -389,7 +453,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
         (*NO_ID, *NOT_ADMITTED),
         Result(MALFORMED_ENVIRONMENT, [], [], (None, None, "none", False)),
     ),
-    ("admits", ("self-hosted",), ("unsafe",), Result(UNSAFE, [], [], (None, None, "none", False))),
+    ("admits", ("self-hosted",), HOLDS_SECRET, Result(UNSAFE, [], [], (None, None, "none", False))),
     # The environment a run's create names, when its request named none.
     (
         "admits",
@@ -419,7 +483,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
     (
         "admits",
         ("create-environment",),
-        ("unsafe",),
+        HOLDS_SECRET,
         Result(UNSAFE, [], ["accepted"], ("i1", None, "running", False)),
     ),
     # The environment a read names for a session that holds none. The run is the one asked
@@ -457,7 +521,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
     (
         "admits",
         ("get-new-environment",),
-        ("unsafe",),
+        HOLDS_SECRET,
         Result(UNSAFE, [], ["accepted"], ("i1", None, "running", False)),
     ),
     (
@@ -479,7 +543,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
         (*NO_ID, "unrenderable"),
         Result(MALFORMED, [], ["accepted"], RUNNING),
     ),
-    ("matches", ("get", "cancel"), ("unsafe",), Result(UNSAFE, [], ["accepted"], RUNNING)),
+    ("matches", ("get", "cancel"), HOLDS_SECRET, Result(UNSAFE, [], ["accepted"], RUNNING)),
     # The environment a read names for a session that holds `i1`.
     (
         "matches",
@@ -515,7 +579,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
     (
         "matches",
         ("get-requested-environment",),
-        ("unsafe",),
+        HOLDS_SECRET,
         Result(UNSAFE, [], ["accepted"], ("i1", None, "running", False)),
     ),
     (
@@ -533,7 +597,7 @@ TABLE: list[tuple[str, tuple[str, ...], tuple[str, ...], Result]] = [
     (
         "matches",
         ("get-held-environment",),
-        ("unsafe",),
+        HOLDS_SECRET,
         Result(UNSAFE, [], ["accepted"], ("i1", "i1", "running", False)),
     ),
 ]
@@ -548,10 +612,10 @@ def test_the_table_covers_every_entrance() -> None:
     cells = Counter(
         question for question, entrances, replies, _ in TABLE for _ in product(entrances, replies)
     )
-    assert len({cell.id for cell in CELLS}) == len(CELLS) == 104
-    # 13 replies. "Other" needs a held id. The four environments inside a run's reply leave
+    assert len({cell.id for cell in CELLS}) == len(CELLS) == 131
+    # 16 replies. "Other" needs a held id. The four environments inside a run's reply leave
     # out the two unreadable bodies, which are about the run.
-    assert cells == {"admits": 3 * 12 + 2 * 10, "matches": 2 * 13 + 2 * 11}
+    assert cells == {"admits": 3 * 15 + 2 * 13, "matches": 2 * 16 + 2 * 14}
 
 
 def nested() -> JsonValue:
@@ -565,7 +629,7 @@ def nested() -> JsonValue:
 def scripted(entrance: str, reply: str) -> Object | bytes:
     value = reply_of(entrance, reply)
     # As the wire carries it: a lone surrogate exists only as an ASCII escape.
-    return json.dumps(value).encode() if reply == "surrogate" else value
+    return json.dumps(value).encode() if reply.endswith("surrogate") else value
 
 
 def reply_of(entrance: str, reply: str) -> Object | bytes:
@@ -656,7 +720,7 @@ async def test_what_each_reply_id_does_at_each_entrance(
             answer = str(error)
         except ContinuityLost as error:
             (answer,) = error.evidence
-    if reply in NOT_ADMITTED:
+    if reply in (*NOT_ADMITTED, *HOLDS_SECRET):
         assert REPLIES[reply] not in [identity for _, identity, _ in check.objects]
     async with storage.read() as records:
         saved = next(iter(records.sessions.values()), None)
