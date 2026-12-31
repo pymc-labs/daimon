@@ -796,8 +796,7 @@ async def test_reconcile_agent_injects_credential_guidance_into_system_on_create
 async def test_reconcile_agent_leaves_the_memory_store_out_of_the_guidance_when_memory_is_off() -> (
     None
 ):
-    """An agent whose memory features are all Off has no store mounted, so its guidance
-    does not name /mnt/memory; one with memory on keeps the exact text."""
+    """An agent with memory off gets guidance that omits its store."""
     spec = _agent_spec().model_copy(
         update={
             "features": {
@@ -824,12 +823,13 @@ async def test_reconcile_agent_leaves_the_memory_store_out_of_the_guidance_when_
     assert "/mnt/memory" not in system and "/mnt/session/uploads" in system
 
 
-async def test_a_new_agent_follows_a_workspace_that_turned_memory_off(
+async def test_a_new_agent_gets_guidance_without_memory_when_workspace_memory_is_on(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """A new agent has no agent id yet; the workspace's own rows still decide its guidance."""
+    """An enabled workspace memory setting does not add memory to a new agent's guidance."""
     from daimon.core.features.snapshot import CACHE
-    from daimon.core.stores.feature_values import FeatureTarget, set_feature_value
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
     from daimon.testing.factories import make_tenant
 
     tenant = await make_tenant(db_session)
@@ -839,7 +839,7 @@ async def test_a_new_agent_follows_a_workspace_that_turned_memory_off(
             tenant_id=tenant.id,
             target=FeatureTarget("workspace"),
             key=key,
-            value="off",
+            value="on",
             locked=False,
             set_by=None,
             surface="web",

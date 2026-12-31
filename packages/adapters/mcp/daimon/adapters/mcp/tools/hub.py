@@ -519,8 +519,6 @@ def register_hub_tools(
                         message,
                         handle=handle,
                         recheck=recheck,
-                        # A hub caller is a person, verified by their platform login.
-                        personal_memory=True,
                         deadline=budget.wait_until,
                         on_started=sent.append,
                     )
@@ -555,10 +553,7 @@ def register_hub_tools(
             auth, subject, recheck = await _admitted(ctx, daimon_id, "start_turn")
             # On the hub surface, as an admin's admission was (`_admitted`).
             with hub_session_access(subject, "continue"):
-                # A hub caller is a person, verified by their platform login.
-                return await _start_turn_impl(
-                    runtime, auth, message, recheck=recheck, personal_memory=True
-                )
+                return await _start_turn_impl(runtime, auth, message, recheck=recheck)
 
         task = keep(work())
         if await in_time(task, budget):
