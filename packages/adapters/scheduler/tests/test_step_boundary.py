@@ -13,6 +13,8 @@ import ast
 import asyncio
 import contextlib
 import inspect
+import random
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,10 +41,18 @@ from daimon.adapters.scheduler.main import (
     _sweep_write_proofs,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
+from daimon.core._models import GitHubIssuedToken
 from daimon.core.config import Settings
+from daimon.core.github_credentials import encrypt_token
+from daimon.core.stores import github_issued_tokens
+from daimon.core.stores.github_issued_tokens import IssuedToken, select_stale_tokens
+from daimon.core.turn.ceiling import TURN_CEILING_S
+from daimon.testing.factories import make_tenant
+from daimon.testing.github_api import GitHubUsers
+from sqlalchemy import text, update
 from sqlalchemy.exc import PendingRollbackError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
 ALLOWED_UNGUARDED = {
@@ -491,6 +501,101 @@ async def test_a_failing_step_does_not_stop_the_next_tick(error: Exception) -> N
             stop_event=stop,
         )
     assert ticks == 3
+
+
+async def test_a_busy_session_defers_its_revocation_and_the_loops_go_on(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_nullpool_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait for one session's lock runs out; the next token is still revoked."""
+    fernet = MultiFernet([Fernet(Fernet.generate_key())])
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    for name in ("busy", "free"):
+        token = await github_issued_tokens.create_pending(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=uuid.uuid4(),
+            session_id=f"session-{name}",
+            installation_id=77,
+            repo_ids=[1],
+            permissions={"contents": "write"},
+            grant_versions={"grant:1": 1, "authorization:1": 1},
+            expires_at=now + timedelta(minutes=55),
+            requester_account_id=None,
+        )
+        await db_session.execute(
+            update(GitHubIssuedToken)
+            .where(GitHubIssuedToken.token_id == token.token_id)
+            .values(status="delivered", encrypted_token=encrypt_token(fernet, f"token-{name}"))
+        )
+    await db_session.commit()
+
+    async def busy_first(session: AsyncSession) -> list[IssuedToken]:
+        return sorted(await select_stale_tokens(session), key=lambda row: row.session_id)
+
+    monkeypatch.setattr(scheduler_main, "select_stale_tokens", busy_first)
+    revoked: list[str] = []
+
+    github = GitHubUsers(logins={}, installations={}, permissions={})
+
+    async def edge(_self: Any, request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            revoked.append(request.headers["authorization"].removeprefix("Bearer "))
+        return await httpx.MockTransport(github).handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", edge)
+
+    # The first refusal takes the clock past the lock's whole wait.
+    loop = asyncio.get_running_loop()
+    clock, late = loop.time, [0.0]
+    monkeypatch.setattr(loop, "time", lambda: clock() + late[0])
+
+    def wait_runs_out(_low: float, _high: float) -> float:
+        late[0] = TURN_CEILING_S + 1
+        return 0.0
+
+    monkeypatch.setattr(random, "uniform", wait_runs_out)
+    stop = asyncio.Event()
+    after_pass: list[list[str]] = []
+    holder = await db_nullpool_engine.connect()
+
+    async def github_sessions() -> None:
+        await _sweep_github_app_tokens(db_session_factory, fernet=fernet)
+        after_pass.append(list(revoked))
+        await holder.rollback()
+        if len(after_pass) == 2:
+            stop.set()
+
+    noop: Callable[[], Awaitable[None]] = AsyncMock()
+    try:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": "session_mutation:session-busy"},
+        )
+        with structlog.testing.capture_logs() as logs:
+            await _run_loops(
+                tick=noop,
+                housekeeping=noop,
+                github_sessions=github_sessions,
+                privacy_sweep=noop,
+                compute_sweep=noop,
+                compute_task_poll=noop,
+                usage_sweep=None,
+                interval_s=0,
+                stop_event=stop,
+            )
+    finally:
+        await holder.close()
+
+    assert after_pass == [["token-free"], ["token-free", "token-busy"]]
+    assert [
+        (entry["log_level"], entry["session_id"])
+        for entry in logs
+        if entry["event"] == "scheduler.github_token_revoke.deferred"
+    ] == [("warning", "session-busy")]
 
 
 async def test_run_one_tick_step_contains_a_failed_transaction_at_commit(

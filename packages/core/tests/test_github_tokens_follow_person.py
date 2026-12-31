@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import random
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
@@ -37,6 +38,7 @@ from daimon.core.config import DatabaseSettings, GithubAppSettings, Settings
 from daimon.core.github_app_auth import READ_PERMISSIONS, WRITE_PERMISSIONS
 from daimon.core.github_app_session import rotate_live_app_tokens
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.github_router_tokens import load_usable_rows
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_compat import (
     MaCapabilities,
@@ -46,7 +48,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_preparation import PreparationFailure
-from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.session_snapshot import SessionSnapshot, token_scope_parts
 from daimon.core.sessions import create_session
 from daimon.core.shared_threads import shared_owner, shared_slot
 from daimon.core.stores import (
@@ -84,7 +86,7 @@ from daimon.testing.sim.vaults import Vaults
 from mux.testing.drivers.anthropic.ma import NotHandled
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import delete, event, func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.util import await_only
 
 from .test_github_grant_reader_contract import ROOT, _modules, _relevant_source
@@ -364,12 +366,10 @@ async def mcp_session(world: World) -> str:
     return created.id
 
 
-async def scheduler_pass(world: World) -> list[tuple[int, tuple[int, ...], dict[str, str]]]:
-    """One pass, access check due; returns the mints it made."""
-    start = len(world.github.mints)
+async def refresh_sessions(world: World, sm: async_sessionmaker[AsyncSession]) -> None:
     await scheduler._refresh_github_app_sessions(
         world.deps.anthropic,
-        world.sm,
+        sm,
         settings=Settings.model_validate(
             {
                 "database": DatabaseSettings(
@@ -380,6 +380,12 @@ async def scheduler_pass(world: World) -> list[tuple[int, tuple[int, ...], dict[
         ),
         fernet=world.fernet,
     )
+
+
+async def scheduler_pass(world: World) -> list[tuple[int, tuple[int, ...], dict[str, str]]]:
+    """One pass, access check due; returns the mints it made."""
+    start = len(world.github.mints)
+    await refresh_sessions(world, world.sm)
     assert scheduler._app_refresh_failures == {}, "no swallowed error"
     assert scheduler._last_app_access_checks, "the session was checked, not skipped"
     return world.github.mints[start:]
@@ -1462,26 +1468,12 @@ async def test_moved_repository_is_not_renewed_again_when_its_answer_lapses(
     )
 
 
-async def test_token_revoked_during_a_partial_renewal_is_not_kept(
-    world: World, fresh_scheduler: None
-) -> None:
-    session_id = await three_with_first_revoked(world)
-    start = len(world.github.mints)
+async def lose_third_repo_grant(sm: async_sessionmaker[AsyncSession]) -> None:
+    async with sm.begin() as db:
+        await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R3))
 
-    async def lose_grant(sm: async_sessionmaker[AsyncSession]) -> None:
-        async with sm.begin() as db:
-            await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R3))
 
-    async def sweep(sm: async_sessionmaker[AsyncSession]) -> None:
-        await scheduler._sweep_github_app_tokens(sm, fernet=world.fernet)
-
-    with (
-        before_statement(world, [RENEWAL_STARTS], lose_grant),
-        before_statement(world, [RENEWAL_STARTS, READS_TOKENS, READS_TOKENS], sweep),
-    ):
-        turn = await world.turn()
-
-    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+async def assert_only_the_second_installation_went(world: World, session_id: str) -> None:
     assert [scope[:3] for scope in (await world.snapshot()).token_scopes] == [
         (I1, 0, (R2,)),
         (I3, 0, (R9,)),
@@ -1493,7 +1485,237 @@ async def test_token_revoked_during_a_partial_renewal_is_not_kept(
     assert world.secrets() == {"GH_TOKEN_I771_0": "token-771-4", "GH_TOKEN_I773_0": "token-773-3"}
     assert await world.due(session_id) == ((), False)
     assert await scheduler_pass(world) == []
-    assert world.github.mints[start:] == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+    assert [mint[0] for mint in world.github.mints] == [I1, I2, I3, I1]
+
+
+async def test_token_revoked_during_a_partial_renewal_is_not_kept(
+    world: World, fresh_scheduler: None
+) -> None:
+    session_id = await three_with_first_revoked(world)
+
+    async def sweep(sm: async_sessionmaker[AsyncSession]) -> None:
+        await scheduler._sweep_github_app_tokens(sm, fernet=world.fernet)
+
+    # The renewal alone: a turn holds the session's fence, so the sweep waits for it.
+    with (
+        before_statement(world, [RENEWAL_STARTS], lose_third_repo_grant),
+        before_statement(world, [RENEWAL_STARTS, READS_TOKENS, READS_TOKENS], sweep),
+    ):
+        await world.rotate(session_id, installation_ids=(I1,))
+
+    assert world.github.mints[3:] == [(I1, (R2,), dict(WRITE_PERMISSIONS))]
+    await assert_only_the_second_installation_went(world, session_id)
+
+
+async def routed(world: World, session_id: str) -> uuid.UUID:
+    """Attach the session's tokens to a router session."""
+    async with world.sm.begin() as db:
+        record, _ = await github_router_sessions.create(
+            db,
+            tenant_id=world.tenant.id,
+            agent_id=world.agent_id,
+            account_id=world.account.id,
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+            ma_session_id=session_id,
+        )
+        await db.execute(
+            update(GitHubIssuedToken)
+            .where(GitHubIssuedToken.session_id == session_id)
+            .values(router_session_id=record.id)
+        )
+    return record.id
+
+
+@contextmanager
+def overlapping(
+    first: AsyncEngine,
+    pause_at: list[str],
+    second: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    start: Callable[[], Awaitable[Any]],
+    started: list[asyncio.Future[Any]],
+) -> Iterator[None]:
+    """Pause `first` at a statement until the second attempt to acquire the session lock."""
+    left = list(pause_at)
+    waiting = asyncio.Event()
+    attempts: list[str] = []
+
+    def pause(
+        _connection: Any, _cursor: Any, statement: str, _values: Any, _context: Any, _many: bool
+    ) -> None:
+        if left and left[0] in " ".join(statement.split()):
+            left.pop(0)
+            if not left:
+                await_only(run_second())
+
+    async def run_second() -> None:
+        started.append(asyncio.ensure_future(start()))
+        second_attempt = asyncio.create_task(waiting.wait())
+        await asyncio.wait({started[0], second_attempt}, return_when=asyncio.FIRST_COMPLETED)
+        second_attempt.cancel()
+        assert waiting.is_set() and not started[0].done()
+
+    def fence(
+        _connection: Any, _cursor: Any, _statement: str, values: Any, _context: Any, _many: bool
+    ) -> None:
+        if started and "session_mutation:" in str(values):
+            attempts.append(str(values))
+            if len(attempts) == 2:
+                waiting.set()
+
+    def no_jitter(_low: float, _high: float) -> float:
+        return 0.0
+
+    monkeypatch.setattr(random, "uniform", no_jitter)
+    event.listen(first.sync_engine, "before_cursor_execute", pause)
+    event.listen(second.sync_engine, "before_cursor_execute", fence)
+    try:
+        yield
+        assert left == [], "the first renewal was paused"
+    finally:
+        event.remove(first.sync_engine, "before_cursor_execute", pause)
+        event.remove(second.sync_engine, "before_cursor_execute", fence)
+
+
+async def usable(world: World, session_id: str, router_session_id: uuid.UUID) -> dict[int, str]:
+    """Compare decrypted router candidates with the vault, record and current rows."""
+    async with world.sm() as db:
+        served = await load_usable_rows(db, router_session_id, fernet=world.fernet)
+    current = await world.current(session_id)
+    recorded = {scope[4] for scope in map(token_scope_parts, (await world.snapshot()).token_scopes)}
+    assert recorded == {str(row.token_id) for row in current} == {str(t.token_id) for t in served}
+    assert world.secrets() == {f"GH_TOKEN_I{t.installation_id}_0": t.token for t in served}
+    return {token.installation_id: token.token for token in served}
+
+
+@pytest.mark.parametrize(
+    "pause_at",
+    [
+        [RENEWAL_STARTS, READS_TOKENS, READS_TOKENS],
+        [RENEWAL_STARTS, READS_TOKENS, "INSERT INTO github_issued_tokens"],
+    ],
+    ids=["before-second-read", "before-mint"],
+)
+async def test_scheduler_renewal_waits_for_the_turns_partial_renewal(
+    world: World, monkeypatch: pytest.MonkeyPatch, fresh_scheduler: None, pause_at: list[str]
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    router_session_id = await routed(world, session_id)
+    start = len(world.github.mints)
+    engine = world.sm.kw["bind"]
+    other = sibling_nullpool_engine(engine)
+    passes: list[asyncio.Future[Any]] = []
+    try:
+        other_sm = async_sessionmaker(other, expire_on_commit=False)
+        with overlapping(
+            engine, pause_at, other, monkeypatch, lambda: refresh_sessions(world, other_sm), passes
+        ):
+            turn = await world.turn()
+            await passes[0]
+    finally:
+        await asyncio.gather(*passes, return_exceptions=True)
+        await other.dispose()
+
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+    assert scheduler._app_refresh_failures == {}
+    assert session_id in scheduler._last_app_access_checks
+    # The pass read the session again after the turn: nothing was left to renew.
+    assert [mint[0] for mint in world.github.mints[start:]] == [I1]
+    assert await usable(world, session_id, router_session_id) == {
+        I1: "token-771-4",
+        I2: "token-772-2",
+        I3: "token-773-3",
+    }
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_sweep_waits_for_the_turns_partial_renewal(
+    world: World, monkeypatch: pytest.MonkeyPatch, fresh_scheduler: None
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    engine = world.sm.kw["bind"]
+    other = sibling_nullpool_engine(engine)
+    sweeps: list[asyncio.Future[Any]] = []
+    try:
+        other_sm = async_sessionmaker(other, expire_on_commit=False)
+        with (
+            before_statement(world, [RENEWAL_STARTS], lose_third_repo_grant),
+            overlapping(
+                engine,
+                [RENEWAL_STARTS, READS_TOKENS, READS_TOKENS],
+                other,
+                monkeypatch,
+                lambda: scheduler._sweep_github_app_tokens(other_sm, fernet=world.fernet),
+                sweeps,
+            ),
+        ):
+            turn = await world.turn()
+            await sweeps[0]
+    finally:
+        await asyncio.gather(*sweeps, return_exceptions=True)
+        await other.dispose()
+
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+    [lost] = [row for row in await world.rows(session_id) if row.installation_id == I2]
+    assert lost.status == "revoked"
+    assert lost.superseded_at is not None, "the turn retired it before the sweep closed it"
+    await assert_only_the_second_installation_went(world, session_id)
+
+
+async def test_turn_that_decided_before_the_schedulers_renewal_keeps_its_replacements(
+    world: World, fresh_scheduler: None
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    router_session_id = await routed(world, session_id)
+    start = len(world.github.mints)
+
+    async def renew(sm: async_sessionmaker[AsyncSession]) -> None:
+        await refresh_sessions(world, sm)
+
+    # The second fence the turn takes is the session's own, after its decision.
+    fences = ["pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock"]
+    with before_statement(world, fences, renew):
+        turn = await world.turn()
+
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+    assert [mint[0] for mint in world.github.mints[start:]] == [I1, I2, I3, I1]
+    assert await usable(world, session_id, router_session_id) == {
+        I1: "token-771-7",
+        I2: "token-772-5",
+        I3: "token-773-6",
+    }
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_turn_waits_for_the_schedulers_renewal_and_reuses_it(
+    world: World, monkeypatch: pytest.MonkeyPatch, fresh_scheduler: None
+) -> None:
+    session_id = await three_with_first_revoked(world)
+    router_session_id = await routed(world, session_id)
+    start = len(world.github.mints)
+    engine = world.sm.kw["bind"]
+    other = sibling_nullpool_engine(engine)
+    turns: list[asyncio.Future[PreparedTurn]] = []
+    pause_at = [RENEWAL_STARTS, "INSERT INTO github_issued_tokens"]
+    try:
+        other_sm = async_sessionmaker(other, expire_on_commit=False)
+        with overlapping(other, pause_at, engine, monkeypatch, world.turn, turns):
+            await refresh_sessions(world, other_sm)
+            turn = await turns[0]
+    finally:
+        await asyncio.gather(*turns, return_exceptions=True)
+        await other.dispose()
+
+    assert scheduler._app_refresh_failures == {}
+    # The turn decided again after the pass: nothing was left to renew.
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ())
+    assert [mint[0] for mint in world.github.mints[start:]] == [I1, I2, I3]
+    assert await usable(world, session_id, router_session_id) == {
+        I1: "token-771-4",
+        I2: "token-772-5",
+        I3: "token-773-6",
+    }
+    assert await world.due(session_id) == ((), False)
 
 
 async def test_lost_access_restored_by_a_failed_turn_start_renewal_ends_at_the_next_turn(
