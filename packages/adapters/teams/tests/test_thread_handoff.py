@@ -293,6 +293,29 @@ async def test_a_busy_refusal_names_a_takeover_only_when_the_agent_changes(
     assert actions == ()
 
 
+@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
+async def test_queued_work_refused_for_changed_access_is_not_told_to_send_again(
+    db_session_factory: async_sessionmaker[AsyncSession], reason: str
+) -> None:
+    """Its dispatcher tries queued work again: a second copy from the person would be answered
+    too."""
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    busy = SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC))
+    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+        busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT, queued=True
+    )
+    assert text == (
+        "Agent takes over from your next message here.\n"
+        "The message I'm working on now finishes with me."
+    )
+    assert actions == ()
+
+
 async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
