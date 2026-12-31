@@ -1,7 +1,7 @@
 {
   "description": [
     "Make one change that gives others access, publishes, or reaches other people (Google",
-    "Drive sharing, Google Calendar events with guests, LinkedIn posts, HubSpot records) that a",
+    "Drive sharing, Google Calendar events with guests, public posts, CRM records) that a",
     "Daimon prepared.",
     "",
     "Pass ``change``, ``request`` and ``details`` exactly as Daimon gave them. Only for a",
