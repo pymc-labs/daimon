@@ -1870,13 +1870,18 @@ async def test_accept_without_replay_names_the_record_another_call_stored(
 
 
 @pytest.mark.parametrize("moment", ["before_service", "before_store"])
+@pytest.mark.parametrize("change", ["workflow", "mailbox"])
 @pytest.mark.parametrize(
     ("people", "kind"),
     [(("42",), "legal"), ((), "legal"), ((), None)],
     ids=["named", "unnamed", "ordinary"],
 )
 async def test_a_replaced_configuration_refuses_a_waiting_step_decision_for_now(
-    decision_store: IntakeStore, people: tuple[str, ...], kind: str | None, moment: str
+    decision_store: IntakeStore,
+    people: tuple[str, ...],
+    kind: str | None,
+    change: str,
+    moment: str,
 ) -> None:
     store = decision_store
     config, credentials = await store.configuration()
@@ -1887,10 +1892,13 @@ async def test_a_replaced_configuration_refuses_a_waiting_step_decision_for_now(
     await _main_record_discovered(store, config, source.message_id)
 
     async def replace_configuration(_: AsyncSession | None = None) -> None:
-        # The mailbox stays: only the workflow the configuration admits is another.
+        replaced = (
+            {"workflow_id": uuid4()}
+            if change == "workflow"
+            else {"gmail_mailbox": "new@example.test"}
+        )
         await store.configure(
-            config.model_copy(update={"workflow_id": uuid4(), "revision": config.revision + 1}),
-            credentials,
+            config.model_copy(update={**replaced, "revision": config.revision + 1}), credentials
         )
 
     if moment == "before_service":
