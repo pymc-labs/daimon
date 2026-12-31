@@ -61,7 +61,7 @@ from mux.drivers.gemini.transport import (
     SelfHostedTransport,
     Transport,
 )
-from mux.drivers.gemini.usage import estimate
+from mux.drivers.gemini.usage import estimate, observation_from_interaction, running_usage
 from mux.errors import UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE as PROFILE
 from mux.state.store import StateStore
@@ -244,5 +244,7 @@ __all__ = [
     "configured_transport",
     "downscoped_storage_token",
     "native_server_name",
+    "observation_from_interaction",
+    "running_usage",
     "verify_retained_deployments",
 ]

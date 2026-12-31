@@ -79,8 +79,8 @@ from mux.drivers.gemini import (
     Transport,
     compile_agent,
     compile_environment,
+    observation_from_interaction,
 )
-from mux.drivers.gemini.usage import observation_from_interaction
 from mux.errors import ContinuityLost, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS
 from mux.state.store import StateStore

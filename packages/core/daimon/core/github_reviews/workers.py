@@ -25,8 +25,13 @@ from daimon.core.pricing import UsageTokens, provider_cost_of_bucket, provider_p
 from daimon.core.stores.github_asks import RunCost, Step
 from mux.contracts.completions import CompletionResult, Completions
 from mux.contracts.ids import Scope
-from mux.drivers.gemini import BASE_AGENT, OUTCOMES, EnvironmentTransport, Transport
-from mux.drivers.gemini.usage import running_usage
+from mux.drivers.gemini import (
+    BASE_AGENT,
+    OUTCOMES,
+    EnvironmentTransport,
+    Transport,
+    running_usage,
+)
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE
 from pydantic import JsonValue
