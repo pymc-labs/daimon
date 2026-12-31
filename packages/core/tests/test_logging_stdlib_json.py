@@ -9,12 +9,14 @@ import logging
 import re
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 import structlog
+from daimon.core import lead_intake_service
+from daimon.core.content_free_logs import marked
 from daimon.core.logging_setup import (
     ERROR_TEXT_LIMIT,
     clear_process_state,
@@ -620,3 +622,83 @@ def test_any_non_json_handler_on_the_fastmcp_logger_is_replaced(
     record = json.loads(line)
     assert record["event"] == "Error calling tool 'x'"
     assert record["exception"][0]["exc_type"] == "OSError"
+
+
+def test_marked_log_keeps_declared_mail_refusal_code(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        lead_intake_service.SubmitRefused("classification_unknown").code == "classification_unknown"
+    )
+    configure_log_level("INFO")
+    log = structlog.get_logger()
+    with marked():
+        for code in ("classification_unknown", "PRIVATE_MAIL_MARKER_93a8"):
+            log.warning(
+                "lead_intake.submit_refused", code=code, fields=["thread_content"], frames="x"
+            )
+    known, unknown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert known["event"] == "lead_intake.submit_refused"
+    assert known["code"] == "classification_unknown"
+    assert "fields" not in known and "frames" not in known
+    assert unknown["code"] == "[content withheld]"
+
+
+def _safe_declaration_sites(source: str) -> list[bool]:
+    """Record whether every use is a direct, unaliased top-level call."""
+    import ast
+
+    module = ast.parse(source)
+    top_level = {
+        node.value.func
+        for node in module.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+    }
+    sites: list[bool] = []
+    for node in ast.walk(module):
+        if isinstance(node, ast.Name) and node.id == "declare_safe":
+            sites.append(node in top_level)
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "declare_safe"
+            or isinstance(node, ast.alias)
+            and node.name == "declare_safe"
+            and node.asname
+        ):
+            sites.append(False)
+    return sites
+
+
+def test_safe_log_values_are_declared_only_by_lead_intake() -> None:
+    from pathlib import Path
+
+    from daimon.core.content_free_logs import declare_safe
+
+    with pytest.raises(ValueError):
+        declare_safe(["Has Space"])
+
+    def sites_by_file(sources: Iterable[tuple[str, str]]) -> dict[str, list[bool]]:
+        return {
+            name: sites
+            for name, source in sources
+            if "declare_safe" in source and (sites := _safe_declaration_sites(source))
+        }
+
+    packages = Path(__file__).resolve().parents[2]
+    sources = (
+        (path.relative_to(packages).as_posix(), path.read_text())
+        for path in packages.glob("**/daimon/**/*.py")
+    )
+    expected = {"core/daimon/core/lead_intake_service.py": [True]}
+    assert sites_by_file(sources) == expected
+    for source in (
+        "from daimon.core.content_free_logs import declare_safe as add\nadd(['mail.text'])",
+        "def add(text):\n    declare_safe([text])",
+        "logs.declare_safe(['mail.text'])",
+        "add = declare_safe\nadd(['mail.text'])",
+    ):
+        assert _safe_declaration_sites(source) == [False]
+    other = "core/daimon/core/another_caller.py"
+    assert sites_by_file([(other, "declare_safe(['mail.text'])")]) == {other: [True]}

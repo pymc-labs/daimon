@@ -18,6 +18,7 @@ from uuid import UUID
 
 import httpx
 import structlog
+from daimon.core.content_free_logs import declare_safe
 from daimon.core.db_transient import database_failure_passes, sqlstate
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
@@ -285,6 +286,27 @@ _KNOWN_CODES: frozenset[str] = frozenset(
 )
 
 
+declare_safe(
+    frozenset(_REFUSALS)
+    | _KNOWN_CODES
+    | {"lead_intake.submit_refused", "lead_intake.refused", "lead_intake.failure_not_recorded"}
+)
+
+NOT_TAKEN: Final = (
+    "Lead intake could not take this mail just now, and the mail stays undecided for the next run."
+)
+NOT_TAKEN_RECORDED: Final = (
+    "Lead intake could not take this mail just now; this is recorded, and the mail stays undecided"
+    " for the next run."
+)
+FIXED_SENTENCES: Final[frozenset[str]] = frozenset(_REFUSALS.values()) | {
+    REFUSED_OTHERWISE,
+    READ_RULE_REFUSED,
+    NOT_TAKEN,
+    NOT_TAKEN_RECORDED,
+}
+
+
 class SubmitRefused(Exception):
     """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`.
     `passing`: a provider, the network or a check failed for now, so another try may pass.
@@ -308,12 +330,7 @@ class SubmitRefused(Exception):
                 "tool describes, then submit again."
             )
         else:
-            self.sentence = _REFUSALS.get(
-                code,
-                "Lead intake could not take this mail just now"
-                + ("; this is recorded" if recorded else "")
-                + ", and the mail stays undecided for the next run.",
-            )
+            self.sentence = _REFUSALS.get(code, NOT_TAKEN_RECORDED if recorded else NOT_TAKEN)
         super().__init__(self.sentence)
 
 

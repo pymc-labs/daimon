@@ -155,6 +155,7 @@ _DIAGNOSTIC_FIELDS = frozenset(
         "error_class",
         "turn_error_kind",
         "kind",
+        "code",
         "cause",
         "causes",
         "count",

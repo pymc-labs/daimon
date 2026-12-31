@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Final
 from uuid import UUID
@@ -47,12 +48,24 @@ SAFE_DIAGNOSTICS: Final = frozenset(profile.provider for profile in PROFILES.val
 )
 
 
+_DECLARED: set[str] = set()
+_DIAGNOSTIC_CODE: Final = re.compile(r"[a-z][a-z0-9_.]{2,63}")
+
+
+def declare_safe(values: Iterable[str]) -> None:
+    """Register fixed diagnostic codes from application source."""
+    for value in values:
+        if _DIAGNOSTIC_CODE.fullmatch(value) is None:
+            raise ValueError(f"Invalid diagnostic code: {value!r}")
+        _DECLARED.add(value)
+
+
 def diagnostic_value(value: object) -> object:
     """Only closed shapes survive a marked diagnostic, regardless of field name."""
     if type(value) in (bool, int, float) or isinstance(value, UUID):
         return value
     if isinstance(value, str):
-        if value in SAFE_DIAGNOSTICS:
+        if value in SAFE_DIAGNOSTICS or value in _DECLARED:
             return value
         try:
             identifier = UUID(value)

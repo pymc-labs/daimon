@@ -1124,6 +1124,86 @@ async def test_a_mail_step_tool_error_keeps_its_text_out_of_logs_and_error_repor
     assert marker not in transport.rendered()
 
 
+async def test_a_marked_deciding_step_still_reads_its_tools_fixed_words(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge
+) -> None:
+    marker = "PRIVATE_MAIL_MARKER_91f4b"
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    decides = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Decide this mail.",
+        "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+        "session": "fresh",
+        "skills": ["lead-intake"],
+        "untrusted_waiver": "Each mail is decided alone.",
+    }
+    flow_id = await _bind_flow(world, owner, decides, A, "mails", "mail")
+    config, _ = await world.store.configuration()
+    mail = world.store.source_digest(config, "m-own")
+    edge.messages["m-own"] = NEWSLETTER + marker
+    await world.store.record_discovered(config, ["m-own"], uuid.uuid4())
+
+    def mark_step() -> None:
+        claims = jwt.decode(world.tokens["step"], SECRET, algorithms=["HS256"])
+        world.tokens["step"] = jwt.encode(
+            {**claims, CONTENT_FREE_CLAIM: True}, SECRET, algorithm="HS256"
+        )
+
+    async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": mail}]}) as (
+        _,
+        _,
+        attempt,
+    ):
+        mark_step()
+        call = {"mail": mail, "step": str(attempt.id)}
+        draft = {"classification": "other", "reason": "ordinary"}
+        assert await world.mcp("step", "lead_intake_decide", **call, draft=draft) == (
+            True,
+            "Read this mail with lead_intake_read_source first, and pass the"
+            " `read` value it returns.",
+        )
+        refused, text = await world.mcp("step", "lead_intake_read_source", **call)
+        assert not refused and marker in text
+        call["read"] = json.loads(text)["read"]
+        assert await world.mcp(
+            "step", "lead_intake_decide", **call, draft={**draft, "reason": [marker]}
+        ) == (True, "Tool call failed (ToolError).")
+
+        async def gone(path: str) -> None:
+            if path == "messages/m-own":
+                request = httpx.Request("GET", "https://gmail.googleapis.com/")
+                raise httpx.HTTPStatusError(marker, request=request, response=httpx.Response(404))
+
+        edge.before = gone
+        edge.sent.clear()
+        assert await world.mcp("step", "lead_intake_decide", **call, draft=draft) == (
+            True,
+            "This mail can no longer be decided here. The step has ended.",
+        )
+        assert ("GET", "messages/m-own", {"format": "raw"}, None) in edge.sent
+
+    async with _running_step(world, flow_id, owner, "step", {"mails": [{"mail": mail}]}) as (
+        _,
+        _,
+        attempt,
+    ):
+        mark_step()
+
+        async def broken(path: str) -> None:
+            if path == "messages/m-own":
+                raise RuntimeError(edge.messages["m-own"])
+
+        edge.before = broken
+        edge.sent.clear()
+        refused, text = await world.mcp(
+            "step", "lead_intake_read_source", mail=mail, step=str(attempt.id)
+        )
+        assert refused and marker not in text
+        assert ("GET", "messages/m-own", {"format": "raw"}, None) in edge.sent
+
+
 async def test_an_ordinary_chat_calling_the_mail_read_tool_keeps_ordinary_logs(
     sessions: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,

@@ -282,3 +282,72 @@ def test_every_lead_intake_tool_says_its_refusals_in_words() -> None:
     assert len(tools) >= 9, [t.name for t in tools]
     for tool in tools:
         assert "_in_words()" in ast.unparse(tool), f"{tool.name} says refusals as codes"
+
+
+def test_mail_tools_declare_every_fixed_reply() -> None:
+    import ast
+    import inspect
+
+    from daimon.adapters.mcp.tools import lead_intake
+
+    def texts(node: ast.expr, assignments: dict[str, list[ast.expr]]) -> set[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.Name):
+            value = getattr(lead_intake, node.id, None)
+            if isinstance(value, str):
+                return {value}
+            return {text for value in assignments[node.id] for text in texts(value, assignments)}
+        if isinstance(node, ast.IfExp):
+            return texts(node.body, assignments) | texts(node.orelse, assignments)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return {
+                left + right
+                for left in texts(node.left, assignments)
+                for right in texts(node.right, assignments)
+            }
+        if isinstance(node, ast.JoinedStr):
+            combined = {""}
+            for part in node.values:
+                combined = {left + right for left in combined for right in texts(part, assignments)}
+            return combined
+        if (
+            isinstance(node, ast.FormattedValue)
+            and node.conversion == -1
+            and node.format_spec is None
+        ):
+            return texts(node.value, assignments)
+        raise AssertionError(f"Unresolved reply: {ast.unparse(node)}")
+
+    targets = {"lead_intake_read_source", "lead_intake_decide", "_mail_args", "_GuardedMailTool"}
+    found: set[str] = set()
+    for target in ast.walk(ast.parse(inspect.getsource(lead_intake))):
+        if not isinstance(target, (ast.AsyncFunctionDef, ast.FunctionDef, ast.ClassDef)):
+            continue
+        if target.name not in targets:
+            continue
+        found.add(target.name)
+        nodes = list(ast.walk(target))
+        assignments = {
+            name.id: [
+                node.value
+                for node in nodes
+                if isinstance(node, ast.Assign) and name in node.targets
+            ]
+            for name in nodes
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+        }
+
+        for node in nodes:
+            if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+                continue
+            if not isinstance(node.exc.func, ast.Name) or node.exc.func.id != "ToolError":
+                continue
+            (arg,) = node.exc.args
+            if ast.unparse(arg) == "exc.sentence":
+                continue
+            values = texts(arg, assignments)
+            assert values
+            replies = {lead_intake.refusal_words(value) or value for value in values}
+            assert replies <= lead_intake.MAIL_TOOL_REPLIES, (target.name, replies)
+    assert found == targets

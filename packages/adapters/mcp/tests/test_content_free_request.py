@@ -29,7 +29,10 @@ from daimon.adapters.mcp.middleware.content_free_request import (
     ContentFreeRequest,
     ContentFreeRequestError,
 )
-from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
+from daimon.adapters.mcp.middleware.content_free_tool_reply import (
+    ContentFreeFastMCP,
+    offer_fixed_reply,
+)
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
@@ -591,6 +594,7 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
     signed, ordinary = _token(marked=True), _token(marked=False)
     mcp = ContentFreeFastMCP(
         name="reply-test",
+        fixed_replies=frozenset({"Read this first."}),
         auth=StaticTokenVerifier(
             tokens={
                 signed: {"sub": "caller", "client_id": "test"},
@@ -603,14 +607,89 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
     async def explicit_error() -> str:  # pyright: ignore[reportUnusedFunction]
         raise ToolError(f"tool quoted {marker}")
 
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def fixed_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        offer_fixed_reply("Read this first.")
+        raise ToolError("Read this first.")
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def quoted_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        offer_fixed_reply(f"tool quoted {marker}")
+        raise ToolError(f"tool quoted {marker}")
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def success() -> str:  # pyright: ignore[reportUnusedFunction]
+        offer_fixed_reply("Read this first.")
+        return "ok"
+
     app = ContentFreeRequest(mcp.http_app(), secret=SECRET.encode())  # pyright: ignore[reportArgumentType]
-    marked_reply = await call_mcp_tool(app, token=signed, name="explicit_error", arguments={})
-    ordinary_reply = await call_mcp_tool(app, token=ordinary, name="explicit_error", arguments={})
-    assert marked_reply["result"]["content"] == [
-        {"type": "text", "text": "Tool call failed (ToolError)."}
-    ]
-    assert marked_reply["result"]["isError"] is True
-    assert marker in json.dumps(ordinary_reply)
+    for name, marked_text, ordinary_text in (
+        (
+            "explicit_error",
+            "Tool call failed (ToolError).",
+            "tool quoted PRIVATE_MAIL_MARKER_5d91a",
+        ),
+        ("fixed_error", "Read this first.", "Read this first."),
+        ("quoted_error", "Tool call failed (ToolError).", "tool quoted PRIVATE_MAIL_MARKER_5d91a"),
+    ):
+        for token, text in ((signed, marked_text), (ordinary, ordinary_text)):
+            reply = await call_mcp_tool(app, token=token, name=name, arguments={})
+            result = cast("dict[str, object]", reply["result"])
+            assert result["content"] == [{"type": "text", "text": text}]
+            assert result["isError"] is True
+
+    reply = await call_mcp_tool(app, token=signed, name="success", arguments={})
+    result = cast("dict[str, object]", reply["result"])
+    assert result["content"] == [{"type": "text", "text": "ok"}]
+    assert result.get("isError", False) is False
+
+
+async def test_fixed_tool_reply_does_not_carry_to_the_next_call_on_one_connection() -> None:
+    signed = _token(marked=True)
+    mcp = ContentFreeFastMCP(
+        name="reply-scope-test",
+        fixed_replies=frozenset({"Read this first."}),
+        auth=StaticTokenVerifier(tokens={signed: {"sub": "caller", "client_id": "test"}}),
+    )
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def fixed_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        offer_fixed_reply("Read this first.")
+        raise ToolError("Read this first.")
+
+    @mcp.tool  # pyright: ignore[reportArgumentType]
+    async def quoted_error() -> str:  # pyright: ignore[reportUnusedFunction]
+        raise ToolError("tool quoted PRIVATE_MAIL_MARKER_68b87")
+
+    app = ContentFreeRequest(mcp.http_app(), secret=SECRET.encode())  # pyright: ignore[reportArgumentType]
+    transport = httpx.ASGITransport(app=app)
+    headers = {**INIT_HEADERS, "Authorization": f"Bearer {signed}"}
+    async with (
+        asgi_lifespan(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        initialized = await client.post("/mcp", json=INIT_BODY, headers=headers)
+        assert initialized.status_code == 200
+        headers["Mcp-Session-Id"] = initialized.headers["mcp-session-id"]
+        for call_id, name, text in (
+            (2, "fixed_error", "Read this first."),
+            (3, "quoted_error", "Tool call failed (ToolError)."),
+        ):
+            response = await client.post(
+                "/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": {}},
+                },
+            )
+            assert response.status_code == 200
+            reply = parse_jsonrpc_response(response)
+            result = cast("dict[str, object]", reply["result"])
+            assert result["isError"] is True
+            assert result["content"] == [{"type": "text", "text": text}]
 
 
 async def test_reply_mark_is_scoped_to_each_verified_request_on_one_connection() -> None:
