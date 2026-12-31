@@ -1,0 +1,1 @@
+- **Stored notes stay in place when an agent moves.** Switching an agent to or from self-hosted keeps its stored notes where they are. The move receipt lists skill changes.

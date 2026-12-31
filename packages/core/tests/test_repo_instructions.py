@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
 from daimon.core.context_prompt import FRAGMENT_MARKER
 from daimon.core.repo_instructions import (
     MAX_FILE_CHARS,
@@ -120,3 +121,16 @@ async def test_the_snapshot_when_a_block_was_sent_then_it_hashes_the_agents_own_
     assert without_repo_instructions(sent) == own, "taking the block off restores the prompt"
     snapshot = snapshot_from_retrieved_session(ma_session(agent=ma_session_agent(system=sent)))
     assert snapshot.system_sha256 == hash_system(own), "the next turn finds no drift"
+
+
+async def test_repo_guidance_preserves_an_existing_memory_off_prompt_hash() -> None:
+    own = f"{SAFETY_BLOCK}\n\nOwn.\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    block = await _block(_file("Use uv."), system=own)
+    snapshot = snapshot_from_retrieved_session(
+        ma_session(agent=ma_session_agent(system=with_repo_instructions(own, block)))
+    )
+    assert (
+        snapshot.system_sha256 == "a856e6cb7069c60a6f0241b5cc97fa0457139e2d69aabd243cb8c699dfa2862c"
+    )
+    assert "saved repository memory come before it." in block
+    assert "it comes before your own memory" not in block

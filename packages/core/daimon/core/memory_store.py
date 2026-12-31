@@ -149,7 +149,7 @@ class AnthropicMemoryStore:
 class SelfHostedMemoryStore:
     """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic.
 
-    A write is refused once a convert archives the store, past the store's caps
+    A write is refused once the store is archived, past the store's caps
     (`check_room`), and for a personal store (`account_id`) once its person is erased; it
     holds off an erasure until it commits.
     """
@@ -160,12 +160,8 @@ class SelfHostedMemoryStore:
         tenant_id: uuid.UUID,
         store_id: uuid.UUID,
         account_id: uuid.UUID | None = None,
-        *,
-        capped: bool = True,
     ) -> None:
-        """`capped` False only for a convert's copy (`memory_carry`), which keeps it all."""
         self._session_factory = session_factory
-        self._capped = capped
         self._tenant_id = tenant_id
         self._store_id = store_id
         self._account_id = account_id
@@ -180,7 +176,6 @@ class SelfHostedMemoryStore:
             store_id=self._store_id,
             content=content,
             replacing=None if replacing is None else uuid.UUID(replacing),
-            capped=self._capped,
         )
 
     async def records(self) -> list[MemoryRecord]:
@@ -242,7 +237,6 @@ async def selfhosted_store(
     scope: str,
     create: bool = False,
     account_id: uuid.UUID | None = None,
-    capped: bool = True,
     settings: Settings | None = None,
 ) -> SelfHostedMemoryStore | None:
     """The agent's live Daimon store at `scope`; with `create`, made on first use.
@@ -272,4 +266,4 @@ async def selfhosted_store(
             )
     if store_id is None:
         return None
-    return SelfHostedMemoryStore(session_factory, tenant_id, store_id, account_id, capped=capped)
+    return SelfHostedMemoryStore(session_factory, tenant_id, store_id, account_id)

@@ -586,10 +586,10 @@ async def _resolve(
                     return record.ref.id
             raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
 
-    # 1. cached_id liveness probe
+    # 1. cached_id liveness probe. A live one answers for its caller only: another live
+    # agent may share the name, so it never becomes the name's cached answer.
     if cached_id is not None:
         if await liveness(client, cached_id, tenant_id):
-            cache[key] = cached_id
             return cached_id
         cache.pop(key, None)
 

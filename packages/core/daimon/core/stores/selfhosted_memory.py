@@ -103,14 +103,11 @@ async def check_room(
     store_id: uuid.UUID,
     content: str,
     replacing: uuid.UUID | None = None,
-    capped: bool = True,
 ) -> None:
-    """Refuse a write of `content` (in place of memory `replacing`) to an archived store, or,
-    when `capped`, one that grows the store past a cap: a store a convert carried over its caps
-    (`memory_carry`) still takes edits and deletes that do not grow it.
+    """Refuse writes to archived stores and writes that grow a store past its caps.
 
-    Locks the store's row until commit, so concurrent writers are counted one at a time and
-    none writes once a convert archives the store.
+    A store already over its caps still takes edits and deletes that do not grow it.
+    Lock the store's row until commit to count concurrent writers one at a time.
     """
     archived = await session.scalar(
         select(SelfHostedMemoryStore.archived_at)
@@ -119,8 +116,6 @@ async def check_room(
     )
     if archived is not None:
         raise MemoryWriteRefused("This memory moved with its agent; view it again and retry.")
-    if not capped:
-        return
     length = func.octet_length(SelfHostedMemory.content)
     count, size, old = (
         await session.execute(
@@ -254,37 +249,6 @@ async def archive_stores_for_agent(
         .returning(SelfHostedMemoryStore.id)
     )
     return len(result.all())
-
-
-async def archive_store(
-    session: AsyncSession, *, tenant_id: uuid.UUID, store_id: uuid.UUID
-) -> None:
-    """Stamp the store archived: never used again, still erased with its person."""
-    await session.execute(
-        update(SelfHostedMemoryStore)
-        .where(
-            SelfHostedMemoryStore.tenant_id == tenant_id,
-            SelfHostedMemoryStore.id == store_id,
-            SelfHostedMemoryStore.archived_at.is_(None),
-        )
-        .values(archived_at=func.now())
-    )
-
-
-async def list_live_stores_for_agent(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
-) -> list[tuple[str, uuid.UUID | None, uuid.UUID]]:
-    """Each live store of the agent as `(scope, account_id, store_id)`."""
-    rows = await session.execute(
-        select(
-            SelfHostedMemoryStore.scope, SelfHostedMemoryStore.account_id, SelfHostedMemoryStore.id
-        ).where(
-            SelfHostedMemoryStore.tenant_id == tenant_id,
-            SelfHostedMemoryStore.agent_id == agent_id,
-            SelfHostedMemoryStore.archived_at.is_(None),
-        )
-    )
-    return list(rows.tuples())
 
 
 async def list_live_personal_stores(
