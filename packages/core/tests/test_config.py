@@ -2523,7 +2523,7 @@ def test_reviewed_memory_repositories_default_empty_and_read_a_json_list(
         ('["acme/notes"]', ("acme/notes",)),
         ('[" Acme/Notes "]', ("Acme/Notes",)),
         ('["a-b/c.d_e-f", "x/y"]', ("a-b/c.d_e-f", "x/y")),
-        ('["a_b.c/' + "n" * 100 + '"]', ("a_b.c/" + "n" * 100,)),
+        ('["mona-cat_octo/' + "n" * 100 + '"]', ("mona-cat_octo/" + "n" * 100,)),
         ("[]", ()),
     ],
 )
@@ -2553,6 +2553,8 @@ def test_reviewed_memory_repositories_accept_owner_name(
         "acme/.",
         "acme/..",
         "-/notes",
+        "acme./notes",
+        "github.com/acme",
         "acme/" + "n" * 101,
         "a" * 101 + "/notes",
     ],

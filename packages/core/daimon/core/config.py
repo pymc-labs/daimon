@@ -4333,7 +4333,7 @@ class SelfKnowledgeSettings(BaseModel):
     )
 
 
-_OWNER_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}")
+_OWNER_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9_.-]{1,100}")
 
 
 class RepoMemorySettings(BaseModel):
