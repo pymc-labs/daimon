@@ -111,9 +111,11 @@ A later message from an address already associated with a lead still on record j
 
 When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
 
-`lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit unreadable records; health reports aggregate counts. Every submission that stores nothing receives a reason code.
+`lead_intake_submit` records work, `lead_intake_resume` recovers it, and `lead_intake_resolve` records an authorized person's evidence and CRM choices. `lead_intake_get` and `lead_intake_list` show readable records; paginate with `after_id`. `lead_intake_health` shows totals. Submissions that store nothing return a reason code.
 
-`lead_intake_decide` ends mail steps on Managed Agents. The run view omits plan prose, arguments, output and summary; an ordinary mail’s reason stays in its intake record. The model reads mail; provider logs and later error reports are outside this limit. Other providers and self-hosted harnesses stop the step before reading mail. Both `lead_intake_read_source` and `lead_intake_decide` return the same fixed sentence for malformed arguments to every caller, preventing quoted mail content.
+`lead_intake_decide` ends the step. An ordinary mail's record keeps its reason. Run views omit plan prose, arguments, output and summary. The model reads mail. Unmarked logs and later error reports are outside this limit.
+
+The step runs on Managed Agents. Other providers, self-hosted harnesses, channels limited to themselves and isolated agents refuse before reading mail. A step whose worker was lost never continues its session: it finishes from its recorded decision or starts anew. Mail tools return fixed argument errors.
 
 Research stores up to five dossier lines.
 
@@ -126,7 +128,7 @@ Research stores up to five dossier lines.
 | A shared-inbox message needs review. | Review it in Gmail. Intake leaves it unread. |
 | A lead needs review. | Open its private thread from the notice and ask Daimon to review it. If there is no thread, use `/leads` in the configured channel. |
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
-| Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
+| Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. Undecided mail awaits the next run. |
 
 A workflow can send named recipients a private mailbox link. Check their mailbox access. Mail stays unread. Daimon keeps no intake record, text or reason.
 

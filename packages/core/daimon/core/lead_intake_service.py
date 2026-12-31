@@ -75,6 +75,7 @@ from daimon.core.stores.lead_intake import (
     IntakeStore,
     PolicyChanged,
     SettledElsewhere,
+    StepNotEnded,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -770,6 +771,8 @@ class IntakeService:
                 if settled.how == "named" and step:
                     return NamedHoldReceipt()
                 raise SubmitRefused("mail_already_settled", recorded=False) from None
+        except StepNotEnded:
+            raise  # The step's refusal, not the mail's: the caller says it.
         except Exception as exc:
             if isinstance(exc, PolicyChanged):
                 refused = SubmitRefused("policy_changed", passing=True)

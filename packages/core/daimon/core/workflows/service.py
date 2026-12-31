@@ -551,6 +551,9 @@ async def _called_specs(
 
 #: Admission's refusals in workflow words; its own errors are routine words or codes.
 _ADMIT_WORDS: Final = {
+    "mail_step_held": (
+        "it decides mail, but its channel is limited to itself. Move it to another channel."
+    ),
     "no_owner": "it has nobody to run as.",
     "tenant_not_found": "this team is gone.",
     "tenant_archived": "Daimon was removed from here.",

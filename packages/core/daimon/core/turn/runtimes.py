@@ -76,6 +76,8 @@ class HostedBackend:
     # Whether an agent's own template copy's turn credential reaches the skill loader (search
     # and `call_tool`); which row a turn runs is `runtime_manifest.template_reaches_loader`'s.
     reaches_loader: bool = False
+    #: Its session creator consumes issued mail-step terms before any send.
+    mail_session_terms: bool = False
 
 
 #: Each hosted profile's module exports `BACKEND`; Anthropic is the default path.

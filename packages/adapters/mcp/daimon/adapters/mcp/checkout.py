@@ -14,7 +14,11 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import structlog
-from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_KIND_CLAIM
+from daimon.adapters.mcp.auth.verifier import (
+    CHAT_EXECUTION_CLAIM,
+    TOKEN_KIND_CLAIM,
+    verify_unmarked,
+)
 from daimon.adapters.mcp.web_shell import render_page
 from daimon.core.admin_actions import is_checkout_credential
 from daimon.core.admin_authority import resolve_authority
@@ -54,7 +58,7 @@ def build_checkout_route(
         if not auth_header.lower().startswith("bearer "):
             return Response(status_code=401)
         token = auth_header[len("bearer ") :]
-        access: AccessToken | None = await auth.verify_token(token)
+        access: AccessToken | None = await verify_unmarked(auth, token)
         if access is None:
             return Response(status_code=401)
         # Authority and money require a human-held user credential. Every

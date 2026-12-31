@@ -94,7 +94,7 @@ from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_al
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.session_snapshot import MaSkill
-from daimon.core.sessions import create_session, mail_deciding_session_restricted
+from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.thread_models import with_model_override
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -135,6 +135,7 @@ from daimon.core.turn.unattended_capabilities import (
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_recording import WebSearchCall
+from daimon.core.workflows.step_session_terms import StepSessionTerms, require_issued
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import MuxError, ScopeViolation
@@ -191,8 +192,7 @@ class StepTurn:
     workflow_step_id: uuid.UUID
     #: Called with the session id before the first send, so a crash can reattach.
     on_session: Callable[[str], Awaitable[None]]
-    #: The mail-deciding caller offers only its two mail tools to a fresh session.
-    content_free: bool = False
+    session_terms: StepSessionTerms | None = None
     #: Reattach to the session's turn in flight (a lost worker's) instead of sending.
     resume: bool = False
     #: The turn so far, every render and at the end: the step's live activity.
@@ -201,6 +201,12 @@ class StepTurn:
     skills: Sequence[MaSkill] = ()
     #: What the step's lane held before its first turn, which the step never takes.
     before: LaneFiles = field(default_factory=lambda: LaneFiles())
+
+    def __post_init__(self) -> None:
+        if self.session_terms is not None:
+            require_issued(
+                self.session_terms, run_id=self.workflow_run_id, step_id=self.workflow_step_id
+            )
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:
@@ -593,6 +599,11 @@ async def run_turn_impl(
     """
     if tenant_id is None or account_id is None:
         raise ScopeViolation(agent_id, "headless turns require the authorized tenant/account")
+    terms = step.session_terms if step is not None else None
+    if terms is not None and session_id is not None:
+        from daimon.core.turn.errors import AdmissionDenied
+
+        raise AdmissionDenied(reason="backend_unsupported", cause="session_lost")
     turn_scope = resource_scope(
         tenant_id=str(tenant_id),
         account_id=str(account_id),
@@ -774,7 +785,7 @@ async def run_turn_impl(
             agent=with_model_override(agent, model_override),
             environment=environment,
             toolset=toolset,
-            mail_deciding=step is not None and step.content_free,
+            session_terms=terms,
             mcp_settings=mcp_settings,
             daimon_rule_tools=daimon_rule_tools,
             # Daimon's card-only actions ask here and are refused unattended.
@@ -834,19 +845,6 @@ async def run_turn_impl(
         A turn already under way (`StepTurn.resume`) keeps the vault it started with."""
         try:
             session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
-            if (
-                step is not None
-                and step.content_free
-                and not mail_deciding_session_restricted(
-                    session,
-                    public_url=str(mcp_settings.public_url)
-                    if mcp_settings is not None and mcp_settings.public_url is not None
-                    else None,
-                )
-            ):
-                from daimon.core.turn.errors import AdmissionDenied
-
-                raise AdmissionDenied(reason="backend_unsupported", cause="session_lost")
             if session.vault_ids and not (step is not None and step.resume):
                 await sync_session_vault(
                     anthropic,
@@ -887,7 +885,8 @@ async def run_turn_impl(
             await step.on_session(session.id)
         routine_memory = ""
         if (
-            session_id is None
+            terms is None
+            and session_id is None
             and repo_memory is not None
             and repo_memory.enabled  # a caller without feature settings cannot see the setup
             and memory_on

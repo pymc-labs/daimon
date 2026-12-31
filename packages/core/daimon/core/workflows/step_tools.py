@@ -30,6 +30,10 @@ from daimon.core.workflows.endings import ENGINE
 from daimon.core.workflows.graph import ancestors
 from daimon.core.workflows.runs import account_actor, key_of, node_of, spec_of
 from daimon.core.workflows.spec import AgentNode, Spec, private_steps
+from daimon.core.workflows.step_record import RECORDED as RECORDED
+from daimon.core.workflows.step_record import Recorded as Recorded
+from daimon.core.workflows.step_record import outcome as outcome
+from daimon.core.workflows.step_record import recorded as recorded
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,10 +42,8 @@ MAX_REJECTIONS: Final = 3
 BRIEF_SENT: Final = "step.brief_sent"
 #: The longest summary a step keeps: a routine's whole final reply fits, as it posted.
 SUMMARY_MAX: Final = 40_000
-RECORDED: Final = "step.output_recorded"
 REJECTED: Final = "step.contract_rejected"
 FailKind = Literal["missing_tool", "missing_data", "blocked", "other"]
-Result = Literal["complete", "fail", "finish_early"]
 _GONE: Final = "This workflow step is not running any more."
 #: What a step tool says when it recorded the result.
 DONE: Final = "Recorded. Stop here: the step is done."
@@ -62,16 +64,6 @@ class Grant:
     @property
     def key(self) -> str:
         return key_of(self.step)
-
-
-@dataclass(frozen=True)
-class Recorded:
-    result: Result
-    output: JsonValue = None
-    route: str | None = None
-    summary: str | None = None
-    reason: str | None = None
-    kind: str | None = None
 
 
 async def grant(
@@ -101,25 +93,6 @@ async def grant(
     if not isinstance(node, AgentNode):
         raise StepRefused(_GONE)
     return Grant(run, step, attempt, spec, node)
-
-
-async def recorded(
-    session: AsyncSession, *, run_id: uuid.UUID, key: str, attempt_id: uuid.UUID
-) -> Recorded | None:
-    """The result an attempt recorded, if any."""
-    events = await step_events(session, run_id, step_key=key, types=[RECORDED])
-    mine = [e.data for e in events if e.data.get("attempt") == str(attempt_id)]
-    if not mine:
-        return None
-    d = mine[-1]
-    return Recorded(
-        d["result"],
-        d.get("output"),
-        d.get("route"),
-        d.get("summary"),
-        d.get("reason"),
-        d.get("kind"),
-    )
 
 
 async def _record(session: AsyncSession, g: Grant, now: datetime, **data: JsonValue) -> None:
@@ -232,13 +205,6 @@ async def finish_early(session: AsyncSession, g: Grant, *, summary: str, now: da
         raise StepRefused("This step cannot finish the run early.")
     await _record(session, g, now, result="finish_early", summary=summary)
     return DONE
-
-
-def outcome(r: Recorded) -> engine.Outcome:
-    """How the executor settles a recorded result."""
-    if r.result == "fail":
-        return engine.Failed("agent", r.reason or "The agent failed the step")
-    return engine.Succeeded(r.output, r.route, r.summary, early=r.result == "finish_early")
 
 
 async def context_text(session: AsyncSession, g: Grant) -> str:

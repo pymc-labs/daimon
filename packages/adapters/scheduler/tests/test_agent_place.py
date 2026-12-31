@@ -437,6 +437,98 @@ async def test_a_routine_into_a_team_room_is_held_unless_its_owner_is_internal(
     assert verdict.hold == (TurnHold("discord", HOME, client=False) if held else None)
 
 
+async def test_a_held_workflow_refuses_mail_at_admission_and_in_the_refusal_list(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.workflows import place, service
+    from daimon.core.workflows.access import Who
+    from daimon.core.workflows.preflight import Place
+
+    nodes = {
+        "a": STEP["a"]
+        | {
+            "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+            "session": "fresh",
+        },
+        "f": STEP["f"],
+    }
+    world = await _world(db_session, nodes, TenantAccessPolicy(internal_role_ids=("900",)))
+    async with world.sm.begin() as s:
+        await set_feature_value(
+            s,
+            tenant_id=world.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="audience_hold",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+        await publish_facts(
+            s,
+            tenant_id=world.tenant_id,
+            rooms={HOME: StoredRoom(RoomFacts(False, False, team_by_mark=True))},
+            now=datetime.now(UTC),
+            fresh_until=datetime.now(UTC) + timedelta(hours=1),
+        )
+        workflow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert workflow is not None
+    work = await _work(world)
+    node = work.spec.nodes["a"]
+    assert isinstance(node, AgentNode)
+    subject = place.workflow_subject(
+        workflow,
+        node,
+        home=HOME,
+        run_as=OWNER,
+        agent_name="helper",
+        agent_id="",
+        platform="discord",
+    )
+    reads = admit.AdmitReads(world.sm, world.settings, _member())
+    verdict = await place.admit_step(node, subject, reads)
+    assert isinstance(verdict, admit.Refused)
+    assert verdict.reason == "mail_step_held"
+    assert (
+        verdict.error
+        == "This step decides mail, but its channel is limited to itself, so it can't. Move it to another channel."
+    )
+    assert verdict.error == place.MAIL_HELD
+    quiet = await place.admit_step(node.model_copy(update={"tools": []}), subject, reads)
+    assert isinstance(quiet, admit.Admitted)
+    assert quiet == await admit.admit_place(subject, reads)
+    env = service.Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    home = Place(
+        world.tenant_id, workflow, work.spec, workflow.live_version or 0, "live", world.owner
+    )
+    async with world.sm() as session:
+        refusals = await service._admission_refusals(  # pyright: ignore[reportPrivateUsage]
+            env, session, home, "discord", probe=False
+        )
+    assert [(refusal.reason, refusal.message) for refusal in refusals] == [
+        (
+            "mail_step_held",
+            "Step a: it decides mail, but its channel is limited to itself. Move it to another channel.",
+        )
+    ]
+
+    lane = _lane(world, monkeypatch, _member())
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed" and step.error_message == (
+        "This step decides mail, but its channel is limited to itself, so it can't. "
+        "Move it to another channel."
+    )
+    assert step.error_message == place.MAIL_HELD
+
+
 @dataclass(frozen=True)
 class _Admission:
     """The fields a provider step's turn reads of its admission."""
@@ -477,11 +569,19 @@ async def _provider_step(
     world: World | None = None,
     mode: str = "live",
     before: LaneFiles | None = None,
-    content_free: bool = False,
+    deciding: bool = False,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
-    world = world or await _world(db_session, {"a": STEP["a"], "f": STEP["f"]})
+    from daimon.core.workflows.step_session_terms import for_step
+
+    node = STEP["a"]
+    if deciding:
+        node = node | {
+            "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+            "session": "fresh",
+        }
+    world = world or await _world(db_session, {"a": node, "f": STEP["f"]})
     monkeypatch.setattr(admit, "place_provider", AsyncMock(return_value=provider))
     lane = _lane(world, monkeypatch, None)
     work = await _work(world, mode=mode)
@@ -522,7 +622,11 @@ async def _provider_step(
     step = StepTurn(
         tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
-        before=before or LaneFiles(), content_free=content_free,
+        before=before or LaneFiles(),
+        session_terms=for_step(
+            work.node, run_id=work.run.id, step_id=work.step.id,
+            execution_id=lane_grant(work.run.id, runs.lane_of(work)),
+        ),
     )  # fmt: skip
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
@@ -536,27 +640,23 @@ async def _provider_step(
 async def test_mail_deciding_step_refuses_other_provider_before_session(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
-    reply, admitted, ran, _ = await _provider_step(
-        db_session, monkeypatch, provider, content_free=True
-    )
+    reply, admitted, ran, _ = await _provider_step(db_session, monkeypatch, provider, deciding=True)
     assert isinstance(reply, engine.Failed)
     assert reply.reason == "content_free_path_unsupported"
     assert "mail remains unread" in reply.message
-    assert not admitted and not ran, "no provider session receives the step's mail"
+    assert not admitted and not ran
 
 
 def test_unknown_mail_deciding_turn_path_refuses() -> None:
-    step = StepTurn(
-        tools=cast("Any", None),
-        decide=lambda p: p,
-        workflow_run_id=uuid.uuid4(),
-        workflow_step_id=uuid.uuid4(),
-        on_session=AsyncMock(),
-        content_free=True,
-    )
-    assert frozenset({"managed_agents"}) == agent_step.CONTENT_FREE_TURN_PATHS
-    refused = agent_step.content_free_path_refusal(step.content_free, path="future_path")
+    refused = agent_step.content_free_path_refusal(True, profile="future_path")
     assert refused is not None and refused.reason == "content_free_path_unsupported"
+
+
+def test_mail_decision_path_support_follows_provider_creator() -> None:
+    for profile in ("openai.persistent_workspace", "selfhosted.loop", "gemini.inline_reuse"):
+        refused = agent_step.content_free_path_refusal(True, profile=profile)
+        assert refused is not None and refused.reason == "content_free_path_unsupported"
+    assert agent_step.content_free_path_refusal(True, profile=None) is None
 
 
 async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(

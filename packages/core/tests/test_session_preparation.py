@@ -423,6 +423,49 @@ def _session_gate(transport: _Transport, session_id: str) -> tuple[bool, str, li
 _GATED = (True, "always_ask", ["always_ask"])
 
 
+async def test_bind_session_refuses_mail_terms_without_a_backend_revision(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.prepare import bind_session
+    from daimon.core.workflows.spec import AgentNode
+    from daimon.core.workflows.step_session_terms import for_step
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    admission = _admission(account=account)
+    assert admission.backend_revision is None
+    node = AgentNode(
+        kind="agent",
+        instructions="Decide mail",
+        tools=["daimon-mcp/lead_intake_decide", "daimon-mcp/lead_intake_read_source"],
+    )
+    terms = for_step(node, run_id=uuid.uuid4(), step_id=uuid.uuid4(), execution_id=uuid.uuid4())
+    assert terms is not None
+    transport = _Transport()
+    _register(transport.state, admission.agent)
+    deps = _deps(db_session_factory, transport)
+    try:
+        with pytest.raises(AdmissionDenied) as refused:
+            await bind_session(
+                deps,
+                admission,
+                tenant_id=tenant.id,
+                platform="discord",
+                external_user_id="user-1",
+                thread_id="thread-1",
+                session_account_id=account.id,
+                reuse_existing=False,
+                session_terms=terms,
+            )
+        assert refused.value.reason == "backend_unsupported"
+        assert ("POST", "/v1/sessions") not in transport.calls
+    finally:
+        await deps.anthropic.close()
+
+
 async def test_a_tool_safety_session_is_not_drifted_on_its_next_turn(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

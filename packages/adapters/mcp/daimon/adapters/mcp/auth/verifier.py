@@ -46,6 +46,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_TTL,
+    CONTENT_FREE_CLAIM,
     chat_token_label,
     door_token_label,
     is_held_provider_row,
@@ -62,7 +63,7 @@ from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role, is_
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.workspace_move import matches_workspace_move
-from fastmcp.server.auth import AccessToken
+from fastmcp.server.auth import AccessToken, TokenVerifier
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from mux.contracts.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -330,6 +331,18 @@ def _reject_token(reason: str, claims: Mapping[str, object] | None) -> None:
     return None
 
 
+def _unmarked(access: AccessToken | None) -> AccessToken | None:
+    if access is not None and access.claims.get(CONTENT_FREE_CLAIM) is True:
+        return None
+    return access
+
+
+async def verify_unmarked(auth: TokenVerifier, token: str) -> AccessToken | None:
+    """For every route but Daimon's own MCP endpoint: a content-free credential is good only
+    there."""
+    return _unmarked(await auth.verify_token(token))
+
+
 class DaimonJWTVerifier(JWTVerifier):
     """HS256 verifier + account-existence guard.
 
@@ -376,7 +389,7 @@ class DaimonJWTVerifier(JWTVerifier):
 
     async def verify_receiver_token(self, token: str, *, receiver: str) -> AccessToken | None:
         """Only the connector endpoint may supply a verified route name."""
-        return await self._verify(token, receiver=receiver)
+        return _unmarked(await self._verify(token, receiver=receiver))
 
     async def _verify(self, token: str, *, receiver: str | None) -> AccessToken | None:
         def reject(reason: str, claims: Mapping[str, object]) -> None:

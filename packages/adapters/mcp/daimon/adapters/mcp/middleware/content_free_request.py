@@ -23,11 +23,20 @@ _NO_DECIDING_TOOL = (
 # routes at runtime and must be added to this list before a test can pass.
 ROUTE_CREDENTIALS: dict[str, tuple[str, str]] = {
     "/mcp": ("token", "The mail tool server accepts the signed step token."),
-    "/bundles": ("token", "Bundle reads accept the signed step token."),
-    "/mcp-identity/{name}": ("token", "Identity relay accepts a signed step token."),
-    "/mcp-identity/{name}/": ("token", "Identity relay accepts a signed step token."),
-    "/mcp/connectors/{server_key}": ("token", "Connector relay accepts a signed step token."),
-    "/billing/checkout": ("token", "Checkout accepts a signed step token."),
+    "/bundles": ("token", "Bundle uploads read the bearer and refuse a signed step token."),
+    "/mcp-identity/{name}": (
+        "token",
+        "Identity relay reads the bearer and refuses a signed step token.",
+    ),
+    "/mcp-identity/{name}/": (
+        "token",
+        "Identity relay reads the bearer and refuses a signed step token.",
+    ),
+    "/mcp/connectors/{server_key}": (
+        "token",
+        "Connector relay reads the bearer and refuses a signed step token.",
+    ),
+    "/billing/checkout": ("token", "Checkout reads the bearer and refuses a signed step token."),
     "/web/daimon-face.png": ("never", _NO_DECIDING_TOOL),
     "/web": ("never", _NO_DECIDING_TOOL),
     "/uploads/{token}": ("never", _NO_DECIDING_TOOL),

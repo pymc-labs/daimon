@@ -22,6 +22,7 @@ from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
 from daimon.core.connections.declared import declared_policy
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake_execution import is_decide_step
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
 from daimon.core.pricing import SNAPSHOT_SUFFIX
@@ -40,6 +41,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtime_manifest import ManifestUnreadable, manifest_rows
 from daimon.core.turn.unattended import require_explicit_execution
+from daimon.core.workflows import mail_step_storage
 from daimon.core.workflows.access import who_of
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.expressions import expressions_in
@@ -391,6 +393,12 @@ def _step_refusal(
     try:
         require_explicit_execution(backend_profile(provider), sandbox=granted)
     except AdmissionDenied:
+        if is_decide_step(node):
+            return Refusal(
+                mail_step_storage.PATH_UNSUPPORTED_REASON,
+                mail_step_storage.PATH_UNSUPPORTED_MESSAGE,
+                node_id,
+            )
         return Refusal(
             "backend_unsupported",
             f"Step {node_id} runs on {name}, which always gives its agent a shell. "

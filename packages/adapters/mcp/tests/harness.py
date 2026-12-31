@@ -14,6 +14,8 @@ from collections.abc import Awaitable, Callable, Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
+import httpx
+import jwt as pyjwt
 import mcp.shared.exceptions as mcp_exceptions
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.mcp_identity import (
@@ -25,7 +27,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
-from daimon.core.mcp_auth import mint_jwt, mint_panel_mcp_token
+from daimon.core.mcp_auth import CONTENT_FREE_CLAIM, mint_jwt, mint_panel_mcp_token
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow
 from daimon.core.turn_origin import turn_origin
@@ -200,6 +202,17 @@ async def registered_account_token(
             secret=secret,
             now=dt.datetime.now(dt.UTC),
         )
+
+
+def marked_twin(token: str, secret: bytes) -> str:
+    """`token`, signed again with a mail-deciding step's content-free mark."""
+    claims = pyjwt.decode(token, secret, algorithms=["HS256"])
+    return pyjwt.encode({**claims, CONTENT_FREE_CLAIM: True}, secret, algorithm="HS256")
+
+
+def exact_answer(response: httpx.Response) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    """All a caller sees of an answer: two refusals with equal ones cannot be told apart."""
+    return response.status_code, response.headers.raw, response.content
 
 
 async def stop_confirmation_workers() -> None:

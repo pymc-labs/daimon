@@ -70,7 +70,7 @@ from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import (
     LaneReply,
     content_free_path_refusal,
-    step_turn_path,
+    content_free_provider_refusal,
 )
 from daimon.core.workflows.code_step import CodeWorkerFailed
 from daimon.core.workflows.delivery import recipient
@@ -138,13 +138,18 @@ class ProviderLaneTurn:
         node, run, sm = work.node, work.run, self.deps.sessionmaker
         subject, admitted = place.subject, place.admitted
         assert isinstance(node, AgentNode) and subject is not None and admitted is not None
-        if refused := content_free_path_refusal(step.content_free, path="provider_lane"):
-            return refused
         assert subject.created_by_user_id is not None, "admission refused an unlinked run-as"
+        if refused := content_free_provider_refusal(
+            step.session_terms is not None, provider=admitted.native
+        ):
+            return refused
         if step.resume:
             raise Restart(NO_REATTACH)
         owner = subject.created_by_user_id
         lane = lane_of(work)
+        scope_thread = workflow_scope_thread(run.id, lane)
+        if step.session_terms is not None:
+            scope_thread += f":{step.session_terms.step_id}"
         lifetime = DispatchTimeoutSettings().dispatch_timeout_s
         # Admitted inside the step's execution, with its skills: the target admission
         # pins then carries the step tools the turn's target carries (A1).
@@ -164,12 +169,18 @@ class ProviderLaneTurn:
                     if run.mode == "test" and node.builtins not in (None, "none")
                     else STEP_SHELL_NEEDS_GRANT,
                     step=functools.partial(_with_step, step=step),
-                    scope_id=workflow_scope_thread(run.id, lane),
+                    scope_id=scope_thread,
                     reuse_existing=session_id is not None,
                     model=node.model,
                 )
             except AdmissionDenied as error:
                 return classify_step_error(error, site="workflow.lane_turn.admit")
+            revision = admission.backend_revision
+            if refused := content_free_path_refusal(
+                step.session_terms is not None,
+                profile=revision.profile if revision is not None else "",
+            ):
+                return refused
             ran = admission.agent
             if checks_ran_agent(admitted) and (
                 refused := ran_agent_refusal(
@@ -187,8 +198,9 @@ class ProviderLaneTurn:
                 platform=admitted.platform,
                 owner=owner,
                 prompt=message,
-                scope_id=workflow_scope_thread(run.id, lane),
+                scope_id=scope_thread,
                 reuse_existing=session_id is not None,
+                session_terms=step.session_terms,
                 on_session=step.on_session,
                 on_render=step.on_render,
                 on_outputs=step.before.snapshot if step.before.take is not None else None,
@@ -215,6 +227,8 @@ class ProviderLaneTurn:
 
 def _with_step(admission: Admission, *, step: StepTurn) -> Admission:
     """The admission with the step's pinned skills."""
+    if getattr(step, "session_terms", None) is not None:
+        return admission
     return replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
 
 
@@ -405,11 +419,11 @@ class HeadlessLaneTurn:
     ) -> LaneReply | engine.Failed:
         node, run, settings = work.node, work.run, self.settings
         assert isinstance(node, AgentNode), "a lane runs agent steps"
-        if refused := content_free_path_refusal(step.content_free, path=step_turn_path(place)):
-            return refused
         if place.admitted is not None and place.admitted.native is not None:
             if self.provider is None:
-                return engine.Failed("gate", _NO_TURN, "backend_unsupported")
+                return content_free_path_refusal(
+                    step.session_terms is not None, profile=""
+                ) or engine.Failed("gate", _NO_TURN, "backend_unsupported")
             return await self.provider(
                 work, place=place, message=message, session_id=session_id, step=step
             )
