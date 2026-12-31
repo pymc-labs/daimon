@@ -2856,7 +2856,7 @@ def _require_agent_action(
     )
     if not decision:
         if decision.reason in ("own_agents_only", "invoker_not_allowed"):
-            raise AdmissionDenied(reason="backend_unsupported")
+            raise AdmissionDenied(reason=decision.reason)
         # `admin_required`: a helper the person may not bring here.
         raise AdmissionDenied(
             reason="invoker_not_allowed"

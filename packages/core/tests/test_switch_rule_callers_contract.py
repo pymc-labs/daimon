@@ -767,6 +767,11 @@ _PROFILE_RULES = {
     ),
 }
 _ADDED_RULES = {
+    (CORE + "backend_check.py", "gather_job_admission"): ProviderRule(
+        "static",
+        "raises",
+        "converts a saved backend choice's rejection to the live admission denial",
+    ),
     ("apps/harness/src/daimon_harness/catalog.py", "Catalog.due.is_due"): ProviderRule(
         "unrelated", "neither", "harness catalog schedule, not an agent selection"
     ),
@@ -858,6 +863,9 @@ _ADDED_RULES = {
     ),
     (CORE + "turn/admission.py", "_backend_refusal"): ProviderRule(
         "runtime", "raises", "current admission origin, revision, and provider error"
+    ),
+    (CORE + "turn/admission.py", "validate_admission_pin"): ProviderRule(
+        "runtime", "raises", "validates the pin against the currently configured providers"
     ),
     (CORE + "turn/admission.py", "_require_agent_action"): ProviderRule(
         "unrelated",
@@ -1053,7 +1061,7 @@ _SPECIAL_RULES = {
             SiteGroup(
                 "retained host rule also refused by keeping_hosts and _check_hosts", "writer", 1
             ),
-            SiteGroup("current admission and spend", "runtime", 9, 2),
+            SiteGroup("current admission and spend", "runtime", 8, 2),
         ),
         writer_refusal=(CORE + "channel_backend.py", "_check_hosts"),
     ),
@@ -1418,12 +1426,14 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/thread_models.py", "step_revision"): (1, 0),
     ("packages/core/daimon/core/thread_models.py", "step_selection"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "Admission.__post_init__"): (1, 0),
-    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (12, 2),
+    (CORE + "backend_check.py", "gather_job_admission"): (1, 0),
+    ("packages/core/daimon/core/turn/admission.py", "_admit_gates"): (11, 2),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.read_retained"): (3, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.resolve_preference"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.take_step_model"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_admit_gates.verify_origin"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "_backend_refusal"): (2, 0),
+    (CORE + "turn/admission.py", "validate_admission_pin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_refuse_managed_fallback"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_agent_action"): (2, 2),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
@@ -3268,24 +3278,26 @@ def test_dm_fire_routing_precedes_the_admitted_provider_branch() -> None:
         for node in tree.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "fire_turn"
     )
-    dm = next(
-        node
-        for node in ast.walk(fire)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Call)
-        and isinstance(node.test.func, ast.Name)
-        and node.test.func.id == "routine_uses_dm_fire"
-    )
-    native = next(
-        node
-        for node in ast.walk(fire)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and isinstance(node.test.left, ast.Attribute)
-        and node.test.left.attr == "native"
-    )
-    assert dm.lineno < native.lineno
-    assert any(isinstance(node, ast.Return) for node in dm.body)
+
+    def dispatch_branch(handler: str) -> tuple[int, ast.If]:
+        [(index, branch)] = [
+            (index, node)
+            for index, node in enumerate(fire.body)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == handler
+                for statement in node.body
+                for call in ast.walk(statement)
+            )
+        ]
+        return index, branch
+
+    dm_index, dm = dispatch_branch("_fire_dm")
+    native_index, _ = dispatch_branch("_fire_native")
+    assert dm_index < native_index
+    assert isinstance(dm.body[-1], ast.Return)
 
 
 @pytest.mark.parametrize("path,decision", LIVE_CALLERS)
