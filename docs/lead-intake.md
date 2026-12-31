@@ -143,7 +143,7 @@ Name recipients for a held kind only on a release that builds the deciding step'
 
 The decide tool tells each deciding step when a hold is legal, so every run, redriven ones included, reads that rule from the server. The deciding agent chooses the kind: a legal review recorded without it is an ordinary hold visible to the configured channel's readers.
 
-Before you return to an older release, pause the workflow and cancel any active run; resume it on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+Before you return to an older release, pause the workflow and cancel any active run; resume it only when every worker and server again runs a release with this option that also signs the deciding step's credential as content-free, or after you have emptied the recipient list. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
 
 A claim spends an attempt even if sending stops. Retries reuse the delivery identifier. List final refusals and deliveries unconfirmed after five attempts.
 
