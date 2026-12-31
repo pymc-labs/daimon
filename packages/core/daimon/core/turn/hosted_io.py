@@ -56,6 +56,7 @@ from mux.contracts.events import (
     StatusRunningPayload,
     TextPart,
     TurnEndedPayload,
+    UserMessagePayload,
     VideoPart,
 )
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
@@ -64,7 +65,7 @@ from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, 
 from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
-from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
+from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedEvents, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     DAIMON_UNREACHABLE,
@@ -506,12 +507,16 @@ class HostedTurnIO:
                     "upstream", retryable=False, native_code="conflicting_root_outcome"
                 )
 
+    async def _record_event(self, event: Event) -> None:
+        """Journal one host event; the live pump and a reconnect's replay both come here."""
+        await self._persistence.record(self._session, event, source_key=self._journal_source(event))
+
     async def accept_record(self, event: Event) -> list[TurnEvent]:
         self._validate(event)
         if event.authority == "preview":
             return []
         self._check_terminal(event)
-        await self._persistence.record(self._session, event, source_key=self._journal_source(event))
+        await self._record_event(event)
         self._remember(event)
         if self._root is None and event.type != "session.status_terminated":
             if len(self._buffered) >= _BUFFER_BOUND:
@@ -659,9 +664,7 @@ class HostedTurnIO:
             for value in values:
                 self._check_terminal(value)
             for value in values:
-                await self._persistence.record(
-                    self._session, value, source_key=self._journal_source(value)
-                )
+                await self._record_event(value)
             current = [
                 value
                 for value in values
@@ -1091,6 +1094,32 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     def _journal_source(self, event: Event) -> str:
         return selfhosted_state.journal_source(event)
+
+    async def _record_event(self, event: Event) -> None:
+        """A steered input the harness reports delivered is confirmed to its reply right
+        after it is journaled, so before anything later in the stream is shown."""
+        await super()._record_event(event)
+        reply = steering.current.get()
+        if (
+            reply is None
+            or reply.session != self._session.id
+            or self._root is None
+            or event.turn_id != self._root
+            or event.thread_id is not None
+            or event.type != "user.message"
+            or event.native.event_type != "user_input"
+        ):
+            return
+        payload = UserMessagePayload.model_validate(event.payload)
+        if payload.mode != "steer":
+            return
+        events = self._backend.events
+        key = (
+            events.steer_key(self._session, payload.input_id)
+            if isinstance(events, SelfHostedEvents)
+            else None
+        )
+        await reply.confirm(key if key is not None else payload.input_id)
 
     def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
         # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
