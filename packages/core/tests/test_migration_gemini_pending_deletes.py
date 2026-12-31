@@ -12,8 +12,8 @@ from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-def _run(step: str) -> Callable[[Connection], None]:
-    migration = load_migration("gemini_pending_deletes")
+def _run(step: str, *, slug: str = "gemini_pending_deletes") -> Callable[[Connection], None]:
+    migration = load_migration(slug)
 
     def inner(sync: Connection) -> None:
         with Operations.context(MigrationContext.configure(sync)):
@@ -55,3 +55,23 @@ async def test_pending_deletes_migration_up_and_down(db_session: AsyncSession) -
     await connection.run_sync(_run("downgrade"))
     assert not await db_session.scalar(exists)
     await connection.run_sync(_run("upgrade"))
+
+
+@pytest.mark.fresh_schema
+async def test_delete_session_migration_up_and_down(db_session: AsyncSession) -> None:
+    connection = await db_session.connection()
+    column = text(
+        "SELECT is_nullable FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'gemini_pending_deletes' "
+        "AND column_name = 'session_id'"
+    )
+    downgrade = _run("downgrade", slug="gemini_delete_session")
+    upgrade = _run("upgrade", slug="gemini_delete_session")
+    await connection.run_sync(downgrade)
+    assert await db_session.scalar(column) is None
+    await connection.run_sync(upgrade)
+    assert await db_session.scalar(column) == "YES"
+    await connection.run_sync(downgrade)
+    assert await db_session.scalar(column) is None
+    await connection.run_sync(upgrade)
+    assert await db_session.scalar(column) == "YES"

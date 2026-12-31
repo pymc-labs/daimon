@@ -298,6 +298,30 @@ _FILTERED = {
 _NO_POST = "closes, counts or deletes old rows; posts and runs nothing"
 _FINISHES = "finishes work already running or posted (a lease, a budget, a child run); a run that is not advanced stays as it is, and a finished one leaves the batch"
 _EXEMPT: dict[tuple[str, str], str] = {
+    ("stores/memory_purge.py", "pointer_rows"): (
+        "inventory and verification include archived workspace pointers; their provider stores remain"
+    ),
+    ("stores/memory_purge.py", "workspace_ids"): (
+        "verification checks fresh provider stores against live and archived local workspaces"
+    ),
+    ("stores/memory_purge.py", "memory_table_counts"): (
+        "verification counts archived self-hosted stores and files until they are deleted"
+    ),
+    ("stores/memory_purge.py", "selfhosted_entries"): (
+        "inventory counts files in archived self-hosted stores for the selected workspaces"
+    ),
+    ("stores/memory_purge.py", "delete_selfhosted_entry"): (
+        "operator deletion includes inventoried archived self-hosted stores and files"
+    ),
+    ("stores/memory_purge.py", "pending_work"): (
+        "archived workspaces may still owe erasure or retirement work; deletion waits for it"
+    ),
+    ("stores/memory_purge.py", "pending_work_in_session"): (
+        "archived workspaces may still owe erasure or retirement work; deletion checks it inside the lock"
+    ),
+    ("stores/memory_purge.py", "known_in_use_counts"): (
+        "the dry-run count includes known work in archived workspaces; it never blocks deletion"
+    ),
     (
         "stores/github_asks.py",
         "has_unfinished",

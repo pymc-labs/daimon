@@ -57,15 +57,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 #: The most evidence one watch turn carries, measured as `json.dumps(events)` before
 #: `render_untrusted` wraps it.
 SEED_BYTES = 524288
-#: Said on every watch turn. The session still mounts the agent's memory store,
-#: whose instructions say to check it before any task, but watch posture turns
-#: off every built-in tool that could read it. A report on a fresh session (DM or
-#: new thread) otherwise wrote grep and write calls as plain text and never
-#: reported the events.
+#: A report once wrote tool calls as text instead of reporting the events.
 WATCH_TURN_TOOLS = (
-    "This report has no file, shell or memory tools, so /mnt/memory cannot be read "
-    "or written here. Use only the tools listed for it, never write a tool call as "
-    "text, and report from the events below."
+    "This report has no file or shell tools. Use only the tools listed for it, "
+    "never write a tool call as text, and report from the events below."
 )
 
 #: The longest dated lifetime; past it a watch must be permanent.

@@ -217,6 +217,7 @@ _DRIVER_STATE_READERS = {
     "unattended_turn",
     "find_agent_chat_session",
     "count_agent_chat_provenance_for_account",
+    "count_recorded_agent_chats",
     "conversation_grant_of",
 }
 #: Writers outside the fence that only clear where a session came from, for an account's

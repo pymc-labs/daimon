@@ -212,6 +212,7 @@
 {"constant": "daimon.core.stores.lead_named_holds.PURGE_LOCK_TIMEOUT", "site": 2, "test": "packages/core/tests/test_lead_named_hold_delivery.py::test_stopping_release_lock_wait_keeps_claim_spent"}
 {"constant": "daimon.core.mcp_tool_annotations.RELAY_CATALOGUE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/test_mcp_tool_annotations.py::test_a_signed_relay_read_has_its_own_short_ceiling"}
 {"constant": "daimon.core.mcp_tool_annotations.STORED_CREDENTIAL_TIMEOUT_S", "site": 1, "test": "packages/core/tests/test_mcp_tool_annotations.py::test_a_stalled_credential_store_ends_in_a_write_and_never_leaves_a_call_pending"}
+{"constant": "daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL", "site": 1, "test": "packages/core/tests/test_memory_purge_cli.py::_no_pacing"}
 {"constant": "daimon.core.purge.PURGE_ATTEMPTS", "site": 1, "test": "packages/core/tests/test_mux_erasure_fence.py::test_a_purge_retries_a_lock_it_could_not_get_and_then_succeeds"}
 {"constant": "daimon.core.purge.PURGE_ATTEMPTS", "site": 1, "test": "packages/core/tests/test_mux_erasure_fence.py::test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits"}
 {"constant": "daimon.core.ops_events._WRITE_TIMEOUT_S", "site": 1, "test": "packages/core/tests/test_ops_events.py::test_commit_interruption_is_logged_once"}

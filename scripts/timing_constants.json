@@ -1,5 +1,6 @@
 {
   "timing": [
+    "daimon.adapters.cli.commands.memory_purge._MIN_REQUEST_INTERVAL",
     "daimon.adapters.discord.bot._DRAIN_CLEANUP_S",
     "daimon.adapters.discord.bot._DRAIN_GRACE_S",
     "daimon.adapters.discord.bot._DRAIN_NOTICES_S",

@@ -1,0 +1,9 @@
+{
+  "read of a held environment": 200,
+  "read of one never made": 404,
+  "delete of one never made": 200,
+  "read of the held one after that": 200,
+  "delete of the held one": 200,
+  "read after its deletion": 404,
+  "delete repeated": 200
+}
