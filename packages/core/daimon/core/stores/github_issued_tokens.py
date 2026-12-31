@@ -528,18 +528,31 @@ async def session_installations_needing_rotation(
     admissible, _ = admissible_grant_rows(reach.rows if reach is not None else ())
     differing_installations: set[int] = set()
     if reach is not None and reach.mode == "on":
+        # Checked while answers are missing too: a running tool may still hold it.
+        retained = (
+            row
+            for row in tokens
+            if row.status == "delivered"
+            and row.superseded_at is not None
+            and row.expires_at > now
+            and (row.revoke_after is None or row.revoke_after > now)
+        )
+        # The retirement's own test, so a renewal makes due every token named here.
+        target = {repo.repo_id: PERMISSION_PROFILES[profile] for _, repo, profile in admissible}
+        wider_retained = {
+            row.installation_id
+            for row in retained
+            if tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), target)
+        }
+        differing_installations.update(wider_retained)
+        recorded_installations: set[int] = (
+            {scope[0] for scope in snapshot.token_scopes} if snapshot is not None else set()
+        )
+        if wider_retained - recorded_installations:
+            # Turn preparation can only rotate the installations it recorded.
+            differing_installations.update(recorded_installations)
         if reach.settled:
             differing_installations.update(tokens_too_wide(current, admissible))
-            retained = (
-                row
-                for row in tokens
-                if row.status == "delivered"
-                and row.superseded_at is not None
-                and row.expires_at > now
-                and (row.revoke_after is None or row.revoke_after > now)
-            )
-            wider_retained = tokens_too_wide(retained, admissible)
-            differing_installations.update(wider_retained)
             if snapshot is not None and snapshot.token_scopes:
                 recorded = {
                     (installation_id, chunk, tuple(sorted(repo_ids)))
@@ -555,10 +568,6 @@ async def session_installations_needing_rotation(
                 )
                 if len(live) != len(current):
                     differing_installations.update(row.installation_id for row in current)
-                recorded_installations = {scope[0] for scope in recorded}
-                if wider_retained - recorded_installations:
-                    # Turn preparation can only rotate the installations it recorded.
-                    differing_installations.update(recorded_installations)
     else:
         differing_installations = _legacy_differing_installations(
             current, snapshot, admissible, excluded_urls
@@ -717,15 +726,10 @@ async def mark_session_tokens_superseded(
         if row.token_id in except_ids
         for repo_id in row.repo_ids
     }
-    rank = {"none": 0, "read": 1, "write": 2}
     for row in rows:
         if row.token_id in except_ids:
             continue
-        narrowed = any(
-            rank.get(replacements.get(repo_id, {}).get(key, "none"), 0) < rank.get(value, 0)
-            for repo_id in row.repo_ids
-            for key, value in row.permissions.items()
-        )
+        narrowed = tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), replacements)
         if row.superseded_at is not None:
             if narrowed and (row.revoke_after is None or row.revoke_after > now):
                 row.revoke_after = now

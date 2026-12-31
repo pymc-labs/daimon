@@ -48,7 +48,13 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import AccountRow, FeatureTarget, TenantRow
 from daimon.core.stores.external_ids import ExternalId
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.github_access import NoPerson, request_repositories
+from daimon.core.stores.github_access import (
+    NoPerson,
+    admissible_grant_rows,
+    lock_tenant_grants,
+    request_repositories,
+)
+from daimon.core.stores.github_connect import RepoConfirmation, write_repo_confirmation
 from daimon.core.stores.github_issued_tokens import (
     IssuedToken,
     session_asker,
@@ -69,11 +75,11 @@ from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_github_grant_reader_contract import ROOT, _modules
+from .test_github_grant_reader_contract import ROOT, _modules, _relevant_source
 from .test_session_preparation import _AGENT_ID, _admission, _live_row, _prepare, _Transport
 
 I1, I2, I3 = 771, 772, 773
-R1, R2, R3, R9 = 101, 102, 201, 301
+R1, R2, R3, R4, R9 = 101, 102, 201, 202, 301
 _KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 APP = GithubAppSettings(
     app_id="1001",
@@ -876,6 +882,238 @@ async def test_retained_wider_token_is_made_due_after_successful_rotation(
     assert await world.due(session_id) == ((), False)
 
 
+async def lapse_visibility(world: World, repo: int) -> None:
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GitHubRepoFacts)
+            .where(GitHubRepoFacts.repo_id == repo)
+            .values(fresh_until=datetime.now(UTC) - timedelta(minutes=1))
+        )
+
+
+@pytest.mark.parametrize("unrecorded", [False, True], ids=["recorded", "unrecorded"])
+@pytest.mark.parametrize("route", ["turn", "scheduler"])
+async def test_retained_lost_access_is_made_due_while_another_answer_is_missing(
+    world: World, fresh_scheduler: None, route: str, unrecorded: bool
+) -> None:
+    grants = [*TWO, (I3, R9, "write")] if unrecorded else TWO
+    await seed_person(
+        world, grants, levels={R2: "write", R3: "write"}, working=R2 if unrecorded else None
+    )
+    session_id = (await world.turn()).ma_session_id
+    gained_repo = R9 if unrecorded else R1
+    await set_level(world, gained_repo, "write")
+    await fail_vault_write_after(world, session_id, 4 if unrecorded else 2)
+    [kept] = [
+        row
+        for row in await world.rows(session_id)
+        if row.superseded_at is not None and gained_repo in row.repo_ids
+    ]
+    assert kept.revoke_after is not None and kept.revoke_after > datetime.now(UTC)
+    await set_level(world, gained_repo, "none")
+    await lapse_visibility(world, R3)
+
+    named = (I1, I2, I3) if unrecorded else (I1,)
+    assert await world.due(session_id) == (named, True)
+    await fail_vault_write_after(world, session_id, 2)
+    assert await world.due(session_id) == (named, True)
+    start = len(world.github.mints)
+    if route == "turn":
+        assert (await world.turn()).ma_session_id == session_id
+    else:
+        await scheduler_pass(world)
+
+    whole = [(I1, (R2,), dict(WRITE_PERMISSIONS)), (I2, (R3,), dict(WRITE_PERMISSIONS))]
+    assert world.github.mints[start:] == (
+        whole[:1] if route == "turn" and not unrecorded else whole
+    )
+    [after] = [row for row in await world.rows(session_id) if row.token_id == kept.token_id]
+    assert after.revoke_after is not None and after.revoke_after <= datetime.now(UTC)
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I2, 0, (R3,), "write"),
+    ]
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize(
+    ("lost_repo", "settled", "minted", "held", "second_credential"),
+    [
+        (R4, True, [(I1, (R2,)), (I2, (R3,))], [(I1, R2), (I2, R3), (I3, R9)], "token-772-5"),
+        (R3, True, [(I1, (R2,))], [(I1, R2), (I3, R9)], None),
+        (R3, False, [(I1, (R2,))], [(I1, R2), (I3, R9)], None),
+    ],
+    ids=["repository-lost", "installation-lost", "unsettled"],
+)
+async def test_partial_rotation_drops_retained_access_lost_since_the_check(
+    world: World,
+    lost_repo: int,
+    settled: bool,
+    minted: list[tuple[int, tuple[int, ...]]],
+    held: list[tuple[int, int]],
+    second_credential: str | None,
+) -> None:
+    repos = [(I1, R2), (I2, R3), (I3, R9), *([(I2, R4)] if lost_repo == R4 else [])]
+    await seed_person(
+        world,
+        [(installation, repo, "write") for installation, repo in repos],
+        levels={repo: "write" for _, repo in repos},
+    )
+    session_id = (await world.turn()).ma_session_id
+    [first] = [row for row in await world.current(session_id) if row.installation_id == I1]
+    async with world.sm.begin() as db:
+        await github_issued_tokens.mark_revoked(db, token_id=first.token_id)
+    assert await world.due(session_id) == ((I1,), True)
+    [second] = [row for row in await world.current(session_id) if row.installation_id == I2]
+    start = len(world.github.mints)
+
+    await set_level(world, lost_repo, "none")
+    if not settled:
+        await lapse_visibility(world, R9)
+    await world.rotate(session_id, installation_ids=(I1,))
+
+    assert world.github.mints[start:] == [
+        (installation, repo_ids, dict(WRITE_PERMISSIONS)) for installation, repo_ids in minted
+    ]
+    assert inventory(await world.current(session_id)) == [
+        (installation, 0, (repo,), "write") for installation, repo in held
+    ]
+    secrets = world.secrets()
+    assert secrets.get("GH_TOKEN_I772_0") == second_credential
+    assert secrets["GH_TOKEN_I773_0"] == "token-773-3"
+    [after] = [row for row in await world.rows(session_id) if row.token_id == second.token_id]
+    assert after.revoke_after is not None and after.revoke_after <= datetime.now(UTC)
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_partial_rotation_keeps_other_tokens_when_the_switch_is_not_on(
+    world: World, mode: str
+) -> None:
+    numbers = range(1, 13)
+    await seed_person(
+        world,
+        [(number, number, "write") for number in numbers],
+        levels=dict.fromkeys(numbers, "write"),
+        working=1,
+        mode=mode,
+    )
+    session_id = (await world.turn()).ma_session_id
+    before = {row.installation_id: row.token_id for row in await world.current(session_id)}
+    assert set(before) == set(numbers)
+    # A repository the workspace connected earlier is granted: installation 12
+    # no longer fits the budget, so its held token is wider than the agent's rows.
+    async with world.sm.begin() as db:
+        world.connect(db, 13, 13)
+        await db.flush()
+        await db.execute(
+            update(TenantGitHubRepo)
+            .where(TenantGitHubRepo.repo_id == 13)
+            .values(authorized_at=datetime.now(UTC) - timedelta(days=1))
+        )
+        await world.installation(db, 13)
+        world.grant(db, 13, "write")
+    async with world.sm() as db:
+        reach = await request_repositories(
+            db, tenant_id=world.tenant.id, agent_id=world.agent_id, asker=world.account.id
+        )
+    admissible, _ = admissible_grant_rows(reach.rows)
+    assert {repo.installation_id for _, repo, _ in admissible} == {*range(1, 12), 13}
+    await set_level(world, 2, "none")
+    start = len(world.github.mints)
+
+    await world.rotate(session_id, installation_ids=(1,))
+
+    assert world.github.mints[start:] == [(1, (1,), dict(WRITE_PERMISSIONS))]
+    after = {row.installation_id: row.token_id for row in await world.current(session_id)}
+    assert set(after) == set(numbers)
+    assert {number for number in numbers if after[number] != before[number]} == {1}
+
+
+async def test_equal_retained_token_is_renewed_once_when_its_answer_lapses(world: World) -> None:
+    await seed_person(world, TWO, levels={R2: "write", R3: "write"})
+    session_id = (await world.turn()).ma_session_id
+    await world.rotate(session_id)
+    async with world.sm.begin() as db:
+        await db.execute(
+            update(GitHubAccountAccess)
+            .where(GitHubAccountAccess.repo_id == R2)
+            .values(fresh_until=datetime.now(UTC) - timedelta(minutes=1))
+        )
+    assert await world.due(session_id) == ((I1,), True)
+    start = len(world.github.mints)
+
+    await world.rotate(session_id, installation_ids=(I1,))
+
+    assert world.github.mints[start:] == [(I2, (R3,), dict(WRITE_PERMISSIONS))]
+    assert inventory(await world.current(session_id)) == [(I2, None, (R3,), "write")]
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["unsettled", "settled"])
+@pytest.mark.parametrize(
+    ("levels", "minted"),
+    [
+        ({R2: "write", R3: "write"}, [(I2, (R2, R3))]),
+        ({R1: "write", R2: "write", R3: "write"}, [(I1, (R1,)), (I2, (R2, R3))]),
+    ],
+    ids=["one-installation-left", "two-installations-left"],
+)
+async def test_repository_moved_between_installations_is_renewed_once(
+    world: World, settled: bool, levels: Any, minted: list[tuple[int, tuple[int, ...]]]
+) -> None:
+    await seed_person(world, TWO, levels=levels)
+    session_id = (await world.turn()).ma_session_id
+    now = datetime.now(UTC)
+    async with world.sm.begin() as db:
+        await lock_tenant_grants(db, tenant_id=world.tenant.id)
+        await write_repo_confirmation(
+            db,
+            tenant_id=world.tenant.id,
+            scope_agent_id=None,
+            repo=RepoConfirmation(
+                repo_id=R2,
+                owner_id=I2,
+                installation_id=I2,
+                full_name="owner772/repo102",
+                max_access="write",
+            ),
+            github_user_id=2,
+            account_id=world.account.id,
+            max_access="write",
+            now=now,
+        )
+        await db.flush()
+        for installation in (I1, I2):
+            await world.installation(db, installation)
+    if not settled:
+        await lapse_visibility(world, R3)
+    assert await world.due(session_id) == ((I1,), True)
+    start = len(world.github.mints)
+
+    await world.rotate(session_id)
+
+    assert world.github.mints[start:] == [
+        (installation, repo_ids, dict(WRITE_PERMISSIONS)) for installation, repo_ids in minted
+    ]
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize("mcp", [False, True], ids=["mapped", "mcp"])
+async def test_scheduler_narrows_a_known_loss_while_another_answer_is_missing(
+    world: World, fresh_scheduler: None, mcp: bool
+) -> None:
+    await seed_person(world, TWO, levels={R2: "write", R3: "write"})
+    session_id = await mcp_session(world) if mcp else (await world.turn()).ma_session_id
+    await set_level(world, R2, "none")
+    await lapse_visibility(world, R3)
+    assert await world.due(session_id) == ((), False)
+
+    assert await scheduler_pass(world) == [(I2, (R3,), dict(WRITE_PERMISSIONS))]
+    assert inventory(await world.current(session_id)) == [(I2, None, (R3,), "write")]
+    assert await world.due(session_id) == ((), False)
+
+
 async def test_turn_replaces_session_when_narrowing_changes_github_helper(world: World) -> None:
     await seed_person(world, ONE, levels={R1: "read", R2: "write"})
     old = (await world.turn()).ma_session_id
@@ -1046,7 +1284,7 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
     rotate = _function(
         "packages/core/daimon/core/github_app_session.py", "_rotate_live_app_tokens_unlocked"
     )
-    assert _asker_argument(rotate, "effective_app_grant_view") == "asker"
+    assert _asker_argument(rotate, "_app_grant_view_with_mode") == "asker"
     assignments = [
         ast.unparse(node)
         for node in ast.walk(rotate)
@@ -1061,10 +1299,33 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
         if isinstance(node, ast.If)
         and ast.unparse(node.test) == "reach is not None and reach.mode == 'on'"
     ]
-    [settled] = on.body
-    assert isinstance(settled, ast.If) and ast.unparse(settled.test) == "reach.settled"
-    assert len(_wider_references(settled)) == 2
-    assert [path for path, tree in _modules() for _ in _wider_references(tree)] == [store, store]
+    [settled] = [
+        node
+        for node in on.body
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "reach.settled"
+    ]
+    assert len(_wider_references(settled)) == 1
+    assert "tokens_too_wide(current, admissible)" in ast.unparse(settled)
+    held = "tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), {})"
+    retirement = _function(store, "mark_session_tokens_superseded")
+    for function, desired in ((on, "target"), (retirement, "replacements")):
+        assert [
+            ast.unparse(node)
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "tokens_wider"
+        ] == [held.format(desired)]
+    [kept_tokens] = [
+        node
+        for node in ast.walk(rotate)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "person_reach"
+    ]
+    assert len(_wider_references(kept_tokens)) == 1
+    renewal = "packages/core/daimon/core/github_app_session.py"
+    assert sorted(path for path, tree in _modules() for _ in _wider_references(tree)) == [
+        renewal,
+        renewal,
+        store,
+    ]
 
     tail = check.body[check.body.index(on) + 1 :]
     assert len(tail) == 2
@@ -1090,6 +1351,7 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
     ids=["aliased-import", "extra-helper", "additional-caller"],
 )
 def test_rotation_scan_detects_unreviewed_references(extra_reference: str) -> None:
+    assert _relevant_source(extra_reference)
     assert len(_wider_references(ast.parse(extra_reference))) == 1
 
 

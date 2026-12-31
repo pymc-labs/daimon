@@ -84,6 +84,7 @@ from daimon.core.stores.github_issued_tokens import (
     session_asker,
     set_session_id,
     store_token,
+    tokens_too_wide,
 )
 from daimon.core.stores.github_router_sessions import (
     GITHUB_ROUTER_SESSION_TTL,
@@ -507,14 +508,30 @@ async def effective_app_grant_view(
     fernet: MultiFernet | None,
     asker: Asker,
 ) -> EffectiveAppGrantView:
+    view, _ = await _app_grant_view_with_mode(
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet, asker=asker
+    )
+    return view
+
+
+async def _app_grant_view_with_mode(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    fernet: MultiFernet | None,
+    asker: Asker,
+) -> tuple[EffectiveAppGrantView, bool]:
+    """The grant view, and whether personal access decided it."""
     async with sessionmaker.begin() as session:
         await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
         reach = await request_repositories(
             session, tenant_id=tenant_id, agent_id=agent_id, asker=asker
         )
         live = reach.rows
+    person_reach = reach.mode == "on"
     if not live:
-        return (), None, None, ()
+        return ((), None, None, ()), person_reach
     if fernet is None:
         raise ValueError("GitHub App mode requires encryption")
     rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
@@ -523,7 +540,7 @@ async def effective_app_grant_view(
     # Existing single-installation read grants remain valid in M1. The #1005
     # multi-installation path is write-only.
     accepted, refused = admissible_grant_rows(tuple(rows))
-    return accepted, None, None, refused
+    return (accepted, None, None, refused), person_reach
 
 
 async def revoke_token(client: httpx.AsyncClient, token: str) -> None:
@@ -1502,7 +1519,7 @@ async def _rotate_live_app_tokens_unlocked(
         asker = await session_asker(session, session_id)
 
     async with httpx.AsyncClient() as client:
-        grant_view = await effective_app_grant_view(
+        grant_view, person_reach = await _app_grant_view_with_mode(
             sessionmaker,
             tenant_id=tenant_id,
             agent_id=agent_id,
@@ -1529,6 +1546,23 @@ async def _rotate_live_app_tokens_unlocked(
             target_multi = len({repo.installation_id for _, repo, _ in grant_view[0]}) > 1
             if not old_access.tokens or bool(old_access.token_scopes) != target_multi:
                 refresh_installation_ids = ()
+            elif person_reach:
+                # The person may have lost access after the caller chose the
+                # installations: never keep a token wider than the reach just read.
+                retained_ids = {
+                    token.token_id
+                    for token in old_access.tokens
+                    if token.installation_id not in installation_ids
+                }
+                async with sessionmaker() as session:
+                    retained = [
+                        row
+                        for row in await list_session_tokens(session, session_id=session_id)
+                        if row.token_id in retained_ids
+                    ]
+                refresh_installation_ids = tuple(
+                    sorted({*installation_ids, *tokens_too_wide(retained, grant_view[0])})
+                )
         # Rotation never retries a refused repo, even after its 60 minutes: only
         # the turn-boundary replacement does, so retries stay one per turn.
         refused = tuple(url for url, _ in unavailable_repos)

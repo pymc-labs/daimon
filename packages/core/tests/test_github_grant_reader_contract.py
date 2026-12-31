@@ -124,6 +124,7 @@ def _relevant_source(source: str) -> bool:
             "person_level",
             "grant_profile",
             "github_user_access",
+            "tokens_too_wide",
         )
     )
 
