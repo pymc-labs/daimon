@@ -384,7 +384,13 @@ def _read_it(runtime: McpRuntime, receipt: str, step: UUID, mail: str) -> bool:
 #: Refusals of a decision's draft, which the step fixes and sends again. Any other refusal
 #: is about the mail itself (gone from the mailbox, unreadable), and ends the step.
 _DRAFT_REFUSALS: Final = frozenset(
-    {"draft_invalid", "classification_unknown", "lead_dossier_required", "route_unknown"}
+    {
+        "draft_invalid",
+        "classification_unknown",
+        "lead_dossier_required",
+        "route_unknown",
+        "held_kind_invalid",
+    }
 )
 
 
@@ -1141,7 +1147,12 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         step, mail, draft, read = checked.step, checked.mail, checked.draft, checked.read
         auth = await _auth(ctx)
         try:
-            parsed = parse_draft(_step_draft(draft))
+            fields = _step_draft(draft)
+            held_kind: object | None = None
+            if isinstance(fields, dict):
+                fields = dict(cast("dict[str, object]", fields))
+                held_kind = fields.pop("held_kind", None)
+            parsed = parse_draft(fields)
         except SubmitRefused as exc:
             raise ToolError(exc.sentence) from None
         async with (
@@ -1171,8 +1182,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                         " `read` value it returns."
                     )
                 try:
-                    record = await intake.service.decide(
-                        decided, auth.platform_user_id, workflow=True
+                    record = await intake.service.decide_in_step(
+                        decided, auth.platform_user_id, held_kind
                     )
                 except SubmitRefused as exc:
                     if exc.code in _DRAFT_REFUSALS:

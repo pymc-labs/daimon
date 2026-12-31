@@ -17,6 +17,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from cryptography.fernet import Fernet
 from daimon.core._models import (
+    LeadIntakeConfig,
     LeadIntakeFailure,
     LeadIntakeRecord,
     LeadMailboxMessageRecord,
@@ -25,17 +26,29 @@ from daimon.core._models import (
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     IntakeConfig,
+    IntakePolicy,
     IntakeRecord,
+    LeadDraft,
     LeadEvidence,
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    NamedHoldReceipt,
 )
+from daimon.core.lead_intake_access import LeadReadTarget
 from daimon.core.lead_intake_notices import due_lead_notices
+from daimon.core.lead_intake_service import (
+    IntakeAccess,
+    IntakePorts,
+    IntakeService,
+    SubmitRefused,
+    VerifiedSource,
+)
 from daimon.core.lead_intake_workflow import MailboxClaim
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.lead_intake import (
     IntakeStore,
+    PolicyChanged,
     count_named_holds_for_user,
     erase_named_holds_for_user,
 )
@@ -141,7 +154,16 @@ async def shared_schema_unchanged(db_engine: AsyncEngine, db_schema: str) -> Asy
 def _decision_entrances(tree: ast.AST, path: str) -> list[tuple[str, str, str]]:
     """Count member references as well as calls, so getting an alias cannot evade the table."""
     entries: list[tuple[str, str, str]] = []
-    members = {"capture_named_hold", "named_receipt", "resume_batch", "seen_source"}
+    members = {
+        "capture_named_hold",
+        "named_receipt",
+        "resume_batch",
+        "seen_source",
+        "decide_in_step",
+        "_decide_mail",
+        "settled_without_record",
+        "update_policy",
+    }
     service_calls = {"decide", "submit", "resume", "decided"}
     scope = ["<module>"]
 
@@ -177,14 +199,14 @@ def _decision_entrances(tree: ast.AST, path: str) -> list[tuple[str, str, str]]:
     return entries
 
 
-def test_only_the_deciding_step_can_capture_a_named_hold() -> None:
-    root = Path(__file__).parents[3] / "packages"
+def _expected_decision_entrances() -> dict[tuple[str, str, str], str]:
     service = "core/daimon/core/lead_intake_service.py"
     store = "core/daimon/core/stores/lead_intake.py"
     workflow = "core/daimon/core/lead_intake_workflow.py"
     mcp = "adapters/mcp/daimon/adapters/mcp/tools/lead_intake.py"
-    expected = {
-        (mcp, "lead_intake_decide", "decide"): "the step can request a named hold",
+    cli = "adapters/cli/daimon/adapters/cli/commands/leads.py"
+    return {
+        (mcp, "lead_intake_decide", "decide_in_step"): "the step can request a named hold",
         (mcp, "lead_intake_decide", "decided"): "the step can finish from a receipt",
         (mcp, "_submit", "submit"): "a routine submits ordinary records",
         (mcp, "lead_intake_resume", "resume"): "deliver an existing record",
@@ -193,13 +215,29 @@ def test_only_the_deciding_step_can_capture_a_named_hold() -> None:
         (service, "submit", "decide"): "a routine uses ordinary decisions",
         (service, "submit", "resume"): "deliver an existing record",
         (service, "resolve", "resume"): "deliver the record a person reviewed",
-        (service, "decide", "capture_named_hold"): "the only capture path",
-        (service, "decide", "named_receipt"): "find the first hold before accepting a draft",
+        (service, "decide", "_decide_mail"): "ordinary decisions",
+        (service, "decide_in_step", "_decide_mail"): "workflow decisions",
+        (service, "_decide_mail", "capture_named_hold"): "the only capture path",
+        (service, "_decide_mail", "settled_without_record"): "one lookup before accepting a draft",
+        (store, "set_policy", "update_policy"): "replace policy under the row lock",
+        (cli, "run", "update_policy"): "merge the command options under the row lock",
         (service, "scan", "seen_source"): "skip the hold's settled mail",
         (store, "_purge", "purge_auxiliary"): "expire holds with the mailbox ledger",
         (store, "decided", "named_receipt"): "find the receipt when the intake record is absent",
     }
+
+
+def test_only_the_deciding_step_can_capture_a_named_hold() -> None:
+    root = Path(__file__).parents[3] / "packages"
+    service = "core/daimon/core/lead_intake_service.py"
+    store = "core/daimon/core/stores/lead_intake.py"
+    mcp = "adapters/mcp/daimon/adapters/mcp/tools/lead_intake.py"
+    expected = _expected_decision_entrances()
     relevant = (
+        "decide_in_step",
+        "_decide_mail",
+        "settled_without_record",
+        "update_policy",
         "capture_named_hold",
         "named_receipt",
         "resume_batch",
@@ -210,14 +248,24 @@ def test_only_the_deciding_step_can_capture_a_named_hold() -> None:
         ".resume",
     )
     actual: list[tuple[str, str, str]] = []
+    step_names: set[str] = set()
+    capture_names: set[str] = set()
     for path in root.rglob("*.py"):
         if "tests" in path.parts:
             continue
         source = path.read_text()
+        relative = path.relative_to(root).as_posix()
+        if "decide_in_step" in source:
+            step_names.add(relative)
+        if "capture_named_hold" in source:
+            capture_names.add(relative)
         if any(name in source for name in relevant):
-            actual.extend(_decision_entrances(ast.parse(source), path.relative_to(root).as_posix()))
+            actual.extend(_decision_entrances(ast.parse(source), relative))
     assert set(actual) == expected.keys()
-    assert actual.count((service, "decide", "capture_named_hold")) == 1
+    assert actual.count((service, "_decide_mail", "capture_named_hold")) == 1
+    assert actual.count((mcp, "lead_intake_decide", "decide_in_step")) == 1
+    assert step_names == {service, mcp}
+    assert capture_names == {service, store}
 
 
 @pytest.mark.parametrize(
@@ -232,6 +280,33 @@ def test_the_entrance_table_detects_new_capture_references(source: str) -> None:
     assert {entry[2] for entry in _decision_entrances(ast.parse(source), "new.py")} == {
         "capture_named_hold",
     }
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (
+            "x.py",
+            "async def other(svc): await svc.decide_in_step(d, a, None)",
+            ("x.py", "other", "decide_in_step"),
+        ),
+        (
+            "alias.py",
+            "go = intake.service.decide_in_step",
+            ("alias.py", "<module>", "decide_in_step"),
+        ),
+        (
+            "y.py",
+            "async def helper(anything): return anything.decide_in_step",
+            ("y.py", "helper", "decide_in_step"),
+        ),
+    ],
+)
+def test_step_entrance_table_detects_new_callers(
+    path: str, source: str, expected: tuple[str, str, str]
+) -> None:
+    assert _decision_entrances(ast.parse(source), path) == [expected]
+    assert expected not in _expected_decision_entrances()
 
 
 def _config() -> IntakeConfig:
@@ -527,8 +602,13 @@ async def test_capture_refuses_undeliverable_mail_without_changing_its_ledger(
                 row.discovered_at,
                 row.intake_id,
             )
-    with pytest.raises(ValueError, match="mail_hold_undeliverable"):
-        await store.capture_named_hold(config, source, kind, people)
+    await store.set_policy(IntakePolicy(held_user_ids={kind: people}))
+    if case == "no_people":
+        with pytest.raises(PolicyChanged):
+            await store.capture_named_hold(config, source, kind)
+    else:
+        with pytest.raises(ValueError, match="mail_hold_undeliverable"):
+            await store.capture_named_hold(config, source, kind)
     async with sessions() as session:
         row = await session.scalar(
             select(LeadMailboxMessageRecord).where(
@@ -597,8 +677,10 @@ async def test_named_hold_erasure_belongs_to_recipients(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="shared"
     )
-    await store.capture_named_hold(config, source, "legal", ("8", "10"))
-    await store.capture_named_hold(config, source, "other_kind", ("9",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8", "10")}))
+    await store.capture_named_hold(config, source, "legal")
+    await store.set_policy(IntakePolicy(held_user_ids={"other_kind": ("9",)}))
+    await store.capture_named_hold(config, source, "other_kind")
     async with sessions() as session, session.begin():
         assert await count_named_holds_for_user(session, tenant.id, "9") == 0
         assert await count_named_holds_for_user(session, tenant.id, "8") == 1
@@ -651,8 +733,10 @@ async def test_main_accept_and_named_capture_cannot_both_represent_a_source(
     async def ordinary() -> object:
         return await store.accept(config, submission, "9")
 
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+
     async def named() -> object:
-        return await store.capture_named_hold(config, source, "legal", ("8",))
+        return await store.capture_named_hold(config, source, "legal")
 
     if first == "ordinary":
         await ordinary()
@@ -759,9 +843,10 @@ async def test_workflow_claim_keeps_opposite_mail_decisions_in_one_order(
 
     ordinary_store = IntakeStore(sessions, fernet, tenant.id, before_decision=admitted("ordinary"))
     named_store = IntakeStore(sessions, fernet, tenant.id, before_decision=admitted("named"))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
     actions = {
         "ordinary": lambda: ordinary_store.accept(config, submission, "9"),
-        "named": lambda: named_store.capture_named_hold(config, source, "legal", ("8",)),
+        "named": lambda: named_store.capture_named_hold(config, source, "legal"),
     }
     second = "named" if first == "ordinary" else "ordinary"
     first_work = asyncio.create_task(actions[first]())
@@ -867,10 +952,12 @@ async def test_source_lock_precedes_ledger_lock_without_a_workflow_claim(
     first_store = IntakeStore(sessions, fernet, tenant.id, before_decision=hold_source)
     second_store = IntakeStore(sessions, fernet, tenant.id, before_decision=note_second)
 
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+
     def run(role: str, decision_store: IntakeStore) -> Awaitable[object]:
         if role == "ordinary":
             return decision_store.accept(config, submission, "9")
-        return decision_store.capture_named_hold(config, source, "legal", ("8",))
+        return decision_store.capture_named_hold(config, source, "legal")
 
     second = "named" if first == "ordinary" else "ordinary"
     first_work = asyncio.create_task(run(first, first_store))
@@ -950,7 +1037,8 @@ async def test_downgrade_refuses_undelivered_named_holds_before_dropping(
     # A fresh-schema test contains ORM tables but not migration triggers.
     async with ddl_engine.begin() as connection:
         await connection.run_sync(_install_named_hold_migration)
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
 
     def downgrade(connection: Connection) -> None:
         with Operations.context(MigrationContext.configure(connection)):
@@ -978,7 +1066,8 @@ async def test_downgrade_checks_each_delivery_and_keeps_tombstones(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="downgrade"
     )
-    await store.capture_named_hold(config, source, "legal", ("8", "10"))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8", "10")}))
+    await store.capture_named_hold(config, source, "legal")
     async with sessions() as session, session.begin():
         await session.execute(
             update(LeadNamedHold)
@@ -1068,7 +1157,8 @@ async def test_downgrade_waits_for_an_overlapping_capture(ddl_engine: AsyncEngin
         async with sessions() as blocker, blocker.begin():
             blocker_pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
             await blocker.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": pause_key})
-            capture = asyncio.create_task(store.capture_named_hold(config, source, "legal", ("8",)))
+            await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+            capture = asyncio.create_task(store.capture_named_hold(config, source, "legal"))
             assert blocker_pid is not None
             await wait_for_pg_blocker(
                 sessions, blocker=blocker_pid, work=capture, boundary="capture insert"
@@ -1140,7 +1230,8 @@ async def test_main_scanner_submit_and_health_cannot_expose_a_named_hold(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="private-2"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     assert await _main_public_selection(store) == before_public
     assert await store.health() == before_health
     assert await store.list(archive_due_only=True) == before_list
@@ -1421,7 +1512,8 @@ async def test_capture_refuses_expired_discovery_before_purge(
             before.mailbox_key,
         )
     with pytest.raises(ValueError, match="mail_already_settled"):
-        await store.capture_named_hold(config, source, "legal", ("8",))
+        await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+        await store.capture_named_hold(config, source, "legal")
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(LeadNamedHold)) == 0
         after = await session.scalar(
@@ -1472,8 +1564,9 @@ async def test_capture_checks_expiry_after_waiting_for_the_ledger_row(
             .with_for_update()
         )
         assert row is not None and blocker_pid is not None
+        await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
         capture = asyncio.create_task(
-            store.capture_named_hold(config, source, "legal", ("8",), clock=lambda: instant)
+            store.capture_named_hold(config, source, "legal", clock=lambda: instant)
         )
 
         async def waiting_on_scanner() -> bool:
@@ -1503,3 +1596,214 @@ async def test_capture_checks_expiry_after_waiting_for_the_ledger_row(
             )
         )
         assert row is not None and row.disposition == "discovered" and row.expires_at == expiry
+
+
+class _DecisionPorts:
+    """Only fetching is expected during these decisions."""
+
+    def __init__(self) -> None:
+        self.fetched: list[str] = []
+
+    async def source(
+        self, config: IntakeConfig, source: LeadSource, actor_id: str | None
+    ) -> VerifiedSource:
+        self.fetched.append(source.message_id)
+        return VerifiedSource(source=source, text="Please review this contract.")
+
+
+async def _allow_decision(access: IntakeAccess) -> None:
+    pass
+
+
+async def _allow_read(target: LeadReadTarget) -> None:
+    pass
+
+
+@pytest.fixture
+async def decision_store(db_nullpool_engine: AsyncEngine, db_clean: None) -> IntakeStore:
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    await store.configure(_config(), {"hubspot_access_token": "synthetic"})
+    return store
+
+
+@pytest.mark.parametrize(
+    ("initial", "replacement", "expected_people"),
+    [
+        (("42",), ("43",), ["43"]),
+        (("42",), (), []),
+        ((), ("42",), []),
+    ],
+    ids=["replaced", "cleared", "named"],
+)
+async def test_policy_changes_while_a_workflow_decision_waits(
+    decision_store: IntakeStore,
+    initial: tuple[str, ...],
+    replacement: tuple[str, ...],
+    expected_people: list[str],
+) -> None:
+    store = decision_store
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": initial}))
+    source = LeadSource(
+        kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="contract"
+    )
+    await _main_record_discovered(store, config, source.message_id)
+    before = await store.health()
+    parked, release = asyncio.Event(), asyncio.Event()
+
+    async def before_decision(_: AsyncSession) -> None:
+        parked.set()
+        await release.wait()
+
+    guarded = IntakeStore(
+        store.sessions, store.fernet, store.tenant_id, before_decision=before_decision
+    )
+    service = IntakeService(
+        guarded, cast(IntakePorts, _DecisionPorts()), _allow_decision, authorize_read=_allow_read
+    )
+    draft = LeadDraft(source=source, classification="needs_person")
+    async with asyncio.TaskGroup() as group:
+
+        async def decide() -> IntakeRecord | NamedHoldReceipt | SubmitRefused:
+            try:
+                return await service.decide_in_step(draft, "7", "legal")
+            except SubmitRefused as exc:
+                return exc
+
+        task = group.create_task(decide())
+        try:
+            async with hang_limit("decision reaches the write"):
+                await parked.wait()
+            await store.update_policy(
+                lambda current: current.model_copy(update={"held_user_ids": {"legal": replacement}})
+            )
+        finally:
+            release.set()
+    outcome = task.result()
+    assert await store.existing(source) is None
+    async with store.sessions() as session:
+        holds = list(await session.scalars(select(LeadNamedHold.recipient_ids)))
+        disposition = await session.scalar(select(LeadMailboxMessageRecord.disposition))
+    if expected_people:
+        assert isinstance(outcome, NamedHoldReceipt)
+        assert holds == [["43"]]
+        assert disposition == "expired"
+    else:
+        assert isinstance(outcome, SubmitRefused)
+        assert outcome.code == "policy_changed" and outcome.passing is True
+        assert holds == []
+        assert disposition == "discovered"
+        assert await store.health() == before
+        retried = await service.decide_in_step(draft, "7", "legal")
+        if initial:
+            assert isinstance(retried, IntakeRecord)
+            assert retried.submission is not None and retried.submission.needs_person is True
+            assert await store.existing(source) is not None
+        else:
+            assert isinstance(retried, NamedHoldReceipt)
+            assert await store.existing(source) is None
+            async with store.sessions() as session:
+                assert list(await session.scalars(select(LeadNamedHold.recipient_ids))) == [["42"]]
+
+
+async def test_policy_update_waits_for_a_shared_row_lock(decision_store: IntakeStore) -> None:
+    store = decision_store
+    async with asyncio.TaskGroup() as group, store.sessions.begin() as session:
+        await session.execute(select(LeadIntakeConfig.policy).with_for_update(read=True))
+        task = group.create_task(
+            store.update_policy(
+                lambda current: current.model_copy(update={"owner_user_ids": ("400",)})
+            )
+        )
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert done == set()
+    assert task.result().owner_user_ids == ("400",)
+
+
+async def test_named_decision_waits_for_a_policy_write(decision_store: IntakeStore) -> None:
+    store = decision_store
+    config, _ = await store.configuration()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("42",)}))
+    draft = LeadDraft(message_id="contract", classification="needs_person")
+    service = IntakeService(
+        store, cast(IntakePorts, _DecisionPorts()), _allow_decision, authorize_read=_allow_read
+    )
+    async with asyncio.TaskGroup() as group, store.sessions.begin() as session:
+        await session.execute(
+            update(LeadIntakeConfig).values(policy={"held_user_ids": {"legal": ["43"]}})
+        )
+        task = group.create_task(service.decide_in_step(draft, "7", "legal"))
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        assert done == set()
+    assert isinstance(task.result(), NamedHoldReceipt)
+    async with store.sessions() as session:
+        assert list(await session.scalars(select(LeadNamedHold.recipient_ids))) == [["43"]]
+    assert (
+        await store.existing(
+            LeadSource(
+                kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="contract"
+            )
+        )
+        is None
+    )
+
+
+async def test_overlapping_policy_edits_both_land(decision_store: IntakeStore) -> None:
+    store = decision_store
+    async with asyncio.TaskGroup() as group, store.sessions.begin() as session:
+        await session.execute(select(LeadIntakeConfig.policy).with_for_update())
+        first = group.create_task(
+            store.update_policy(
+                lambda current: current.model_copy(update={"owner_user_ids": ("400",)})
+            )
+        )
+        second = group.create_task(
+            store.update_policy(
+                lambda current: current.model_copy(update={"held_user_ids": {"legal": ("42",)}})
+            )
+        )
+        done, _ = await asyncio.wait({first, second}, timeout=0.2)
+        assert done == set()
+    policy = await store.policy()
+    assert policy.owner_user_ids == ("400",)
+    assert policy.held_user_ids == {"legal": ("42",)}
+
+
+async def test_settled_mail_without_a_record_has_one_submit_answer(
+    ddl_engine: AsyncEngine,
+) -> None:
+    async with ddl_engine.begin() as connection:
+        await connection.run_sync(_install_named_hold_migration)
+    sessions = async_sessionmaker(ddl_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    config = _config()
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("42",)}))
+    named = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="named")
+    await store.capture_named_hold(config, named, "legal")
+    await _main_record_discovered(store, config, "expired")
+    async with store.sessions.begin() as session:
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(LeadMailboxMessageRecord.source_digest == store.source_digest(config, "expired"))
+            .values(expires_at=datetime(1970, 1, 1, tzinfo=UTC))
+        )
+    before = await store.health()
+    ports = _DecisionPorts()
+    service = IntakeService(
+        store, cast(IntakePorts, ports), _allow_decision, authorize_read=_allow_read
+    )
+    for message in ("named", "expired"):
+        with pytest.raises(SubmitRefused) as refused:
+            await service.submit(LeadDraft(message_id=message, classification="needs_person"), "7")
+        assert refused.value.code == "mail_already_settled"
+        assert refused.value.sentence == (
+            "Lead intake could not take this mail just now, and the mail stays undecided for the next run."
+        )
+        assert ports.fetched == []
+        assert await store.health() == before

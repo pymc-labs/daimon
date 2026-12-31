@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 import structlog
@@ -71,6 +71,10 @@ class MailboxState(BaseModel):
     #: The record a workflow's apply step stopped after, so the next run goes on from it. A
     #: release that does not know it drops it on save: the next run then starts over.
     apply_after: UUID | None = None
+
+
+class PolicyChanged(Exception):
+    """The recipients changed before the decision could be stored."""
 
 
 class IntakeStore:
@@ -166,20 +170,39 @@ class IntakeStore:
         return IntakePolicy.model_validate(value or {})
 
     async def set_policy(self, policy: IntakePolicy) -> None:
-        """Operator entrypoint; needs no revision: a routed enquiry keeps the route it was
-        captured for. A route may not use the sales channel."""
-        config, _ = await self.configuration()
-        if any(r.channel_id == config.channel_id for r in policy.routes):
-            raise ValueError("route_is_sales_channel")
-        async with self.sessions() as session, session.begin():
-            updated = await session.scalar(
+        await self.update_policy(lambda _current: policy)
+
+    async def update_policy(self, change: Callable[[IntakePolicy], IntakePolicy]) -> IntakePolicy:
+        """Read, merge and save operator choices under one row lock."""
+        async with self.sessions.begin() as session:
+            row = (
+                await session.execute(
+                    select(LeadIntakeConfig.config, LeadIntakeConfig.policy)
+                    .where(LeadIntakeConfig.tenant_id == self.tenant_id)
+                    .with_for_update()
+                )
+            ).one_or_none()
+            if row is None:
+                raise ValueError("intake_not_configured")
+            policy = change(IntakePolicy.model_validate(row.policy or {}))
+            config = IntakeConfig.model_validate(row.config)
+            if any(route.channel_id == config.channel_id for route in policy.routes):
+                raise ValueError("route_is_sales_channel")
+            await session.execute(
                 update(LeadIntakeConfig)
                 .where(LeadIntakeConfig.tenant_id == self.tenant_id)
                 .values(policy=policy.model_dump(mode="json"))
-                .returning(LeadIntakeConfig.tenant_id)
             )
-        if updated is None:
-            raise ValueError("intake_not_configured")
+            return policy
+
+    async def _held_people(self, session: AsyncSession, kind: str) -> tuple[str, ...]:
+        """Keep the recipients stable until the decision commits."""
+        value = await session.scalar(
+            select(LeadIntakeConfig.policy)
+            .where(LeadIntakeConfig.tenant_id == self.tenant_id)
+            .with_for_update(read=True)
+        )
+        return IntakePolicy.model_validate(value or {}).held_user_ids.get(kind, ())
 
     async def configuration(self) -> tuple[IntakeConfig, dict[str, str]]:
         async with self.sessions() as session:
@@ -269,6 +292,7 @@ class IntakeStore:
         route: CapturedRoute | None = None,
         channel_id: str | None = None,
         thread_id: str | None = None,
+        unnamed_kind: str | None = None,
     ) -> IntakeRecord:
         """Store one mail's decision once; a replay returns the first record.
 
@@ -308,6 +332,10 @@ class IntakeStore:
         async with self.sessions() as session, session.begin():
             if self._before_decision is not None:
                 await self._before_decision(session)
+            if unnamed_kind is not None:
+                await self._lock_source(session, digest)
+                if await self._held_people(session, unnamed_kind):
+                    raise PolicyChanged()
             await session.execute(
                 insert(LeadIntakeRecord)
                 .values(
@@ -421,7 +449,6 @@ class IntakeStore:
         config: IntakeConfig,
         source: LeadSource,
         kind: str,
-        people: tuple[str, ...],
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> IntakeRecord | None:
@@ -432,6 +459,9 @@ class IntakeStore:
             if self._before_decision is not None:
                 await self._before_decision(session)
             await self._lock_source(session, digest)
+            people = await self._held_people(session, kind)
+            if not people:
+                raise PolicyChanged()
             ledger = (
                 await session.execute(
                     select(LeadMailboxMessageRecord)
@@ -595,6 +625,35 @@ class IntakeStore:
                 )
             )
             return accepted is not None or expired_discovery is not None
+
+    async def settled_without_record(self, digest: str) -> Literal["named", "other"] | None:
+        """Distinguish a named hold from another settled mail with no intake record."""
+        named = (
+            select(LeadNamedHold.source_digest)
+            .where(LeadNamedHold.tenant_id == self.tenant_id, LeadNamedHold.source_digest == digest)
+            .exists()
+        )
+        async with self.sessions() as session:
+            row = (
+                await session.execute(
+                    select(
+                        LeadMailboxMessageRecord.disposition,
+                        LeadMailboxMessageRecord.expires_at,
+                        LeadMailboxMessageRecord.intake_id,
+                        named.label("named"),
+                    ).where(
+                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                        LeadMailboxMessageRecord.source_digest == digest,
+                    )
+                )
+            ).one_or_none()
+        if (
+            row is None
+            or row.intake_id is not None
+            or (row.disposition == "discovered" and row.expires_at > datetime.now(UTC))
+        ):
+            return None
+        return "named" if row.named else "other"
 
     async def named_receipt(self, digest: str) -> NamedHoldReceipt | None:
         """Find the content-free receipt by the mail's ledger digest."""

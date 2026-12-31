@@ -12,11 +12,11 @@ import discord
 import pytest
 import structlog.testing
 from aiohttp import ClientConnectionError
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
 from daimon.core._models import LeadNamedHold, Tenant
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy, LeadSource, LeadSourceKind
 from daimon.core.lead_named_hold_notices import (
     poll_interval,
     poll_named_holds_once,
@@ -24,6 +24,7 @@ from daimon.core.lead_named_hold_notices import (
 )
 from daimon.core.stores import lead_named_holds as hold_data
 from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.lead_intake import IntakeStore, erase_named_holds_for_user
 from daimon.core.stores.lead_named_holds import (
     OUTCOME_BY_CONDITION,
@@ -42,7 +43,7 @@ from daimon.testing.factories import make_tenant
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def _prepare(send):
@@ -77,7 +78,7 @@ def _config() -> IntakeConfig:
 
 async def _held(
     db_nullpool_engine: AsyncEngine, message: str, recipients: tuple[str, ...] = ("8",)
-) -> tuple[async_sessionmaker, object, object, object, LeadSource]:
+) -> tuple[async_sessionmaker[AsyncSession], TenantRow, MultiFernet, IntakeStore, LeadSource]:
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     async with sessions() as session, session.begin():
         tenant = await make_tenant(session)
@@ -87,7 +88,8 @@ async def _held(
     config = _config()
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     source = LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id=message)
-    await store.capture_named_hold(config, source, "legal", recipients)
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": recipients}))
+    await store.capture_named_hold(config, source, "legal")
     return sessions, tenant, fernet, store, source
 
 
@@ -104,7 +106,8 @@ async def test_two_workers_claim_one_delivery_and_expired_mail_stays_unseen(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-1"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     assert len(await due(sessions, now)) == 1
     first, second = await asyncio.gather(
@@ -135,7 +138,8 @@ async def test_retry_is_bounded_and_refusal_is_the_operator_issue(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-2"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     times = [now]
     calls: list[tuple[str, str]] = []
@@ -203,7 +207,8 @@ async def test_erased_recipient_and_archived_workspace_are_never_claimed(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-3"
     )
-    await store.capture_named_hold(config, source, "legal", ("8", "9"))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8", "9")}))
+    await store.capture_named_hold(config, source, "legal")
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
         assert await erase_named_holds_for_user(session, tenant.id, "8") == 1
@@ -268,13 +273,13 @@ async def test_second_poller_finishes_another_hold_while_first_is_in_flight(
 ) -> None:
     sessions, _tenant, fernet, store, _source = await _held(db_nullpool_engine, "hold-worker-1")
     config = _config()
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("9",)}))
     await store.capture_named_hold(
         config,
         LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-worker-2"
         ),
         "legal",
-        ("9",),
     )
     entered, finish = asyncio.Event(), asyncio.Event()
     sends: list[str] = []
@@ -1163,7 +1168,7 @@ async def test_sibling_lock_wait_does_not_decide_send_or_hide_a_late_stop(
         reclaimed = await claim(
             sessions,
             tenant.id,
-            cast(IntakeStore, store).digest_of(source),
+            store.digest_of(source),
             "8",
             now,
             timedelta(hours=1),
@@ -1440,8 +1445,11 @@ def test_every_delivery_read_uses_the_live_hold_rule() -> None:
     root = Path(__file__).parents[1] / "daimon" / "core"
     # These operations deliberately include expired rows: capture checks a
     # unique key, and purge, privacy counting and erasure must reach old rows.
+    # Decision recovery checks for a receipt until the row is purged.
     all_ages = {
         ("stores/lead_intake.py", "capture_named_hold"),
+        ("stores/lead_intake.py", "settled_without_record"),
+        ("stores/lead_intake.py", "named_receipt"),
         ("stores/lead_intake.py", "_purge"),
         ("stores/lead_intake.py", "count_named_holds_for_user"),
         ("stores/lead_intake.py", "erase_named_holds_for_user"),
@@ -1493,7 +1501,8 @@ async def test_stopping_worker_does_not_claim_rest_of_batch(
     second_source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="hold-batch-2"
     )
-    await store.capture_named_hold(config, second_source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, second_source, "legal")
     stop = [False]
     seen: list[str] = []
 

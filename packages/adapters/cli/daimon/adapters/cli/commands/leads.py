@@ -157,11 +157,11 @@ def policy(
                 tuple(key.get_secret_value() for key in settings.crypto.keys)
             )
             store = IntakeStore(runtime.sessionmaker, fernet, tenant_id)
-            current = await store.policy()
-            if clear:
-                current = IntakePolicy()
-            if changing:
-                current = IntakePolicy(
+
+            def merged(current: IntakePolicy) -> IntakePolicy:
+                if clear:
+                    return IntakePolicy()
+                return IntakePolicy(
                     inbox_senders=(*current.inbox_senders, *(inbox_sender or ())),
                     owner_user_ids=tuple(dict.fromkeys((*current.owner_user_ids, *(owner or ())))),
                     held_user_ids={**current.held_user_ids, **held_changes},
@@ -177,15 +177,17 @@ def policy(
                         *routes,
                     ),
                 )
+
             if clear or changing:
                 try:
-                    await store.set_policy(current)
+                    current = await store.update_policy(merged)
                 except ValueError as exc:
                     if str(exc) != "route_is_sales_channel":
                         raise
                     console.print("A route needs its own private channel, not the sales channel.")
                     raise typer.Exit(2) from None
-            current = await store.policy()
+            else:
+                current = await store.policy()
         console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
         console.print(
             "Deals: "

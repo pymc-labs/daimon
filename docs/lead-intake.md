@@ -31,11 +31,11 @@ daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 
 A routed enquiry is recorded with its route name and posted in that channel. Its email is archived; no CRM record is created. The owner and destination must access the private thread.
 
-For repeated held notices, add `--inbox-sender`; the sender's mail stays unread without a notice.
+Use `--inbox-sender` to keep that sender's mail unread without notices.
 
 ## Modes and cutover
 
-Intake starts in `capture`: it stores verified submissions without Discord posts, CRM changes, archiving or unread-part holds. Review configuration and ensure no other intake system processes the mailbox before setting `active`.
+Use `capture` to review the setup before setting `active`. Capture stores decisions and skips posts, CRM writes, archiving and unread-part holds. Use one intake system per mailbox.
 
 `crm_paused` posts dossiers and archives email while pausing CRM actions. All modes allow private hold notices. A mode change retains accepted work.
 
@@ -119,7 +119,7 @@ Research stores up to five dossier lines.
 
 ## When intake needs a person
 
-Intake sends notices by DM to configured owners. A notice contains no email text. Add or clear ordinary owners with the `daimon leads policy` command. Without an owner, notices go to the routine or workflow owner.
+Use `daimon leads policy` to set ordinary notice owners. The routine or workflow owner is the default. Notices arrive by DM without mail text.
 
 | Notice | Action |
 | --- | --- |
@@ -128,31 +128,31 @@ Intake sends notices by DM to configured owners. A notice contains no email text
 | A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
 | Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
 
-For a workflow, use `--held-owner` to send legal reviews to named people. First check
-that each person can open the shared mailbox. They get a private message with a mailbox link.
-The mail stays unread, and Daimon keeps no intake record, mail text or reason for the hold.
+A workflow can send named recipients a private mailbox link. Check their mailbox access. Mail stays unread. Daimon keeps no intake record, mail text or reason.
 
 ```bash
 daimon leads policy TENANT_UUID --held-owner legal=USER_ID[,USER_ID]
 ```
 
-Use `--held-owner legal=` to clear the recipients. With none named, the usual owners
-get the ordinary hold notice. Routine submissions use the ordinary hold path.
+Clear the list with `--held-owner legal=`. With no recipients, the usual owners get the notice.
+Routine submissions use the ordinary hold path.
 
-A private hold notice uses one of five attempts when a worker claims it, even if the worker stops before sending. Retries reuse the same delivery identifier. A final refusal or five unconfirmed attempts appear in the operator's list. The mail stays unread.
+Name recipients only after every worker runs a release with this option. An older worker ignores the list and stores a legal review as an ordinary hold, which readers of the configured channel can see. Before you return to an older release, pause the workflow and cancel any active run; resume it after you are back on a release with this option. Holds already made stay private. An older `daimon leads policy` command removes the list when it saves, so check the list after an upgrade.
+
+Each claim spends one of five attempts, including a stop before sending. Retries reuse the delivery identifier. Final refusals and five unconfirmed attempts appear in this list.
 
 ```bash
 daimon leads held-issues TENANT_UUID
 ```
 
-Ordinary notice owners need access to the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
+Ordinary notice owners need channel access. Notices wait until [Direct messages](direct-messages.md) is enabled. A workflow sends one card per failing streak. Check the run and intake health before retrying.
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
 daimon workflows redrive RUN_UUID --tenant TENANT_UUID
 ```
 
-Pause intake to stop future runs. An active routine finishes. Cancel an active workflow run if needed. Later runs can pick up undecided mail until its discovery expires.
+Pausing stops future runs. Active routines finish. Cancel active workflow runs separately. Undecided mail waits until its discovery expires.
 
 ## Who can read a lead
 
