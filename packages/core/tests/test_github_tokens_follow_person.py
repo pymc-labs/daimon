@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import re
 import uuid
 from collections.abc import Callable, Iterator
@@ -36,6 +37,13 @@ from daimon.core.github_app_auth import READ_PERMISSIONS, WRITE_PERMISSIONS
 from daimon.core.github_app_session import rotate_live_app_tokens
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.session_compat import (
+    MaCapabilities,
+    ReuseAsIs,
+    RotateAppTokens,
+    UpdateInPlace,
+    decide_session_compatibility,
+)
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.sessions import create_session
 from daimon.core.shared_threads import shared_owner, shared_slot
@@ -72,7 +80,7 @@ from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.sim.vaults import Vaults
 from mux.testing.drivers.anthropic.ma import NotHandled
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_github_grant_reader_contract import ROOT, _modules, _relevant_source
@@ -504,7 +512,7 @@ async def test_unheld_over_budget_installation_does_not_trigger_rotation(world: 
     ("grants", "status", "expected"),
     [
         (TWO, "delivered", ((), False)),
-        (TWO, "stored", ((I1,), True)),
+        (TWO, "stored", ((), False)),
         (ONE, "delivered", ((), False)),
     ],
     ids=["scoped-healthy", "scoped-undelivered", "unscoped-healthy"],
@@ -1030,6 +1038,212 @@ async def test_partial_rotation_keeps_other_tokens_when_the_switch_is_not_on(
     assert {number for number in numbers if after[number] != before[number]} == {1}
 
 
+async def interrupt_before_recording(world: World, session_id: str, installation: int) -> None:
+    """Renew one installation; the process stops after delivery, before the snapshot is written."""
+
+    def stop(
+        _connection: Any, _cursor: Any, statement: str, _values: Any, _context: Any, _many: bool
+    ) -> None:
+        if statement.startswith("UPDATE thread_sessions"):
+            raise asyncio.CancelledError("process stopped")
+
+    engine = world.sm.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", stop)
+    try:
+        with pytest.raises(asyncio.CancelledError, match="process stopped"):
+            await world.rotate(session_id, installation_ids=(installation,))
+    finally:
+        event.remove(engine, "before_cursor_execute", stop)
+
+
+@pytest.mark.parametrize("lost", ["answer", "grant-while-unsettled"])
+@pytest.mark.parametrize("route", ["turn", "scheduler"])
+async def test_unrecorded_current_token_is_dropped_after_an_interrupted_renewal(
+    world: World, fresh_scheduler: None, route: str, lost: str
+) -> None:
+    await seed_person(
+        world,
+        [(I1, R2, "write"), (I2, R3, "write"), (I3, R9, "write")],
+        levels={R2: "write", R3: "write"},
+    )
+    session_id = (await world.turn()).ma_session_id
+    await set_level(world, R9, "write")
+    await interrupt_before_recording(world, session_id, I3)
+    snapshot = await world.snapshot()
+    assert [scope[:3] for scope in snapshot.token_scopes] == [(I1, 0, (R2,)), (I2, 0, (R3,))]
+    [extra] = [row for row in await world.current(session_id) if row.installation_id == I3]
+    if lost == "answer":
+        await set_level(world, R9, "none")
+    else:
+        async with world.sm.begin() as db:
+            await db.execute(delete(AgentGitHubGrant).where(AgentGitHubGrant.repo_id == R9))
+        await lapse_visibility(world, R3)
+
+    assert await world.due(session_id) == ((I1, I2, I3), True)
+    decision = decide_session_compatibility(
+        recorded=snapshot,
+        desired=snapshot,
+        capabilities=MaCapabilities(),
+        now=datetime.now(UTC),
+        force_app_token_rotation=True,
+        forced_app_installation_ids=(I1, I2, I3),
+    )
+    assert isinstance(decision, UpdateInPlace)
+    assert [op.installation_ids for op in decision.ops if isinstance(op, RotateAppTokens)] == [
+        (I1, I2)
+    ]
+    start = len(world.github.mints)
+    if route == "turn":
+        turn = await world.turn()
+        assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ("repo_token_age",))
+    else:
+        await scheduler_pass(world)
+
+    minted = [(I1, (R2,), dict(WRITE_PERMISSIONS)), (I2, (R3,), dict(WRITE_PERMISSIONS))]
+    assert world.github.mints[start:] == minted
+    assert inventory(await world.current(session_id)) == [
+        (I1, 0, (R2,), "write"),
+        (I2, 0, (R3,), "write"),
+    ]
+    assert {key for key in world.secrets() if key.startswith("GH_TOKEN")} == {
+        "GH_TOKEN_I771_0",
+        "GH_TOKEN_I772_0",
+    }
+    [after] = [row for row in await world.rows(session_id) if row.token_id == extra.token_id]
+    assert after.status == "delivered" and after.superseded_at is not None
+    assert after.revoke_after is not None and after.revoke_after <= datetime.now(UTC)
+    assert await world.due(session_id) == ((), False)
+    assert (await world.turn()).ma_session_id == session_id
+    assert await world.due(session_id) == ((), False)
+    assert world.github.mints[start:] == minted
+
+
+EXTRA = range(1000, 1500)
+
+
+async def undelivered_first_chunk(world: World, *, mode: str, at: str) -> str:
+    """GitHub refuses I3's second chunk and the first chunk's revocation fails."""
+    repos = [(I1, R2), (I2, R3), (I3, R9), *((I3, repo) for repo in EXTRA)]
+    held = [R2, R3] if at == "renewal" else [repo for _, repo in repos]
+    await seed_person(
+        world,
+        [(installation, repo, "write") for installation, repo in repos],
+        levels=dict.fromkeys(held, "write"),
+        mode=mode,
+    )
+    session_id = (await world.turn()).ma_session_id if at == "renewal" else ""
+    async with world.sm.begin() as db:
+        await db.execute(update(GitHubAccountAccess).values(level="write"))
+    world.github.refused_repositories[EXTRA[-1]] = 422
+    world.github.failed_paths.add("/installation/token")
+    if at == "renewal":
+        await world.rotate(session_id, installation_ids=(I3,))
+    else:
+        session_id = (await world.turn()).ma_session_id
+    world.github.failed_paths.clear()
+    [row] = [row for row in await world.rows(session_id) if row.status == "stored"]
+    assert (row.installation_id, row.chunk, len(row.repo_ids)) == (I3, 0, 500)
+    assert row.superseded_at is None and row.revoke_after is None
+    assert [scope[:3] for scope in (await world.snapshot()).token_scopes] == [
+        (I1, 0, (R2,)),
+        (I2, 0, (R3,)),
+    ]
+    assert {key for key in world.secrets() if key.startswith("GH_TOKEN")} == {
+        "GH_TOKEN_I771_0",
+        "GH_TOKEN_I772_0",
+    }
+    return session_id
+
+
+@pytest.mark.parametrize("at", ["renewal", "creation"])
+async def test_token_never_handed_over_starts_no_renewal(
+    world: World, fresh_scheduler: None, at: str
+) -> None:
+    session_id = await undelivered_first_chunk(world, mode="on", at=at)
+    start = len(world.github.mints)
+
+    assert await world.due(session_id) == ((), False)
+    snapshot = await world.snapshot()
+    assert (
+        decide_session_compatibility(
+            recorded=snapshot,
+            desired=snapshot,
+            capabilities=MaCapabilities(),
+            now=datetime.now(UTC),
+        )
+        == ReuseAsIs()
+    )
+    turn = await world.turn()
+    assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ())
+    assert await scheduler_pass(world) == []
+    assert world.github.mints[start:] == []
+
+    await world.rotate(session_id, installation_ids=(I1, I2))
+    assert world.github.mints[start:] == [
+        (I1, (R2,), dict(WRITE_PERMISSIONS)),
+        (I2, (R3,), dict(WRITE_PERMISSIONS)),
+    ]
+    [row] = [row for row in await world.rows(session_id) if row.status == "stored"]
+    assert (row.installation_id, row.superseded_at, row.revoke_after) == (I3, None, None)
+    assert await world.due(session_id) == ((), False)
+
+
+async def test_only_an_undelivered_token_left_still_renews(world: World) -> None:
+    session_id = await undelivered_first_chunk(world, mode="on", at="renewal")
+    async with world.sm.begin() as db:
+        for row in await world.current(session_id):
+            await github_issued_tokens.mark_revoked(db, token_id=row.token_id)
+    assert await world.due(session_id) == ((I1, I2), True)
+    await lapse_visibility(world, R3)
+    assert await world.due(session_id) == ((), True)
+    start = len(world.github.mints)
+
+    assert (await world.turn()).ma_session_id == session_id
+
+    assert world.github.mints[start:] == [
+        (I1, (R2,), dict(WRITE_PERMISSIONS)),
+        (I2, (R3,), dict(WRITE_PERMISSIONS)),
+    ]
+    assert await world.due(session_id) == ((), False)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_undelivered_token_keeps_its_name_when_the_switch_is_not_on(
+    world: World, mode: str
+) -> None:
+    session_id = await undelivered_first_chunk(world, mode=mode, at="creation")
+    start = len(world.github.mints)
+    for _ in range(2):
+        assert await world.due(session_id) == ((I3,), True)
+        turn = await world.turn()
+        assert (turn.ma_session_id, turn.continuity.applied) == (session_id, ())
+    assert world.github.mints[start:] == []
+
+
+async def test_session_asker_reads_only_its_own_workspaces_shared_threads(world: World) -> None:
+    await seed_person(world, ONE)
+    session_id = (await world.turn()).ma_session_id
+    read: list[tuple[str, Any]] = []
+
+    def record(
+        _connection: Any, _cursor: Any, statement: str, values: Any, _context: Any, _many: bool
+    ) -> None:
+        if "FROM provider_binding_slot" in statement:
+            read.append((statement.split("WHERE")[1], values))
+
+    engine = world.sm.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        async with world.sm() as db:
+            assert await session_asker(db, session_id) == world.account.id
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    [(condition, values)] = read
+    assert "provider_binding_slot.tenant_id = " in condition
+    assert tuple(values) == (world.tenant.id,)
+
+
 async def test_equal_retained_token_is_renewed_once_when_its_answer_lapses(world: World) -> None:
     await seed_person(world, TWO, levels={R2: "write", R3: "write"})
     session_id = (await world.turn()).ma_session_id
@@ -1328,17 +1542,30 @@ def test_rotation_checks_use_the_session_person_and_keep_status_checks() -> None
     ]
 
     tail = check.body[check.body.index(on) + 1 :]
-    assert len(tail) == 2
-    stale, result = tail
+    assert len(tail) == 4
+    stale, named, widened, result = tail
     assert isinstance(stale, ast.Assign) and [ast.unparse(target) for target in stale.targets] == [
         "stale_ids"
     ]
-    assert isinstance(result, ast.Return)
-    assert result.value is not None
-    assert ast.unparse(result.value) == (
-        "tuple(sorted(differing_installations | {row.installation_id for row in current "
-        "if row.status != 'delivered' or row.link_generation is not None or row.token_id in stale_ids}))"
+    assert ast.unparse(named) == (
+        "named = differing_installations | {row.installation_id for row in current "
+        "if row.status != 'delivered' or row.link_generation is not None or row.token_id in stale_ids}"
     )
+    assert ast.unparse(widened) == (
+        "if named - recorded_installations:\n    named |= recorded_installations"
+    )
+    assert ast.unparse(result) == "return tuple(sorted(named))"
+    recorded = [
+        node
+        for node in ast.walk(check)
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        and "recorded_installations" in ast.unparse(node).split("=")[0]
+    ]
+    assert [ast.unparse(node) for node in recorded] == [
+        "recorded_installations: set[int] = set()",
+        "recorded_installations = {scope[0] for scope in snapshot.token_scopes}",
+    ]
+    assert recorded[1] in set(ast.walk(on)), "Off and Report only add no installation"
 
 
 @pytest.mark.parametrize(

@@ -412,18 +412,20 @@ async def select_stale_tokens(
 
 async def session_asker(session: AsyncSession, session_id: str) -> Asker:
     """Resolve the person from the session's records, in order of authority."""
-    accounts = set(
-        await session.scalars(
-            select(ThreadSession.account_id).where(
+    owners = (
+        await session.execute(
+            select(ThreadSession.account_id, ThreadSession.tenant_id).where(
                 ThreadSession.ma_session_id == session_id, ThreadSession.status == "live"
             )
         )
-    )
+    ).all()
     account_id = None
-    if accounts:
-        if len(accounts) == 1:
-            (account_id,) = accounts
-            if account_id is not None and str(account_id) in await bound_shared_owners(session):
+    if owners:
+        if len({owner.account_id for owner in owners}) == 1:
+            account_id, tenant_id = owners[0]
+            if account_id is not None and str(account_id) in await bound_shared_owners(
+                session, tenant_id=tenant_id
+            ):
                 return NoPerson.SHARED_CONVERSATION
     else:
         account_id = await session.scalar(
@@ -475,8 +477,10 @@ async def session_token_needs_rotation(session: AsyncSession, *, session_id: str
     """Detect a revoked, missing, or changed current token before a live turn runs."""
     tokens = await list_session_tokens(session, session_id=session_id)
     now = datetime.now(UTC)
-    current = [row for row in tokens if row.superseded_at is None and row.expires_at > now]
-    if not current:
+    if not any(
+        row.status == "delivered" and row.superseded_at is None and row.expires_at > now
+        for row in tokens
+    ):
         return True
     return bool(await session_installations_needing_rotation(session, session_id=session_id))
 
@@ -527,7 +531,13 @@ async def session_installations_needing_rotation(
     )
     admissible, _ = admissible_grant_rows(reach.rows if reach is not None else ())
     differing_installations: set[int] = set()
+    recorded_installations: set[int] = set()
     if reach is not None and reach.mode == "on":
+        # A session's `stored` row was minted but never handed over: renewing the
+        # session cannot change it, and nothing in the session holds its token.
+        current = [row for row in current if row.status == "delivered"]
+        if snapshot is not None:
+            recorded_installations = {scope[0] for scope in snapshot.token_scopes}
         # Checked while answers are missing too: a running tool may still hold it.
         retained = (
             row
@@ -539,18 +549,11 @@ async def session_installations_needing_rotation(
         )
         # The retirement's own test, so a renewal makes due every token named here.
         target = {repo.repo_id: PERMISSION_PROFILES[profile] for _, repo, profile in admissible}
-        wider_retained = {
+        differing_installations.update(
             row.installation_id
             for row in retained
             if tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), target)
-        }
-        differing_installations.update(wider_retained)
-        recorded_installations: set[int] = (
-            {scope[0] for scope in snapshot.token_scopes} if snapshot is not None else set()
         )
-        if wider_retained - recorded_installations:
-            # Turn preparation can only rotate the installations it recorded.
-            differing_installations.update(recorded_installations)
         if reach.settled:
             differing_installations.update(tokens_too_wide(current, admissible))
             if snapshot is not None and snapshot.token_scopes:
@@ -575,18 +578,15 @@ async def session_installations_needing_rotation(
     stale_ids = {
         row.token_id for row in await select_stale_tokens(session, include_live_version_bumps=True)
     }
-    return tuple(
-        sorted(
-            differing_installations
-            | {
-                row.installation_id
-                for row in current
-                if row.status != "delivered"
-                or row.link_generation is not None
-                or row.token_id in stale_ids
-            }
-        )
-    )
+    named = differing_installations | {
+        row.installation_id
+        for row in current
+        if row.status != "delivered" or row.link_generation is not None or row.token_id in stale_ids
+    }
+    if named - recorded_installations:
+        # Turn preparation can only rotate the installations it recorded.
+        named |= recorded_installations
+    return tuple(sorted(named))
 
 
 def _legacy_differing_installations(

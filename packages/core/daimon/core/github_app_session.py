@@ -1542,7 +1542,11 @@ async def _rotate_live_app_tokens_unlocked(
                 # running turn alone; the next turn boundary replaces the session.
                 _log.warning("No App rollback snapshot for active session %s", session_id)
         refresh_installation_ids = installation_ids
-        if old_access is not None and installation_ids:
+        if old_access is None and person_reach:
+            # The held tokens disagree with the recorded ones, as after a renewal
+            # that stopped before recording: nothing can be kept, so renew them all.
+            refresh_installation_ids = ()
+        elif old_access is not None and installation_ids:
             target_multi = len({repo.installation_id for _, repo, _ in grant_view[0]}) > 1
             if not old_access.tokens or bool(old_access.token_scopes) != target_multi:
                 refresh_installation_ids = ()
@@ -1585,7 +1589,7 @@ async def _rotate_live_app_tokens_unlocked(
             vault_id=vault_id,
             router_session_id=router_session_id,
         )
-        if installation_ids and old_access is None:
+        if refresh_installation_ids and old_access is None:
             await revoke_app_access(sessionmaker, client, minted_access)
             raise ValueError("current App tokens are required for installation rotation")
         try:

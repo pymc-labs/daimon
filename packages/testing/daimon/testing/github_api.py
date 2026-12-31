@@ -36,6 +36,7 @@ class GitHubUsers:
         default_factory=list[tuple[int, tuple[int, ...], dict[str, str]]]
     )
     refused_mints: dict[int, int] = field(default_factory=dict[int, int])
+    refused_repositories: dict[int, int] = field(default_factory=dict[int, int])
     in_flight: int = 0
     most_in_flight: int = 0
     release: asyncio.Event | None = None
@@ -75,6 +76,11 @@ class GitHubUsers:
             assert "repository_ids" in body and "permissions" in body
             if installation_id in self.refused_mints:
                 return httpx.Response(self.refused_mints[installation_id], headers=self._headers())
+            for repository_id in body["repository_ids"]:
+                if repository_id in self.refused_repositories:
+                    return httpx.Response(
+                        self.refused_repositories[repository_id], headers=self._headers()
+                    )
             self.mints.append((installation_id, tuple(body["repository_ids"]), body["permissions"]))
             return httpx.Response(
                 201,
