@@ -48,6 +48,15 @@ describe("reviewDiff", () => {
     expect(at("send")).toMatchObject({ "Post to": "Owner", "Post as": "Sales Desk" })
   })
 
+  it("words a contained step, alone and in a For each", () => {
+    const s = clone(live)
+    s.nodes.research = { ...s.nodes.research!, contained: { profile: "closed" } }
+    s.nodes.each = { kind: "for_each", items: "${{ inputs.things }}", do: { kind: "agent", instructions: "Look up.", contained: { profile: "lookup" } } }
+    const r = reviewDiff(live, s)
+    expect(r.nodes.find((n) => n.id === "research")!.changes).toEqual([{ label: "Contained", from: null, to: "Closed" }])
+    expect(r.nodes.find((n) => n.id === "each")!.changes).toContainEqual({ label: "Each item contained", from: null, to: "Lookup" })
+  })
+
   it("words a reaction on a post and on a finish", () => {
     const s = clone(live)
     s.nodes.react = { kind: "post", to: "origin", react: "🐢" }

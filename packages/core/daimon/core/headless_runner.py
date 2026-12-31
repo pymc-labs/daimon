@@ -765,6 +765,8 @@ async def run_turn_impl(
                 session_factory, feature_settings, place, keys=("origin_fragments",)
             )
             fragments = features.on("origin_fragments")
+        if step is not None and not step.tools.agent_skills:
+            identity = identity.without_agent_skills()
         in_room = (
             origin == "routine"
             and routine_id is not None

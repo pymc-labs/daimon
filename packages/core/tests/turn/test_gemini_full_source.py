@@ -42,6 +42,7 @@ from daimon.core.turn.runtime_manifest import (
     source_preservation_pin,
 )
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
+from daimon.core.turn.unattended_capabilities import StepSessionRefused
 from daimon.testing import f2_mcp_binding
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.f2_mcp_binding import AgentMCPAuthority, AgentMCPBinding
@@ -747,6 +748,25 @@ async def test_a_pinned_copy_keeps_its_allowlist_where_a_tool_is_off(full, monke
     monkeypatch.setattr(SessionToolset, "hidden_daimon_tools", property(lambda _: {"search_tools"}))
     selected = await read_preparation_counterpart(scope_channel_runtimes(request)[0])
     assert selected.verified_counterpart == selected.counterpart
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("full", [False], indirect=True)
+async def test_a_step_without_its_agents_skills_never_runs_on_a_copy_that_holds_them(full):
+    """A pinned copy's skills are part of it, so the step is refused before any session."""
+    request, _, _, _, calls, posts, *_ = full
+    with pytest.raises(StepSessionRefused):
+        await bind_session_impl(
+            request.deps,
+            replace(request.admission, agent_skills=False),
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            external_user_id=request.external_user_id,
+            thread_id=request.thread_id,
+            session_account_id=request.session_account_id,
+            reuse_existing=False,
+        )
+    assert calls and all(call.method == "GET" for call in calls) and not posts
 
 
 @pytest.mark.parametrize(

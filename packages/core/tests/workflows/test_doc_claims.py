@@ -207,6 +207,7 @@ _STRANGERS = (
 
 _CONTAINED = _W + "test_contained_profiles.py::"
 _AGENT_STEP = _W + "test_agent_step.py::"
+_HEADLESS = "packages/core/tests/test_headless_runner.py::"
 CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "the run says so": (
         _W + "test_engine.py::test_a_finish_says_when_it_leaves_listed_files_out",
@@ -1036,8 +1037,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _AGENT_STEP + "test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text",
         _AGENT_STEP + "test_mail_decision_refuses_other_turn_path_before_brief_or_session",
     ),
-    "holds web search and web fetch": _CONTAINED
-    + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+    "may use web search and web fetch where the provider": (
+        _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
+        _HEADLESS + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
+    ),
+    "A lookup step does not load its agent's skills.": _HEADLESS
+    + "test_a_lookup_step_s_session_leaves_out_its_agent_s_skills",
     "It takes an item of one field, an id": (
         _CONTAINED + "test_a_lookup_item_that_is_not_one_uuid_never_starts",
         _CONTAINED + "test_a_lookup_step_keeps_records_and_is_nudged_on_every_provider",
@@ -1050,7 +1055,7 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CONTAINED + "test_an_old_shape_version_can_be_restored_and_published_again",
         _CONTAINED + "test_an_edit_to_an_old_shape_step_needs_the_field",
     ),
-    "an older one refuses the workflow": _CONTAINED
+    "previous release cannot read a stored workflow or run that has": _CONTAINED
     + "test_a_field_a_release_does_not_know_refuses_the_workflow",
 }
 
@@ -1075,6 +1080,7 @@ GUIDANCE = (
     "Fix the problems that come back.",
     "Try it with `run_workflow` and `test: true`.",
     "Publish only when the person asks.",
+    "Do not save a draft with the field, test-run one or publish one",
 )
 
 

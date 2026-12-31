@@ -68,6 +68,7 @@ from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import (
+    AGENT_REFUSED,
     LaneReply,
     content_free_path_refusal,
     content_free_provider_refusal,
@@ -181,6 +182,9 @@ class ProviderLaneTurn:
                 profile=revision.profile if revision is not None else "",
             ):
                 return refused
+            if not step.tools.agent_skills and admission.routine_sandbox_tools:
+                # The opt-in turns on every built-in the agent has, more than the step may hold.
+                return engine.Failed("fatal", AGENT_REFUSED)
             ran = admission.agent
             if checks_ran_agent(admitted) and (
                 refused := ran_agent_refusal(
@@ -226,10 +230,12 @@ class ProviderLaneTurn:
 
 
 def _with_step(admission: Admission, *, step: StepTurn) -> Admission:
-    """The admission with the step's pinned skills."""
+    """The admission with the step's pinned skills, and without its agent's own where the
+    step loads none."""
     if getattr(step, "session_terms", None) is not None:
         return admission
-    return replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
+    admission = replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
+    return admission if step.tools.agent_skills else replace(admission, agent_skills=False)
 
 
 @dataclass(frozen=True)

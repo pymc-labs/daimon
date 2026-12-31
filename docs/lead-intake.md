@@ -22,7 +22,7 @@ Keep credentials out of chat and the agent vault. The command stores them locall
 
 Gmail needs profile, message, list and modify access. Intake never sends mail. Give the CRM company, contact and deal access. Create unique identity properties. Writes require verified uniqueness and portal.
 
-Policy can keep sender mail unread, mark deals from posts, or route enquiries to another private channel:
+Policy can keep sender mail unread without notices, mark deals from posts, or route enquiries to another private channel:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
@@ -30,8 +30,6 @@ daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
 
 A routed enquiry is recorded with its route name and posted in that channel. Its email is archived; no CRM record is created. The owner and destination must access the private thread.
-
-Use `--inbox-sender` to keep that sender's mail unread without notices.
 
 ## Modes and cutover
 
@@ -58,7 +56,9 @@ Pause the routine and let its last run finish. The workflow decides each message
      --routine ROUTINE_UUID --apply
    ```
 
-2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep indentation and [`contained` lines](workflows-advanced.md#contained-steps), then update the workflow:
+2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep indentation and [`contained` lines](workflows-advanced.md#contained-steps).
+
+   The previous release cannot read a workflow or run with them. Save, test and publish only after this release's rollback window:
 
    ```bash
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
@@ -97,7 +97,7 @@ A routine can be restored only from its own published workflow shape. Resume del
 
 ## Review and delivery
 
-The routine reads discovered mail with `lead_intake_read_source` and submits its decision with `lead_intake_submit` using the immutable message ID. The workflow decides each mail in its own step. Both paths see mail text and attachment names and kinds. Attachment contents remain unread.
+The routine reads discovered mail with `lead_intake_read_source` and submits its decision with `lead_intake_submit` using the immutable message ID. Both paths see mail text and attachment names and kinds. Attachment contents remain unread.
 
 The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Daimon verifies the source, mailbox and quoted evidence. If the sender or company is unclear, the mail waits for a person without posting or archiving.
 

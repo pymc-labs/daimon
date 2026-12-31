@@ -13,6 +13,7 @@ from weakref import WeakSet
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.spec import AgentNode, as_declared, is_content_free
+from daimon.core.workflows.tool_declarations import tools_fit
 
 
 class StepSessionTerms:
@@ -72,6 +73,7 @@ class StepSessionTerms:
         return True
 
 
+TOOLS_REFUSED: Final = "a closed step's terms need tools its profile allows"
 _ISSUED: Final[WeakSet[StepSessionTerms]] = WeakSet()
 
 
@@ -79,11 +81,14 @@ def for_step(
     node: object, *, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
 ) -> StepSessionTerms | None:
     """Terms for a `closed` step alone: every other step, a `lookup` one included, keeps each
-    path's current session assembly unchanged."""
+    path's current session assembly unchanged. Raises for a `closed` step whose tools do not
+    fit the profile: None would give it an ordinary session."""
     if not isinstance(node, AgentNode) or not is_content_free(node):
         return None
     listed = as_declared(node).tools
-    tools = frozenset(listed) if isinstance(listed, list) else frozenset[str]()
+    if not isinstance(listed, list) or not tools_fit("closed", listed):
+        raise ValueError(TOOLS_REFUSED)
+    tools = frozenset(listed)
     terms = StepSessionTerms._issue(tools, run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
     _ISSUED.add(terms)
     return terms

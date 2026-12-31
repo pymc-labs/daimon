@@ -76,6 +76,7 @@ from daimon.core.turn.state import TextBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.unattended_capabilities import (
     BUILTIN_TOOL_NAMES,
     ServerTool,
+    StepSessionRefused,
     StepTools,
 )
 from daimon.core.workflows import asks, engine, mail_step_storage, step_tools, waits
@@ -149,7 +150,7 @@ from daimon.core.workflows.step_calls import (
     recorded_text,
 )
 from daimon.core.workflows.step_errors import SESSION_LOST, Restart, classify_step_error
-from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
+from daimon.core.workflows.step_session_terms import for_step
 from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
 from daimon.core.workflows.tool_declarations import LEGACY_STEPS, PROFILE_BUILTINS
 from daimon.core.workflows.unattended import (
@@ -180,23 +181,36 @@ ITEM_REFUSED: Final = (
 #: A lookup item's field name goes into the brief of a step that has the web, so it is a
 #: name and never free text.
 ITEM_FIELD: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+#: A declared lookup item's value: a UUID in its usual text. `uuid.UUID` also takes braces,
+#: `urn:uuid:`, stray hyphens and a trailing newline, and the brief holds the text as given.
+ITEM_VALUE: Final = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 CONTAINED_REFUSED: Final = (
     "This step does not fit its `contained` profile, so it did not start. Publishing it says why."
+)
+#: For a lookup step whose agent still brings skills or built-ins of its own. Publish cannot
+#: see that, so this sentence does not send anyone there.
+AGENT_REFUSED: Final = (
+    "This step's agent brings skills or tools a lookup step may not hold, so it did not start."
 )
 
 
 def _id_item(item: object, key: str | None = None) -> bool:
-    """Whether the item is one field holding a UUID, named `key` when the step names one,
-    else like an identifier (`ITEM_FIELD`): any other field could carry text to a step that
-    has the web."""
+    """Whether the item is one field holding a UUID: any other could carry text to a step that
+    has the web. A step stored before `contained` names the field (`key`) and takes what
+    `uuid.UUID` does; a declared one takes a field like an identifier (`ITEM_FIELD`) and the
+    usual text of a UUID (`ITEM_VALUE`)."""
     if not isinstance(item, dict):
         return False
     fields = cast("dict[str, object]", item)
     if len(fields) != 1:
         return False
     [(name, raw)] = fields.items()
-    # `fullmatch`: `$` alone lets a trailing newline through.
-    if not (ITEM_FIELD.fullmatch(name) if key is None else name == key):
+    if key is None:
+        # `fullmatch`: `$` alone lets a trailing newline through.
+        return bool(
+            ITEM_FIELD.fullmatch(name) and isinstance(raw, str) and ITEM_VALUE.fullmatch(raw)
+        )
+    if name != key:
         return False
     try:
         return isinstance(raw, str) and bool(uuid.UUID(raw))
@@ -503,6 +517,13 @@ def tools_of(node: AgentNode, other: OtherTools = "refuse") -> StepTools:
     return StepTools(
         builtins, listed, OWN_TOOLS | (LISTED_STEP_TOOLS if elsewhere else frozenset[str]())
     )
+
+
+def session_tools(stored: AgentNode, other: OtherTools = "refuse") -> StepTools:
+    """`tools_of` for a step's session; `stored` is the step as stored. A declared `lookup`
+    step loads none of its agent's own skills; one stored before `contained` keeps them."""
+    bare = stored.contained is not None and stored.contained.profile == "lookup"
+    return replace(tools_of(stored, other), agent_skills=not bare)
 
 
 def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
@@ -1247,20 +1268,14 @@ class AgentStepExecutor:
         return await connections_line(self.sm, self.settings, turn, only=only)
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
-        terms = for_step(
-            work.node,
-            run_id=work.run.id,
-            step_id=work.step.id,
-            execution_id=lane_grant(work.run.id, lane_of(work)),
-        )
-        if terms is not None:
+        if is_content_free(work.node):
             # Both lane turn implementations run under this context, including their
             # driver tasks and inline session-loss recovery.
             with marked():
-                return await self._run(work, terms)
-        return await self._run(work, terms)
+                return await self._run(work)
+        return await self._run(work)
 
-    async def _run(self, work: StepWork, terms: StepSessionTerms | None) -> engine.Outcome | Park:
+    async def _run(self, work: StepWork) -> engine.Outcome | Park:
         stored = work.node
         assert isinstance(stored, AgentNode), "the agent executor runs agent nodes"
         node = as_declared(stored)
@@ -1281,12 +1296,19 @@ class AgentStepExecutor:
             if session_id is None and not is_content_free(node):
                 session_id = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             before = await self._before(s, work, attempt.session_id is not None)
-        if terms is not None and attempt.session_id is not None:
+        if is_content_free(node) and attempt.session_id is not None:
             # A deciding attempt has one conversation. Finding it saved means its worker was
             # lost with nothing recorded (`runs` settles what was): the next attempt starts afresh.
             return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
         if refusal := _contained_refusal(work, stored):
             return engine.Failed("fatal", refusal)
+        # After the refusal above: terms are never issued for tools the profile does not allow.
+        terms = for_step(
+            stored,
+            run_id=work.run.id,
+            step_id=work.step.id,
+            execution_id=lane_grant(work.run.id, lane),
+        )
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -1374,7 +1396,7 @@ class AgentStepExecutor:
             self.connections,
         )
         step = StepTurn(
-            tools=tools_of(node, other_tools_of(work.spec, node)),
+            tools=session_tools(stored, other_tools_of(work.spec, node)),
             decide=decide,
             workflow_run_id=work.run.id,
             workflow_step_id=work.step.id,
@@ -1570,6 +1592,8 @@ class AgentStepExecutor:
             await self._close_lane(work, lane)
             if isinstance(err, TimeoutError) and bound.expired():
                 return engine.Failed("fatal", TIMED_OUT.format(node.timeout), "step_timeout")
+            if isinstance(err, StepSessionRefused):
+                return engine.Failed("fatal", AGENT_REFUSED)
             failed = classify_step_error(
                 err,
                 site="workflow.agent_step.turn",

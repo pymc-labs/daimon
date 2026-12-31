@@ -19,6 +19,7 @@ from daimon.core.stores import accounts, tenants, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflows import WorkflowVersionRow
+from daimon.core.turn.unattended_capabilities import StepSessionRefused
 from daimon.core.workflows import engine, runs, service, step_tools
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
@@ -46,7 +47,7 @@ from daimon.testing.workflows import World, agents_with
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .test_agent_step import NOW, Lane, idle, make_world
+from .test_agent_step import NOW, Lane, idle, make_world, raises
 
 _ROOT = Path(__file__).resolve().parents[4]
 READ = "daimon-mcp/lead_intake_read_source"
@@ -189,7 +190,8 @@ def test_lead_intake_admits_only_its_own_two_steps() -> None:
     for step, problems in ((CLOSED, decide_step_problems), (OLD_CLOSED, decide_step_problems)):
         assert problems(_spec(step), "each") == []
         assert problems(_spec({**step, "tools": [DECIDE]}), "each") == ["decide_profile"]
-        assert problems(_spec({**step, "skills": None}), "each") == ["decide_profile"]
+        for skills in (None, ["research"], ["lead-intake", "research"]):
+            assert problems(_spec({**step, "skills": skills}), "each") == ["decide_profile"]
     assert decide_step_problems(_spec({**OLD_CLOSED, "builtins": "read"}), "each") == [
         "contained_profile"
     ]
@@ -198,9 +200,10 @@ def test_lead_intake_admits_only_its_own_two_steps() -> None:
         assert research_step_problems(_spec({**step, "tools": [SUBJECT]}), "each") == [
             "research_profile"
         ]
-        assert "research_profile" in research_step_problems(
-            _spec({**step, "skills": ["lead-intake"]}), "each"
-        )
+        for skills in (["lead-intake"], ["research"], ["lead-intake", "research"]):
+            assert "research_profile" in research_step_problems(
+                _spec({**step, "skills": skills}), "each"
+            )
     assert research_step_problems(_spec({**OLD_LOOKUP, "builtins": "read"}), "each")
     assert decide_step_problems(_spec(LOOKUP), "each") == ["decide_tool"]
     assert research_step_problems(_spec(CLOSED), "each") == ["research_tool"]
@@ -230,6 +233,28 @@ def test_a_stored_step_without_the_field_is_read_as_published(
     assert (terms is None) == (profile == "lookup"), "terms mean a closed step"
     assert terms is None or (terms.tools, terms.skills) == (frozenset(new["tools"]), ())
     assert node_hash(stored) == before and stored.contained is None, "never written back"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [[], "inherit", ["crm/search"], [READ, "crm/search"], [SUBJECT], ["badtool"]],
+    ids=["empty", "inherit", "foreign", "one-foreign", "lookup-tool", "no-server"],
+)
+def test_a_closed_step_gets_no_terms_for_tools_its_profile_does_not_allow(
+    tools: str | list[str],
+) -> None:
+    """It raises: `None` would mean an ordinary session."""
+    node = AgentNode.model_validate({**CLOSED, "tools": tools})
+    with pytest.raises(ValueError) as refused:
+        for_step(node, run_id=uuid.uuid4(), step_id=uuid.uuid4(), execution_id=uuid.uuid4())
+    assert str(refused.value) == "a closed step's terms need tools its profile allows"
+
+
+@pytest.mark.parametrize("step", [CLOSED, OLD_CLOSED], ids=["declared", "old-shape"])
+def test_a_closed_step_gets_terms_for_its_own_tools(step: dict[str, Any]) -> None:
+    node = AgentNode.model_validate(step)
+    terms = for_step(node, run_id=uuid.uuid4(), step_id=uuid.uuid4(), execution_id=uuid.uuid4())
+    assert terms is not None and terms.tools == {READ, DECIDE}
 
 
 def test_a_stored_step_is_refused_and_nudged_in_the_words_it_was_published_with() -> None:
@@ -604,8 +629,30 @@ async def test_a_lookup_item_is_one_uuid_under_any_name_and_lead_intake_wants_le
         {"Someone wrote that the deal is off": str(uuid.UUID(int=1))},
         {"lead\n": str(uuid.UUID(int=1))},
         {"a" * 65: str(uuid.UUID(int=1))},
+        {"lead": "0123456789abcdef0123456789abcde\n"},
+        {"lead": "0123456789abcdef0123456789abcdef" + "-" * 100},
+        {"lead": "0123456789abcdef0123456789abcdef"},
+        {"lead": "{01234567-89ab-cdef-0123-456789abcdef}"},
+        {"lead": "urn:uuid:01234567-89ab-cdef-0123-456789abcdef"},
+        {"lead": "01234567-89ab-cdef-0123-456789abcdef\n"},
+        {"lead": " 01234567-89ab-cdef-0123-456789abcdef"},
     ],
-    ids=["not-an-id", "two-fields", "empty", "bare", "prose-name", "newline-name", "long-name"],
+    ids=[
+        "not-an-id",
+        "two-fields",
+        "empty",
+        "bare",
+        "prose-name",
+        "newline-name",
+        "long-name",
+        "31-digits-newline",
+        "100-hyphens",
+        "no-hyphens",
+        "braces",
+        "urn",
+        "trailing-newline",
+        "leading-space",
+    ],
 )
 async def test_a_lookup_item_that_is_not_one_uuid_never_starts(
     db_session: AsyncSession, item: object
@@ -623,6 +670,50 @@ async def test_a_lookup_item_that_is_not_one_uuid_never_starts(
         "A lookup step takes only an id: its item is one field, with a plain name, holding a UUID."
     )
     assert lane.sessions == []
+
+
+@pytest.mark.parametrize(
+    ("step", "value"),
+    [
+        (LOOKUP, "01234567-89AB-CDEF-0123-456789ABCDEF"),
+        (OLD_LOOKUP, "{01234567-89ab-cdef-0123-456789abcdef}"),
+    ],
+    ids=["upper-case", "old-shape-braces"],
+)
+async def test_a_lookup_item_s_id_starts_the_step_as_given(
+    db_session: AsyncSession, step: dict[str, Any], value: str
+) -> None:
+    """A step stored before the field keeps the looser reading it was published with."""
+    world = await make_world(db_session, _document({**step, "agent": "helper"})["nodes"], "each")
+    run = await world.run(inputs={"things": [{"lead": value}]})
+    lane = Lane(world, [idle, idle])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "each[0]", NOW)
+
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+
+    assert value in lane.messages[0]
+
+
+@pytest.mark.parametrize("step", [LOOKUP, OLD_LOOKUP], ids=["declared", "old-shape"])
+async def test_only_a_declared_lookup_step_leaves_out_its_agent_s_skills(
+    db_session: AsyncSession, step: dict[str, Any]
+) -> None:
+    """And a session that holds more than the step may fails it for good."""
+    world = await make_world(db_session, _document({**step, "agent": "helper"})["nodes"], "each")
+    run = await world.run(inputs={"things": [{"lead": str(uuid.uuid4())}]})
+    lane = Lane(world, [raises(StepSessionRefused())])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "each[0]", NOW)
+
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+
+    assert lane.steps[0].tools.agent_skills is ("contained" not in step)
+    failed = (await world.items(run.id))["each[0]"]
+    assert (failed.status, failed.error_message) == (
+        "failed",
+        "This step's agent brings skills or tools a lookup step may not hold, so it did not start.",
+    )
 
 
 @pytest.mark.parametrize(

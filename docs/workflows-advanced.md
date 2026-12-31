@@ -242,13 +242,17 @@ accepts only tools built for the profile, which today means
 - `profile: closed` has no built-in tools and gets its skills as text. It is never
   continued or nudged, stores and logs nothing it reads or says, and runs only on Claude
   Managed Agents.
-- `profile: lookup` holds web search and web fetch. It takes an item of one field, an id,
-  and no skills, keeps ordinary records and may be nudged.
+- `profile: lookup` may use web search and web fetch where the provider and the
+  workspace's settings offer them. It takes an item of one field, an id, and no skills,
+  keeps ordinary records and may be nudged. A lookup step does not load its agent's skills.
 
 A version published before `contained` existed keeps running as it did. A step unchanged
 from any published version of the workflow publishes without the field; a new or changed
-one needs it, and its waiver. Publish the field only once every worker and server runs a
-release that knows it: an older one refuses the workflow.
+one needs it, and its waiver.
+
+Do not save a draft with the field, test-run one or publish one until every worker and
+server runs a release that knows it and that release is past its rollback window. The
+previous release cannot read a stored workflow or run that has the field.
 
 ## Board and calendar
 

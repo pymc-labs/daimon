@@ -87,8 +87,8 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
-from daimon.core.turn.unattended_capabilities import StepTools
-from daimon.core.workflows.agent_step import tools_of
+from daimon.core.turn.unattended_capabilities import StepSessionRefused, StepTools
+from daimon.core.workflows.agent_step import session_tools, tools_of
 from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
@@ -243,12 +243,15 @@ def _build_client(
     agent: BetaManagedAgentsAgent | None = None,
     echo_session_create: bool = False,
     request_capture: list[tuple[str, str]] | None = None,
+    session_update_capture: list[dict[str, Any]] | None = None,
 ) -> AsyncAnthropic:
     """Build transport-level client with session create + stream + send handlers.
 
     If `send_capture` is provided (a list), all POST /v1/sessions/{id}/events
     request bodies are appended to it for assertion. If `session_create_capture`
-    is provided, the POST /v1/sessions request body is appended to it.
+    is provided, the POST /v1/sessions request body is appended to it. With
+    `session_update_capture`, later reads return the session as created, with `agent`'s own
+    tools and skills where the create is not echoed, and each update's body is appended.
 
     `terminal_less_script=True` additionally registers `GET /v1/sessions/{id}`
     (status, "idle" -- no reopen) and `GET /v1/sessions/{id}/events` (replay,
@@ -268,24 +271,26 @@ def _build_client(
         body = json.loads(request.content)
         if session_create_capture is not None:
             session_create_capture.append(body)
-        if echo_session_create:
-            override = body["agent"]
-            return httpx.Response(
-                200,
-                json=ma_session(
-                    id=session_id,
-                    agent=ma_session_agent(
-                        id=override["id"],
-                        model=model_id,
-                        mcp_servers=override["mcp_servers"],
-                        tools=override["tools"],
-                        skills=override.get("skills", []),
-                    ),
-                    environment_id=body["environment_id"],
-                    metadata=body["metadata"],
-                    vault_ids=body["vault_ids"],
-                ).model_dump(mode="json"),
-            )
+        if echo_session_create or session_update_capture is not None:
+            own = agent.model_dump(mode="json") if agent is not None else {}
+            given = body["agent"] if isinstance(body["agent"], dict) else {}
+            override = {**own, **given} if echo_session_create else own
+            made = ma_session(
+                id=session_id,
+                agent=ma_session_agent(
+                    id=override["id"],
+                    model=model_id,
+                    mcp_servers=override["mcp_servers"],
+                    tools=override["tools"],
+                    skills=override.get("skills", []),
+                ),
+                environment_id=body["environment_id"],
+                metadata=body["metadata"],
+                vault_ids=body["vault_ids"],
+            ).model_dump(mode="json")
+            if session_update_capture is not None:
+                session_json.update(made)
+            return httpx.Response(200, json=made)
         return httpx.Response(200, json=session_json)
 
     def handle_stream(request: httpx.Request, match: Any) -> httpx.Response:
@@ -297,9 +302,18 @@ def _build_client(
             send_capture.append(body)
         return httpx.Response(200, json={"data": None})
 
+    def handle_update(request: httpx.Request, match: Any) -> httpx.Response:
+        assert session_update_capture is not None
+        body: dict[str, Any] = json.loads(request.content)
+        session_update_capture.append(body)
+        session_json["agent"].update(body["agent"])
+        return httpx.Response(200, json=session_json)
+
     router.add("POST", r"/v1/sessions", handle_create)
     router.add("GET", r"/v1/sessions/[^/]+/events/stream", handle_stream)
     router.add("POST", r"/v1/sessions/[^/]+/events", handle_send)
+    if session_update_capture is not None:
+        router.add("POST", r"/v1/sessions/[^/]+$", handle_update)
     _register_session_vault_routes(router)
     if terminal_less_script:
         router.add(
@@ -414,13 +428,16 @@ async def test_deciding_step_creation_offers_only_its_mail_server_tools(
     assert sent[0]["vault_ids"] == ["vlt_session"]
 
 
+_XLSX = {"type": "anthropic", "skill_id": "xlsx", "version": "latest"}
+
+
 def _skilled_mail_agent() -> BetaManagedAgentsAgent:
     return ma_agent(
         id="agent_old",
         name="old-agent",
         model=_MODEL_ID,
         created_at=_NOW,
-        skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+        skills=[_XLSX],
         tools=[
             {
                 "type": "agent_toolset_20260401",
@@ -602,6 +619,106 @@ async def test_deciding_step_is_refused_where_its_tools_would_be(
     assert sent == []
     assert [path for _, path in requests if path.startswith("/v1/vaults")] == []
     assert ("POST", "/v1/sessions") not in requests
+
+
+async def _lookup_turn(
+    run_turn: RunTurn,
+    sessions: async_sessionmaker[AsyncSession],
+    identity: HeadlessIdentity,
+    *,
+    declared: bool,
+    keeps_overrides: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """A lookup step's turn with an agent that has one skill: the bodies of its session's
+    creation, of its tool updates and of its messages. Without `keeps_overrides` the
+    provider opens the session with the agent as it is."""
+    node = AgentNode.model_validate(
+        {
+            "kind": "agent",
+            "instructions": "Look up.",
+            "tools": [
+                "daimon-mcp/lead_intake_research_subject",
+                "daimon-mcp/lead_intake_set_research",
+            ],
+            **({"contained": {"profile": "lookup"}} if declared else {}),
+        }
+    )
+    agent = _skilled_mail_agent()
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    sent: list[dict[str, Any]] = []
+    try:
+        await run_turn(
+            anthropic=_build_client(
+                _idle_events(),
+                session_create_capture=created,
+                session_update_capture=updated,
+                send_capture=sent,
+                agent=agent,
+                echo_session_create=keeps_overrides,
+            ),
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message="Look up the lead",
+            session_factory=sessions,
+            agent_uuid=derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent.id),
+            mcp_settings=McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+            ),
+            step=headless_runner.StepTurn(
+                tools=session_tools(node),
+                decide=lambda base: base,
+                workflow_run_id=uuid.uuid4(),
+                workflow_step_id=uuid.uuid4(),
+                on_session=AsyncMock(return_value=None),
+            ),
+        )
+    except StepSessionRefused:
+        assert updated == [] and sent == [], "nothing reaches the model"
+        raise
+    return created, updated, sent
+
+
+@pytest.mark.parametrize(
+    ("declared", "skills", "builtins"),
+    [
+        (True, [], {"web_fetch", "web_search"}),
+        (False, ["xlsx"], {"read", "web_fetch", "web_search"}),
+    ],
+    ids=["declared", "old-shape"],
+)
+async def test_a_lookup_step_s_session_leaves_out_its_agent_s_skills(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+    declared: bool,
+    skills: list[str],
+    builtins: set[str],
+) -> None:
+    """One stored before `contained` keeps its agent's skill, and `read` to open it."""
+    created, updated, sent = await _lookup_turn(
+        run_turn, db_session_factory, headless_identity, declared=declared
+    )
+    assert [s["skill_id"] for s in created[0]["agent"].get("skills", [_XLSX])] == skills
+    [toolset] = [t for t in updated[0]["agent"]["tools"] if t["type"] == "agent_toolset_20260401"]
+    assert toolset["default_config"]["enabled"] is False
+    assert {c["name"] for c in toolset["configs"] if c["enabled"]} == builtins
+    assert len(sent) == 1
+
+
+async def test_a_lookup_step_never_starts_in_a_session_that_kept_its_agent_s_skills(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+) -> None:
+    with pytest.raises(StepSessionRefused):
+        await _lookup_turn(
+            run_turn,
+            db_session_factory,
+            headless_identity,
+            declared=True,
+            keeps_overrides=False,
+        )
 
 
 async def test_a_step_whose_session_is_not_saved_sends_nothing(

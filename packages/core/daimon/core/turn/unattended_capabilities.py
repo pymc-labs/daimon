@@ -45,6 +45,7 @@ from typing import Any, Final, Literal, NamedTuple, NoReturn, cast, get_args
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
+from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_anthropic_skill import (
     BetaManagedAgentsAnthropicSkill,
 )
@@ -53,7 +54,7 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
-from daimon.core.features.model_input import with_read_kept
+from daimon.core.features.model_input import builtin_enabled, with_read_kept
 from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms, reads_room_windows
@@ -145,6 +146,9 @@ class StepTools:
     own_tools: frozenset[str] = frozenset()
     #: What a call outside these limits is told, in place of the usual words.
     refusal: str | None = None
+    #: False: the session holds none of its agent's own skills and no built-in but
+    #: `builtins`. One that holds either is refused before anything is sent.
+    agent_skills: bool = True
 
     def allowlist(self, daimon_server: str) -> frozenset[ServerTool] | None:
         if self.tool_allowlist is None:
@@ -246,6 +250,14 @@ _EXECUTION_IDENTITY_TYPES = frozenset({"service_account"})
 
 #: The refusal detail for a coordinator, which delegates to other agents.
 COORDINATOR_DETAIL: Final[str] = "delegation to other agents"
+
+
+class StepSessionRefused(AdmissionDenied):
+    """The session of a step without its agent's skills (`StepTools.agent_skills`) holds more
+    than the step may."""
+
+    def __init__(self) -> None:
+        super().__init__(reason="backend_unsupported", detail="more than the step may hold")
 
 
 def _refuse(detail: str) -> NoReturn:
@@ -889,6 +901,12 @@ async def constrain_capabilities(
             send.tools, send.mcp_servers, tool_allowlist, public_url=public_url, own_reads=own_reads
         )
         send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
+    if step_tools is not None and not step_tools.agent_skills:
+        toolsets = cast("list[Tool]", send.tools)
+        on = {name for name in BUILTIN_TOOL_NAMES if builtin_enabled(toolsets, name)}
+        if snapshot.agent.skills or on - step_tools.builtins:
+            log.warning("unattended.step_session_refused", builtins=sorted(on))
+            raise StepSessionRefused
     return ConstrainedSession(send=send, original=original, changed=send != actual)
 
 
