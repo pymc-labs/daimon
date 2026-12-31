@@ -34,7 +34,7 @@ from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import connection_consents, connections
+from daimon.core.stores import access_policy, connection_consents, connections
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -47,7 +47,7 @@ from daimon.core.stores.agent_owners import owner_of
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.testing.db import build_test_engine, isolated_test_schema
+from daimon.testing.db import archive_policy_condition, build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
@@ -251,22 +251,32 @@ async def test_archive_refuses_when_the_policy_cannot_be_checked(
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
 
-    async def unreadable(_session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
-        raise AccessPolicyUnreadable(tenant_id=tenant_id)
-
-    if failure == "unreadable":
-        monkeypatch.setattr(agent_lifecycle, "load_access_policy", unreadable)
-    else:
-        monkeypatch.setattr(agent_lifecycle, "lock_policy_writes_exclusive_retrying", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-
-    with pytest.raises(AccessPolicyUnreadable if failure == "unreadable" else PolicyBusyError):
-        await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
-    monkeypatch.undo()
-
-    async with sessions() as s:
-        assert await get_scope(s, scope=scope) is not None
-        assert "doomed" in (await load_access_policy(s, tenant_id=tenant.id)).agent_rules
+    with monkeypatch.context() as patch:
+        patch.setattr(access_policy, "POLICY_LOCK_RETRY_S", 0)
+        async with archive_policy_condition(sessions, tenant_id=tenant.id, kind=failure):
+            with pytest.raises(
+                AccessPolicyUnreadable if failure == "unreadable" else PolicyBusyError
+            ):
+                await _archive_with_fake_provider(
+                    sessions, tenant_id=tenant.id, name="doomed", agent=agent
+                )
+    async with sessions() as session:
+        assert await get_scope(session, scope=scope) is not None
+        if failure == "unreadable":
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT jsonb_typeof(policy) FROM tenant_access_policies WHERE tenant_id=:id"
+                    ),
+                    {"id": tenant.id},
+                )
+                == "null"
+            )
+        else:
+            assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == {
+                "doomed": AgentRule(runs_in=("c1",))
+            }
 
 
 async def test_archive_drops_rows_keyed_by_its_id(

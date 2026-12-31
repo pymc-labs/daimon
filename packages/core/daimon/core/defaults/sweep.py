@@ -19,6 +19,7 @@ from collections.abc import Collection
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import SkillListResponse
+from daimon.core.agent_space_references import require_agent_unclaimed_by_spaces
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
     list_environments_by_tenant,
@@ -32,9 +33,10 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.errors import DefaultsError
+from daimon.core.errors import AgentNeededBySpace, DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, archive_environment
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -57,6 +59,7 @@ async def sweep_removed_agents(
     present_names: set[str],
     tenant_id: uuid.UUID,
     dry_run: bool,
+    session: AsyncSession | None = None,
 ) -> list[ResourceOutcome]:
     all_agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     outcomes: list[ResourceOutcome] = []
@@ -67,12 +70,33 @@ async def sweep_removed_agents(
         if name in present_names or is_renamed_seeded_agent(ag.metadata):
             # The renamed seeded agent is spared: see `LEGACY_BUILTIN_AGENT_NAME`.
             continue
-        if dry_run:
+        try:
+            if dry_run:
+                if session is None:
+                    raise AccessPolicyUnreadable(tenant_id=tenant_id)
+                await require_agent_unclaimed_by_spaces(
+                    session, tenant_id=tenant_id, agent=ag, preview=True
+                )
+            else:
+                await archive_agent(
+                    client,
+                    ag.id,
+                    scope=resource_scope(tenant_id=str(tenant_id)),
+                    session=session,
+                    agent=ag,
+                    wait_for_names=False,
+                )
+        except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:
             outcomes.append(
-                ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
+                ResourceOutcome(
+                    kind="agent",
+                    name=name,
+                    action=Action.DEFERRED,
+                    anthropic_id=ag.id,
+                    error=f"Kept {name}. {exc}",
+                )
             )
             continue
-        await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
         outcomes.append(
             ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
         )

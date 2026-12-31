@@ -47,7 +47,7 @@ from anthropic.types.beta import (
 from anthropic.types.beta.skills import VersionCreateResponse, VersionListResponse
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import managed_agents, platform_scope
-from daimon.core.mux_compat import legacy_call, legacy_iter
+from daimon.core.mux_compat import archive_agent, legacy_call, legacy_iter
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
     VERSION_BUMP_KEY,
@@ -69,6 +69,7 @@ from mux.drivers.anthropic import (
     WorkspaceCopy,
 )
 from pydantic import BaseModel, JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Agent fields a copy carries. Everything else is set by the API.
 AGENT_FIELDS = ("name", "description", "model", "system", "tools", "mcp_servers", "skills")
@@ -203,14 +204,18 @@ class Workspace:
     authorization; failures keep the SDK's own exception types.
     """
 
-    def __init__(self, port: WorkspaceCopy) -> None:
+    def __init__(self, port: WorkspaceCopy, client: AsyncAnthropic | None = None) -> None:
         self._port = port
+        self._client = client
         self._scope = _move_scope()
 
     @classmethod
     def of(cls, client: AsyncAnthropic) -> Workspace:
         backend = managed_agents(client)
-        return cls(backend.extension(WorkspaceCopy, namespace=WORKSPACE_COPY_NAMESPACE, version=1))
+        return cls(
+            backend.extension(WorkspaceCopy, namespace=WORKSPACE_COPY_NAMESPACE, version=1),
+            client,
+        )
 
     async def agents(self, *, include_archived: bool = False) -> list[BetaManagedAgentsAgent]:
         listed = await _all(self._port.agents(self._scope, include_archived=include_archived))
@@ -230,8 +235,10 @@ class Workspace:
         updated = await legacy_call(self._port.update_agent(self._scope, agent_id, payload))
         return _provider(BetaManagedAgentsAgent, updated)
 
-    async def archive_agent(self, agent_id: str) -> None:
-        await legacy_call(self._port.archive_agent(self._scope, agent_id))
+    async def retire_agent(
+        self, agent_id: str, records: async_sessionmaker[AsyncSession] | None
+    ) -> None:
+        await archive_agent(self._client, agent_id, scope=self._scope, records=records)
 
     async def environments(self, *, include_archived: bool = False) -> list[BetaEnvironment]:
         listed = await _all(self._port.environments(self._scope, include_archived=include_archived))
@@ -804,6 +811,7 @@ async def retire_dropped_copies(
     copies: Iterable[WorkspaceMoveMapRow],
     record: RecordCopy,
     report: CopyReport,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
     """Retire copies whose source was archived or deleted since they were made.
 
@@ -819,7 +827,7 @@ async def retire_dropped_copies(
         if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
         if row.kind == "agent":
-            await target.archive_agent(row.new_id)
+            await target.retire_agent(row.new_id, sessions)
             retired = "archived"
         elif row.kind == "environment":
             await target.archive_environment(row.new_id)
@@ -840,6 +848,7 @@ async def copy_deployment(
     copies: Iterable[WorkspaceMoveMapRow],
     record: RecordCopy,
     progress: Progress,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> tuple[SourceInventory, CopyReport]:
     """Copy or bring up to date everything this deployment owns in the source."""
     known = list(copies)
@@ -922,5 +931,7 @@ async def copy_deployment(
         progress=progress,
     )
     progress(f"memory stores checked: {len(inventory.memory_stores)}")
-    await retire_dropped_copies(target, inventory, copies=known, record=remember, report=report)
+    await retire_dropped_copies(
+        target, inventory, copies=known, record=remember, report=report, sessions=sessions
+    )
     return inventory, report

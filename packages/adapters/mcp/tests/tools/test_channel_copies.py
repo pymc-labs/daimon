@@ -7,7 +7,6 @@ import re
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
-from typing import cast
 from unittest.mock import MagicMock
 
 import anthropic
@@ -25,7 +24,7 @@ from daimon.adapters.mcp.tools.channel_rules import (
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
-from daimon.core.channel_copies import ChannelCopyArchiveRefused, archive_refusal
+from daimon.core.channel_copies import ChannelCopyArchiveRefused
 from daimon.core.channel_settings import retire_channel_copy
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL_COPY,
@@ -241,17 +240,24 @@ async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
 
 
 @pytest.mark.parametrize(
-    ("live_name", "space_name"),
-    [("channel-111111", "ＣＨＡＮＮＥＬ-１１１１１１"), ("legacy-copy", "legacy-copy")],
+    ("live_name", "space_name", "other_name"),
+    [
+        ("channel-111111", "ＣＨＡＮＮＥＬ-１１１１１１", "unrelated"),
+        ("legacy-copy", "legacy-copy", "legacy-copy"),
+        ("channel-111111", "channel-111111", "channel-111111"),
+    ],
 )
 async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
     live_name: str,
+    other_name: str,
     space_name: str,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     world, runtime = await _own_copy(committing_sessionmaker)
     copy = next(agent for agent in world.state.agents.values() if agent["name"] == COPY)
     copy["name"] = live_name
+    other = ma_agent(id="ag_other", name="replacement", tenant_id=world.tenant_id)
+    world.state.agents[other.id] = {**other.model_dump(mode="json"), "name": other_name}
     async with committing_sessionmaker.begin() as session:
         policy = await load_access_policy(session, tenant_id=world.tenant_id)
         await set_fields(
@@ -285,20 +291,6 @@ async def test_archive_tool_refuses_a_copy_named_by_a_space_in_another_spelling(
     assert stored.spaces == named["spaces"]
     assert COPY in stored.agent_rules
     assert {row.channel_id: row.agent_name for row in channels}[ROOM] == live_name
-    refusal = archive_refusal(
-        name=COPY,
-        names=(COPY, live_name),
-        metadata=cast("dict[str, str]", copy["metadata"]),
-        policy=stored,
-        tenant=tenant,
-        channels=channels,
-        default=runtime.deployment_default,
-        closing_channel_id=ROOM,
-    )
-    assert refusal is not None and refusal.reason == "space_agent"
-    assert (
-        str(refusal) == "channel-111111 answers for clients. Give those Spaces another agent first."
-    )
 
 
 @pytest.mark.parametrize(

@@ -1197,21 +1197,52 @@ async def test_agents_archive_calls_sdk_archive(
     )
 
 
+@pytest.mark.parametrize(
+    ("target", "sibling_tag", "sibling_name", "managed", "expected"),
+    [
+        (
+            "doomed",
+            "replacement",
+            "doomed",
+            "false",
+            "doomed answers for clients. Give those Spaces another agent first.",
+        ),
+        (
+            "daimon",
+            "default",
+            "default",
+            "true",
+            "daimon answers for clients. Give those Spaces another agent first.",
+        ),
+    ],
+)
 async def test_agents_archive_keeps_the_space_refusal_and_does_not_archive(
+    target: str,
+    sibling_tag: str,
+    sibling_name: str,
+    managed: str,
+    expected: str,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="cli", workspace_id="local")
         await get_or_create_cli_principal(session, tenant_id=tenant.id, os_user="testuser")
         named = from_yaml_spaces(
-            {"clients": {"guest_roles": ["456"], "agent": "ＤＯＯＭＥＤ"}}, strict_ids=False
+            {"clients": {"guest_roles": ["456"], "agent": target}}, strict_ids=False
         )
+        channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
+        await set_fields(session, scope=channel, tenant_id=tenant.id, agent_name=target)
         await set_access_policy(
             session,
             tenant_id=tenant.id,
-            policy=TenantAccessPolicy.model_validate({"spaces": named["spaces"]}),
+            policy=TenantAccessPolicy.model_validate(
+                {"spaces": named["spaces"], "agent_rules": {target: {"runs_in": ["c1"]}}}
+            ),
         )
-    agent_data = _agent_json(agent_id="ag_doomed", name="doomed", tenant_id=tenant.id)
+    agent_data = _agent_json(agent_id="ag_doomed", name=target, tenant_id=tenant.id)
+    sibling = _agent_json(agent_id="ag_other", name=sibling_tag, tenant_id=tenant.id)
+    sibling["name"] = sibling_name
+    sibling["metadata"]["daimon_managed"] = managed
     archived: list[str] = []
 
     def on_archive(request: httpx.Request, _match: object) -> httpx.Response:
@@ -1219,13 +1250,19 @@ async def test_agents_archive_keeps_the_space_refusal_and_does_not_archive(
         return httpx.Response(200, json=agent_data)
 
     router = MARouter()
-    router.add("GET", r"/v1/agents", lambda _req, _match: list_response([agent_data]))
+    router.add("GET", r"/v1/agents", lambda _req, _match: list_response([agent_data, sibling]))
     router.add("POST", r"/v1/agents/ag_doomed/archive", on_archive)
     console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
     rt = build_cli_runtime(db_session_factory, router=router, settings=_FakeSettings())
-    with pytest.raises(UserFacingError, match="doomed answers for clients"):
-        await agents_archive(rt=rt, console=console, name="doomed", yes=True)
+    with pytest.raises(UserFacingError) as refused:
+        await agents_archive(rt=rt, console=console, name=target, yes=True)
+    assert str(refused.value) == expected
     assert archived == []
+    async with db_session_factory() as session:
+        stored = await load_access_policy(session, tenant_id=tenant.id)
+        setting = await get_scope(session, scope=channel)
+    assert stored.agent_rules == {target: AgentRule(runs_in=("c1",))}
+    assert setting is not None and setting.agent_name == target
 
 
 @pytest.mark.parametrize("kind", ["space", "unreadable", "busy"])

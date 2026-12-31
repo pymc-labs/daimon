@@ -383,8 +383,8 @@ REFERENCE_ROWS = (
     (
         1,
         "packages/core/daimon/core/agent_lifecycle.py",
-        "space_archive_refusal(policy",
-        "Agent archive checks the shared Space refusal before the provider write.",
+        "await archive_agent(",
+        "Agent archive uses the shared archive boundary.",
     ),
     (
         1,
@@ -395,8 +395,8 @@ REFERENCE_ROWS = (
     (
         1,
         "packages/core/daimon/core/channel_copies.py",
-        "space_archive_refusal(policy",
-        "Channel-copy archive uses the same Space refusal before the provider write.",
+        "await archive_agent(",
+        "Channel-copy archive uses the shared archive boundary.",
     ),
     (
         1,

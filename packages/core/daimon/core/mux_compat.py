@@ -11,11 +11,12 @@ from collections.abc import (
     AsyncIterable,
     AsyncIterator,
     Awaitable,
+    Callable,
     Mapping,
     Sequence,
 )
 from typing import TYPE_CHECKING, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from anthropic import AnthropicError, AsyncAnthropic
 from anthropic._models import construct_type
@@ -604,15 +605,106 @@ async def archive_agent(
     *,
     scope: Scope,
     records: async_sessionmaker[AsyncSession] | None = None,
+    session: AsyncSession | None = None,
+    agent: BetaManagedAgentsAgent | None = None,
+    deleting_tenant: bool = False,
+    wait_for_names: bool = True,
+    created_name: str | None = None,
+    key: str | None = None,
+    discard_native: Callable[[async_sessionmaker[AsyncSession] | None, str], Awaitable[None]]
+    | None = None,
 ) -> None:
-    backend = managed_agents(
-        client, records=records, scope=scope, resources=frozenset({("agent", agent_id)})
+    """The provider archive boundary. The last policy read and archive hold the same locks.
+
+    An outer transaction may keep its locks for reference cleanup. A cleanup with
+    no such transaction takes its own. The snapshot only tells us what to lock.
+    """
+    from daimon.core.agent_ownership import agent_records_in_transaction, lock_agent_names
+    from daimon.core.agent_space_references import (
+        archive_routing_names,
+        require_agent_unclaimed_by_spaces,
     )
-    await legacy_call(
-        backend.agents.archive(
-            scope, resource_ref(backend, "agent", agent_id, scope=scope), key=str(uuid4())
+    from daimon.core.defaults.ma_index import list_agents_by_tenant
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
+    from daimon.core.errors import AgentArchiveChanged, UserFacingError
+    from daimon.core.stores.access_policy import AccessPolicyUnreadable
+
+    async def commit(factory: async_sessionmaker[AsyncSession] | None) -> None:
+        if discard_native is not None:
+            await discard_native(factory, agent_id)
+            return
+        backend = managed_agents(
+            client, records=factory, scope=scope, resources=frozenset({("agent", agent_id)})
         )
-    )
+        await legacy_call(
+            backend.agents.archive(
+                scope,
+                resource_ref(backend, "agent", agent_id, scope=scope),
+                key=key or str(uuid4()),
+            )
+        )
+
+    if deleting_tenant:
+        if scope.authorization_id != "tenant-retirement" and scope.platform_reason != (
+            "sentinel cleanup: explicit destructive opt-in, enumerates all tenants"
+        ):
+            raise UserFacingError("This archive needs authorization to remove the whole workspace.")
+        await commit(records)
+        return
+
+    async def find(
+        factory: async_sessionmaker[AsyncSession] | None, tenant_id: UUID
+    ) -> BetaManagedAgentsAgent | None:
+        return next(
+            (
+                item
+                for item in await list_agents_by_tenant(
+                    client, tenant_id=tenant_id, records=factory
+                )
+                if item.id == agent_id
+            ),
+            None,
+        )
+
+    if scope.is_platform:
+        # A fresh model probe is unstamped. Re-read workspace copies by ID so an
+        # operator's platform scope cannot hide their tenant policy.
+        snapshot = agent or await retrieve_agent(client, agent_id, scope=scope, records=records)
+        tenant = snapshot.metadata.get(MA_METADATA_KEY_TENANT)
+        if tenant is None:
+            await commit(records)
+            return
+        tenant_id = UUID(tenant)
+    else:
+        tenant_id = UUID(scope.tenant_id)
+        snapshot = agent or await find(records, tenant_id)
+        if snapshot is None and created_name is None:
+            return
+
+    async def locked(tx: AsyncSession) -> None:
+        factory = await agent_records_in_transaction(tx)
+        # A create can return an id before the provider's listing sees it.
+        names = archive_routing_names(snapshot) if snapshot is not None else (created_name or "",)
+        await lock_agent_names(tx, tenant_id=tenant_id, names=names, wait=wait_for_names)
+        live = await find(factory, tenant_id)
+        if live is None and created_name is None:
+            if session is not None:
+                raise AgentArchiveChanged()
+            return
+        if live is not None and not set(archive_routing_names(live)).issubset(names):
+            raise AgentArchiveChanged()
+        await require_agent_unclaimed_by_spaces(
+            tx, tenant_id=tenant_id, agent=live, created_name=created_name
+        )
+        await commit(factory)
+
+    if session is not None:
+        await locked(session)
+    elif records is not None:
+        async with records.begin() as tx:
+            await locked(tx)
+    else:
+        raise AccessPolicyUnreadable(tenant_id=tenant_id)
 
 
 async def archive_environment(

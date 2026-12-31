@@ -26,6 +26,7 @@ import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
@@ -33,7 +34,7 @@ from daimon.core.agent_ownership import (
     own_agent_names,
     record_agent_creator,
 )
-from daimon.core.agent_space_references import space_archive_refusal
+from daimon.core.agent_space_references import archive_routing_names
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
@@ -43,7 +44,8 @@ from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents
 from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
+from daimon.core.errors import AgentArchiveChanged as AgentArchiveChanged
+from daimon.core.errors import AgentNameCollision, AgentNeededBySpace, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
@@ -66,7 +68,6 @@ from daimon.core.stores.access_policy import (
     lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.scoped_config_read import list_channels_picking_agent
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from mux.contracts.ids import Scope
@@ -80,10 +81,14 @@ _log = structlog.get_logger()
 class AgentDiscardFailedError(UserFacingError):
     """Cleanup could not confirm removal of the agent created by this request."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, reason: str | None = None) -> None:
         super().__init__(
-            f"{name} couldn't be set up, and removing it failed too. "
-            f"Ask an admin to archive {name}."
+            f"{name} couldn't be set up and was kept. {reason}"
+            if reason is not None
+            else (
+                f"{name} couldn't be set up, and removing it failed too. "
+                f"Ask an admin to archive {name}."
+            )
         )
 
 
@@ -111,26 +116,41 @@ async def _discard_created(
     scope: Scope,
     name: str | None,
     discard: CreatedAgentDiscard | None,
-) -> Literal["removed", "failed"]:
+) -> Literal["removed", "failed"] | AgentDiscardFailedError:
     """Remove under the name lock after the create transaction ends."""
     try:
         async with contextlib.AsyncExitStack() as stack:
             records = sessionmaker
+            session = None
             if records is not None and name is not None:
                 session = await stack.enter_async_context(
                     agent_name_lock(records, tenant_id=tenant_id, name=name)
                 )
                 records = await agent_records_in_transaction(session)
             try:
-                if discard is None:
-                    await archive_agent(client, ma_agent_id, scope=scope, records=records)
-                else:
-                    await discard(records, ma_agent_id)
+                await archive_agent(
+                    client,
+                    ma_agent_id,
+                    scope=scope,
+                    records=records,
+                    session=session,
+                    created_name=name,
+                    discard_native=discard,
+                    wait_for_names=False,
+                )
             except anthropic_errors.NotFoundError:
                 pass  # The provider record is already gone.
             except ProviderError as exc:
                 if exc.category != "not_found":
                     raise  # A local record may already be gone after a rollback.
+    except (AgentNeededBySpace, AccessPolicyUnreadable, PolicyBusyError) as exc:
+        if isinstance(exc, AgentNeededBySpace):
+            reason = str(exc)
+        elif isinstance(exc, AccessPolicyUnreadable):
+            reason = "Ask an admin to check the access settings before removing it."
+        else:
+            reason = "The access settings are busy. Ask an admin to review the agent later."
+        return AgentDiscardFailedError(name or "The agent", reason=reason)
     except Exception as exc:
         _log.error(
             "create_agent.discard_failed",
@@ -222,8 +242,11 @@ async def agent_creation(
                     discard=discard,
                 )
             )
-            if outcome == "failed" and isinstance(exc, Exception):
-                raise discard_error() from exc
+            if isinstance(exc, Exception):
+                if isinstance(outcome, AgentDiscardFailedError):
+                    raise outcome from exc
+                if outcome == "failed":
+                    raise discard_error() from exc
         elif not isinstance(exc, refusals):
             _log.warning(
                 "create_agent.outcome_unknown",
@@ -373,11 +396,6 @@ async def archive_memory_store_best_effort(
         )
 
 
-class AgentArchiveChanged(UserFacingError):
-    def __init__(self) -> None:
-        super().__init__("The agent changed. Find it by its current name and try again.")
-
-
 async def archive_sealed_refusal(
     session: AsyncSession,
     *,
@@ -416,16 +434,19 @@ async def archive_agent_and_cleanup(
     """Archive an authorized agent, release its names and revoke its keys."""
     names = own_agent_names(name, agent)
     async with agent_name_lock(
-        sessionmaker, tenant_id=tenant_id, name=name, aliases=names
+        sessionmaker,
+        tenant_id=tenant_id,
+        name=name,
+        aliases=(*names, *archive_routing_names(agent)),
     ) as session:
         records = await agent_records_in_transaction(session)
         active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         live = next((other for other in active if other.id == agent.id), None)
         if live is None or not archive_names_are_locked(live, names):
             raise AgentArchiveChanged()
-        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
-        await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        await archive_agent(
+            client, live.id, scope=scope, records=records, session=session, agent=live
+        )
         used = {
             alias
             for other in active
@@ -433,9 +454,6 @@ async def archive_agent_and_cleanup(
             for alias in own_agent_names("", other)
         }
         remaining = tuple(alias for alias in names if alias not in used)
-        if refusal := space_archive_refusal(policy, name=name, aliases=remaining):
-            raise UserFacingError(refusal)
-        await archive_agent(client, live.id, scope=scope, records=records)
         await _forget_archived_agent(
             session,
             tenant_id=tenant_id,

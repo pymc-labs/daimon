@@ -1846,20 +1846,48 @@ async def test_archive_agent_impl_calls_ma_archive(
     assert archived == ["ag_d"], "should archive the correct MA agent"
 
 
+@pytest.mark.parametrize(
+    ("target", "sibling_tag", "sibling_name", "managed", "expected"),
+    [
+        (
+            "doomed",
+            "replacement",
+            "doomed",
+            "false",
+            "doomed answers for clients. Give those Spaces another agent first.",
+        ),
+        (
+            "daimon",
+            "default",
+            "default",
+            "true",
+            "daimon answers for clients. Give those Spaces another agent first.",
+        ),
+    ],
+)
 async def test_archive_agent_tool_names_a_blocking_space(
+    target: str,
+    sibling_tag: str,
+    sibling_name: str,
+    managed: str,
+    expected: str,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session)
     account_id = uuid.uuid4()
     named = from_yaml_spaces(
-        {"clients": {"guest_roles": ["456"], "agent": "ＤＯＯＭＥＤ"}}, strict_ids=False
+        {"clients": {"guest_roles": ["456"], "agent": target}}, strict_ids=False
     )
+    channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
     async with db_session_factory.begin() as session:
+        await set_fields(session, scope=channel, tenant_id=tenant.id, agent_name=target)
         await set_access_policy(
             session,
             tenant_id=tenant.id,
-            policy=TenantAccessPolicy.model_validate({"spaces": named["spaces"]}),
+            policy=TenantAccessPolicy.model_validate(
+                {"spaces": named["spaces"], "agent_rules": {target: {"runs_in": ["c1"]}}}
+            ),
         )
     archived: list[str] = []
     router = MARouter()
@@ -1870,13 +1898,22 @@ async def test_archive_agent_tool_names_a_blocking_space(
             [
                 ma_agent_payload(
                     id="ag_d",
-                    name="doomed",
+                    name=target,
                     metadata={
                         "daimon_tenant": str(tenant.id),
-                        "daimon_name": "doomed",
+                        "daimon_name": target,
                         "daimon_account": str(account_id),
                     },
-                )
+                ),
+                ma_agent_payload(
+                    id="ag_other",
+                    name=sibling_name,
+                    metadata={
+                        "daimon_tenant": str(tenant.id),
+                        "daimon_name": sibling_tag,
+                        "daimon_managed": managed,
+                    },
+                ),
             ]
         ),
     )
@@ -1888,11 +1925,11 @@ async def test_archive_agent_tool_names_a_blocking_space(
     router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
     client = build_fake_anthropic(router.dispatch)
     auth = auth_identity(account_id, tenant.id)
-    with pytest.raises(ToolError, match="doomed answers for clients") as refused:
+    with pytest.raises(ToolError) as refused:
         await _archive_agent_impl(
-            _runtime(client, session_factory=db_session_factory), auth, "doomed"
+            _runtime(client, session_factory=db_session_factory), auth, target
         )
-    assert "Give those Spaces another agent first." in str(refused.value)
+    assert str(refused.value) == expected
     token = "archive-space-agent"
     app = _agents_mcp_app(
         client,
@@ -1906,11 +1943,17 @@ async def test_archive_agent_tool_names_a_blocking_space(
         db_session_factory,
     )
     response = await call_mcp_tool(
-        app, token=token, name="archive_agent", arguments={"name": "doomed"}
+        app, token=token, name="archive_agent", arguments={"name": target}
     )
     assert response["result"]["isError"] is True
-    assert "doomed answers for clients" in str(response["result"]["content"])
+    assert expected in str(response["result"]["content"])
     assert archived == []
+
+    async with db_session_factory() as session:
+        stored = await load_access_policy(session, tenant_id=tenant.id)
+        setting = await get_scope(session, scope=channel)
+    assert stored.agent_rules == {target: AgentRule(runs_in=("c1",))}
+    assert setting is not None and setting.agent_name == target
 
 
 @pytest.mark.parametrize(

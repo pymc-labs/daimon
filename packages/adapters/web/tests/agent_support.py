@@ -47,6 +47,7 @@ class Agents:
     def __init__(self, agent: BetaManagedAgentsAgent) -> None:
         self.agent = agent
         self.updates: list[dict[str, Any]] = []
+        self.siblings: list[BetaManagedAgentsAgent] = []
         self.router = MARouter()
         self.router.add("GET", r"/v1/agents$", lambda _r, _m: self._list())
         self.router.add("GET", r"/v1/agents/ag_w$", lambda _r, _m: self._json())
@@ -64,7 +65,10 @@ class Agents:
         return httpx.Response(200, json=self.agent.model_dump(mode="json"))
 
     def _list(self) -> httpx.Response:
-        body = {"data": [self.agent.model_dump(mode="json")], "has_more": False}
+        body = {
+            "data": [a.model_dump(mode="json") for a in (self.agent, *self.siblings)],
+            "has_more": False,
+        }
         return httpx.Response(200, json=body)
 
     def _update(self, req: httpx.Request, _m: re.Match[str]) -> httpx.Response:

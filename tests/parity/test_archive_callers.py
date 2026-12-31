@@ -8,89 +8,59 @@ from pathlib import Path
 ROOT = Path(__file__).parents[2]
 
 
-# Every direct caller of the provider archive primitive or the policy-rule
-# clearer has a decision. Only the two live, person-facing archive paths can
-# retire an agent that a stored Space currently names. Maintenance paths have
-# the stated, narrower lifecycle; adding another caller fails this inventory.
+# Every product request reaches mux_compat.archive_agent. Only tenant removal
+# passes deleting_tenant, including the guarded wipe of a disposable workspace.
 ARCHIVE_CALLERS = {
-    ("agent_lifecycle.py", "_discard_created", "archive_agent"): (
-        "unpublished",
-        "Discards a creation that did not publish an agent.",
-    ),
-    ("agent_lifecycle.py", "archive_agent_and_cleanup", "archive_agent"): (
-        "guarded",
-        "Archives an existing agent only after checking stored Spaces.",
-    ),
-    ("agent_lifecycle.py", "_forget_archived_agent", "without_agent_rules"): (
-        "guarded caller",
-        "Only archive_agent_and_cleanup calls this policy cleanup after its Space guard.",
-    ),
-    ("agent_rename.py", "_archive_retired", "archive_agent"): (
-        "renamed",
-        "Retires seeded provider records after the rename has moved their references.",
-    ),
-    ("agent_convert.py", "convert_agent_to_anthropic", "SelfHostedAgents.archive"): (
-        "conversion",
-        "Retires the old self-hosted resource after conversion.",
-    ),
-    ("agent_convert.py", "convert_agent_to_daimon", "agents.archive"): (
-        "conversion",
-        "Retires the old provider resource after converting its agent id.",
-    ),
-    ("channel_copies.py", "archive_channel_copy", "archive_agent"): (
-        "guarded",
-        "Archives an existing copy only after checking stored Spaces.",
-    ),
-    ("channel_copies.py", "archive_channel_copy", "without_agent_rules"): (
-        "guarded",
-        "Clears the copy's rule only after the same Space guard.",
-    ),
-    ("defaults/preflight.py", "check_model_accepted", "archive_agent"): (
-        "probe",
-        "Retires its temporary provider probe, which is not a tenant answer.",
-    ),
-    ("defaults/reconcile_agents.py", "reconcile_agent", "archive_agent"): (
-        "duplicate",
-        "Retires a duplicate while keeping the canonical agent under the configured name.",
-    ),
-    ("defaults/sweep.py", "sweep_removed_agents", "archive_agent"): (
-        "unused sweep",
-        "No product caller invokes this defaults sweep; only isolated maintenance tests do.",
-    ),
-    ("tenant_retirement.py", "deleters.agents", "archive_agent"): (
-        "tenant deletion",
-        "Retires all agents as their entire tenant and policy are deleted.",
-    ),
-    ("ma.py", "delete_entire_workspace_for_testing", "agents.archive"): (
-        "test cleanup",
-        "Removes agents in a disposable test workspace.",
-    ),
-    ("mux_compat.py", "archive_agent", "agents.archive"): (
-        "provider bridge",
-        "Implements the provider archive primitive inventoried at its callers.",
-    ),
-    ("workspace_move_copy.py", "archive_agent", "archive_agent"): (
-        "provider bridge",
-        "Forwards a workspace-copy retirement to the provider port.",
-    ),
-    ("workspace_move_copy.py", "retire_dropped_copies", "archive_agent"): (
-        "copy cleanup",
-        "Retires copies dropped while moving a workspace.",
-    ),
-    ("evals/runner/turns.py", "_opened", "partial:archive_agent"): (
-        "evaluation cleanup",
-        "Registers cleanup of a disposable evaluation agent.",
-    ),
-    ("evals/runner/turns.py", "_own", "partial:archive_agent"): (
-        "evaluation cleanup",
-        "Registers cleanup of a disposable evaluation fork.",
+    ("agent_lifecycle.py", "_discard_created", "archive_agent"): "Failed creation.",
+    ("agent_lifecycle.py", "archive_agent_and_cleanup", "archive_agent"): "Agent administration.",
+    ("agent_rename.py", "_archive_retired", "archive_agent"): "Retired name after rename.",
+    (
+        "agent_convert.py",
+        "convert_agent_to_daimon",
+        "archive_agent",
+    ): "Converted provider resource.",
+    ("agent_convert.py", "convert_agent_to_anthropic", "archive_agent"): "Converted local record.",
+    ("channel_copies.py", "archive_channel_copy", "archive_agent"): "Channel-copy administration.",
+    ("defaults/preflight.py", "check_model_accepted", "archive_agent"): "Fresh untagged probe.",
+    (
+        "defaults/reconcile_agents.py",
+        "reconcile_agent",
+        "archive_agent",
+    ): "Duplicate defaults agent.",
+    (
+        "defaults/sweep.py",
+        "sweep_removed_agents",
+        "archive_agent",
+    ): "Defaults removed from the spec.",
+    ("evals/runner/turns.py", "_opened", "partial:archive_agent"): "Evaluation agent cleanup.",
+    ("evals/runner/turns.py", "_own", "partial:archive_agent"): "Evaluation fork cleanup.",
+    ("workspace_move_copy.py", "retire_agent", "archive_agent"): "Dropped workspace copy.",
+    (
+        "tenant_retirement.py",
+        "deleters.agents",
+        "tenant-removal:archive_agent",
+    ): "Deletes the whole tenant.",
+    (
+        "ma.py",
+        "delete_entire_workspace_for_testing",
+        "tenant-removal:archive_agent",
+    ): "Deletes all tenants in a workspace verified as disposable.",
+}
+
+# These two driver methods implement the provider ports. Product code must
+# reach the ports through the single guard. Live test cleanup owns no routing.
+_PORT_WRITES = {
+    ("packages/core/daimon/core/mux_compat.py", "archive_agent.commit", "agents.archive"),
+    ("packages/mux/mux/drivers/anthropic/resources/agents.py", "archive", "agents.archive"),
+    (
+        "packages/mux/mux/drivers/anthropic/resources/workspace_copy.py",
+        "archive_agent",
+        "agents.archive",
     ),
 }
 
-
 _ARCHIVE_PRIMITIVES = {
     "archive_agent",
-    "without_agent_rules",
     "agents.archive",
     "SelfHostedAgents.archive",
 }
@@ -105,11 +75,7 @@ _ARCHIVE_NAMES = (
     _ARCHIVE_PRIMITIVES
     | _ARCHIVE_ENTRIES
     | {
-        "space_archive_refusal",
-        "archive_refusal",
-        "_forget_archived_agent",
-        "own_agent_names",
-        "archive_names_are_locked",
+        "require_agent_unclaimed_by_spaces",
     }
 )
 
@@ -129,11 +95,14 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
         def __init__(self) -> None:
             self.functions: list[str] = []
             self.self_hosted: set[str] = set()
+            self.ports: set[str] = set()
 
         def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             self.functions.append(node.name)
             previous, self.self_hosted = self.self_hosted, self.self_hosted.copy()
+            previous_ports, self.ports = self.ports, self.ports.copy()
             self.generic_visit(node)
+            self.ports = previous_ports
             self.self_hosted = previous
             self.functions.pop()
 
@@ -152,6 +121,8 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
                     if isinstance(receiver, ast.Attribute):
                         return f"{receiver.attr}.archive"
                     if isinstance(receiver, ast.Name):
+                        if receiver.id in self.ports:
+                            return "agents.archive"
                         if receiver.id in self.self_hosted:
                             return "SelfHostedAgents.archive"
                         return f"{receiver.id}.archive"
@@ -181,6 +152,8 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
                         and self._name(value.func) == "SelfHostedAgents"
                     ):
                         self.self_hosted.add(alias.id)
+                    if isinstance(alias, ast.Name) and self._name(value) == "agents":
+                        self.ports.add(alias.id)
                     if self._name(value) in _ARCHIVE_PRIMITIVES | _ARCHIVE_ENTRIES:
                         self._record(f"alias:{self._name(value)}", node.lineno)
             self.generic_visit(node)
@@ -188,11 +161,17 @@ def _archive_calls(source: str) -> dict[tuple[str, str], list[int]]:
         def visit_Call(self, node: ast.Call) -> None:
             name = self._name(node.func)
             if name in _ARCHIVE_NAMES:
-                self._record(name, node.lineno)
+                flag = any(kw.arg in ("deleting_tenant", None) for kw in node.keywords)
+                self._record(
+                    f"tenant-removal:{name}" if name == "archive_agent" and flag else name,
+                    node.lineno,
+                )
             if name == "partial" and node.args:
                 target = self._name(node.args[0])
                 if target in _ARCHIVE_NAMES:
-                    self._record(f"partial:{target}", node.lineno)
+                    flag = any(kw.arg in ("deleting_tenant", None) for kw in node.keywords)
+                    kind = "tenant-removal:partial" if flag else "partial"
+                    self._record(f"{kind}:{target}", node.lineno)
             self.generic_visit(node)
 
     Walker().visit(tree)
@@ -203,20 +182,14 @@ def _archive_reference(name: str) -> str:
     return name.rsplit(":", 1)[-1]
 
 
-def _guarded_archive(calls: dict[tuple[str, str], list[int]], owner: str, primitive: str) -> bool:
-    guard = calls.get((owner, "space_archive_refusal"))
-    action = calls.get((owner, primitive))
-    return bool(guard and action and guard[0] < action[0])
-
-
 def _archive_import_aliases(source: str) -> set[str]:
     return {
         imported.asname
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.ImportFrom)
+        if isinstance(node, (ast.ImportFrom, ast.Import))
         for imported in node.names
         if imported.asname is not None
-        and imported.name in _ARCHIVE_NAMES | {"agent_admin", "SelfHostedAgents"}
+        and imported.name.split(".")[-1] in _ARCHIVE_NAMES | {"agent_admin", "SelfHostedAgents"}
     }
 
 
@@ -239,89 +212,65 @@ _TEST_PROVIDER_CLEANUP = {
 }
 
 
-def test_every_agent_archive_and_rule_clear_has_a_space_decision() -> None:
+def _unexpected_provider_writes(source: str, *, path: str) -> set[tuple[str, str, str]]:
+    return (
+        {
+            (path, owner, primitive)
+            for owner, primitive in _archive_calls(source)
+            if _archive_reference(primitive) in {"agents.archive", "SelfHostedAgents.archive"}
+        }
+        - _PORT_WRITES
+        - _TEST_PROVIDER_CLEANUP.keys()
+    )
+
+
+def test_only_the_shared_archive_boundary_calls_the_provider() -> None:
     core = ROOT / "packages/core/daimon/core"
-    aliases: dict[str, set[str]] = {}
+    callers: set[tuple[str, str, str]] = set()
+    bypasses: set[tuple[str, str, str]] = set()
     for path in (ROOT / "packages").rglob("*.py"):
         if "tests" in path.parts:
             continue
-        if hidden := _archive_import_aliases(path.read_text()):
-            aliases[path.relative_to(ROOT).as_posix()] = hidden
-    assert not aliases, f"archive primitive aliases bypass the caller inventory: {aliases}"
-    calls = {
-        (path.relative_to(core).as_posix(), owner, primitive): lines
-        for path in core.rglob("*.py")
-        if "tests" not in path.parts
-        for (owner, primitive), lines in _archive_calls(path.read_text()).items()
-        if _archive_reference(primitive) in _ARCHIVE_PRIMITIVES
-    }
-    assert calls.keys() == ARCHIVE_CALLERS.keys(), (
-        f"unclassified archive paths: {calls.keys() - ARCHIVE_CALLERS.keys()}; "
-        f"gone: {ARCHIVE_CALLERS.keys() - calls.keys()}"
-    )
-    adapter_primitives = {
-        (path.relative_to(ROOT).as_posix(), owner, primitive)
-        for base in (ROOT / "packages/adapters", ROOT / "packages/testing")
-        for path in base.rglob("*.py")
-        if "tests" not in path.parts
-        for (owner, primitive) in _archive_calls(path.read_text())
-        if _archive_reference(primitive) in _ARCHIVE_PRIMITIVES
-        and (path.relative_to(ROOT).as_posix(), owner, primitive) not in _TEST_PROVIDER_CLEANUP
-    }
-    assert not adapter_primitives, "an adapter or test helper bypasses the core archive guard"
-    for (path, owner, primitive), (decision, reason) in ARCHIVE_CALLERS.items():
-        assert reason
-        if decision != "guarded":
+        source = path.read_text()
+        if not any(token in source for token in ("archive", "SelfHostedAgents")):
             continue
-        sites = _archive_calls((core / path).read_text())
-        if path == "channel_copies.py":
-            assert sites[(owner, "archive_refusal")][0] < sites[(owner, primitive)][0]
-        else:
-            assert _guarded_archive(sites, owner, primitive), (path, owner, primitive)
-    copies = (core / "channel_copies.py").read_text()
-    pure = next(
-        node
-        for node in ast.parse(copies).body
-        if isinstance(node, ast.FunctionDef) and node.name == "archive_refusal"
-    )
-    assert [
-        ast.unparse(node)
-        for node in ast.walk(pure)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in {"space_archive_refusal", "own_agent_names", "agent_pin_names"}
-    ] == ["space_archive_refusal(policy, name=name, aliases=names)"]
-    lifecycle = _archive_calls((core / "agent_lifecycle.py").read_text())
-    callers = {owner for owner, name in lifecycle if name == "_forget_archived_agent"}
-    assert callers == {"archive_agent_and_cleanup"}
-    sweep_callers = [
-        path
-        for base in (ROOT / "packages/core/daimon", ROOT / "packages/adapters")
-        for path in base.rglob("*.py")
-        if path != core / "defaults/sweep.py"
-        and "tests" not in path.parts
-        and any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "sweep_removed_agents"
-            for node in ast.walk(ast.parse(path.read_text()))
+        assert not _archive_import_aliases(source), path
+        bypasses.update(_unexpected_provider_writes(source, path=path.relative_to(ROOT).as_posix()))
+        callers.update(
+            (
+                path.relative_to(core).as_posix()
+                if path.is_relative_to(core)
+                else path.relative_to(ROOT).as_posix(),
+                owner,
+                action,
+            )
+            for owner, action in _archive_calls(source)
+            if _archive_reference(action) == "archive_agent"
         )
-    ]
-    assert not sweep_callers, "a product sweep would need the live Space guard"
-    assert not _guarded_archive(
-        _archive_calls("async def bad():\n    await archive_agent(client, id)\n"),
-        "bad",
-        "archive_agent",
+    assert bypasses == set()
+    assert callers == ARCHIVE_CALLERS.keys(), (
+        callers - ARCHIVE_CALLERS.keys(),
+        ARCHIVE_CALLERS.keys() - callers,
     )
-    assert _archive_import_aliases(
-        "from daimon.core.mux_compat import archive_agent as hidden"
-    ) == {"hidden"}
-    assert _archive_calls("def cleanup():\n    partial(archive_agent, client, id)\n") == {
-        ("cleanup", "partial:archive_agent"): [2]
-    }
-    assert _archive_calls("async def cleanup():\n    await backend.agents.archive(id)\n") == {
-        ("cleanup", "agents.archive"): [2]
-    }
+
+
+def test_archive_scan_rejects_an_alias_a_helper_and_another_caller() -> None:
+    path = "agent_tasks.py"
+    assert _unexpected_provider_writes(
+        "async def cleanup():\n    port = backend.agents\n    retire = port.archive\n    await retire(scope, ref)",
+        path=path,
+    ) == {(path, "cleanup", "alias:agents.archive")}
+    assert _unexpected_provider_writes(
+        "def helper():\n    return partial(backend.agents.archive, scope, ref)",
+        path=path,
+    ) == {(path, "helper", "partial:agents.archive")}
+    assert _unexpected_provider_writes(
+        "async def another():\n    await SelfHostedAgents(sessions).archive(scope, ref)",
+        path=path,
+    ) == {(path, "another", "SelfHostedAgents.archive")}
+    assert _archive_calls(
+        "def helper(): return partial(mux.archive_agent, client, id, deleting_tenant=True)"
+    ) == {("helper", "tenant-removal:partial:archive_agent"): [1]}
 
 
 # Every product caller of the two guarded archive functions has an outward
@@ -505,70 +454,23 @@ def test_every_archive_entry_has_a_refusal_boundary() -> None:
     assert "isinstance(exc, (PolicyBusyError, FenceUnavailable))" in slack_errors
 
 
-def _has_one_archive_names_source(source: str, owner: str, decision: str, cleanup: str) -> bool:
-    tree = ast.parse(source)
-    entry = next(
-        node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == owner
-    )
-    calls = [
+def test_archive_checks_policy_at_the_provider_boundary() -> None:
+    source = (ROOT / "packages/core/daimon/core/mux_compat.py").read_text()
+    archive = next(
         node
-        for node in ast.walk(entry)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    ]
-    name_reads = [
-        node
-        for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == "own_agent_names"
-    ]
-    # One target read locks its aliases. Other records only tell us what names they keep.
-    if sorted(ast.unparse(node) for node in name_reads) != [
-        "own_agent_names('', other)",
-        "own_agent_names(name, agent)",
-    ]:
-        return False
-    if (
-        sum(
-            ast.unparse(node.value) == "tuple((alias for alias in names if alias not in used))"
-            for node in ast.walk(entry)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "remaining" for target in node.targets
-            )
-        )
-        != 1
-    ):
-        return False
-    checks = [
-        ast.unparse(node)
-        for node in calls
-        if isinstance(node.func, ast.Name) and node.func.id == decision
-    ]
-    writes = [node for node in calls if isinstance(node.func, ast.Name) and node.func.id == cleanup]
-    return (
-        len(checks) == 1
-        and ("aliases=remaining" in checks[0] or "names=remaining" in checks[0])
-        and len(writes) == 1
-        and (
-            "names=remaining" in ast.unparse(writes[0])
-            or ast.unparse(writes[0]) == "without_agent_rules(policy, remaining)"
-        )
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "archive_agent"
     )
-
-
-def test_archive_refusal_and_cleanup_use_one_name_set() -> None:
-    core = ROOT / "packages/core/daimon/core"
-    for path, owner, decision, cleanup in (
-        (
-            "agent_lifecycle.py",
-            "archive_agent_and_cleanup",
-            "space_archive_refusal",
-            "_forget_archived_agent",
-        ),
-        ("channel_copies.py", "archive_channel_copy", "archive_refusal", "without_agent_rules"),
-    ):
-        source = (core / path).read_text()
-        assert _has_one_archive_names_source(source, owner, decision, cleanup), owner
-        mutation = source.replace(
-            "remaining = tuple(", "own_agent_names(name, live)\n        remaining = tuple(", 1
-        )
-        assert not _has_one_archive_names_source(mutation, owner, decision, cleanup)
+    locked = next(
+        node
+        for node in archive.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "locked"
+    )
+    effects = [
+        ast.unparse(node.value.func)
+        for statement in locked.body
+        if isinstance(statement, ast.Expr)
+        and isinstance((node := statement.value), ast.Await)
+        and isinstance(node.value, ast.Call)
+    ]
+    assert effects == ["lock_agent_names", "require_agent_unclaimed_by_spaces", "commit"]

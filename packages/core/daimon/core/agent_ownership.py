@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 import anyio
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
@@ -25,7 +26,6 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_owners, security_audit
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_owners import ForeignOwnerError as ForeignOwnerError
 from daimon.core.stores.agent_owners import InactiveOwnerError as InactiveOwnerError
 from daimon.core.stores.identity import find_platform_principal
@@ -36,15 +36,22 @@ _log = structlog.get_logger(__name__)
 
 
 async def lock_agent_names(
-    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
+    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str], wait: bool = True
 ) -> None:
     """Hold the tenant's name locks in sorted order until the transaction ends."""
     await allow_provider_lock_wait(session)
     for name in sorted({normalize_agent_name(name) for name in names}):
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": f"agent_name:{tenant_id}:{name}"},
-        )
+        key = {"key": f"agent_name:{tenant_id}:{name}"}
+        if wait:
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), key
+            )
+        elif not await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), key
+        ):
+            from daimon.core.stores.access_policy import PolicyBusyError
+
+            raise PolicyBusyError()
 
 
 @asynccontextmanager

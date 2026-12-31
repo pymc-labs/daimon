@@ -39,16 +39,22 @@ from daimon.adapters.cli.commands.spaces import (
 )
 from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
-from daimon.core import spaces
+from daimon.core import agent_rename, spaces
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy, is_discord_snowflake
-from daimon.core.agent_lifecycle import archive_agent_and_cleanup
+from daimon.core.agent_lifecycle import (
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
+)
 from daimon.core.agent_names import normalize_agent_name
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.owned import resource_scope
+from daimon.core.defaults.sweep import sweep_removed_agents
 from daimon.core.errors import UserFacingError
+from daimon.core.mux_compat import create_agent
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
 from daimon.core.spaces import CARRIED_KEYS, WORKSPACE, Audience, Call, spaces_of
@@ -92,10 +98,12 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from hypothesis import given
 from hypothesis import strategies as st
 from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
     MARouter,
     build_fake_anthropic,
     list_response,
     make_archive_agent_handler,
+    make_fake_ma_handler,
 )
 from mux.testing.isolated_sdk import build_async_anthropic
 from rich.console import Console
@@ -1438,6 +1446,144 @@ async def test_apply_holds_the_agent_name_while_it_reads_and_writes(
         await applying
         assert "support answers for south" in (await retiring or "")
     assert not archived
+
+
+@pytest.mark.parametrize(
+    ("case", "selected"),
+    [("create", "support"), ("rename", "default-seeded-retired-20261121")],
+)
+async def test_space_apply_keeps_an_agent_selected_before_archive_cleanup(
+    case: str,
+    selected: str,
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _world(schema_sessionmaker)
+    scope = resource_scope(tenant_id=str(w.tenant))
+    state = FakeMAState()
+    created = ma_agent(id="ag_selected", name="support", tenant_id=w.tenant)
+    if case == "rename":
+        seeded = ma_agent(
+            id="ag_seeded", name="default", tenant_id=w.tenant, metadata={"daimon_managed": "true"}
+        )
+        for agent in (created, seeded):
+            state.agents[agent.id] = agent.model_dump(mode="json")
+    path = _file(tmp_path, FILE.replace("  south:\n", f"  south:\n    agent: {selected}\n"))
+    base = _base(await _check(w, path))
+    fake = make_fake_ma_handler(state)
+    archived: list[str] = []
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/archive"):
+            agent_id = request.url.path.split("/")[-2]
+            archived.append(agent_id)
+            return httpx.Response(200, json=state.agents.pop(agent_id))
+        return fake(request)
+
+    async with build_async_anthropic(transport=httpx.MockTransport(serve)) as client:
+
+        async def apply() -> None:
+            await spaces_apply(
+                sessions=w.sessions,
+                console=Console(file=StringIO(), width=400),
+                selector=w.selector,
+                path=path,
+                base=base,
+                stage_only=True,
+                why=None,
+                approved_by=None,
+                os_user="operator",
+                anthropic=client,
+            )
+
+        if case == "create":
+
+            async def fail_start(_agent_id: str) -> None:
+                await apply()
+                raise OSError("the backend did not start")
+
+            with pytest.raises(
+                AgentDiscardFailedError,
+                match=r"^support couldn.t be set up and was kept\. support answers for south\. Give those Spaces another agent first\.$",
+            ):
+                async with agent_creation(
+                    client,
+                    w.sessions,
+                    tenant_id=w.tenant,
+                    name="support",
+                    scope=scope,
+                    discard_error=lambda: AgentDiscardFailedError("support"),
+                    start=fail_start,
+                ) as (creation, records):
+                    made = await create_agent(
+                        client,
+                        {
+                            "name": "support",
+                            "model": "claude-sonnet-4-6",
+                            "metadata": created.metadata,
+                        },
+                        scope=scope,
+                        records=records,
+                    )
+                    made_id = made.id
+                    creation.remember(made_id)
+            assert state.agents[made_id]["name"] == "support"
+        else:
+            retire = agent_rename._archive_retired  # pyright: ignore[reportPrivateUsage]
+
+            async def apply_then_retire(*args: Any, **kwargs: Any) -> list[str]:
+                await apply()
+                return await retire(*args, **kwargs)
+
+            monkeypatch.setattr(agent_rename, "_archive_retired", apply_then_retire)
+            result = await agent_rename.rename_user_agent(
+                client,
+                w.sessions,
+                tenant_id=w.tenant,
+                old="support",
+                new="default",
+                replace_seeded=True,
+                today=datetime(2026, 11, 21, tzinfo=UTC).date(),
+                relay_servers=(),
+            )
+            assert result.unarchived == ("ag_seeded",)
+            assert state.agents["ag_seeded"]["name"] == "default-seeded-retired-20261121"
+    assert archived == []
+    stored = await _stored_spaces(w)
+    assert stored["south"]["agent"] == selected
+
+
+async def test_defaults_archive_preview_respects_a_saved_space(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    w = await _world(schema_sessionmaker)
+    agent = ma_agent(
+        id="ag_default", name="support", tenant_id=w.tenant, metadata={"daimon_managed": "true"}
+    )
+    async with w.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=w.tenant,
+            policy=TenantAccessPolicy.model_validate(
+                {"spaces": {"clients": {"guest_roles": [NORTH_ROLE], "agent": "support"}}}
+            ),
+        )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        return list_response([agent.model_dump(mode="json")])
+
+    async with build_fake_anthropic(respond) as client, w.sessions() as session:
+        preview = await sweep_removed_agents(
+            client, present_names=set(), tenant_id=w.tenant, dry_run=True, session=session
+        )
+    assert [(item.action.value, item.error) for item in preview] == [
+        (
+            "deferred",
+            "Kept support. support answers for clients. Give those Spaces another agent first.",
+        )
+    ]
 
 
 def test_case_only_space_agent_edit_uses_exact_authorization_rule_key() -> None:

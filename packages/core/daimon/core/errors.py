@@ -39,6 +39,15 @@ class UserFacingError(DaimonError):
     """
 
 
+class AgentArchiveChanged(UserFacingError):
+    def __init__(self) -> None:
+        super().__init__("The agent changed. Find it by its current name and try again.")
+
+
+class AgentNeededBySpace(UserFacingError):
+    """Archiving or retiring the agent would take away a Space's answer."""
+
+
 class WatchFeatureUnreadable(DaimonError):
     """A watch's `watches` feature could not be read; retry later, never treat it as Off."""
 
