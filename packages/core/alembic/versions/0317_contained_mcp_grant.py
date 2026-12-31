@@ -8,8 +8,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision: str = "0316_contained_mcp_grant"
-down_revision: str | None = "0315_dm_memory_default"
+revision: str = "0317_contained_mcp_grant"
+down_revision: str | None = "0316_gemini_delete_session"
 branch_labels: str | None = None
 depends_on: str | None = None
 
