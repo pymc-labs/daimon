@@ -1194,6 +1194,40 @@ async def test_a_call_that_would_start_after_the_rows_time_is_not_made(
     assert list(readings) == []
 
 
+async def test_a_scan_stopped_before_a_call_starts_does_not_make_it(
+    postgres_state,  # noqa: F811
+    monkeypatch,
+):
+    sessions, scope, _, _ = postgres_state
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "offline-fixture")
+    await _queue(sessions, scope, "environment-one", kind="environment", session_id="s1")
+    (row,) = await pending_store.due(sessions, now=NOW, limit=10)
+    fake = Ordered()
+    fake.environment_files["environment-one"] = {}
+    readings = 0
+
+    def clock() -> float:
+        nonlocal readings
+        readings += 1
+        if readings == 4:
+            # The read has answered and the delete is being asked for: the scan is stopped
+            # here, before the delete's own task has started.
+            scan.cancel()
+        return 0.0
+
+    scan = asyncio.create_task(
+        gemini_retention._remove(  # pyright: ignore[reportPrivateUsage]
+            fake, row, deadline_s=5.0, now=clock
+        )
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await scan
+    assert fake.calls == [("see_environment", "environment-one")]
+    assert fake.deleted_environments == []
+    # The delete's task did not get as far as reading the clock.
+    assert readings == 4
+
+
 async def test_a_due_environment_never_precedes_its_stored_runs(
     postgres_state,  # noqa: F811
     monkeypatch,

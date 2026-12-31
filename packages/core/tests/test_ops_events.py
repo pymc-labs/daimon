@@ -485,8 +485,12 @@ async def test_counted_writes_only_start_inside_their_window(
         await record_ops_counts(
             sm,
             [
+                # Neither has a row to write, so neither is tried nor counted as left.
+                (_event(None, reason="config"), 6),
+                (_event(kept.id, reason="conflict"), 0),
                 (_event(kept.id), 3),
                 (_event(kept.id, reason="auth"), 4),
+                (_event(None, reason="config"), 7),
                 (_event(kept.id, reason="upstream"), 5),
             ],
             start_within_s=10.0,

@@ -236,14 +236,20 @@ def report_ops_event(
         log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
 
 
+def _to_write(counted: Sequence[tuple[OpsEvent, int]]) -> list[tuple[OpsEvent, int]]:
+    """The counted events that have a row to write: a workspace's, counted at least once."""
+    return [(event, count) for event, count in counted if count > 0 and event.tenant_id is not None]
+
+
 def leave_ops_counts(counted: Sequence[tuple[OpsEvent, int]], *, error_class: str) -> None:
-    """Say once that these counted events were not written, and how many."""
-    if counted:
+    """Say once that these counted events were not written, and how many had a row to write."""
+    left = _to_write(counted)
+    if left:
         log.warning(
             "ops.event_unrecorded",
-            code=counted[0][0].code,
+            code=left[0][0].code,
             error_class=error_class,
-            events=len(counted),
+            events=len(left),
         )
 
 
@@ -269,26 +275,22 @@ async def record_ops_counts(
     clock = now or asyncio.get_running_loop().time
     stop_at = clock() + start_within_s
     at = datetime.now(UTC)
-    todo = [(event, count) for event, count in counted if count > 0]
+    todo = _to_write(counted)
     started = 0
     why = "TimeoutError"
     try:
         for event, count in todo:
-            if event.tenant_id is not None:
-                if clock() >= stop_at:
-                    break
-                started += 1
-                try:
-                    record = record_of(event, at=at)
-                except Exception as exc:
-                    # Boundary: one event that cannot be built loses only itself.
-                    log.warning(
-                        "ops.event_unrecorded", code=event.code, error_class=type(exc).__name__
-                    )
-                else:
-                    await _write(sm, event.tenant_id, _Window(event, record, count=count))
+            if clock() >= stop_at:
+                break
+            started += 1
+            try:
+                record = record_of(event, at=at)
+            except Exception as exc:
+                # Boundary: one event that cannot be built loses only itself.
+                log.warning("ops.event_unrecorded", code=event.code, error_class=type(exc).__name__)
             else:
-                started += 1
+                assert event.tenant_id is not None
+                await _write(sm, event.tenant_id, _Window(event, record, count=count))
     except asyncio.CancelledError:
         why = "CancelledError"
         log.warning("ops.event_write_interrupted", code=todo[started - 1][0].code, error_class=why)

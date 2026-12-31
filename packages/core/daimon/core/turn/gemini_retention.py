@@ -139,13 +139,17 @@ async def _within(
       With no time left the call is not made: that is read here and again when the
       call starts, since a busy loop can start it late;
     - cancelled by something else (a cancelled request, not this scan): CallStopped;
-    - the scan itself cancelled: CancelledError, and the call is cancelled too.
+    - the scan itself cancelled: CancelledError, and the call is cancelled too. A scan
+      already asked to stop when the call's own task starts does not make the call.
     """
     left = ends - now()
     if left <= 0:
         raise TimeoutError
+    scan = asyncio.current_task()
 
     async def started() -> object:
+        if scan is not None and scan.cancelling():
+            raise asyncio.CancelledError
         if now() >= ends:
             raise TimeoutError
         return await call(provider_id)
