@@ -335,15 +335,13 @@ def test_mail_tools_declare_every_fixed_reply() -> None:
             continue
         found.add(target.name)
         nodes = list(ast.walk(target))
-        assignments = {
-            name.id: [
-                node.value
-                for node in nodes
-                if isinstance(node, ast.Assign) and name in node.targets
-            ]
-            for name in nodes
-            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
-        }
+        # A name assigned more than once keeps every value it was given.
+        assignments: dict[str, list[ast.expr]] = {}
+        for node in nodes:
+            if isinstance(node, ast.Assign):
+                for name in node.targets:
+                    if isinstance(name, ast.Name):
+                        assignments.setdefault(name.id, []).append(node.value)
 
         service_refusals = {
             statement

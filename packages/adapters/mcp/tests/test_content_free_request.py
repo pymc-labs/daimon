@@ -645,8 +645,7 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
             "Tool call failed (ToolError).",
             "1 validation error for call[needs_arg]\nn\n"
             "  Input should be a valid integer, unable to parse string as an integer "
-            "[type=int_parsing, input_value='Read this first.', input_type=str]\n"
-            "    For further information visit https://errors.pydantic.dev/2.13/v/int_parsing",
+            "[type=int_parsing, input_value='Read this first.', input_type=str]\n",
             True,
         ),
         ("success", {}, "Read this first.", "Read this first.", False),
@@ -655,7 +654,13 @@ async def test_marked_tool_error_reply_is_fixed_and_ordinary_reply_is_unchanged(
         for token, text in ((signed, marked_text), (ordinary, ordinary_text)):
             reply = await call_mcp_tool(app, token=token, name=name, arguments=arguments)
             result = cast("dict[str, object]", reply["result"])
-            assert result["content"] == [{"type": "text", "text": text}]
+            (item,) = cast("list[dict[str, str]]", result["content"])
+            if name == "needs_arg" and token == ordinary:
+                # The validation library adds a link that changes with its version.
+                assert item["type"] == "text"
+                assert item["text"].startswith(text)
+            else:
+                assert item == {"type": "text", "text": text}
             assert result.get("isError", False) is is_error
 
 
