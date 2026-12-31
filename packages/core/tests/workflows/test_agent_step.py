@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import io
 import re
+import subprocess
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Collection
@@ -26,7 +28,8 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
-from daimon.core._models import Account, WorkflowLane
+from daimon.core._models import Account, Tenant, WorkflowAttempt, WorkflowLane, WorkflowStep
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.headless_runner import StepTurn
@@ -105,7 +108,7 @@ from daimon.core.workflows.agent_step import (
     step_policy,
     tools_of,
 )
-from daimon.core.workflows.engine import Failed
+from daimon.core.workflows.engine import Failed, Unknown
 from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import StepWork
@@ -117,16 +120,21 @@ from daimon.core.workflows.spec import (
     WriteScope,
     parse_spec,
 )
+from daimon.core.workflows.step_errors import Restart
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing import ma_agent
+from daimon.testing.eventually import eventually
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.workflows import NOW, World, agents_with, make_world
+from mux.contracts.config import BackendConfig
 from mux.contracts.ids import Scope
+from mux.profiles import PROFILES
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from .test_fan_out import spend_caller, spent_caller
@@ -165,6 +173,7 @@ class Lane:
     place: StepPlace = field(default_factory=StepPlace)
     #: The names of the files in the lane's session, which a script adds to.
     outputs: list[str] = field(default_factory=list[str])
+    script_opens_session: bool = False
 
     def listed(self, sizes: dict[str, int] | None = None) -> CollectFiles:
         """The lane session's files as a step's end listing finds them."""
@@ -195,11 +204,13 @@ class Lane:
         self.steps.append(step)
         sid = session_id or f"ses_{len(self.sessions)}"
         await step.before.snapshot(cast("Any", Listing(self.outputs)) if session_id else None)
-        await step.on_session(sid)
+        if not self.script_opens_session:
+            await step.on_session(sid)
         if found := re.search(r'step="([0-9a-f-]{36})"', message):
             self.attempt = uuid.UUID(found.group(1))
         assert work.step.started_at is not None
-        await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
+        if not self.script_opens_session:
+            await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
         failed = await self.scripts.pop(0)(self, work, message)
         return failed or self.reply
 
@@ -1615,6 +1626,27 @@ async def test_a_lost_session_starts_again_from_the_brief(db_session: AsyncSessi
     await drive(world, run.id, lane)
     assert (await world.get(run.id)).status == "succeeded"
     assert lane.sessions == [None, "ses_1", None], "the dropped session is not reused"
+    async with world.sm() as s:
+        [write] = await workflow_runs.list_attempts(s, (await world.steps(run.id))["write"].id)
+    assert write.session_id == "ses_3", "a running attempt saves its new session over the lost one"
+
+
+async def test_a_step_whose_new_session_is_lost_fails_and_is_retried(
+    db_session: AsyncSession,
+) -> None:
+    """Only a session the step came back to is replaced within the attempt."""
+    from daimon.core.turn.errors import AdmissionDenied
+
+    nodes = {"a": {"kind": "agent", "instructions": "Say hi", "next": "f"}, "f": {"kind": "finish"}}
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    lost = raises(AdmissionDenied(reason="backend_unsupported", cause="session_lost"))
+    lane = Lane(world, [lost, completes(None)])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    outcome = await executor(await _work(world, run, claimed))
+    message = "This conversation can't be continued.\n\nStart a new thread to keep going."
+    assert (len(lane.sessions), outcome) == (1, Failed("retryable", message, "session_lost"))
 
 
 async def test_a_step_that_can_ask_is_refused_at_a_held_place(
@@ -1791,7 +1823,7 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its own words never finish it, as they would another step: they could carry the
-    mail's text. After one nudge to decide, the step fails and so does the run. It has no
+    mail's text. The step fails after the first turn and so does the run. It has no
     tool to open the lead-intake skill's files, so its brief writes the skill out, read from
     the library at the version its workflow pinned when it was published."""
     world = await make_world(db_session, DECIDES, "each")
@@ -1838,7 +1870,15 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     step = (await world.items(run.id))["each[0]"]
     assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
     assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
-    assert heard[1] == brief.DECIDE_NUDGE
+    assert len(heard) == 1
+    assert step.error_message == "Mail decision failed."
+    async with world.sm() as session:
+        events = await list_events(session, run.id)
+    assert not any(event.type == "step.nudged" for event in events)
+    [failed] = [
+        event for event in events if event.type == "step.failed" and event.step_key == "each[0]"
+    ]
+    assert failed.data["reason"] == "no_result"
     assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
     parts = split_frontmatter((seeded / "SKILL.md").read_text())
     assert parts is not None
@@ -1848,6 +1888,41 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     pin = SkillPin(id="skill_lead", version="7")
     assert await agent_step.skill_text(cast(Any, None), world.tenant_id, pin) == parts[1].strip()
     assert len(downloads) == 1, "a version never changes, so it is read once"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from mail import {name} as prompt",
+        "def follow_up(): return prompts.{name}",
+        "send_message(prompt={name})",
+    ],
+    ids=["alias", "helper", "caller"],
+)
+def test_retired_mail_prompt_is_detected_in_any_reference(tmp_path: Path, source: str) -> None:
+    name = "_".join(("DECIDE", "NUDGE"))
+    (tmp_path / "workflow.py").write_text(source.format(name=name))
+    result = subprocess.run(
+        ["git", "grep", "--no-index", "-I", "-w", name],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"workflow.py:{source.format(name=name)}\n"
+
+
+def test_retired_mail_prompt_is_absent_from_the_tree() -> None:
+    name = "_".join(("DECIDE", "NUDGE"))
+    result = subprocess.run(
+        ["git", "grep", "--untracked", "-I", "-n", "-w", name],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout or result.stderr
 
 
 async def test_a_mail_decision_recovers_a_lost_session_without_storing_its_reason(
@@ -1887,33 +1962,594 @@ async def test_a_mail_decision_recovers_a_lost_session_without_storing_its_reaso
     step = (await world.steps(run.id))["a"]
     assert step.status == "succeeded" and step.summary is None
     assert lane.sessions == [None, None]
+    first, second = (turn.session_terms for turn in lane.steps)
+    assert first is not None and second is not None and first is not second
+    assert first.step_id == second.step_id == step.id
     async with world.sm() as session:
+        attempts = await workflow_runs.list_attempts(session, step.id)
         shown = await run_views.step_detail(session, run, "a", None, now=NOW)
         events = await list_events(session, run.id)
+    assert len(attempts) == 2
+    assert (attempts[0].status, attempts[0].error_class) == ("failed", "retryable")
     assert shown is not None and marker not in shown.model_dump_json()
     assert marker not in str(events)
     await world.verified(run.id)
 
 
-async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
+_DECIDES: dict[str, Any] = {
+    "a": {
+        "kind": "agent",
+        "instructions": "Read and decide this mail",
+        "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "session": "fresh",
+    }
+}
+
+
+async def _work(world: World, run: workflow_runs.RunRow, claimed: runs.Claimed) -> StepWork:
+    async with world.sm() as s:
+        spec = await runs.spec_of(s, run)
+    return StepWork(run, claimed.step, spec.nodes["a"], spec, claimed.attempt, {})
+
+
+@pytest.mark.parametrize("deciding", [True, False], ids=["deciding", "ordinary"])
+async def test_a_worker_never_runs_the_attempt_of_another_claim(
+    db_session: AsyncSession, deciding: bool
+) -> None:
+    nodes = _DECIDES if deciding else {"a": {"kind": "agent", "instructions": "Say hi"}}
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    lost = await world.claim(run.id, "a")
+    later = NOW + timedelta(minutes=10)
+    await runs.reclaim(world.sm, world.settings, step_id=lost.step.id, now=later)
+    current = await world.claim(run.id, "a", later)
+    assert (lost.attempt, current.attempt) == (1, 2)
+    lane = Lane(world, [])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: later)
+    outcome = await executor(await _work(world, run, lost))
+    assert isinstance(outcome, Failed)
+    assert (outcome.error_class, outcome.reason) == ("retryable", "restarted")
+    assert lane.sessions == []
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, lost.step.id)
+    assert [(a.status, a.session_id) for a in attempts] == [("abandoned", None), ("running", None)]
+
+
+@pytest.mark.parametrize("ended", ["reclaimed", "cancelled"])
+async def test_a_worker_whose_attempt_was_ended_with_no_other_claim_stops_quietly(
+    db_session: AsyncSession, ended: str
+) -> None:
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+    lost = await world.claim(run.id, "a")
+    lane = Lane(world, [])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    outcomes: list[object] = []
+
+    async def ends_first(work: StepWork) -> object:
+        if ended == "reclaimed":
+            later = NOW + timedelta(minutes=10)
+            await runs.reclaim(world.sm, world.settings, step_id=lost.step.id, now=later)
+        else:
+            await runs.cancel_run(
+                world.sm, world.settings, run_id=run.id, account_id=world.owner, now=NOW
+            )
+        outcomes.append(await executor(work))
+        return outcomes[-1]
+
+    with capture_logs() as logs:
+        await runs.execute(
+            world.sm, world.settings, {"agent": cast("Any", ends_first)}, lost, clock=lambda: NOW
+        )
+    assert outcomes == [Failed("retryable", agent_step.DECIDING_ATTEMPT_LEFT, "restarted")]
+    assert lane.sessions == []
+    alarms = [e["event"] for e in logs if e["log_level"] in ("warning", "error", "critical")]
+    assert set(alarms) <= {"billing.operator_funded_balance_alert"}
+    # Its outcome is not this step's any more: settling it changes nothing.
+    assert not await runs.settle(
+        world.sm,
+        world.settings,
+        step_id=lost.step.id,
+        generation=lost.step.generation,
+        outcome=cast("Any", outcomes[0]),
+        now=NOW,
+    )
+    step = (await world.steps(run.id))["a"]
+    assert step.status == ("ready" if ended == "reclaimed" else "cancelled")
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, step.id)
+    assert [(a.status, a.session_id) for a in attempts] == [("abandoned", None)]
+
+
+def _lane_history(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """The session of each lane write from now on; None clears the lane."""
+    lanes: list[str | None] = []
+    put_lane = workflow_runs.put_lane
+
+    async def puts(session: AsyncSession, **lane: Any) -> None:
+        lanes.append(lane["session_id"])
+        await put_lane(session, **lane)
+
+    monkeypatch.setattr(workflow_runs, "put_lane", puts)
+    return lanes
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["same_attempt", "replaced_attempt"])
+async def test_a_deciding_worker_that_lost_its_attempt_neither_saves_its_session_nor_sends(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    """Two workers hold their own new session; the slower one may not save or send."""
+    from daimon.core.stores.workflow_run_events import step_events
+
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    slow_ready, first_saved = asyncio.Event(), asyncio.Event()
+    sent: list[str] = []
+    refused: list[BaseException] = []
+    lanes = _lane_history(monkeypatch)
+
+    async def slow(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        slow_ready.set()
+        await first_saved.wait()
+        try:
+            await lane.step.on_session("ses_slow")
+        except Restart as error:
+            refused.append(error)
+            raise
+        sent.append("ses_slow")
+
+    async def first(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        await lane.step.on_session("ses_first")
+        sent.append("ses_first")
+        await _records_decision(lane)
+
+    def executor(script: Agent) -> AgentStepExecutor:
+        lane = Lane(world, [script], script_opens_session=True)
+        return AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+
+    left = asyncio.create_task(executor(slow)(await _work(world, run, claimed)))
+    async with asyncio.timeout(20):
+        await slow_ready.wait()
+        if replaced:
+            later = NOW + timedelta(minutes=10)
+            await runs.reclaim(world.sm, world.settings, step_id=claimed.step.id, now=later)
+            claimed = await world.claim(run.id, "a", later)
+        work = await _work(world, run, claimed)
+        await executor(first)(work)
+        first_saved.set()
+        outcome = await left
+    assert sent == ["ses_first"]
+    assert outcome == Failed("retryable", mail_step_storage.FIXED_FAILURE, "restarted")
+    assert len(refused) == 1
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, claimed.step.id)
+        briefs = await step_events(s, run.id, step_key="a", types=[step_tools.BRIEF_SENT])
+        lane = await workflow_runs.get_lane(s, run_id=run.id, lane=runs.lane_of(work))
+    # Each closes the step's own fresh lane, which never holds a session.
+    assert (lanes, lane) == ([None, None], None)
+    assert [a.session_id for a in attempts] == [None, "ses_first"][not replaced :]
+    [event] = briefs
+    assert (event.data["attempt"], event.data["session"]) == (str(attempts[-1].id), "ses_first")
+
+
+async def _waiting_behind(sm: runs.Sessions, holder: int, count: int) -> None:
+    """Returns as soon as `count` connections wait, directly or in turn, on `holder`'s locks."""
+    waiting = text(
+        "SELECT pid, pg_blocking_pids(pid) FROM pg_stat_activity"
+        " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+
+    async def enough() -> bool:
+        async with sm() as probe:
+            blockers = {pid: set(by) for pid, by in await probe.execute(waiting)}
+        behind = {holder}
+        while more := {pid for pid, by in blockers.items() if by & behind} - behind:
+            behind |= more
+        return len(behind) > count
+
+    assert await eventually(enough), f"{count} connections never waited"
+
+
+@pytest.mark.parametrize(
+    ("first", "refused", "left"),
+    [
+        ("save", [], ("running", "ses_1")),
+        ("reclaim", ["Restart"], ("abandoned", None)),
+    ],
+)
+async def test_a_deciding_save_and_a_reclaim_take_turns(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    first: str,
+    refused: list[str],
+    left: tuple[str, str | None],
+) -> None:
+    """A lease can run out while its worker saves its session: neither may deadlock."""
+    world = await make_world(db_session, _DECIDES, "a")
+    world.sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    step_id = claimed.step.id
+    ready, save = asyncio.Event(), asyncio.Event()
+    errors: list[str] = []
+
+    async def saves(lane: Lane, work: StepWork, message: str) -> None:
+        assert lane.step is not None
+        ready.set()
+        await save.wait()
+        try:
+            await lane.step.on_session("ses_1")
+        except Exception as error:
+            errors.append(type(error).__name__)
+            raise
+
+    lane = Lane(world, [saves], script_opens_session=True)
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    work = await _work(world, run, claimed)
+    later = NOW + timedelta(minutes=10)
+    # The row the first one needs is held until the other waits too.
+    held = (
+        select(WorkflowAttempt.id).where(WorkflowAttempt.step_id == step_id)
+        if first == "save"
+        else select(WorkflowStep.id).where(WorkflowStep.id == step_id)
+    )
+    async with hang_limit("the save and the reclaim"), asyncio.TaskGroup() as tasks:
+        tasks.create_task(executor(work))
+        await ready.wait()
+        async with world.sm.begin() as holder:
+            pid = await holder.scalar(select(func.pg_backend_pid()))
+            assert pid is not None
+            await holder.execute(held.with_for_update())
+            if first == "save":
+                save.set()
+                await _waiting_behind(world.sm, pid, 1)
+            tasks.create_task(runs.reclaim(world.sm, world.settings, step_id=step_id, now=later))
+            await _waiting_behind(world.sm, pid, 1 if first == "reclaim" else 2)
+            save.set()
+            await _waiting_behind(world.sm, pid, 2)
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, step_id)
+    assert errors == refused
+    assert [(a.status, a.session_id) for a in attempts] == [left]
+    assert (await world.steps(run.id))["a"].status == "ready"
+
+
+@pytest.mark.parametrize(
+    ("fields", "act", "ends"),
+    [
+        ({}, raises(RuntimeError("its stream broke")), "failed"),
+        ({"session": "fresh"}, completes(None), "succeeded"),
+    ],
+    ids=["its turn fails", "a fresh step ends"],
+)
+async def test_a_worker_that_holds_its_step_clears_the_lane(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    fields: dict[str, Any],
+    act: Agent,
+    ends: str,
+) -> None:
+    a = {"kind": "agent", "instructions": "Say hi", "next": "f"}
+    world = await make_world(db_session, {"a": a | fields, "f": {"kind": "finish"}}, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    lanes = _lane_history(monkeypatch)
+    executor = AgentStepExecutor(world.sm, world.settings, Lane(world, [act]), clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    lane = runs.lane_of(await _work(world, run, claimed))
+    async with world.sm() as s:
+        left = await workflow_runs.get_lane(s, run_id=run.id, lane=lane)
+    assert (lanes, left) == (["ses_1", None], None)
+    assert (await world.steps(run.id))["a"].status == ends
+
+
+async def test_only_a_deciding_attempt_refuses_a_session(db_session: AsyncSession) -> None:
+    """With `first_only` an attempt takes its first session, and only while it runs."""
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm.begin() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+        assert attempt is not None
+        save = partial(workflow_runs.set_attempt_session, s, attempt_id=attempt.id, now=NOW)
+
+        async def saved() -> str | None:
+            [row] = await workflow_runs.list_attempts(s, claimed.step.id)
+            return row.session_id
+
+        assert (await save(session_id="one", first_only=True), await saved()) == (True, "one")
+        assert (await save(session_id="two", first_only=True), await saved()) == (False, "one")
+        await workflow_runs.finish_attempt(s, step_id=claimed.step.id, status="abandoned", now=NOW)
+        assert (await save(session_id="three"), await saved()) == (True, "three")
+        await s.execute(
+            update(WorkflowAttempt).where(WorkflowAttempt.id == attempt.id).values(session_id=None)
+        )
+        assert (await save(session_id="four", first_only=True), await saved()) == (False, None)
+
+
+async def _move_to_openai(db_session: AsyncSession, world: World) -> None:
+    openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "c1"), openai)
+    await db_session.commit()
+
+
+async def _prepaid_with_nothing(db_session: AsyncSession, world: World) -> None:
+    """The workspace pays in advance and holds nothing, so the real spending check refuses."""
+    await db_session.execute(
+        update(Tenant).where(Tenant.id == world.tenant_id).values(funding_mode="prepaid")
+    )
+    await db_session.commit()
+
+
+async def test_a_deciding_step_moved_to_openai_tells_its_owner_what_to_do(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
+    world = await make_world(db_session, _DECIDES, "a", home="c1")
+    run = await world.run()
+    assert run.mode == "live"
+    claimed = await world.claim(run.id, "a")
+    await _move_to_openai(db_session, world)
+    lane = Lane(world, [])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed"
+    assert step.error_message == mail_step_storage.PATH_UNSUPPORTED_MESSAGE
+    assert lane.sessions == []
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert refused == Refusal(
+        "content_free_path_unsupported", mail_step_storage.PATH_UNSUPPORTED_MESSAGE, "a"
+    )
+    who = Who(world.tenant_id, world.owner, admin=True)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    draft = await service.get_draft(env, world.workflow_id)
+    errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
+    [error] = [e for e in errors if e.code == "content_free_path_unsupported"]
+    assert (error.message, error.node) == (mail_step_storage.PATH_UNSUPPORTED_MESSAGE, "a")
+
+
+async def _records_decision(lane: Lane) -> None:
+    await lane.call(
+        lambda s, g: step_tools.complete(
+            s, g, output=None, summary="decided", route=None, reason=None, now=NOW
+        )
+    )
+
+
+async def _decision_stands(world: World, run_id: uuid.UUID) -> None:
+    step = (await world.steps(run_id))["a"]
+    assert (step.status, step.waiting_reason, step.summary) == ("succeeded", None, None)
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, step.id)
+    assert [a.status for a in attempts] == ["succeeded"]
+    assert "wait.opened" not in await world.verified(run_id)
+
+
+@pytest.mark.parametrize(
+    "failed",
+    [Failed("retryable", "busy", "transient"), Failed("gate", "spent", "allowance_exhausted")],
+    ids=["retryable", "gate"],
+)
+async def test_a_recorded_decision_stands_when_its_turn_then_fails(
+    db_session: AsyncSession, failed: Failed
+) -> None:
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+
+    async def decides_then_fails(lane: Lane, work: StepWork, message: str) -> Failed:
+        await _records_decision(lane)
+        return failed
+
+    lane = Lane(world, [decides_then_fails])
+    await drive(world, run.id, lane)
+    assert lane.sessions == [None]
+    await _decision_stands(world, run.id)
+
+
+@pytest.mark.parametrize("refusal", ["gate", "provider"])
+async def test_a_recorded_decision_stands_where_preflight_would_refuse(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    from daimon.core.workflows import preflight
+
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
+    world = await make_world(db_session, _DECIDES, "a", home="c1")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm.begin() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+        assert attempt is not None
+        await workflow_runs.set_attempt_session(
+            s, attempt_id=attempt.id, session_id="ses_left", now=NOW
+        )
+    lane = Lane(world, [], attempt=attempt.id)
+    await _records_decision(lane)
+    if refusal == "gate":
+        await _prepaid_with_nothing(db_session, world)
+    else:
+        await _move_to_openai(db_session, world)
+    async with world.sm() as s:
+        found = await runs.running_agent_work(
+            s,
+            world.settings,
+            tenant_id=world.tenant_id,
+            run_id=run.id,
+            execution_id=lane_grant(run.id, claimed.step.lane or ""),
+        )
+    assert found is not None and found[0].place is not None
+    refused = await preflight.check(world.sm, world.settings, found[0].place, now=NOW, node_id="a")
+    assert isinstance(refused, Refusal)
+    assert (refused.reason, refused.gate) == (
+        ("balance_depleted", True)
+        if refusal == "gate"
+        else ("content_free_path_unsupported", False)
+    )
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    with capture_logs() as logs:
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+    assert [e for e in logs if e["event"] == "workflow.step.refused"] == []
+    assert lane.sessions == []
+    await _decision_stands(world, run.id)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [Failed("retryable", "busy", "transient"), Unknown("The worker stopped.")],
+    ids=["failed", "unknown"],
+)
+async def test_a_decision_recorded_just_before_its_step_settles_stands(
+    db_session: AsyncSession, outcome: Failed | Unknown
+) -> None:
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+    assert attempt is not None
+    await _records_decision(Lane(world, [], attempt=attempt.id))
+    assert await runs.settle(
+        world.sm,
+        world.settings,
+        step_id=claimed.step.id,
+        generation=claimed.step.generation,
+        outcome=outcome,
+        now=NOW,
+    )
+    await _decision_stands(world, run.id)
+
+
+@pytest.mark.parametrize("gate", ["turn", "preflight"])
+async def test_a_decision_recorded_just_before_a_gate_parks_its_step_stands(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, gate: str
+) -> None:
+    world = await make_world(db_session, _DECIDES, "a", home="c1")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    lane = Lane(world, [])
+    if gate == "preflight":
+        async with world.sm.begin() as s:
+            attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+            assert attempt is not None
+            await workflow_runs.set_attempt_session(
+                s, attempt_id=attempt.id, session_id="ses_left", now=NOW
+            )
+        lane.attempt = attempt.id
+        later = NOW + timedelta(minutes=10)
+        await runs.reclaim(world.sm, world.settings, step_id=claimed.step.id, now=later)
+        claimed = await world.claim(run.id, "a", later)
+        await _prepaid_with_nothing(db_session, world)
+
+    async def spent(lane: Lane, work: StepWork, message: str) -> Failed:
+        return Failed("gate", "spent", "balance_depleted")
+
+    lane.scripts.append(spent)
+    parks = 0
+    park, locked = runs._park, runs._locked_step  # pyright: ignore[reportPrivateUsage]
+
+    async def parking(*args: Any, **kwargs: Any) -> None:
+        """The decision commits once `_park` runs, just before it takes the step's lock."""
+
+        async def decided_first(*lock_args: Any) -> Any:
+            nonlocal parks
+            parks += 1
+            await _records_decision(lane)
+            return await locked(*lock_args)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(runs, "_locked_step", decided_first)
+            await park(*args, **kwargs)
+
+    monkeypatch.setattr(runs, "_park", parking)
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    assert parks == 1
+    assert lane.sessions == ([None] if gate == "turn" else [])
+    await _decision_stands(world, run.id)
+
+
+async def test_a_reclaim_abandons_only_an_attempt_that_can_hold_no_decision(
+    db_session: AsyncSession,
+) -> None:
+    """The brief, which alone names the attempt to its agent, is sent once the session is
+    saved, and an attempt with a saved session is kept."""
+    world = await make_world(db_session, _DECIDES, "a")
+    run = await world.run()
+    unsaved = await world.claim(run.id, "a")
+    async with world.sm() as s:
+        first = await workflow_runs.running_attempt(s, unsaved.step.id)
+    assert first is not None
+    later = NOW + timedelta(minutes=10)
+    await runs.reclaim(world.sm, world.settings, step_id=unsaved.step.id, now=later)
+    with pytest.raises(step_tools.StepRefused):
+        await _records_decision(Lane(world, [], attempt=first.id))
+    claimed = await world.claim(run.id, "a", later)
+
+    async def decides_then_is_lost(lane: Lane, work: StepWork, message: str) -> None:
+        await _records_decision(lane)
+        raise asyncio.CancelledError
+
+    lane = Lane(world, [decides_then_is_lost])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: later)
+    with pytest.raises(asyncio.CancelledError):
+        await executor(await _work(world, run, claimed))
+    await runs.reclaim(
+        world.sm, world.settings, step_id=claimed.step.id, now=later + timedelta(minutes=10)
+    )
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, claimed.step.id)
+    assert [(a.status, a.session_id) for a in attempts] == [
+        ("abandoned", None),
+        ("running", "ses_1"),
+    ]
+
+
+@pytest.mark.parametrize("old_kind", ["ordinary", "terms"], ids=["ordinary", "terms"])
+async def test_a_deciding_attempt_left_by_its_worker_never_runs_again(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str], old_kind: str
+) -> None:
+    await _deciding_attempt_with_saved_session(db_session, capsys, old_kind, completed=False)
+
+
+async def test_a_deciding_attempt_left_by_its_worker_settles_its_recorded_completion(
     db_session: AsyncSession, capsys: pytest.CaptureFixture[str]
+) -> None:
+    await _deciding_attempt_with_saved_session(db_session, capsys, "terms", completed=True)
+
+
+async def _deciding_attempt_with_saved_session(
+    db_session: AsyncSession, capsys: pytest.CaptureFixture[str], old_kind: str, *, completed: bool
 ) -> None:
     import sentry_sdk
     import structlog
     from daimon.core.config import McpSettings
     from daimon.core.headless_runner import run_turn as run_headless_turn
     from daimon.core.logging_setup import configure_log_level
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.observability import capture_exception_with_scope
+    from daimon.core.sessions import create_session
+    from daimon.core.stores.workflow_run_events import step_events
     from daimon.core.tool_safety import OPEN_TOOL_SAFETY
     from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.workflows.step_session_terms import for_step
     from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
     from daimon.testing.sentry_capture import capture_sentry
+    from daimon.testing.sim.vaults import Vaults
     from mux.testing.drivers.anthropic.ma import (
         FakeMAState,
+        MARouter,
         combine_handlers,
         make_fake_ma_handler,
     )
-    from pydantic import HttpUrl
+    from mux.testing.drivers.anthropic.ma_models import ma_environment
+    from pydantic import HttpUrl, SecretStr
 
     marker = "PRIVATE_MAIL_MARKER_67b1c"
     nodes = {
@@ -1954,20 +2590,56 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
     )
     provider = FakeSessionsState(ma=FakeMAState())
     provider.ma.agents[agent.id] = agent.model_dump(mode="json")
-    client = build_fake_anthropic(
-        combine_handlers(make_fake_sessions_handler(provider), make_fake_ma_handler(provider.ma))
+    vaults = MARouter()
+    for method, path, handler in Vaults().routes():
+        vaults.add(method, path, handler)
+    sessions = combine_handlers(
+        make_fake_sessions_handler(provider), make_fake_ma_handler(provider.ma)
     )
-    old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
-    assert old.agent.skills and old.agent.tools[0].type == "agent_toolset_20260401"
+    requests: list[tuple[str, str]] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path.startswith("/v1/vaults"):
+            return vaults.dispatch(request)
+        return sessions(request)
+
+    client = build_fake_anthropic(dispatch)
+    mcp = McpSettings(jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp"))
+    agent_uuid = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=agent.id)
+    if old_kind == "ordinary":
+        old = await client.beta.sessions.create(agent=agent.id, environment_id="env_x")
+        assert old.agent.skills and old.agent.tools[0].type == "agent_toolset_20260401"
+    else:
+        assert claimed.step.lane is not None
+        terms = for_step(
+            AgentNode.model_validate(nodes["a"]),
+            run_id=run.id,
+            step_id=claimed.step.id,
+            execution_id=lane_grant(run.id, claimed.step.lane),
+        )
+        old = await create_session(
+            client,
+            agent=agent,
+            environment=ma_environment(id="env_x"),
+            workflow_run_id=run.id,
+            workflow_step_id=claimed.step.id,
+            session_terms=terms,
+            account_id=world.owner,
+            tenant_id=world.tenant_id,
+            agent_uuid=agent_uuid,
+            session_factory=world.sm,
+            mcp_settings=mcp,
+            tool_safety=OPEN_TOOL_SAFETY,
+        )
     async with world.sm.begin() as session:
         await workflow_runs.set_attempt_session(
             session, attempt_id=attempt.id, session_id=old.id, now=NOW
         )
-    mcp = McpSettings(public_url=HttpUrl("https://x/mcp"))
 
-    async def lost(lane: Lane, work: StepWork, message: str) -> None:
+    async def decided(lane: Lane, work: StepWork, message: str) -> None:
         assert lane.step is not None
-        error = AdmissionDenied(reason="backend_unsupported", cause="session_lost", detail=marker)
+        error = AdmissionDenied(reason="backend_unsupported", detail=marker)
         structlog.get_logger().warning("turn.failed", error=f"provider quoted {marker}")
         capture_exception_with_scope(error)
         await run_headless_turn(
@@ -1975,25 +2647,11 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             agent_id=agent.id,
             environment_id="env_x",
             trigger_message=message,
-            session_id=old.id,
             step=lane.step,
             tenant_id=world.tenant_id,
             account_id=world.owner,
-            mcp_settings=mcp,
-            tool_safety=OPEN_TOOL_SAFETY,
-        )
-        pytest.fail("an old deciding session must enter recovery before receiving mail")
-
-    async def decided(lane: Lane, work: StepWork, message: str) -> None:
-        assert lane.step is not None
-        await run_headless_turn(
-            anthropic=client,
-            agent_id=agent.id,
-            environment_id="env_x",
-            trigger_message=message,
-            step=lane.step,
-            tenant_id=world.tenant_id,
-            account_id=world.owner,
+            agent_uuid=agent_uuid,
+            session_factory=world.sm,
             mcp_settings=mcp,
             tool_safety=OPEN_TOOL_SAFETY,
         )
@@ -2003,7 +2661,34 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             )
         )
 
-    lane = Lane(world, [lost, decided])
+    requests.clear()
+    lane = Lane(world, [decided], script_opens_session=True)
+    if completed:
+        lane.attempt = attempt.id
+        await lane.call(
+            lambda s, g: step_tools.complete(
+                s,
+                g,
+                output=None,
+                # The stored mail completion has no summary.
+                summary=None,  # pyright: ignore[reportArgumentType]
+                route=None,
+                reason=None,
+                now=NOW,
+            )
+        )
+        executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+        assert lane.sessions == []
+        assert requests == []
+        async with world.sm() as session:
+            [finished] = await workflow_runs.list_attempts(session, claimed.step.id)
+        assert finished.status == "succeeded"
+        assert (await world.steps(run.id))["a"].status == "succeeded"
+        return
+    later = NOW + timedelta(minutes=5)
     executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
     configure_log_level("INFO")
     try:
@@ -2011,25 +2696,104 @@ async def test_a_mail_decision_recovers_its_saved_session_in_one_attempt(
             await runs.execute(
                 world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
             )
+            assert lane.sessions == []
+            assert provider.events[old.id] == []
+            assert old.id not in provider.pending_agent_update
+            assert provider.sent_batches == []
+            async with world.sm() as session:
+                [failed] = await workflow_runs.list_attempts(session, claimed.step.id)
+            assert (failed.status, failed.error_class, failed.session_id) == (
+                "failed",
+                "retryable",
+                old.id,
+            )
+            assert (await world.steps(run.id))["a"].status == "ready"
+            again = await world.claim(run.id, "a", now=later)
+            executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: later)
+            await runs.execute(
+                world.sm, world.settings, {"agent": executor}, again, clock=lambda: later
+            )
             sentry_sdk.flush()
     finally:
         structlog.reset_defaults()
     assert marker not in capsys.readouterr().out
     assert marker not in transport.rendered()
-    assert lane.sessions == [old.id, None]
-    assert provider.events[old.id] == [] and old.id not in provider.pending_agent_update
+    assert lane.sessions == [None]
+    assert lane.resumes == [False]
     assert len(provider.sent_batches) == 1 and provider.sent_batches[0][0] != old.id
     replacement = provider.sessions[provider.sent_batches[0][0]]
     assert replacement.agent.skills == []
-    assert [tool.mcp_server_name for tool in replacement.agent.tools] == ["daimon-mcp"]
+    assert len(replacement.agent.tools) == 1
+    assert replacement.resources == []
+    assert len(replacement.vault_ids) == 1
+    toolset = replacement.agent.tools[0]
+    assert toolset.type == "mcp_toolset"
+    assert toolset.mcp_server_name == "daimon-mcp"
+    assert {config.name for config in toolset.configs if config.enabled} == {
+        "lead_intake_read_source",
+        "lead_intake_decide",
+    }
+    assert toolset.default_config.permission_policy.model_dump(mode="json") == {
+        "type": "always_ask"
+    }
     assert (await world.steps(run.id))["a"].status == "succeeded"
     async with world.sm() as session:
         attempts = await workflow_runs.list_attempts(session, claimed.step.id)
         shown = await run_views.step_detail(session, run, "a", None, now=NOW)
         events = await list_events(session, run.id)
-    assert len(attempts) == 1 and shown is not None
+        briefs = await step_events(session, run.id, step_key="a", types=[step_tools.BRIEF_SENT])
+        old_usage = await workflow_runs.attempt_of_session(
+            session, run_id=run.id, session_id=old.id, at=later
+        )
+        new_usage = await workflow_runs.attempt_of_session(
+            session, run_id=run.id, session_id=replacement.id, at=later
+        )
+    assert [a.session_id for a in attempts] == [old.id, replacement.id]
+    [brief] = briefs
+    assert brief.data["attempt"] == str(attempts[1].id)
+    assert old_usage == (claimed.step.id, attempts[0].id)
+    assert new_usage == (claimed.step.id, attempts[1].id)
+    assert shown is not None
     assert marker not in shown.model_dump_json() and marker not in str(events)
     await world.verified(run.id)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "mail_step_held",
+            "This step decides mail, but its channel is limited to itself, so it can't. "
+            "Move it to another channel.",
+        ),
+        (
+            "content_free_path_unsupported",
+            "This mail-deciding step cannot run on its agent's current model provider. "
+            "Ask an admin to choose a provider that limits the step to its mail tools. "
+            "The mail remains unread.",
+        ),
+        ("step_failed", "Mail decision failed."),
+    ],
+)
+async def test_a_mail_decision_stores_only_the_fixed_sentence_for_its_reason(
+    db_session: AsyncSession, reason: str, expected: str
+) -> None:
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "Read and decide this mail",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+        }
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    await world.execute(claimed, Failed("gate", "MODEL_PROSE_9d1", reason))
+    step = (await world.steps(run.id))["a"]
+    assert step.status == "failed"
+    assert step.error_message == expected
+    assert "MODEL_PROSE_9d1" not in step.model_dump_json()
 
 
 async def test_a_mail_decision_cuts_a_provider_error_logged_by_the_turn_driver(
@@ -2155,7 +2919,7 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     lane = Lane(world, [raises(RuntimeError(marker))])
     with capture_logs() as logs:
         await drive(world, run.id, lane)
-    assert len(lane.steps) == 1 and lane.steps[0].content_free
+    assert len(lane.steps) == 1 and lane.steps[0].session_terms is not None
     async with world.sm() as session:
         events = await list_events(session, run.id)
     briefs = [e.data for e in events if e.type == step_tools.BRIEF_SENT]
@@ -2167,8 +2931,13 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     await world.verified(run.id)
 
 
+@pytest.mark.parametrize(
+    "provider",
+    sorted({p.provider for p in PROFILES.values()} - {"anthropic"}) + ["future_provider"],
+)
 async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
     db_session: AsyncSession,
+    provider: str,
 ) -> None:
     nodes = {
         "a": {
@@ -2184,7 +2953,7 @@ async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
     lane = Lane(
         world,
         [idle],
-        place=StepPlace(admitted=cast("Any", SimpleNamespace(native="selfhosted"))),
+        place=StepPlace(admitted=cast("Any", SimpleNamespace(native=provider))),
     )
     executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
@@ -2196,6 +2965,70 @@ async def test_mail_decision_refuses_other_turn_path_before_brief_or_session(
         events = await list_events(session, run.id)
     assert not any(e.type == step_tools.BRIEF_SENT for e in events)
     await world.verified(run.id)
+
+
+def test_no_hosted_backend_supports_mail_session_terms() -> None:
+    from daimon.core.turn.runtimes import hosted_backend
+
+    assert [
+        p.profile_id
+        for p in PROFILES.values()
+        if (b := hosted_backend(p.profile_id)) and b.mail_session_terms
+    ] == []
+
+
+def test_only_a_deciding_step_receives_issued_session_terms() -> None:
+    import inspect
+    from dataclasses import fields
+
+    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.sessions import create_session
+    from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
+
+    run_id, step_id, execution_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ids = dict(run_id=run_id, step_id=step_id, execution_id=execution_id)
+    ordinary = AgentNode(kind="agent", instructions="Work normally")
+    assert for_step(ordinary, **ids) is None
+    deciding = AgentNode(kind="agent", instructions="Decide", tools=[DECIDE_TOOL])
+    terms = for_step(deciding, **ids)
+    assert terms is not None
+    assert terms.tools == {"daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"}
+    assert terms.skills == () and terms.builtins == frozenset()
+    with pytest.raises(TypeError):
+        StepSessionTerms()
+    with pytest.raises(TypeError):
+        terms._step_id = uuid.uuid4()  # type: ignore[misc]
+
+    async def on_session(_sid: str) -> None:
+        pass
+
+    def build_step(workflow_run_id: uuid.UUID, workflow_step_id: uuid.UUID) -> StepTurn:
+        return StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=workflow_run_id,
+            workflow_step_id=workflow_step_id,
+            on_session=on_session,
+            session_terms=terms,
+        )
+
+    step = build_step(run_id, step_id)
+    assert step.session_terms is terms
+    error = "mail decision session requires issued step terms"
+    with pytest.raises(ValueError, match=error):
+        build_step(uuid.uuid4(), step_id)
+    with pytest.raises(ValueError, match=error):
+        build_step(run_id, uuid.uuid4())
+    with pytest.raises(ValueError, match=error):
+        replace(step, workflow_step_id=uuid.uuid4())
+    forged = object.__new__(StepSessionTerms)
+    object.__setattr__(forged, "_execution", WorkflowExecution(run_id, execution_id))
+    object.__setattr__(forged, "_step_id", step_id)
+    with pytest.raises(ValueError, match=error):
+        replace(step, session_terms=forged)
+    assert "content_free" not in {f.name for f in fields(StepTurn)}
+    assert not hasattr(StepTurn, "content_free")
+    assert "mail_deciding" not in inspect.signature(create_session).parameters
 
 
 _ENDPOINT = "https://daimon.example/mcp"

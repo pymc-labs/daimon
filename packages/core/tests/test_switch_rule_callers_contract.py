@@ -1078,6 +1078,7 @@ _SPECIAL_RULES = {
         site_groups=(
             SiteGroup("origin refused by AgentBackendService._require_enabled", "writer", 1),
             SiteGroup("missing hosted preparer is install state", "unchanged", 1),
+            SiteGroup("selected backend cannot enforce issued mail terms", "runtime", 1),
         ),
         writer_refusal=(CORE + "channel_backend.py", "AgentBackendService._require_enabled"),
     ),
@@ -1213,19 +1214,17 @@ _EXTRA_RULES = {
     ("packages/core/daimon/core/door_private.py", "private_reader_grant"): ProviderRule(
         "unrelated", "raises", "current room or reader permission, independent of provider choice"
     ),
+    ("packages/core/daimon/core/headless_runner.py", "run_turn_impl"): ProviderRule(
+        "runtime", "raises", "a saved deciding session must be replaced before any provider request"
+    ),
     (
         "packages/core/daimon/core/headless_runner.py",
         "run_turn_impl._assemble_session",
     ): ProviderRule("runtime", "raises", "current turn or delivery state"),
-    (
-        "packages/core/daimon/core/headless_runner.py",
-        "run_turn_impl._continued_session",
-    ): ProviderRule(
-        "unchanged",
+    ("packages/core/daimon/core/sessions.py", "_mail_decision_session"): ProviderRule(
+        "runtime",
         "raises",
-        "deployment-state: checks a saved deciding session's mail-only skills, server and tools; "
-        "the switch rewrites neither that session nor the deployment URL, and a provider-lane "
-        "choice is stopped before this runner",
+        "requires the deciding step's signed mail server and an eligible agent and place",
     ),
     ("packages/core/daimon/core/turn/admission.py", "require_run_agent"): ProviderRule(
         "runtime", "raises", "current turn permission, session, or spend state"
@@ -1416,8 +1415,9 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/door_comparison.py", "require_current_permission"): (1, 0),
     ("packages/core/daimon/core/door_comparison.py", "require_room_reader"): (2, 0),
     ("packages/core/daimon/core/door_private.py", "private_reader_grant"): (1, 0),
+    ("packages/core/daimon/core/headless_runner.py", "run_turn_impl"): (1, 0),
     ("packages/core/daimon/core/headless_runner.py", "run_turn_impl._assemble_session"): (1, 0),
-    ("packages/core/daimon/core/headless_runner.py", "run_turn_impl._continued_session"): (1, 0),
+    ("packages/core/daimon/core/sessions.py", "_mail_decision_session"): (1, 0),
     ("packages/core/daimon/core/model_hosts.py", "hold_model"): (1, 0),
     ("packages/core/daimon/core/mux_backend.py", "turn_backend"): (1, 0),
     ("packages/core/daimon/core/neutral_resources.py", "NeutralResourceHost.__init__"): (3, 0),
@@ -1538,7 +1538,7 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/output.py", "audience_output_check.check.check_space"): (1, 0),
     ("packages/core/daimon/core/turn/prepare.py", "_shared_thread"): (1, 0),
     ("packages/core/daimon/core/turn/prepare.py", "bind_session"): (1, 0),
-    ("packages/core/daimon/core/turn/prepare.py", "bind_session_impl"): (2, 0),
+    ("packages/core/daimon/core/turn/prepare.py", "bind_session_impl"): (3, 0),
     ("packages/core/daimon/core/turn/prepare.py", "create_ma_session"): (1, 0),
     ("packages/core/daimon/core/turn/prepare.py", "stamp_session_seal"): (1, 0),
     ("packages/core/daimon/core/turn/provider_actions.py", "BoundProviderActions.request"): (2, 0),

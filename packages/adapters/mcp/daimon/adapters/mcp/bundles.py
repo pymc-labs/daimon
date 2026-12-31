@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.adapters.mcp.auth.verifier import verify_unmarked
 from daimon.adapters.mcp.resource_ports import upload_bundle_file
 from daimon.adapters.mcp.tools._provider_chat import runs_elsewhere
 from daimon.core import bundle_handle
@@ -64,7 +65,7 @@ def build_bundles_route(
         if not auth_header.lower().startswith("bearer "):
             return Response(status_code=401)
         token = auth_header[len("bearer ") :]
-        access: AccessToken | None = await auth.verify_token(token)
+        access: AccessToken | None = await verify_unmarked(auth, token)
         if access is None:
             return Response(status_code=401)
 

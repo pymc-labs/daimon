@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.private_job import private_tools
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
@@ -76,6 +77,9 @@ if TYPE_CHECKING:
     from fastmcp.server.transforms.search.base import SearchResultSerializer
 
 __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
+
+
+_DECIDE_NAMES = frozenset(name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS)
 
 
 class PrivateRoutine(Protocol):
@@ -185,6 +189,9 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         if auth.action_step:
             return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
+        if auth.content_free:
+            # Exactly what it may call (`step_refusal`), whatever runs in its lane.
+            return [tool for tool in tools if tool.name in _DECIDE_NAMES]
         if (private := await self._private_names(auth)) is not None:
             return await self._enabled_by_name(tools, private)
         if auth.isolated:

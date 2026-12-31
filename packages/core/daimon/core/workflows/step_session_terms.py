@@ -1,0 +1,97 @@
+"""The session authority carried by one workflow agent step.
+
+Only ``for_step`` issues a restricted value. A session creator must require that
+value before it can create a mail-deciding conversation.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Final
+from weakref import WeakSet
+
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, WorkflowExecution, is_decide_step
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+
+class StepSessionTerms:
+    __slots__ = ("_execution", "_step_id", "__weakref__")
+    _execution: WorkflowExecution
+    _step_id: uuid.UUID
+
+    def __new__(cls) -> StepSessionTerms:
+        raise TypeError("step session terms are issued by for_step")
+
+    def __setattr__(self, _name: str, _value: object) -> None:
+        raise TypeError("issued step session terms cannot change")
+
+    @classmethod
+    def _issue(
+        cls, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
+    ) -> StepSessionTerms:
+        terms = object.__new__(cls)
+        object.__setattr__(terms, "_execution", WorkflowExecution(run_id, execution_id))
+        object.__setattr__(terms, "_step_id", step_id)
+        return terms
+
+    @property
+    def execution(self) -> WorkflowExecution:
+        return self._execution
+
+    @property
+    def step_id(self) -> uuid.UUID:
+        return self._step_id
+
+    @property
+    def server(self) -> str:
+        return DAIMON_SERVER_NAME
+
+    @property
+    def tools(self) -> frozenset[str]:
+        return DECIDE_STEP_TOOLS
+
+    @property
+    def tool_names(self) -> frozenset[str]:
+        return frozenset(name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS)
+
+    @property
+    def skills(self) -> tuple[()]:
+        """The deciding session mounts no skill, even when its agent has one."""
+        return ()
+
+    @property
+    def builtins(self) -> frozenset[str]:
+        """The deciding session has no provider or harness built-in tool."""
+        return frozenset()
+
+    @property
+    def content_free(self) -> bool:
+        return True
+
+
+_ISSUED: Final[WeakSet[StepSessionTerms]] = WeakSet()
+
+
+def for_step(
+    node: object, *, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
+) -> StepSessionTerms | None:
+    """Ordinary steps retain each path's current session assembly unchanged."""
+    if not is_decide_step(node):
+        return None
+    terms = StepSessionTerms._issue(run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
+    _ISSUED.add(terms)
+    return terms
+
+
+def require_issued(
+    terms: StepSessionTerms | None, *, run_id: uuid.UUID | None, step_id: uuid.UUID | None
+) -> StepSessionTerms:
+    """Refuse a creator that did not receive this step's issued terms."""
+    if (
+        terms is None
+        or terms not in _ISSUED
+        or terms.execution.run_id != run_id
+        or terms.step_id != step_id
+    ):
+        raise ValueError("mail decision session requires issued step terms")
+    return terms

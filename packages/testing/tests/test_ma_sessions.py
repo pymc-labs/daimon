@@ -211,6 +211,26 @@ async def test_agent_with_overrides_and_pinned_version() -> None:
     assert overridden.agent.model.id == "claude-haiku-4-5"
 
 
+async def test_skills_with_no_read_tool_are_refused_at_session_creation() -> None:
+    state = FakeSessionsState(ma=FakeMAState())
+    client = _client(state)
+    agent_id = await _make_agent(
+        client,
+        skills=[{"type": "custom", "skill_id": "skill_synthetic", "version": "1"}],
+        tools=[{"type": "agent_toolset_20260401", "default_config": {"enabled": True}}],
+    )
+    with pytest.raises(anthropic.BadRequestError, match="skills require the read tool"):
+        await client.beta.sessions.create(
+            agent={"type": "agent_with_overrides", "id": agent_id, "tools": []},
+            environment_id="env_test",
+        )
+    accepted = await client.beta.sessions.create(
+        agent={"type": "agent_with_overrides", "id": agent_id, "tools": [], "skills": []},
+        environment_id="env_test",
+    )
+    assert accepted.agent.skills == [] and accepted.agent.tools == []
+
+
 # ---------------------------------------------------------------------------
 # sessions.update whitelist / metadata / vault_ids / pending-applies-on-send
 # ---------------------------------------------------------------------------

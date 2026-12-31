@@ -29,7 +29,11 @@ from typing import cast
 import httpx
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.mcp.auth.verifier import FOREIGN_HOME_CLAIM, TOKEN_KIND_CLAIM
+from daimon.adapters.mcp.auth.verifier import (
+    FOREIGN_HOME_CLAIM,
+    TOKEN_KIND_CLAIM,
+    verify_unmarked,
+)
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.tools.watches import callback_watch_terms
 from daimon.core.access_policy import DM_SCOPE_PREFIX
@@ -598,7 +602,7 @@ async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | N
     header = request.headers.get("authorization", "")
     if not header.lower().startswith("bearer "):
         return None
-    access = await auth.verify_token(header[len("bearer ") :])
+    access = await verify_unmarked(auth, header[len("bearer ") :])
     return _claimed_tenant(access.claims) if access is not None else None
 
 
@@ -1087,7 +1091,7 @@ def build_identity_relay_route(
         header = request.headers.get("authorization", "")
         if not header.lower().startswith("bearer "):
             return _refused(401, "no_bearer", server=server)
-        access = await auth.verify_token(header[len("bearer ") :])
+        access = await verify_unmarked(auth, header[len("bearer ") :])
         if access is None:
             return _refused(401, "token_rejected", server=server)
         claims = access.claims
