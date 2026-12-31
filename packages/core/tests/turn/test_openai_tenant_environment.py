@@ -714,8 +714,6 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
         switched_request[5].add(
             "GET", r"/v1/files", lambda _request, _match: httpx.Response(200, json={"data": []})
         )
-        monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0, 0.0, 0.0))
-        monkeypatch.setattr(output_delivery, "_MIN_SETTLE_S", 0.0)
     if old_id:
         import httpx
 
@@ -1021,15 +1019,19 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
             agent_backends=True,
         ),
     )
-    await run_one_tick(
-        now=datetime.now(UTC),
-        sm=sessions,
-        fire=fire,
-        max_age=timedelta(minutes=5),
-        max_concurrent_fires=2,
-        dispatch_timeout_s=30,
-        wait_for_completion=True,
-    )
+    with monkeypatch.context() as during_fire:
+        # Skip the file settlement wait only while running this scheduler tick.
+        during_fire.setattr(output_delivery, "_POLL_DELAYS_S", (0.0, 0.0, 0.0))
+        during_fire.setattr(output_delivery, "_MIN_SETTLE_S", 0.0)
+        await run_one_tick(
+            now=datetime.now(UTC),
+            sm=sessions,
+            fire=fire,
+            max_age=timedelta(minutes=5),
+            max_concurrent_fires=2,
+            dispatch_timeout_s=30,
+            wait_for_completion=True,
+        )
     async with sessions() as session:
         fired = await get_routine(session, job.id, tenant_id=tenant_id)
     assert fired is not None
