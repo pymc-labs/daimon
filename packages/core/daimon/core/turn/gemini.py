@@ -724,7 +724,8 @@ class GeminiTurnIO:
                 revision=1,
                 observed_at=event.observed_at,
                 root_turn=event.turn_id,
-                model=ModelRef(provider="gemini", id=FLASH_PRIMARY),  # the price names its own
+                # The spending limit prices it at its own model, whatever is named here.
+                model=ModelRef(provider=self.session.provider, id=FLASH_PRIMARY),
             )
         except ValueError:
             log.warning("turn.gemini_running_usage_unreadable", session_id=self.session.id)
