@@ -47,20 +47,20 @@ from starlette.routing import Route
 def test_link_page_without_waiting_request() -> None:
     assert (
         _linked_page_message(
-            "carlos", continuing=False, checking=False, no_access=False, ask_again=False
+            "example-user", continuing=False, checking=False, no_access=False, ask_again=False
         )
-        == "Linked as @carlos."
+        == "Linked as @example-user."
     )
 
 
 @pytest.mark.parametrize(
     ("kind", "mode", "resumed", "card_text", "page_text", "needs_link"),
     [
-        ("person", "on", True, "✓ Linked as @carlos", "request is continuing", False),
+        ("person", "on", True, "✓ Linked as @example-user", "request is continuing", False),
         ("person", "on", False, "checking your GitHub access", "checking your access", False),
-        (None, "off", True, "✓ Linked as @carlos", "request is continuing", False),
+        (None, "off", True, "✓ Linked as @example-user", "request is continuing", False),
         (None, "off", False, "doesn't have access", "doesn't have access", True),
-        (None, "shadow", True, "✓ Linked as @carlos", "request is continuing", False),
+        (None, "shadow", True, "✓ Linked as @example-user", "request is continuing", False),
         (None, "shadow", False, "doesn't have access", "doesn't have access", True),
         (None, "on", False, None, "Ask again in your thread", False),
     ],
@@ -96,11 +96,11 @@ async def test_sign_in_page_request_table(
     )
     ask_again = kind is None and mode == "on"
     if card_text is not None:
-        card, link = _linked_request_card(row, login="carlos", resumed=resumed)
+        card, link = _linked_request_card(row, login="example-user", resumed=resumed)
         assert card_text in card.text
         assert link is needs_link
     message = _linked_page_message(
-        "carlos",
+        "example-user",
         continuing=resumed,
         checking=kind == "person" and not resumed,
         no_access=kind is None and not resumed and not ask_again,

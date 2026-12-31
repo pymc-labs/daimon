@@ -349,7 +349,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
                 },
             )
         if request.url.path == "/user":
-            return httpx.Response(200, json={"id": 17, "login": "carlos"})
+            return httpx.Response(200, json={"id": 17, "login": "example-user"})
         raise AssertionError(f"unexpected API call {request.url}")
 
     def factory() -> httpx.AsyncClient:
@@ -523,7 +523,7 @@ async def test_sign_in_updates_off_and_on_waits_but_not_on_admin_wait(
     assert len(edits) == (
         0 if flip_requested and decision_is_on and wait_kind is None else 1 if flip_requested else 3
     )
-    assert all("Linked as @carlos" in text for text in edits)
+    assert all("Linked as @example-user" in text for text in edits)
     if flip_requested and wait_kind == "person":
         checking = decision_is_on and not stored_access
         assert ("checking your GitHub access" in edits[0]) == checking
