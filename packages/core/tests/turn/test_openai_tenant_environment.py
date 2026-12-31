@@ -540,34 +540,150 @@ async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fres
     )
 
 
-@pytest.mark.parametrize(("old_id", "old_revision"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    (
+        "old_id",
+        "retired_backend",
+        "target",
+        "destination",
+        "channel_choices",
+        "opt_in",
+        "guardrail_off",
+        "name_default",
+        "expected",
+    ),
+    [
+        (False, None, "openai", "channel", True, False, False, False, "breaks"),
+        (True, None, "openai", "channel", True, False, False, False, "breaks"),
+        (True, "gemini", "openai", "channel", True, False, False, False, "breaks"),
+        (True, "anthropic", "openai", "channel", True, False, False, False, "listed"),
+        (True, "openai", "anthropic", "channel", True, False, False, False, "breaks"),
+        (True, "anthropic", "openai", "pinned", True, False, False, False, "breaks"),
+        (False, None, "openai", "pinned", False, False, False, False, "breaks"),
+        (False, None, "openai", "cleared", False, False, False, False, "breaks"),
+        (False, None, "openai", "thread", True, False, False, False, "unknown"),
+        (False, None, "openai", "channel", True, True, False, False, "unknown"),
+        (False, None, "openai", "channel", True, True, True, False, "breaks"),
+        (False, None, "openai", "channel", True, False, False, True, "breaks"),
+    ],
+)
 async def test_a_saved_job_check_matches_its_scheduler_fire(
-    fresh_tenant, switched_request, old_id, old_revision
+    fresh_tenant,
+    switched_request,
+    monkeypatch,
+    old_id,
+    retired_backend,
+    target,
+    destination,
+    channel_choices,
+    opt_in,
+    guardrail_off,
+    name_default,
+    expected,
 ):
     from decimal import Decimal
 
     from daimon.adapters.scheduler.main import _build_fire
+    from daimon.core import output_delivery
     from daimon.core.authz import Subject
     from daimon.core.backend_check import CheckContext, CheckIdentity, check_backend
     from daimon.core.channel_backend import (
         AgentBackendService,
         BackendActor,
+        clear_channel_backend,
         load_backend_agent,
+        set_channel_backend,
     )
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.ma_resolver import new_resolver_cache
     from daimon.core.scope import DeploymentDefault
+    from daimon.core.stores import mux_state
     from daimon.core.stores.agent_backends import current
-    from daimon.core.stores.domain import BackendAgent
+    from daimon.core.stores.domain import BackendAgent, FeatureTarget, SandboxPin, pin_json
+    from daimon.core.stores.feature_values import set_feature_value
     from daimon.core.stores.routines import create_routine, get_routine
     from daimon.core.stores.tenants import get_tenant
     from daimon.testing.factories import make_ledger_entry, make_tenant_config
     from daimon.testing.settings_mock import bare_settings
+    from mux.contracts.config import BackendConfig
+    from mux.contracts.ids import ChannelRef, ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.profiles import MANAGED_AGENTS
 
-    request, _, _ = fresh_tenant
+    request, wire, _ = fresh_tenant
     sessions = request.deps.sessionmaker
     source = request.admission.agent
-    switched_request[5].add_agent_list(source)
+    other = (
+        source.model_copy(
+            update={
+                "id": "ag_other",
+                "name": "Other",
+                "metadata": {**source.metadata, "daimon_name": "Other"},
+            }
+        )
+        if name_default
+        else None
+    )
+    sessions_created: list[str] = []
+    switched_request[5].add_agent_list(*(source, other) if other is not None else (source,))
+    switched_request[5].add_agent(source)
+    if other is not None:
+        switched_request[5].add_agent(other)
+    if retired_backend == "anthropic" or destination == "thread":
+        import httpx
+        from mux.testing.drivers.anthropic.ma import sse_response
+        from mux.testing.drivers.anthropic.ma_models import ma_session
+
+        session_body = ma_session(agent=source, environment_id=request.admission.environment.id)
+
+        def create_managed_session(_request, _match):
+            sessions_created.append(session_body.id)
+            return httpx.Response(200, json=session_body.model_dump(mode="json"))
+
+        switched_request[5].add("POST", r"/v1/sessions", create_managed_session)
+        switched_request[5].add(
+            "GET",
+            r"/v1/sessions/[^/]+",
+            lambda _request, _match: httpx.Response(200, json=session_body.model_dump(mode="json")),
+        )
+        switched_request[5].add(
+            "POST",
+            r"/v1/sessions/[^/]+/events",
+            lambda _request, _match: httpx.Response(200, json={}),
+        )
+        switched_request[5].add(
+            "GET",
+            r"/v1/sessions/[^/]+/events/stream",
+            lambda _request, _match: sse_response(
+                [
+                    {
+                        "id": "evt_1",
+                        "type": "agent.message",
+                        "processed_at": datetime.now(UTC).isoformat(),
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                    {
+                        "id": "evt_2",
+                        "type": "session.status_idle",
+                        "processed_at": datetime.now(UTC).isoformat(),
+                        "stop_reason": {"type": "end_turn"},
+                    },
+                ]
+            ),
+        )
+        switched_request[5].add(
+            "GET", r"/v1/files", lambda _request, _match: httpx.Response(200, json={"data": []})
+        )
+        monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0, 0.0, 0.0))
+        monkeypatch.setattr(output_delivery, "_MIN_SETTLE_S", 0.0)
+    if old_id:
+        import httpx
+
+        switched_request[5].add(
+            "GET",
+            r"/v1/agents/retired-agent",
+            lambda _request, _match: httpx.Response(404, json={"error": {"message": "not found"}}),
+        )
     switched_request[5].add_environment_list(request.admission.environment)
     tenant_id = request.tenant_id
     channel_id = request.admission.backend_revision.channel.channel_id
@@ -575,7 +691,7 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
     settings = settings.model_copy(
         update={
             "turn": settings.turn.model_copy(
-                update={"channel_backends": True, "agent_backends": True}
+                update={"channel_backends": channel_choices, "agent_backends": True}
             )
         }
     )
@@ -601,14 +717,80 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
             tenant_id=tenant_id,
             created_by_user_id=request.external_user_id,
             agent_id="retired-agent" if old_id else source.id,
-            agent_name=request.admission.config.agent_name,
+            agent_name="Other" if name_default else request.admission.config.agent_name,
             cron_expr="0 9 * * *",
             timezone_="UTC",
             trigger_message="report",
-            destination_kind="channel",
-            destination_id=channel_id,
+            destination_kind="thread" if destination == "thread" else "channel",
+            destination_id="kept-thread" if destination == "thread" else channel_id,
             channel_id=channel_id,
         )
+        if opt_in:
+            await set_feature_value(
+                session,
+                tenant_id=tenant_id,
+                target=FeatureTarget("routine", routine_id=job.id),
+                key="routine_sandbox_tools",
+                value="on",
+                set_by=None,
+                surface="cli",
+                pin=pin_json(
+                    SandboxPin(
+                        source.id,
+                        source.version,
+                        request.admission.environment.id,
+                        datetime.fromisoformat(
+                            str(request.admission.environment.updated_at).replace("Z", "+00:00")
+                        ),
+                        provider="openai",
+                    )
+                ),
+            )
+        if guardrail_off:
+            await set_feature_value(
+                session,
+                tenant_id=tenant_id,
+                target=FeatureTarget("workspace"),
+                key="unattended_capabilities",
+                value="off",
+                set_by=None,
+                surface="cli",
+            )
+        if destination == "thread":
+            await mux_state.put_binding(
+                session,
+                ProviderBinding(
+                    id=f"binding-{tenant_id}",
+                    thread=ThreadRef(
+                        channel=ChannelRef(
+                            tenant_id=str(tenant_id),
+                            platform=tenant.platform,
+                            channel_id=channel_id,
+                        ),
+                        thread_id="kept-thread",
+                    ),
+                    provider="anthropic",
+                    profile=MANAGED_AGENTS.profile_id,
+                    native_refs={"session": "kept-session"},
+                    generation=1,
+                    config_revision=0,
+                    legacy_account_id=str(request.admission.account_id),
+                ),
+                expected_generation=0,
+            )
+        if destination in ("pinned", "cleared"):
+            place = ChannelRef(
+                tenant_id=str(tenant_id), platform=tenant.platform, channel_id=channel_id
+            )
+            await set_channel_backend(
+                session,
+                place,
+                BackendConfig(
+                    backend="openai", profile="openai.persistent_workspace", model="gpt-5.5"
+                ),
+            )
+            if destination == "cleared":
+                await clear_channel_backend(session, place)
     async with sessions() as session:
         original = await current(
             session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=source.id)
@@ -616,17 +798,17 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
         assert original is not None
     service = AgentBackendService(sessions, enabled=True)
     actor = BackendActor(tenant_id, request.admission.account_id, Subject(is_admin=True))
-    if old_revision:
+    if retired_backend is not None:
         retired = BackendAgent(
             tenant_id=tenant_id,
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="retired-agent"),
             name=request.admission.config.agent_name,
             configuration_digest="retired",
         )
-        await service.set_backend(retired, "gemini", 0, actor)
+        await service.set_backend(retired, retired_backend, 0, actor)
     before = await service.set_backend(loaded_agent, "anthropic", original.local, actor)
     async with sessions() as session:
-        proposed = await service.plan_revision(session, loaded_agent, "openai", before.local, "set")
+        proposed = await service.plan_revision(session, loaded_agent, target, before.local, "set")
         items = await check_backend(
             session,
             CheckContext(
@@ -645,11 +827,11 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
                 loaded_agent=loaded_agent,
             ),
             tenant_id=tenant_id,
-            target="openai",
+            target=target,
         )
     shown = next(item for item in items if item.section == "jobs" and item.ref == str(job.id))
-    saved = await service.set_backend(loaded_agent, "openai", before.local, actor)
-    assert saved.backend == "openai"
+    saved = await service.set_backend(loaded_agent, target, before.local, actor)
+    assert saved.backend == target
     fire = await _build_fire(
         client=request.deps.anthropic,
         sm=sessions,
@@ -665,8 +847,17 @@ async def test_a_saved_job_check_matches_its_scheduler_fire(
     async with sessions() as session:
         fired = await get_routine(session, job.id, tenant_id=tenant_id)
     assert fired is not None
-    assert shown.verdict == "breaks"
-    assert "sandbox" in (fired.last_error or "").lower()
+    assert shown.verdict == expected
+    if destination == "thread":
+        count = next(item for item in items if item.kind == "kept_state_count")
+        assert count.verdict == "unknown"
+        assert "1 job has" in count.reason
+    if expected == "listed":
+        assert sessions_created == ["sess_test"]
+    elif expected == "breaks":
+        assert fired.last_error is not None
+    elif opt_in:
+        assert wire.posts, "The provider fire ran, but the opt-in match needs a rehearsal."
 
 
 async def test_an_open_gpt_thread_continues_in_a_fresh_session_once_the_project_is_named(

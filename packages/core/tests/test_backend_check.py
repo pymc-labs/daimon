@@ -10,12 +10,16 @@ from decimal import Decimal
 import pytest
 from daimon.core._models import LongJobRecord, Routine, ThreadLease, WorkflowRun, WorkflowStep
 from daimon.core.backend_check import (
+    CHECK_KIND_LABELS,
+    CHECK_REASON_LABELS,
     CheckContext,
     CheckIdentity,
+    CheckItem,
     accepted_items,
     check_backend,
     check_blocks,
     complete_rows,
+    plain_check_item,
     unreadable_rows,
 )
 from daimon.core.config import Settings
@@ -55,6 +59,55 @@ from mux.profiles import PERSISTENT_WORKSPACE, backend_selection
 from mux.state.lease import Slot
 from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+
+def test_plain_check_rows_hide_internal_values() -> None:
+    import ast
+    import re
+    from pathlib import Path
+
+    source = Path(__file__).parents[1] / "daimon/core/backend_check.py"
+    literal_kinds = {
+        call.args[1].value
+        for call in ast.walk(ast.parse(source.read_text()))
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "row"
+        and len(call.args) > 1
+        and isinstance(call.args[1], ast.Constant)
+        and isinstance(call.args[1].value, str)
+    }
+    assert literal_kinds <= CHECK_KIND_LABELS.keys()
+    writer = Path(__file__).parents[1] / "daimon/core/channel_backend.py"
+    refusal_codes = {
+        call.args[0].value
+        for call in ast.walk(ast.parse(writer.read_text()))
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "AgentBackendRefused"
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+        and isinstance(call.args[0].value, str)
+    }
+    assert refusal_codes <= CHECK_REASON_LABELS.keys()
+
+    for kind in CHECK_KIND_LABELS:
+        for code in CHECK_REASON_LABELS:
+            shown = plain_check_item(
+                CheckItem(
+                    "jobs",
+                    kind,
+                    "private_job_creation",
+                    "breaks",
+                    f"model None; settings {{'source': None}}; "
+                    f"profile openai.persistent_workspace; refused ({code}) [{code}].",
+                )
+            )
+            assert not re.search(r"None|[{}'_]|[\[(][a-z]+_[a-z_]+[\])]", shown), (
+                kind,
+                code,
+                shown,
+            )
 
 
 def _context(
@@ -106,7 +159,7 @@ async def test_saved_routine_lists_its_place_and_unknown_admission(
     )
     routine = next(item for item in items if item.kind == "routine" and item.ref == str(row.id))
     assert routine.verdict == "unknown"
-    assert "None:None" in routine.reason
+    assert "place not set:place not set" in routine.reason
     assert "How this job will start could not be read" in routine.reason
     assert "provider now" in routine.reason
     assert any(item.kind == "provider_storage" and item.verdict == "changes" for item in items)
@@ -295,7 +348,8 @@ async def test_saved_private_job_refusal_is_exact_and_cannot_be_accepted(
     assert saved_rows, [item for item in items if item.section == "jobs"]
     saved = saved_rows[0]
     creation = next(item for item in items if item.section == "private_job_creation")
-    assert saved.verdict == creation.verdict == ("listed" if allowed else "breaks")
+    assert creation.verdict == ("listed" if allowed else "breaks")
+    assert saved.verdict == ("unknown" if allowed else "breaks")
     assert "can save a private job" in creation.reason
     if not allowed:
         assert "starts a new private conversation" in saved.reason

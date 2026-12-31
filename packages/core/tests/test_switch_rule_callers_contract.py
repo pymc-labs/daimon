@@ -592,6 +592,9 @@ _CORE_RULES = {
     ("turn/unattended.py", "shell_always_on"): ProviderRule(
         "static", "true", "A provider whose hosted shell runs whatever the agent lists (OpenAI)."
     ),
+    ("turn/unattended.py", "is_provider_profile"): ProviderRule(
+        "static", "true", "A saved profile uses the provider routine path."
+    ),
     ("turn/unattended.py", "unattended_spec_required"): ProviderRule(
         "runtime", "neither", "prepared agent spec needs inspection on this profile"
     ),
@@ -2916,6 +2919,10 @@ SWITCH_EXPORTS = {
     (CORE + "provider_routine.py", "routine_sandbox_profile"): (
         CORE + "provider_routine.py",
         "with_routine_sandbox",
+    ),
+    (CORE + "turn/unattended.py", "is_provider_profile"): (
+        CORE + "turn/unattended.py",
+        "is_provider_turn",
     ),
     (CORE + "routine_sandbox.py", "provider_pin_matches_provider"): (
         CORE + "routine_sandbox.py",

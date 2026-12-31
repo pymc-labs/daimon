@@ -312,12 +312,32 @@ async def test_backend_check_cli_reads_each_target_and_agent_alias(
         )
         assert plain.exit_code == 0, (plain.output, plain.exception)
         assert "Target:" in plain.output
-        assert (
-            "listed: target anthropic: Proposed settings read; rehearse on staging." in plain.output
-        )
+        plain_words = " ".join(plain.output.split())
+        assert "listed: proposed model provider anthropic:" in plain_words
+        assert "Proposed settings read; rehearse on staging." in plain_words
         assert " ".join(plain.output.split()).endswith(
             "Rehearse on staging and watch the first jobs run."
         )
+        invalid = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            [
+                "agents",
+                "--tenant",
+                str(tenant.id),
+                "backend",
+                "check",
+                "Research",
+                "--to",
+                "anthropic",
+                "--accept",
+                "bogus",
+            ],
+        )
+        assert invalid.exit_code != 0
+        assert "Cannot accept bogus" in invalid.output
+        assert "kinds that can be accepted:" in invalid.output
+        assert "timer-wake" in invalid.output
         async with sessions() as db:
             assert (
                 await db.scalar(

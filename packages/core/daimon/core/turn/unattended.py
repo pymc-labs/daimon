@@ -99,10 +99,15 @@ if TYPE_CHECKING:
 def is_provider_turn(admission: Admission) -> bool:
     """A turn on another model provider than Managed Agents: OpenAI, Gemini or a
     self-hosted harness."""
+    revision = admission.backend_revision
+    return revision is not None and is_provider_profile(revision.profile)
+
+
+def is_provider_profile(profile: str) -> bool:
+    """The provider-path test on a selected profile, before an admission is built."""
     from mux.profiles import MANAGED_AGENTS
 
-    revision = admission.backend_revision
-    return revision is not None and revision.profile != MANAGED_AGENTS.profile_id
+    return profile != MANAGED_AGENTS.profile_id
 
 
 @asynccontextmanager

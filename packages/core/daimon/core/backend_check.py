@@ -6,6 +6,7 @@ produce a break; an incomplete or unreadable read produces unknown.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -84,13 +85,14 @@ from daimon.core.turn.admission import (
 )
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.runtimes import require_agent_shared_thread
-from daimon.core.turn.unattended import shell_always_on
+from daimon.core.turn.unattended import is_provider_profile, shell_always_on
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import default_agent_name
 from daimon.core.workflows.spec import AgentNode, ForEachNode, parse_spec, slug
 from mux.contracts.config import (
     DEFAULT_BACKEND,
     ResolvedBackend,
+    resolve_default,
 )
 from mux.contracts.ids import Provider
 from mux.errors import InvalidConfig, UnsupportedCapability
@@ -152,6 +154,86 @@ CHECK_SECTION_TITLES = {
     "claimed_work": "Work already running",
     "running_replies": "Replies still running",
 }
+CHECK_KIND_LABELS = {
+    "agent_chat_changes": "other agent chats",
+    "claimed_work": "work in progress",
+    "conversation_count": "conversations",
+    "dm-signing": "private message connection",
+    "job_opt_in": "job sandbox setting",
+    "kept_state_count": "jobs in saved conversations",
+    "private-job-create": "new private jobs",
+    "private_job": "private job",
+    "provider_storage": "conversation storage",
+    "read": "saved information",
+    "revision": "saved settings",
+    "room_pin": "room model choice",
+    "routine": "job",
+    "running-reply": "running reply",
+    "sandbox_opt_in": "sandbox setting",
+    "shared_thread": "shared conversation",
+    "signed_server": "signed connection",
+    "step": "workflow step",
+    "target": "proposed model provider",
+    "thread_binding": "conversation model choice",
+    "thread_mode": "conversation sharing",
+    "thread_model": "chosen conversation model",
+    "wake": "work waiting to resume",
+    "watch": "watch",
+    "watch_item": "watch",
+    "workflow": "workflow",
+    "long-job-wake": "long job waiting to resume",
+    "timer-wake": "timer waiting to resume",
+}
+CHECK_REASON_LABELS = {
+    "actor_not_found": "the person making this change was not found",
+    "admin_required": "an admin must make this change",
+    "admin_required_for_hosts": "an admin must change the allowed hosts",
+    "admin_required_for_shared_threads": "an admin must change conversation sharing",
+    "agent_identity_required": "the agent identity is missing",
+    "agent_not_found": "the agent was not found",
+    "backend_unsupported": "this model provider cannot run it",
+    "channel_pin_lacks_capability": "the room choice lacks a required ability",
+    "effort_not_offered": "the requested effort is unavailable",
+    "feature_disabled": "choosing a model provider is switched off",
+    "hosts_not_offered": "the allowed hosts are not available",
+    "hosts_other_provider": "the allowed hosts belong to another model provider",
+    "hosts_unknown": "the allowed hosts could not be read",
+    "model_not_offered": "this model is not offered",
+    "model_not_selectable": "this model cannot be chosen",
+    "no_previous_revision": "there is no earlier saved setting",
+    "owner_or_admin_required": "the owner or an admin must make this change",
+    "profile_not_selectable": "this model choice cannot be chosen",
+    "provider_not_configured": "this model provider is not configured",
+    "retained_binding_mismatch": "saved conversation choices disagree",
+    "retained_default_mismatch": "the saved conversation and default choice disagree",
+    "revision_busy": "the saved settings are being changed",
+    "sealed_channel": "this room is closed to changes",
+    "source_unavailable": "the saved agent source could not be read",
+    "source_unsupported": "the saved agent source cannot use this model provider",
+    "stale_revision": "the saved settings changed",
+    "tenant_mismatch": "the agent belongs to another team",
+}
+
+
+def plain_check_item(item: CheckItem) -> str:
+    """Show one inventory row without exposing stored identifiers as prose."""
+    label = CHECK_KIND_LABELS.get(item.kind, "saved item")
+    reference = item.ref if item.ref != item.section else ""
+    reference = reference.replace("_", " ").replace("None", "not set")
+    reason = item.reason
+    reason = re.sub(
+        r"[\[(]([a-z]+(?:_[a-z]+)+)[\])]",
+        lambda match: CHECK_REASON_LABELS.get(match.group(1), "a saved rule refused it"),
+        reason,
+    )
+    reason = re.sub(r"\{[^}]*\}", "the saved choices", reason)
+    reason = re.sub(
+        r"\b(?:anthropic|openai|gemini|selfhosted)\.[\w.]+", "the saved model choice", reason
+    )
+    reason = reason.replace("None", "not set").replace("_", " ").replace("'", "")
+    name = f" {reference}" if reference else ""
+    accepted = " Accepted for this check." if item.accepted else ""
+    return f"{item.verdict}: {label}{name}: {reason}{accepted}"
 
 
 @dataclass(frozen=True)
@@ -237,6 +319,13 @@ class JobAdmissionFacts:
     routed_provider: Provider | None = None
 
 
+def read_cached_job_facts(
+    facts: dict[uuid.UUID, JobAdmissionFacts | None], routine_id: uuid.UUID
+) -> JobAdmissionFacts | None:
+    """Reuse a job read for its sandbox rows without another admission read."""
+    return facts.get(routine_id)
+
+
 async def read_job_admitted_agent(
     context: CheckContext,
     *,
@@ -288,6 +377,10 @@ async def job_admission_facts(
     route = await routine_fire_resolution(
         session, subject, platform=platform, home=subject.home_channel_id
     )
+    # The scheduler makes this choice before provider admission. A default-route
+    # job never enters the provider routine sandbox gate.
+    if route.provider == DEFAULT_BACKEND:
+        return JobAdmissionFacts(DEFAULT_BACKEND, None, None, routed_provider=route.provider)
     if context.settings is None or context.anthropic is None or context.sessionmaker is None:
         return JobAdmissionFacts(None, None, None, "How this job will start could not be read.")
     admitted = await read_job_admitted_agent(
@@ -299,16 +392,18 @@ async def job_admission_facts(
     if admitted.source is None:
         return JobAdmissionFacts(None, None, None, "The agent this job will use could not be read.")
     own_id = admitted.source.ref.id
+    if not context.settings.turn.channel_backends:
+        return JobAdmissionFacts(
+            DEFAULT_BACKEND, own_id, resolve_default(None), routed_provider=route.provider
+        )
     place = channel_ref(tenant_id, platform, routine_scope_channel(subject))
     pin, _ = await admission_channel_pin(
-        session, place, selection_enabled=context.settings.turn.channel_backends
+        session,
+        place,
+        selection_enabled=context.settings.turn.channel_backends,
     )
     if pin is not None:
         return JobAdmissionFacts(pin.backend, own_id, pin, routed_provider=route.provider)
-    if not context.settings.turn.channel_backends:
-        return JobAdmissionFacts(
-            None, own_id, None, "Choosing a model provider per place is switched off here."
-        )
     decided = await decide_turn_backend(
         session,
         place,
@@ -322,9 +417,7 @@ async def job_admission_facts(
     elif decided.selection is not None:
         selection = decided.selection
     else:
-        return JobAdmissionFacts(
-            None, own_id, None, "The default model choice could not be read from saved settings."
-        )
+        selection = resolve_default(None)
     return JobAdmissionFacts(selection.backend, own_id, selection, routed_provider=route.provider)
 
 
@@ -418,7 +511,11 @@ def target_rows(context: CheckContext, target: Provider) -> list[CheckItem]:
     if context.planned.previous_local != (context.current.local if context.current else None):
         return [
             row(
-                "target", "target", target, "unknown", "The agent's settings changed while reading."
+                "target",
+                "target",
+                target,
+                "unknown",
+                "Settings for this agent changed while reading.",
             )
         ]
     return [
@@ -460,6 +557,10 @@ async def check_backend(
     items = rows if rows is not None else []
     items.extend(target_rows(context, target))
     current_provider = current_selection.backend if current_selection else DEFAULT_BACKEND
+    current_model = (
+        current_selection.model if current_selection and current_selection.model else "not set"
+    )
+    sharing = context.current.thread_mode if context.current else "per caller"
     items.append(
         row(
             "backend",
@@ -467,8 +568,8 @@ async def check_backend(
             identity.routing_name,
             "listed",
             f"Saved settings version {context.current.local if context.current else 0}; "
-            f"model provider {current_provider}; settings "
-            f"{context.current.model_dump(mode='json') if context.current else {}}."
+            f"model provider {current_provider}; "
+            f"model {current_model}; conversation sharing {sharing}."
             + (" Already on this model provider." if target == current_provider else ""),
         )
     )
@@ -502,6 +603,7 @@ async def check_backend(
     ]
     jobs: list[CheckItem] = []
     parent_unknown: set[uuid.UUID] = set()
+    job_facts: dict[uuid.UUID, JobAdmissionFacts | None] = {}
     workspace = await get_tenant(session, tenant_id)
     tiers = (
         await opted_in_by_many(session, all_routines, workspace.platform)
@@ -510,7 +612,10 @@ async def check_backend(
     )
     kept_state_count = 0
     for routine in routines:
-        place = f"{routine.destination_kind}:{routine.destination_id}"
+        place = (
+            f"{routine.destination_kind or 'place not set'}:"
+            f"{routine.destination_id or 'place not set'}"
+        )
         subject = routine_subject(routine)
         if is_routine_parent_unknown(subject):
             parent_unknown.add(routine.id)
@@ -560,6 +665,7 @@ async def check_backend(
                         tenant_id=tenant_id,
                         platform=workspace.platform,
                     )
+                job_facts[routine.id] = admission_facts
         except (ValueError, KeyError, AgentBackendRefused, BackendUnsupported):
             jobs.append(
                 row(
@@ -567,7 +673,7 @@ async def check_backend(
                     "routine",
                     str(routine.id),
                     "unknown",
-                    f"{place}: whether this job's run will start could not be read.",
+                    f"{place}: whether this job will start could not be read.",
                 )
             )
             continue
@@ -577,9 +683,9 @@ async def check_backend(
                     "jobs",
                     "private_job" if not saved_private_allowed else "routine",
                     str(routine.id),
-                    "breaks" if not saved_private_allowed else "listed",
+                    "breaks" if not saved_private_allowed else "unknown",
                     f"{routine.name}; {place}; model provider now {before}; "
-                    "this job starts a new private conversation whose choice is not shown here.",
+                    "this job starts a new private conversation whose choice cannot be read here.",
                 )
             )
             continue
@@ -600,6 +706,18 @@ async def check_backend(
                 )
             )
             continue
+        if admission_facts.routed_provider == DEFAULT_BACKEND:
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "listed",
+                    f"{routine.name}; {place}; model provider after the change "
+                    f"{DEFAULT_BACKEND}; this job uses the default model provider.",
+                )
+            )
+            continue
         after = admission_facts.provider
         admitted_id = admission_facts.agent_id
         selected = admission_facts.selection
@@ -614,18 +732,34 @@ async def check_backend(
                 )
             )
             continue
+        profile = routine_sandbox_profile(selected)
+        if not is_provider_profile(profile):
+            jobs.append(
+                row(
+                    "jobs",
+                    "routine",
+                    str(routine.id),
+                    "breaks",
+                    f"{routine.name}; {place}; this provider job cannot run with the "
+                    "admitted agent (backend_unsupported).",
+                )
+            )
+            continue
+        provider_after = (
+            f"the job is sent to {admission_facts.routed_provider}, but starts with {after}"
+            if admission_facts.routed_provider != after
+            else f"model provider after the change {after}"
+        )
         facts = (
             f"{routine.name}; {place}; switched on {'yes' if routine.enabled else 'no'}; "
             f"private {'yes' if routine.private else 'no'}; "
-            f"model provider now {before}, after {after}; "
-            f"job's model provider after {admission_facts.routed_provider}. "
+            f"model provider now {before}; {provider_after}. "
             "This result is about the sandbox setting only; "
-            "it does not say the job's run will start."
+            "it does not say this job will start."
         )
         if not routine.enabled:
             jobs.append(row("jobs", "routine", str(routine.id), "listed", facts))
             continue
-        profile = routine_sandbox_profile(selected)
         pin = None
         guardrail_on = None
         if tiers.get(routine.id) is not None:
@@ -649,7 +783,7 @@ async def check_backend(
                             "routine",
                             str(routine.id),
                             "unknown",
-                            "The setting for this job's tools could not be read.",
+                            "The tool setting for this job could not be read.",
                         )
                     )
                     continue
@@ -695,7 +829,8 @@ async def check_backend(
                 "kept_state_count",
                 identity.routing_name,
                 "unknown",
-                f"{kept_state_count} jobs have saved conversation information in their thread; "
+                f"{kept_state_count} {'job has' if kept_state_count == 1 else 'jobs have'} "
+                "saved conversation information in its thread; "
                 "rehearse each on staging.",
             )
         )
@@ -815,20 +950,9 @@ async def check_backend(
             if selection is not None:
                 value_provider_after = selection.backend
         else:
-            for routine in routines:
-                if routine.id == value.routine_id:
-                    assert workspace is not None
-                    async with revision_view(session, proposed):
-                        job_read = await job_admission_facts(
-                            session,
-                            context,
-                            routine,
-                            admitted_by_name,
-                            tenant_id=tenant_id,
-                            platform=workspace.platform,
-                        )
-                    value_provider_after = job_read.provider
-                    break
+            job_read = read_cached_job_facts(job_facts, value.routine_id)
+            if job_read is not None:
+                value_provider_after = job_read.provider
         if value_provider_after is None:
             opt_ins.append(
                 row(
@@ -869,7 +993,7 @@ async def check_backend(
                 str(value.routine_id or value.agent_id),
                 word,
                 f"Choice for {value.tier}; saved model provider {pin.provider}; "
-                f"job's model provider after {value_provider_after}.",
+                f"model provider for this job after the change {value_provider_after}.",
             )
         )
     for routine in routines:
@@ -900,16 +1024,18 @@ async def check_backend(
                 )
             )
             continue
-        assert workspace is not None
-        async with revision_view(session, proposed):
-            job_read = await job_admission_facts(
-                session,
-                context,
-                routine,
-                admitted_by_name,
-                tenant_id=tenant_id,
-                platform=workspace.platform,
+        job_read = read_cached_job_facts(job_facts, routine.id)
+        if job_read is None:
+            opt_ins.append(
+                row(
+                    "opt_ins",
+                    "job_opt_in",
+                    str(routine.id),
+                    "unknown",
+                    "How this job will start could not be read.",
+                )
             )
+            continue
         if job_read.provider is None or job_read.agent_id is None:
             opt_ins.append(
                 row(
@@ -1060,7 +1186,8 @@ async def check_backend(
                     "listed" if supported else "breaks",
                     f"Proposed model choice {selection.profile} for {count} "
                     f"{reason.replace('_', ' ')} "
-                    "waiting items. A saved conversation may use another model provider.",
+                    f"{'item' if count == 1 else 'items'} waiting. "
+                    "A saved conversation may use another model provider.",
                 )
             )
     items.extend(complete_rows("pending_wakes", wake_rows, complete=len(wakes) <= 500))
@@ -1112,7 +1239,8 @@ async def check_backend(
                     "watch",
                     identity.routing_name,
                     "listed" if supported else "breaks",
-                    f"Proposed model choice {selection.profile} for {len(watched)} watches. "
+                    f"Proposed model choice {selection.profile} for {len(watched)} "
+                    f"{'watch' if len(watched) == 1 else 'watches'}. "
                     "A saved conversation may use another model provider.",
                 )
             )
@@ -1251,7 +1379,7 @@ async def check_backend(
             except AdmissionDenied as error:
                 shared_word = "breaks"
                 shared_reason = (
-                    f"The proposed model provider cannot start the agent's own shared "
+                    f"The proposed model provider cannot start a shared "
                     f"conversation ({error.reason}). Change how this agent shares "
                     "conversations before switching."
                 )

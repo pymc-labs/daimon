@@ -32,6 +32,7 @@ DECISIONS: dict[str, tuple[str, ...]] = {
         "session",
     ),
     "shell_always_on": ("profile_id",),
+    "is_provider_profile": ("profile",),
     "routine_sandbox_profile": ("revision",),
     "opted_in_by_many": ("session", "rows", "platform"),
     "pinned_opt_in": ("session", "row", "platform"),
@@ -90,6 +91,7 @@ READ_PRODUCERS = frozenset(
         "provider_pin_allows_tools",
         "builtins_allowed",
         "job_admission_facts",
+        "read_cached_job_facts",
         "shell_always_on",
         "routine_sandbox_profile",
     }

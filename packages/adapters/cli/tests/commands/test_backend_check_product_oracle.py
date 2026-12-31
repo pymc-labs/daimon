@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ from daimon.core.backend_check import (
     CheckIdentity,
     CheckItem,
     check_backend,
+    plain_check_item,
     read_backend_inventory,
 )
 from daimon.core.channel_backend import (
@@ -333,7 +335,7 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         "DM binding allowed": "unknown",
         "DM binding": "unknown",
         "saved private job": "breaks",
-        "saved private job allowed": "listed",
+        "saved private job allowed": "unknown",
         "timer wake allowed": "listed",
         "timer wake in kept thread": "unknown",
     }
@@ -346,6 +348,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
         for item in rows:
             seen_kinds.add(item.kind)
             seen_words.setdefault(item.kind, set()).add(item.verdict)
+            shown = plain_check_item(item)
+            assert not re.search(r"None|[{}'_]|[\[(][a-z]+_[a-z_]+[\])]", shown), shown
 
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = Settings.model_validate(
@@ -788,7 +792,8 @@ async def test_switch_check_agrees_with_product_on_generated_saved_states(
                 if (
                     job.verdict != "unknown"
                     and state.job_route != "private"
-                    and f"after {after_provider}" not in job.reason
+                    and f"model provider after the change {after_provider}" not in job.reason
+                    and f"job is sent to {after_provider}" not in job.reason
                 ):
                     mismatches.append(
                         f"{state.label}: job provider row {job.reason}, live {after_provider}"

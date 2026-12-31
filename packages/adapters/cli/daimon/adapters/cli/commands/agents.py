@@ -64,6 +64,7 @@ from daimon.core.backend_check import (
     CheckIdentity,
     accepted_items,
     check_blocks,
+    plain_check_item,
     read_backend_inventory,
     unreadable_rows,
 )
@@ -1280,8 +1281,10 @@ def agents_backend_check_command(
             chosen = set(accept or ())
             if invalid := chosen - ACCEPTABLE_KINDS:
                 raise typer.BadParameter(
-                    "--accept must name one of these broken kinds that can be accepted: "
+                    "Cannot accept "
                     + ", ".join(sorted(invalid))
+                    + "; kinds that can be accepted: "
+                    + ", ".join(sorted(ACCEPTABLE_KINDS))
                 )
             items = accepted_items(items, chosen)
             sections = {
@@ -1319,11 +1322,7 @@ def agents_backend_check_command(
                     console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
                     for item in items:
                         if item.section == section.name:
-                            console.print(
-                                f"{item.verdict}: {item.kind} {item.ref}: {item.reason}"
-                                + (" Accepted for this check." if item.accepted else ""),
-                                markup=False,
-                            )
+                            console.print(plain_check_item(item), markup=False)
                 for note in notes:
                     console.print(note, markup=False)
             if check_blocks(items):
@@ -1367,7 +1366,7 @@ def agents_backend_check_command(
                     console.print(f"{CHECK_SECTION_TITLES[section.name]}:", markup=False)
                     for item in rows:
                         if item.section == section.name:
-                            console.print(f"unknown: read {item.ref}: {item.reason}", markup=False)
+                            console.print(plain_check_item(item), markup=False)
                 console.print(CHECK_LIMIT_NOTE, markup=False)
             raise typer.Exit(1) from error
 
