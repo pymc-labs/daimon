@@ -187,3 +187,15 @@ def test_a_provider_conversation_records_values_off_their_default_and_reads_none
     assert skill_loading.loader_refs(unread, (), downloads=False) == {}, "only what it reads"
     before = skill_loading.recorded_identity({})
     assert before == SessionIdentity(carries_platform=False), "made before: goes without"
+
+
+def test_a_provider_conversation_can_read_and_use_identity_with_a_retired_key() -> None:
+    identity = skill_loading.recorded_identity(
+        {"identity_features": '[["platform_skills","off"],["no_such_feature","x"]]'}
+    )
+
+    assert skill_loading.loader_refs(identity, (), downloads=False) == {
+        "identity_features": '[["platform_skills", "off"]]'
+    }
+    assert identity.values == {"platform_skills": "off"}
+    assert identity.carries_platform is False

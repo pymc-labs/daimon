@@ -1469,3 +1469,62 @@ def test_only_github_hosted_server_moves_to_the_router_under_its_own_name() -> N
         public_url=None,
         github_transport="router",
     ) == list(_github_agent().mcp_servers), "no public URL, no router"
+
+
+# Captured from main before memory_store_id became optional.
+_RECORDED_SNAPSHOT_JSON = (
+    '{"schema_version":1,"ma_agent_id":"agent_1","model_id":"claude-sonnet-4-6",'
+    '"model_speed":"standard","system_sha256":null,"skills_sha256":"skills",'
+    '"environment_id":"env_1","github_mode":"legacy","repo_urls":[],"token_repo_urls":[],'
+    '"repo_url":null,"repo_branch":null,"memory_store_id":%s,"memory_read_only":false,'
+    '"personal_memory_store_id":null,"vault_id":null,%s"tools_sha256":"tools",'
+    '"mcp_servers_sha256":"servers","env_sha256":null,"env_file_id":null,'
+    '"env_resource_id":null,"repo_resource_id":null,"repo_resource_ids":{},'
+    '"repo_mount_path":null,"repo_token_issued_at":null,"agent_version":1,"agent_name":"Research"}'
+)
+
+
+def test_a_saved_snapshot_can_omit_its_memory_store_id() -> None:
+    stored = json.loads(_RECORDED_SNAPSHOT_JSON % ("null", ""))
+    del stored["memory_store_id"]
+
+    snapshot = SessionSnapshot.model_validate(stored)
+
+    assert snapshot.memory_store_id is None
+    assert snapshot.model_dump_json() == _RECORDED_SNAPSHOT_JSON % ("null", "")
+
+
+@pytest.mark.parametrize(
+    ("store_json", "scope_json", "identity"),
+    [
+        pytest.param(
+            "null",
+            "",
+            "689d4523b52f3dd5c82cf0197b0825d6a63ec5dff3a4f344c250b0355a982a44",
+            id="no-store",
+        ),
+        pytest.param(
+            '"memstore_shared"',
+            "",
+            "202a60fedc4ad7285ccbf1b1a41b199f7a26d411f8a1a23b52f828ec544f23e0",
+            id="shared-store",
+        ),
+        pytest.param(
+            '"memstore_held"',
+            '"memory_scope":"channel:discord:room",',
+            "98a121835fc1aaee9ef24262a57d6d3bf054965a41da0acf4c9a510c82baee09",
+            id="held-room",
+        ),
+    ],
+)
+def test_recorded_memory_shapes_keep_their_json_and_fingerprints(
+    store_json: str, scope_json: str, identity: str
+) -> None:
+    stored = _RECORDED_SNAPSHOT_JSON % (store_json, scope_json)
+    snapshot = SessionSnapshot.model_validate_json(stored)
+
+    assert snapshot.model_dump_json() == stored
+    assert fingerprint_identity(snapshot) == identity
+    assert fingerprint_mutable(snapshot) == (
+        "45f5f113fbff1420470c9d1aa823ce328e147bfbc829399616d7da5535235df6"
+    )
