@@ -638,7 +638,7 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
     from cryptography.fernet import Fernet
     from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
     from daimon.core.github_credentials import build_multifernet
-    from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+    from daimon.core.lead_intake import IntakeConfig, IntakePolicy, LeadSource, LeadSourceKind
     from daimon.core.lead_named_hold_notices import run_named_hold_poller
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.stores.lead_intake import IntakeStore
@@ -668,7 +668,8 @@ async def test_named_hold_drain_wait_bound_leaves_claim_owner_to_finish(
     source = LeadSource(
         kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="drain-1"
     )
-    await store.capture_named_hold(config, source, "legal", ("8",))
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
+    await store.capture_named_hold(config, source, "legal")
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def open_dm(_guild: int, _user: int) -> Any:
@@ -806,7 +807,7 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
     from cryptography.fernet import Fernet
     from daimon.adapters.discord.lead_notice import discord_named_hold_notifier
     from daimon.core.github_credentials import build_multifernet
-    from daimon.core.lead_intake import IntakeConfig, LeadSource, LeadSourceKind
+    from daimon.core.lead_intake import IntakeConfig, IntakePolicy, LeadSource, LeadSourceKind
     from daimon.core.lead_named_hold_notices import poll_named_holds_once, run_named_hold_poller
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.stores.lead_intake import IntakeStore
@@ -834,11 +835,11 @@ async def test_shutdown_cut_hold_recovers_with_the_same_nonce(
         reconciliation_start=datetime.now(UTC) - timedelta(days=1),
     )
     await store.configure(config, {"hubspot_access_token": "synthetic"})
+    await store.set_policy(IntakePolicy(held_user_ids={"legal": ("8",)}))
     await store.capture_named_hold(
         config,
         LeadSource(kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="cut-1"),
         "legal",
-        ("8",),
     )
     now = datetime.now(UTC)
     if connection_raises:
