@@ -20,7 +20,7 @@ values until it is refreshed.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -30,11 +30,15 @@ from uuid import UUID
 from daimon.core.stores.message_workers import pin_worker, writer
 from daimon.core.stores.worker_ownership import alive
 from sqlalchemy import (
+    ARRAY,
+    Boolean,
     ColumnElement,
     DateTime,
+    Select,
     Table,
     and_,
     case,
+    column,
     func,
     literal,
     not_,
@@ -45,6 +49,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import TableValuedAlias
+from sqlalchemy.types import TypeEngine
 
 #: One message: its values in `MessageRows.key` order, typed as the columns return them.
 Key = tuple[Any, ...]
@@ -426,6 +432,10 @@ async def _card_not_posted(
     bodies: Mapping[Key, Any] | None,
     locked: Collection[Key] | None = None,
 ) -> list[Key]:
+    if locked is None:
+        locked = await _lock(session, rows, keys)
+    if not locked:
+        return []
     c = rows.table.c
     values: dict[str, Any] = {
         "ending": "failed",
@@ -433,18 +443,20 @@ async def _card_not_posted(
         "shown_at": null(),
         "pass_seen_at": null(),
     }
-    given = {key: bodies[key] for key in set(keys) if key in bodies} if bodies else {}
-    if rows.body is not None and given:
-        body = c[rows.body]
+    among = None
+    if rows.body is not None and bodies:
+        body, order = c[rows.body], list(locked)
+        writes = [bodies[key] is not None if key in bodies else None for key in order]
+        among = _as_table(
+            rows,
+            order,
+            # A None in a JSON array arrives as the JSON value null, so `writes` says which
+            # keys get a value (true), SQL NULL (false), or keep what they have (null).
+            value=(body.type, [bodies.get(key) for key in order]),
+            writes=(Boolean(), writes),
+        )
         values[rows.body] = case(
-            *(
-                (
-                    and_(*(c[name] == part for name, part in zip(rows.key, key, strict=True))),
-                    null() if value is None else literal(value, body.type),
-                )
-                for key, value in given.items()
-            ),
-            else_=body,
+            (among.c.writes.is_(None), body), (among.c.writes, among.c.value), else_=null()
         )
     return await _move(
         session,
@@ -453,6 +465,7 @@ async def _card_not_posted(
         and_(c.handled.is_(True), c.ending == "card", c.owner_key == me),
         values,
         locked=locked,
+        among=among,
     )
 
 
@@ -485,7 +498,7 @@ async def live_failure(
         c.handled.is_(True), c.ending == "failed", c.owner_key == me, c.shown_at.is_(None)
     )
     found = await session.execute(
-        select(*key, func.coalesce(unshown, False)).where(tuple_(*key).in_(left))
+        select(*key, func.coalesce(unshown, False)).where(tuple_(*key).in_(_among(rows, left)))
     )
     others: list[Key] = []
     for *parts, is_unshown in found:
@@ -540,7 +553,7 @@ async def _lock(session: AsyncSession, rows: MessageRows, keys: Collection[Key])
     key = [rows.table.c[name] for name in rows.key]
     await session.flush()  # A Core statement does not flush pending mapped changes itself.
     found = await session.execute(
-        select(*key).where(tuple_(*key).in_(wanted)).order_by(*key).with_for_update()
+        select(*key).where(tuple_(*key).in_(_among(rows, wanted))).order_by(*key).with_for_update()
     )
     return [tuple(row) for row in found]
 
@@ -553,6 +566,7 @@ async def _move(
     values: Mapping[str, Any],
     *,
     locked: Collection[Key] | None = None,
+    among: TableValuedAlias | None = None,
     pin: int | None = None,
 ) -> list[Key]:
     """Run one transition over `keys`; the keys whose row it changed.
@@ -560,9 +574,10 @@ async def _move(
     The rows are locked first. A statement that waits for a row lock keeps its view of the
     heartbeats from before the wait, so the UPDATE that judges who is alive must start
     after it. It writes only rows it locked: one that appeared during the wait would be
-    taken out of order. `locked` are keys the caller has locked already, and `pin` is the
-    process that is given rows it did not own. A caller keeps a batch under 10,000 keys:
-    each part of a key is a bound parameter, and one statement takes at most 32,767.
+    taken out of order. `locked` are keys the caller has locked already, `among` is a
+    table of those keys with values to write from beside them, and `pin` is the
+    process that is given rows it did not own. Keys travel as arrays, so the driver's limit
+    of 32,767 parameters in one statement does not bound a batch.
     """
     if locked is None:
         locked = await _lock(session, rows, keys)
@@ -570,14 +585,35 @@ async def _move(
         return []
     if pin is not None:
         await pin_worker(session, owner_key=pin)
+    if among is None:
+        among = _as_table(rows, list(locked))
     key = [rows.table.c[name] for name in rows.key]
     changed = await session.execute(
         update(rows.table)
-        .where(tuple_(*key).in_(locked), where)
+        # A join: a second table of the same keys could be matched to it key by key.
+        .where(*(part == among.c[part.name] for part in key), where)
         .values({rows.table.c[name]: value for name, value in values.items()})
         .returning(*key)
     )
     return [tuple(row) for row in changed]
+
+
+def _among(rows: MessageRows, keys: Collection[Key]) -> Select[Any]:
+    """`keys` as a subquery to match the key columns against."""
+    return select(*_as_table(rows, list(keys)).c)
+
+
+def _as_table(
+    rows: MessageRows, keys: Sequence[Key], **beside: tuple[TypeEngine[Any], Sequence[Any]]
+) -> TableValuedAlias:
+    """`keys`, and what goes `beside` each, as a table made from one array per column."""
+    columns = {
+        name: (rows.table.c[name].type, [key[i] for key in keys]) for i, name in enumerate(rows.key)
+    } | beside
+    # One dimension: a value that is itself a list is one element, not a row of a matrix.
+    arrays = (literal(values, ARRAY(kind, dimensions=1)) for kind, values in columns.values())
+    names = (column(name, kind) for name, (kind, _) in columns.items())
+    return func.unnest(*arrays).table_valued(*names).render_derived()
 
 
 def _now() -> ColumnElement[Any]:

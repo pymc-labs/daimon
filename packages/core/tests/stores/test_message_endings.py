@@ -55,8 +55,10 @@ from sqlalchemy import (
     Table,
     Text,
     Uuid,
+    cast,
     func,
     insert,
+    literal,
     select,
     text,
     tuple_,
@@ -67,10 +69,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from .row_lock_race import run_behind
 
 
-def _table(name: str, *prefixes: str) -> Table:
+def _table(name: str, *prefixes: str, tenant: bool = False) -> Table:
+    first = [Column("tenant_id", Uuid, primary_key=True)] if tenant else []
     return Table(
         name,
         MetaData(),
+        *first,
         Column("scope", Text, primary_key=True),
         Column("id", Text, primary_key=True),
         Column("owner_key", BigInteger),
@@ -91,6 +95,9 @@ def _table(name: str, *prefixes: str) -> Table:
 T = _table("message_endings_test", "TEMPORARY")
 #: Two transactions cannot share a temporary table.
 SHARED = _table("message_endings_shared")
+#: Keyed like Teams' admissions, by three columns.
+WIDE = _table("message_endings_wide", "TEMPORARY", tenant=True)
+WIDE_ROWS = MessageRows(table=WIDE, key=("tenant_id", "scope", "id"), body="body")
 ROWS = MessageRows(
     table=T,
     key=("scope", "id"),
@@ -945,6 +952,65 @@ async def test_each_message_gets_its_own_inbound_back(db: AsyncSession) -> None:
         {"text": "second"},
         None,
     ]
+
+
+async def test_an_inbound_that_is_a_list_is_one_inbound(db: AsyncSession) -> None:
+    """Two lists of one length would bind as a matrix, and each message would get a part."""
+    for key in (A, B):
+        await _put(db, key, AT_CARD)
+    bodies = {A: ["first", "of A"], B: ["second", "of B"]}
+    assert set(await card_not_posted(db, ROWS, [A, B], me=ME, bodies=bodies)) == {A, B}
+    assert [(await _row(db, key))["body"] for key in (A, B)] == [
+        ["first", "of A"],
+        ["second", "of B"],
+    ]
+
+
+async def _put_many(db: AsyncSession, count: int, row: Mapping[str, Any]) -> list[Key]:
+    connection = await db.connection()
+    await connection.run_sync(lambda sync: WIDE.create(sync, checkfirst=False))
+    ids = func.generate_series(1, count).column_valued("n")
+    values = {"tenant_id": OTHER, "scope": "s", **row}
+    names = [name for name, value in values.items() if value is not None]
+    typed = [literal(values[name], WIDE.c[name].type) for name in names]
+    await db.execute(insert(WIDE).from_select(["id", *names], select(cast(ids, Text), *typed)))
+    return [(OTHER, "s", str(n)) for n in range(1, count + 1)]
+
+
+@pytest.mark.parametrize("call", ["card_not_posted", "live_failure"])
+async def test_thousands_of_messages_get_their_own_inbounds_back(
+    db: AsyncSession, call: str
+) -> None:
+    """Any one parameter per message part would be too many: a statement takes 32,767."""
+    keys = await _put_many(db, 11_000, {**AT_CARD, "body": BODY})
+    given = {key: {"text": f"inbound {key[2]}"} for key in keys[1:]} | {keys[6]: None}
+    if call == "card_not_posted":
+        decided = await card_not_posted(db, WIDE_ROWS, keys, me=ME, bodies=given)
+    else:
+        result = await live_failure(db, WIDE_ROWS, keys, me=ME, bodies=given)
+        assert (result.others, result.missing) == ([], [])
+        decided = result.decided
+    assert len(decided) == 11_000
+    assert set(decided) == set(keys)
+    c = WIDE.c
+    found = await db.execute(select(c.id, c.ending, c.body, c.body.is_(None)))
+    assert {row[0]: tuple(row[1:]) for row in found} == {
+        key[2]: ("failed", body, body is None) for key, body in {keys[0]: BODY, **given}.items()
+    }
+
+
+async def test_one_call_ends_11000_three_part_keys(
+    db: AsyncSession,
+) -> None:
+    keys = await _put_many(db, 11_000, WAITING)
+    # The first call finds nothing at a card, so it sorts all of them by its last read.
+    other = await live_failure(db, WIDE_ROWS, keys, me=LIVE_WRITER)
+    assert (other.decided, len(other.others), other.missing) == ([], 11_000, [])
+    decided = await decide(db, WIDE_ROWS, keys, me=ME, ending="failed")
+    assert len(decided) == 11_000
+    assert set(decided) == set(keys)
+    ended = select(func.count()).select_from(WIDE).where(WIDE.c.ending == "failed")
+    assert await db.scalar(ended) == 11_000
 
 
 async def test_a_failed_turn_learns_whom_to_tell(db: AsyncSession) -> None:

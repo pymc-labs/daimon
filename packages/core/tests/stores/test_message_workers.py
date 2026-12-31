@@ -1,5 +1,6 @@
 """The registry of processes that admit chat messages, against a real database."""
 
+from random import SystemRandom
 from typing import Any, cast
 
 import pytest
@@ -146,15 +147,20 @@ async def test_prune_forgets_more_processes_than_a_statement_has_parameters(
 ) -> None:
     connection = await db_session.connection()
     await connection.run_sync(lambda sync: T.create(sync, checkfirst=False))
+    # Advisory locks are database-wide: a test in another worker may hold a low key.
+    base = SystemRandom().randrange(2**61, 2**62)
+    named = base + 7
     await db_session.execute(
         text(
             "INSERT INTO message_workers (owner_key, platform, mode) "
-            "SELECT n, 'teams', 'writer' FROM generate_series(1, 32768) AS n"
-        )
+            "SELECT CAST(:base AS bigint) + n, 'teams', 'writer' "
+            "FROM generate_series(1, 32768) AS n"
+        ),
+        {"base": base},
     )
-    await db_session.execute(insert(T), [{"owner_key": 7}])
+    await db_session.execute(insert(T), [{"owner_key": named}])
     assert await prune_workers(db_session, platform="teams", rows=ROWS) == 32_767
-    assert set(await _registered(db_session)) == {7}
+    assert set(await _registered(db_session)) == {named}
 
 
 #: Two transactions cannot share the temporary table; this one is empty.
