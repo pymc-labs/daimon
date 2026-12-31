@@ -55,13 +55,13 @@ UNKNOWN_ASKERS = {
         3,
         "nullable session account must become a typed requester identity",
     ),
-    ("packages/core/daimon/core/github_app_session.py", "TOKEN_ROTATION"): (
+    ("packages/core/daimon/core/stores/github_issued_tokens.py", "SHARED_CONVERSATION"): (
         1,
-        "rotation must read the original asker from the session",
+        "shared sessions have no personal access",
     ),
-    ("packages/core/daimon/core/stores/github_issued_tokens.py", "TOKEN_ROTATION"): (
+    ("packages/core/daimon/core/stores/github_issued_tokens.py", "NO_ACCOUNT"): (
         1,
-        "rotation check must read the original asker from the session",
+        "the session records did not identify one account",
     ),
     ("packages/adapters/mcp/daimon/adapters/mcp/github_router.py", "ROUTER_SESSION"): (
         1,
@@ -124,6 +124,7 @@ def _relevant_source(source: str) -> bool:
             "person_level",
             "grant_profile",
             "github_user_access",
+            "tokens_too_wide",
         )
     )
 

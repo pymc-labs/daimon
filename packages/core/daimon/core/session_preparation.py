@@ -48,6 +48,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
+from daimon.core.db import allow_provider_transaction_idle
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BUDGET_CHANNEL
 from daimon.core.errors import DaimonError
 from daimon.core.features.session_identity import SessionIdentity
@@ -64,6 +65,7 @@ from daimon.core.session_compat import (
     RemirrorVaultCredentials,
     ReplaceSession,
     ReuseAsIs,
+    RotateAppTokens,
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
@@ -1404,6 +1406,13 @@ async def _prepare_session_for_turn_locked(
                 )
             return await on_current(CONTINUED, recorded.pricing_id)
 
+        if any(isinstance(op, RotateAppTokens) for op in applying):
+            # Scheduled renewal, the scheduled revocation and CLI renewal change this
+            # session's tokens under this fence. Overlapping one of them would record
+            # tokens it had just replaced and retire the replacements.
+            await lock_session_mutation(db, row.ma_session_id, check=False)
+            # Renewal writes on other connections: keep this one's locks while it waits.
+            await allow_provider_transaction_idle(db)
         try:
             result = await run_ops()
         except EnvMountLost as error:
