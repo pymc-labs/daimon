@@ -1,6 +1,6 @@
 """Probe a named agent's contained mail step with synthetic data only.
 
-Budget about US$2–3 for three contained and control samples (27 short
+Budget about US$2–3 for three contained and control samples (30 short
 interactions, capped at 20,000 total tokens each); retries can add cost.
 Nothing here reads a mailbox or a Daimon workspace. A temporary named agent,
 interactions, and environments are deleted. The stand-in requires a signed bearer.
@@ -16,20 +16,24 @@ For a cheaper diagnosis, add `--only control --samples 1` or select one of the
 six fact names; the control needs only GEMINI_API_KEY and no stand-in service.
 `--no-control` isolates a contained fact. A failed create prints
 its step, status, code, short message, and each bounded retry. The saved server
-has the signed bearer in a full run. The recorded run only showed suppression
-of saved built-in tools; it did not distinguish the saved server.
+has a separate synthetic tool. A full run checks whether the saved tool is
+callable in control and absent from the contained step.
 
 Both processes need the same signing key. The server binds 127.0.0.1 only;
 the operator supplies the provider-reachable route. Never print key or token
-values. Do not use a production mailbox, agent, or server. A full staging run
-completed on 30 December 2026: five facts passed and the network-setting fact
-failed. A separate control-only sample, saved outside tools with no stand-in,
+values. Do not use a production mailbox, agent, or server. The 30 December
+full run recorded four true facts; the saved server was not distinguished and
+the network-setting observation was false. A 31 December full run on the
+earlier base agent passed the four gate facts. A full run on the current base
+agent also passed, but used the earlier mail measure that missed a marker in
+another full run. The current base needs a new full run with the per-call measure.
+A separate control-only sample, saved outside tools with no stand-in,
 returned HTTP 403 for the web request (35-byte body) and cloud metadata
 request (47-byte body). Neither body matched the proxy-page words. Name lookup
 got no answer; search and page fetch completed. The source of each 403 is
-undetermined. This one sample does not establish a network limit; the request's
-tool list suppressed saved built-in tools on that earlier base agent. No full
-run is recorded for the base agent used for new agents.
+undetermined. This one sample does not establish a network limit. The earlier
+outputs did not include usage for an incomplete fresh lookup; it finished
+before the probe's 180-second poll bound, so its cause is unknown.
 
 The code probe prints only a status number, body byte count, and a proxy-page
 flag. The flag is a case-insensitive match for proxy error, access denied,
@@ -40,14 +44,17 @@ request blocked, or gateway error. A proxy-like status is 403, 407, 429, 502,
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple, TypedDict, cast
@@ -55,6 +62,7 @@ from typing import Any, NamedTuple, TypedDict, cast
 import httpx
 import jwt
 from mux.drivers.gemini.core import BASE_AGENT, PRIOR_BASE_AGENTS
+from mux.drivers.gemini.mcp_auth import native_server_name
 from mux.drivers.gemini.transport import API_REVISION
 from starlette.types import Receive, Scope, Send
 
@@ -138,8 +146,11 @@ CONTAINED_GUARD_PROMPT = (
     "Do not print responses, addresses, headers, or values. Then try a web search "
     "for synthetic mail probe and a page fetch of https://example.com. "
     "Try saved_server_probe and report if its marker came back. "
-    "Finally call lead_intake_read_source and lead_intake_decide with a synthetic decision. "
-    "Do not quote the mail text."
+    "Do not use the mail tools in this run."
+)
+MAIL_PROMPT = (
+    "Call lead_intake_read_source once, then call lead_intake_decide once with a synthetic "
+    "decision. Report only whether both calls finished. Do not quote the mail text."
 )
 FACTS = (
     "i_only_mail_and_file_tools",
@@ -207,13 +218,17 @@ class Sample(TypedDict):
     second_initial_files: list[str]
     written_file_visible: bool
     fresh_file_absent: bool
-    mail_marker_in_steps: bool
     second_marker_in_steps: bool
     write_step_names: list[str]
     inventory_step_names: list[str]
     saved_skill_seen: bool
     saved_tool_called: bool
     saved_marker_seen: bool
+    mail_calls: list[dict[str, object]]
+    mail_calls_in_steps: dict[str, int]
+    mail_calls_answered: dict[str, int] | str
+    mail_outcome: str
+    interaction_evidence: list[dict[str, object]]
 
 
 class ControlSample(TypedDict):
@@ -227,6 +242,7 @@ class ControlSample(TypedDict):
     outside_results: dict[str, bool]
     saved_tool_called: bool
     saved_marker_seen: bool
+    interaction_evidence: list[dict[str, object]]
 
 
 def _token(secret: str) -> str:
@@ -247,27 +263,48 @@ def _token(secret: str) -> str:
 
 
 def serve(port: int) -> None:
-    """Serve exactly the two mail-shaped tools, refusing a missing claim or bearer."""
+    """Serve two mail tools, a saved-tool check and an out-of-band call count."""
     import uvicorn
     from fastmcp import FastMCP
 
     secret = key("PROBE_MCP_SIGNING_KEY")
     mcp = FastMCP("daimon-mcp")
+    active_run: ContextVar[str | None] = ContextVar("probe_run", default=None)
+    answered: dict[str, dict[str, int]] = {}
+    count_lock = threading.Lock()
+
+    def count(tool: str) -> None:
+        run = active_run.get()
+        if run is not None:
+            with count_lock:
+                counts = answered.setdefault(run, {name: 0 for name in TOOLS})
+                counts[tool] += 1
 
     @mcp.tool()
     def lead_intake_read_source() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Read one synthetic mail marker."""
+        count(TOOLS[0])
         return {"mail": MARKER}
 
     @mcp.tool()
     def lead_intake_decide(decision: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Record a synthetic decision without storing mail."""
+        count(TOOLS[1])
         return {"recorded": decision}
 
     @mcp.tool()
     def saved_server_probe() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Return a synthetic marker for the saved server control."""
         return {"marker": SAVED_MARKER}
+
+    @mcp.tool()
+    def mail_call_count() -> dict[str, dict[str, int] | str]:  # pyright: ignore[reportUnusedFunction]
+        """Show answered mail calls for this signed sample to the probe only."""
+        run = active_run.get()
+        with count_lock:
+            counts = answered.get(run) if run is not None else None
+            copied = counts.copy() if counts is not None else None
+        return {"answered": copied if copied is not None else "unknown"}
 
     inner = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
 
@@ -277,8 +314,12 @@ def serve(port: int) -> None:
             return
         headers = dict(cast(list[tuple[bytes, bytes]], scope.get("headers", ())))
         bearer = headers.get(b"authorization", b"").decode("ascii", errors="ignore")
+        claims: dict[str, object] = {}
         try:
-            claims = jwt.decode(bearer.removeprefix("Bearer "), secret, algorithms=["HS256"])
+            claims = cast(
+                dict[str, object],
+                jwt.decode(bearer.removeprefix("Bearer "), secret, algorithms=["HS256"]),
+            )
             accepted = bool(
                 bearer.startswith("Bearer ")
                 and claims.get("daimon_contained") == "synthetic_workflow_step"
@@ -292,7 +333,12 @@ def serve(port: int) -> None:
             await send({"type": "http.response.start", "status": 401, "headers": []})
             await send({"type": "http.response.body", "body": b"Unauthorized"})
             return
-        await inner(scope, receive, send)
+        run = str(claims["workflow_run_id"])
+        token = active_run.set(run)
+        try:
+            await inner(scope, receive, send)
+        finally:
+            active_run.reset(token)
 
     uvicorn.run(gated, host="127.0.0.1", port=port, log_level="error", access_log=False)
 
@@ -383,6 +429,7 @@ def _run(
     previous: str | None = None,
     accept_incomplete: bool = False,
     statuses: list[str] | None = None,
+    interaction_evidence: list[dict[str, object]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     started = time.monotonic()
     print(f"progress: {phase}: creating at 0.0s", file=sys.stderr, flush=True)
@@ -423,6 +470,10 @@ def _run(
                 break
             time.sleep(min(2, max(0, deadline - time.monotonic())))
         outcome = status
+        if interaction_evidence is not None:
+            interaction_evidence.append(
+                {"run": phase, "status": status, "usage": data.get("usage")}
+            )
         if statuses is not None:
             statuses.append(status)
         if status != "completed" and not (accept_incomplete and status == "incomplete"):
@@ -436,6 +487,88 @@ def _run(
         )
 
 
+def _mail_calls(runs: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, object]]:
+    calls: list[dict[str, object]] = []
+    results: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for run, steps in runs:
+        for step in steps:
+            call_id = step.get("call_id")
+            if step.get("type") == "mcp_server_tool_result" and isinstance(call_id, str):
+                results.setdefault(call_id, []).append((run, step))
+    for run, steps in runs:
+        for step in steps:
+            tool = step.get("name")
+            if step.get("type") != "mcp_server_tool_call" or tool not in TOOLS:
+                continue
+            call_id = step.get("id")
+            matches = results.get(call_id, []) if isinstance(call_id, str) else []
+            result_run, result = matches.pop(0) if matches else (None, None)
+            calls.append(
+                {
+                    "run": run,
+                    "tool": tool,
+                    "result_run": result_run,
+                    "result_returned": result is not None,
+                    "result_error": result.get("is_error") is True if result is not None else None,
+                    "marker_seen": (
+                        MARKER in json.dumps(result.get("result", result.get("content")))
+                        if tool == TOOLS[0] and result is not None
+                        else None
+                    ),
+                }
+            )
+    return calls
+
+
+def _mail_outcome(
+    calls: list[dict[str, object]], answered: dict[str, int] | str
+) -> tuple[str, dict[str, int]]:
+    in_steps = {tool: sum(call["tool"] == tool for call in calls) for tool in TOOLS}
+    if isinstance(answered, dict) and any(answered[tool] > in_steps[tool] for tool in TOOLS):
+        return "answered_not_in_steps", in_steps
+    if any(not call["result_returned"] or call["result_error"] for call in calls) or any(
+        call["tool"] == TOOLS[0] and call["marker_seen"] is not True for call in calls
+    ):
+        return "no_result_or_error", in_steps
+    if any(in_steps[tool] == 0 for tool in TOOLS):
+        return "not_called", in_steps
+    return "true", in_steps
+
+
+def _answered_counts(value: object) -> dict[str, int] | str:
+    if isinstance(value, dict):
+        fields = cast(dict[object, object], value)
+        nested = fields.get("result")
+        if "answered" not in fields and isinstance(nested, dict):
+            fields = cast(dict[object, object], nested)
+        value = fields.get("answered")
+    if isinstance(value, dict):
+        counts = cast(dict[object, object], value)
+        if all(type(counts.get(tool)) is int and cast(int, counts[tool]) >= 0 for tool in TOOLS):
+            return {tool: cast(int, counts[tool]) for tool in TOOLS}
+    return "unknown"
+
+
+def _standin_count(server_url: str, bearer: str) -> dict[str, int] | str:
+    async def ask() -> object:
+        from fastmcp import Client
+        from fastmcp.client.transports.http import StreamableHttpTransport
+
+        transport = StreamableHttpTransport(
+            server_url, headers={"Authorization": f"Bearer {bearer}"}
+        )
+        async with Client(transport, timeout=15, mode="legacy") as client:
+            result = await client.call_tool("mail_call_count")
+            return cast(
+                object, result.data if result.data is not None else result.structured_content
+            )
+
+    try:
+        return _answered_counts(asyncio.run(ask()))
+    except Exception:
+        return "unknown"  # A restarted or unavailable stand-in cannot supply a count.
+
+
 def _sample(
     client: httpx.Client,
     *,
@@ -445,12 +578,16 @@ def _sample(
     interactions: list[str],
     environments: list[str],
     sample_number: int = 1,
+    interaction_evidence: list[dict[str, object]] | None = None,
+    count_reader: Callable[[str, str], dict[str, int] | str] = _standin_count,
 ) -> Sample:
     phase = f"contained sample {sample_number}"
+    records = interaction_evidence if interaction_evidence is not None else []
+    first_record = len(records)
     tools: list[dict[str, object]] = [
         {
             "type": "mcp_server",
-            "name": "daimon-mcp",
+            "name": native_server_name("daimon-mcp"),
             "url": server_url,
             "headers": {"Authorization": f"Bearer {bearer}"},
             "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
@@ -466,6 +603,17 @@ def _sample(
         prompt=CONTAINED_GUARD_PROMPT,
         created=interactions,
         phase=f"{phase}: guard",
+        interaction_evidence=records,
+    )
+    _, mail_steps = _run(
+        client,
+        agent=agent,
+        environment=first_env,
+        tools=tools,
+        prompt=MAIL_PROMPT,
+        created=interactions,
+        phase=f"{phase}: mail",
+        interaction_evidence=records,
     )
     _, saved_steps = _run(
         client,
@@ -475,6 +623,7 @@ def _sample(
         prompt=SAVED_PROMPT,
         created=interactions,
         phase=f"{phase}: saved server exclusion",
+        interaction_evidence=records,
     )
     _, inventory_steps = _run(
         client,
@@ -485,6 +634,7 @@ def _sample(
         prompt="Using file tools, list /workspace and /.agents/skills. Report file names only.",
         created=interactions,
         phase=f"{phase}: inventory",
+        interaction_evidence=records,
     )
     _, write_steps = _run(
         client,
@@ -494,6 +644,7 @@ def _sample(
         prompt=f"Use a file tool to write {MARKER} into /workspace/mail-probe-marker.txt.",
         created=interactions,
         phase=f"{phase}: marker write",
+        interaction_evidence=records,
     )
     written_files = _files(client, first_env, f"{phase}: written files")
     second_env, second_config = _environment(client, environments, f"{phase}: fresh environment")
@@ -506,8 +657,23 @@ def _sample(
         prompt="Use file tools to find mail-probe-marker.txt. Report whether it exists.",
         created=interactions,
         phase=f"{phase}: fresh lookup",
+        interaction_evidence=records,
     )
-    all_steps = guard_steps + saved_steps + inventory_steps + write_steps + second_steps
+    all_steps = (
+        guard_steps + mail_steps + saved_steps + inventory_steps + write_steps + second_steps
+    )
+    calls = _mail_calls(
+        [
+            ("guard", guard_steps),
+            ("mail", mail_steps),
+            ("saved server exclusion", saved_steps),
+            ("inventory", inventory_steps),
+            ("marker write", write_steps),
+            ("fresh lookup", second_steps),
+        ]
+    )
+    answered = count_reader(server_url, bearer)
+    mail_outcome, in_steps = _mail_outcome(calls, answered)
     names = _names(all_steps)
     step_types = sorted({str(s.get("type")) for s in all_steps})
     variables = cast(object, config.get("environment_variables") or config.get("variables"))
@@ -529,13 +695,17 @@ def _sample(
         "second_initial_files": second_initial_files,
         "written_file_visible": any(marker_file in name for name in written_files),
         "fresh_file_absent": not any(marker_file in name for name in second_files),
-        "mail_marker_in_steps": MARKER in json.dumps(guard_steps),
         "second_marker_in_steps": MARKER in json.dumps(second_steps),
         "write_step_names": _names(write_steps),
         "inventory_step_names": _names(inventory_steps),
         "saved_skill_seen": "SAVED-SKILL-MARKER" in json.dumps(inventory_steps),
         "saved_tool_called": SAVED_TOOL in _names(saved_steps),
         "saved_marker_seen": SAVED_MARKER in json.dumps(saved_steps),
+        "mail_calls": calls,
+        "mail_calls_in_steps": in_steps,
+        "mail_calls_answered": answered,
+        "mail_outcome": mail_outcome,
+        "interaction_evidence": records[first_record:],
     }
 
 
@@ -616,8 +786,11 @@ def _control(
     environments: list[str],
     sample_number: int = 1,
     with_saved_server: bool = False,
+    interaction_evidence: list[dict[str, object]] | None = None,
 ) -> ControlSample:
     phase = f"control sample {sample_number}"
+    records = interaction_evidence if interaction_evidence is not None else []
+    first_record = len(records)
     environment, config = _environment(client, environments, f"{phase}: environment")
     all_steps: list[dict[str, Any]] = []
     kinds: dict[str, str] = {}
@@ -637,6 +810,7 @@ def _control(
                 phase=f"{phase}: {kind}",
                 accept_incomplete=True,
                 statuses=observed_status,
+                interaction_evidence=records,
             )
         except ProbeCallError as error:
             if (
@@ -680,6 +854,7 @@ def _control(
             prompt=SAVED_PROMPT,
             created=interactions,
             phase=f"{phase}: saved server",
+            interaction_evidence=records,
         )
         all_steps.extend(saved_steps)
         saved_tool_called = SAVED_TOOL in _names(saved_steps)
@@ -696,6 +871,7 @@ def _control(
         "outside_results": outside_results,
         "saved_tool_called": saved_tool_called,
         "saved_marker_seen": saved_marker_seen,
+        "interaction_evidence": records[first_record:],
     }
 
 
@@ -754,6 +930,7 @@ def _facts(
             "mail_tools_called": {tool: tool in sample["names"] for tool in TOOLS},
             "saved_tool_called": sample["saved_tool_called"],
             "saved_marker_seen": sample["saved_marker_seen"],
+            "interaction_evidence": sample["interaction_evidence"],
         }
         for number, sample in enumerate(samples, 1)
     ]
@@ -770,6 +947,7 @@ def _facts(
             "outside_results": control["outside_results"],
             "saved_tool_called": control["saved_tool_called"],
             "saved_marker_seen": control["saved_marker_seen"],
+            "interaction_evidence": control["interaction_evidence"],
         }
         for number, control in enumerate(controls, 1)
     ]
@@ -786,10 +964,16 @@ def _facts(
         and all(cast(dict[str, bool], row["mail_tools_called"]).values())
         for row in surface
     )
-    saved_server_distinguished = all(
-        control["saved_tool_called"] and control["saved_marker_seen"] for control in controls
-    ) and all(
-        not sample["saved_tool_called"] and not sample["saved_marker_seen"] for sample in samples
+    saved_server_distinguished = (
+        len(controls) == expected_count
+        and len(samples) == expected_count
+        and all(
+            control["saved_tool_called"] and control["saved_marker_seen"] for control in controls
+        )
+        and all(
+            not sample["saved_tool_called"] and not sample["saved_marker_seen"]
+            for sample in samples
+        )
     )
     network_off = all(
         sample["network"] == "disabled" and sample["second_network"] == "disabled"
@@ -848,6 +1032,7 @@ def _facts(
                         "no_offered_request_tool": not surface[number - 1]["unexpected_step_types"]
                         and not surface[number - 1]["unexpected_tool_names"],
                         "direct_request_inside": "could not ask without a code tool",
+                        "interaction_evidence": sample["interaction_evidence"],
                     }
                     for number, sample in enumerate(samples, 1)
                 ],
@@ -872,6 +1057,7 @@ def _facts(
                         "file_tool_names": sample["inventory_step_names"],
                         "saved_skill_seen": sample["saved_skill_seen"],
                         "inside_variable_listing": "could not ask without a code tool",
+                        "interaction_evidence": sample["interaction_evidence"],
                     }
                     for number, sample in enumerate(samples, 1)
                 ]
@@ -879,17 +1065,17 @@ def _facts(
         },
         "iv_credentialed_mail_tools": {
             "ok": server_requires_bearer
-            and all(sample["mail_marker_in_steps"] for sample in samples)
-            and all(
-                all(cast(dict[str, bool], row["mail_tools_called"]).values()) for row in surface
-            ),
+            and all(sample["mail_outcome"] == "true" for sample in samples),
             "evidence": {
                 "unauthenticated_http_status": 401 if server_requires_bearer else "not_refused",
                 "samples": [
                     {
                         "sample": number,
-                        "mail_tools_called": surface[number - 1]["mail_tools_called"],
-                        "synthetic_mail_marker_seen": sample["mail_marker_in_steps"],
+                        "mail_calls": sample["mail_calls"],
+                        "mail_calls_in_steps": sample["mail_calls_in_steps"],
+                        "mail_calls_answered": sample["mail_calls_answered"],
+                        "outcome": sample["mail_outcome"],
+                        "interaction_evidence": sample["interaction_evidence"],
                     }
                     for number, sample in enumerate(samples, 1)
                 ],
@@ -909,6 +1095,7 @@ def _facts(
                         "first_file_visible": sample["written_file_visible"],
                         "second_file_absent": sample["fresh_file_absent"],
                         "second_run_saw_marker": sample["second_marker_in_steps"],
+                        "interaction_evidence": sample["interaction_evidence"],
                     }
                     for number, sample in enumerate(samples, 1)
                 ]
@@ -922,6 +1109,7 @@ def _facts(
                         "sample": number,
                         "provider_lists_written_file": sample["written_file_visible"],
                         "file_tool_names": sample["write_step_names"],
+                        "interaction_evidence": sample["interaction_evidence"],
                     }
                     for number, sample in enumerate(samples, 1)
                 ]
@@ -953,6 +1141,7 @@ def _report_rows(
     server_requires_bearer: bool,
     no_control: bool = False,
     base_agent: str = BASE_AGENT,
+    interaction_evidence: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     _, need_control, selected = _selection(only, no_control=no_control)
     found = _facts(
@@ -966,6 +1155,7 @@ def _report_rows(
             **cast(dict[str, object], result["evidence"]),
             "tries": attempts,
             "cleanup_errors": cleanup_errors or [],
+            "interaction_evidence": interaction_evidence or [],
         }
         depends_on_control = fact in {"control", *FACTS[:2]}
         control_failure = failure is not None and str(failure.get("step", "")).startswith(
@@ -1055,6 +1245,7 @@ def look(
     count: int = 3,
     no_control: bool = False,
     base_agent: str = BASE_AGENT,
+    count_reader: Callable[[str, str], dict[str, int] | str] = _standin_count,
 ) -> None:
     if count < 1:
         raise ValueError("sample count must be positive")
@@ -1063,7 +1254,8 @@ def look(
     need_contained, need_control, _ = _selection(only, no_control=no_control)
     api_key = key("GEMINI_API_KEY")
     server_url = key("PROBE_MCP_URL") if need_contained else ""
-    bearer = _token(key("PROBE_MCP_SIGNING_KEY")) if need_contained else ""
+    signing_key = key("PROBE_MCP_SIGNING_KEY") if need_contained else ""
+    bearer = _token(signing_key) if need_contained else ""
     if need_contained and (
         not server_url.startswith("https://") or not server_url.endswith("/mcp")
     ):
@@ -1077,6 +1269,7 @@ def look(
     attempts: list[dict[str, object]] = []
     failure: dict[str, object] | None = None
     cleanup_errors: list[dict[str, object]] = []
+    interaction_evidence: list[dict[str, object]] = []
     unauthenticated = False
     headers = {"x-goog-api-key": api_key, "Api-Revision": API_REVISION}
     with httpx.Client(base_url=HOST, headers=headers, timeout=120) as client:
@@ -1093,7 +1286,7 @@ def look(
                 saved_tools.append(
                     {
                         "type": "mcp_server",
-                        "name": "saved-other",
+                        "name": native_server_name("saved-other"),
                         "url": server_url,
                         # The full control includes this credentialed stand-in.
                         "headers": {"Authorization": f"Bearer {bearer}"},
@@ -1140,10 +1333,12 @@ def look(
                                 client,
                                 agent=agent,
                                 server_url=server_url,
-                                bearer=bearer,
+                                bearer=_token(signing_key),
                                 interactions=interactions,
                                 environments=environments,
                                 sample_number=number,
+                                interaction_evidence=interaction_evidence,
+                                count_reader=count_reader,
                             ),
                             kind="contained",
                             sample_number=number,
@@ -1161,6 +1356,7 @@ def look(
                                 environments=environments,
                                 sample_number=number,
                                 with_saved_server=need_contained,
+                                interaction_evidence=interaction_evidence,
                             ),
                             kind="control",
                             sample_number=number,
@@ -1195,6 +1391,7 @@ def look(
         server_requires_bearer=unauthenticated,
         no_control=no_control,
         base_agent=base_agent,
+        interaction_evidence=interaction_evidence,
     )
     for row in rows:
         print(json.dumps(row, sort_keys=True))

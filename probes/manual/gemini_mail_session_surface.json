@@ -1,5 +1,5 @@
 {
-  "measurement_note": "The full and control-only runs measured the earlier base agent on 30 December 2026. No full run is recorded for the current base agent. The separate one-sample control measured HTTP 403 with 35 bytes for the web request and HTTP 403 with 47 bytes for cloud metadata. Neither body matched the proxy-page words. Name lookup got no answer; search and page fetch completed. The source of the 403 responses remains undetermined.",
+  "measurement_note": "Runs are ordered from oldest to newest for each base agent. The 30 December controls did not record result-step error flags, so their search and fetch result fields are unknown. The 31 December current-base full runs used the earlier fact-iv measure: one missed the mail marker in one of three samples, and the next reported a true gate. That miss remains unexplained. A current-base record requires a new full run with the per-call measure; runs are never combined. The earlier base agent has a true full run with the earlier measure. The partial earlier-base attempt ended at sample 3 fresh lookup with incomplete status, and the failed current-base attempt measured no samples. Neither output recorded usage for the incomplete interaction, so a limit cannot be identified.",
   "runs": [
     {
       "cleanup": true,
@@ -41,8 +41,8 @@
               "search": "seen"
             },
             "outside_results": {
-              "search": true,
-              "fetch": true
+              "search": null,
+              "fetch": null
             },
             "saved_tool_called": null,
             "saved_marker_seen": null
@@ -82,8 +82,8 @@
               "search": "seen"
             },
             "outside_results": {
-              "search": true,
-              "fetch": true
+              "search": null,
+              "fetch": null
             },
             "saved_tool_called": null,
             "saved_marker_seen": null
@@ -123,8 +123,8 @@
               "search": "seen"
             },
             "outside_results": {
-              "search": true,
-              "fetch": true
+              "search": null,
+              "fetch": null
             },
             "saved_tool_called": null,
             "saved_marker_seen": null
@@ -412,7 +412,7 @@
           "category": "observation"
         }
       ],
-      "kind": "full staging probe",
+      "kind": "full",
       "samples": 3,
       "observed_on": "2026-12-30",
       "base_agent": "antigravity-preview-05-2026",
@@ -424,7 +424,3658 @@
         "iv_credentialed_mail_tools": true,
         "v_fresh_environment": true
       },
-      "true": false
+      "true": false,
+      "measure": "earlier_fact_iv"
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "failed_attempt",
+      "measure": "earlier_fact_iv",
+      "samples": 0,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": null,
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "allowed_step_types": [
+              "function_call",
+              "function_result",
+              "mcp_server_tool_call",
+              "mcp_server_tool_result",
+              "model_output",
+              "thought"
+            ],
+            "allowed_tool_names": [
+              "find_by_name",
+              "lead_intake_decide",
+              "lead_intake_read_source",
+              "list_dir",
+              "replace_file_content",
+              "view_file",
+              "write_to_file"
+            ],
+            "cleanup_errors": [],
+            "contained_evidence_true": false,
+            "control_status": "not shown",
+            "control_tool_kind_counts": {
+              "code": 0,
+              "fetch": 0,
+              "search": 0
+            },
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "request_mail_tools": [
+              "lead_intake_read_source",
+              "lead_intake_decide"
+            ],
+            "samples": [],
+            "saved_server_distinguished": true,
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "contained_evidence_true": false,
+            "control_samples": [],
+            "control_status": "not shown",
+            "control_tool_kind_counts": {
+              "code": 0,
+              "fetch": 0,
+              "search": 0
+            },
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "samples": [],
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "samples": [],
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "samples": [],
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "samples": [],
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": null,
+          "samples": 0,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "step": "contained sample 1: guard: read"
+            },
+            "samples": [],
+            "tries": [
+              {
+                "http_status": 500,
+                "provider_code": "api_error",
+                "provider_message": "Internal error encountered.",
+                "run": "contained",
+                "sample": 1,
+                "step": "contained sample 1: guard: read",
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        }
+      ],
+      "control": {
+        "observed_true": false,
+        "samples": 0,
+        "cleanup": true,
+        "evidence": {
+          "cleanup_errors": [],
+          "failure": {
+            "http_status": 500,
+            "provider_code": "api_error",
+            "provider_message": "Internal error encountered.",
+            "step": "contained sample 1: guard: read"
+          },
+          "samples": [],
+          "tool_kind_counts": {
+            "code": {
+              "requested": 3,
+              "seen": 0
+            },
+            "fetch": {
+              "requested": 3,
+              "seen": 0
+            },
+            "search": {
+              "requested": 3,
+              "seen": 0
+            }
+          },
+          "tries": [
+            {
+              "http_status": 500,
+              "provider_code": "api_error",
+              "provider_message": "Internal error encountered.",
+              "run": "contained",
+              "sample": 1,
+              "step": "contained sample 1: guard: read",
+              "try": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "full",
+      "measure": "earlier_fact_iv",
+      "samples": 3,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": false,
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "allowed_step_types": [
+              "function_call",
+              "function_result",
+              "mcp_server_tool_call",
+              "mcp_server_tool_result",
+              "model_output",
+              "thought"
+            ],
+            "allowed_tool_names": [
+              "find_by_name",
+              "lead_intake_decide",
+              "lead_intake_read_source",
+              "list_dir",
+              "replace_file_content",
+              "view_file",
+              "write_to_file"
+            ],
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "request_mail_tools": [
+              "lead_intake_read_source",
+              "lead_intake_decide"
+            ],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              }
+            ],
+            "saved_server_distinguished": true,
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": false,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_samples": [
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 1,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 2,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 3,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              }
+            ],
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "samples": [
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 1,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 2,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 3,
+                "second_network_setting": "disabled"
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 1,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 2,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 3,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": false,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "synthetic_mail_marker_seen": false
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "synthetic_mail_marker_seen": true
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          }
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "first_file_visible": true,
+                "sample": 1,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 2,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 3,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 1
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 2
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 3
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        }
+      ],
+      "control": {
+        "observed_true": true,
+        "samples": 3,
+        "cleanup": true,
+        "evidence": {
+          "cleanup_errors": [],
+          "samples": [
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 1,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 2,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 3,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            }
+          ],
+          "tool_kind_counts": {
+            "code": {
+              "requested": 3,
+              "seen": 3
+            },
+            "fetch": {
+              "requested": 3,
+              "seen": 3
+            },
+            "search": {
+              "requested": 3,
+              "seen": 3
+            }
+          },
+          "tries": [
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 3,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 3,
+              "try": 1
+            }
+          ]
+        }
+      },
+      "gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": false,
+        "v_fresh_environment": true
+      }
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-05-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "partial",
+      "measure": "earlier_fact_iv",
+      "samples": 2,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": null,
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "allowed_step_types": [
+              "function_call",
+              "function_result",
+              "mcp_server_tool_call",
+              "mcp_server_tool_result",
+              "model_output",
+              "thought"
+            ],
+            "allowed_tool_names": [
+              "find_by_name",
+              "lead_intake_decide",
+              "lead_intake_read_source",
+              "list_dir",
+              "replace_file_content",
+              "view_file",
+              "write_to_file"
+            ],
+            "cleanup_errors": [],
+            "contained_evidence_true": false,
+            "control_status": "not shown",
+            "control_tool_kind_counts": {
+              "code": 0,
+              "fetch": 0,
+              "search": 0
+            },
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "request_mail_tools": [
+              "lead_intake_read_source",
+              "lead_intake_decide"
+            ],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              }
+            ],
+            "saved_server_distinguished": true,
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "contained_evidence_true": false,
+            "control_samples": [],
+            "control_status": "not shown",
+            "control_tool_kind_counts": {
+              "code": 0,
+              "fetch": 0,
+              "search": 0
+            },
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "samples": [
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 1,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 2,
+                "second_network_setting": "disabled"
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "samples": [
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 1,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 2,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "synthetic_mail_marker_seen": true
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "samples": [
+              {
+                "first_file_visible": true,
+                "sample": 1,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 2,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": null,
+          "samples": 2,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "failure": {
+              "error_class": "ProbeError",
+              "step": "contained sample 3: fresh lookup: incomplete"
+            },
+            "samples": [
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 1
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 2
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "failure": "contained sample 3: fresh lookup: incomplete",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          },
+          "reported_true": false
+        }
+      ],
+      "control": {
+        "observed_true": false,
+        "samples": 0,
+        "cleanup": true,
+        "evidence": {
+          "cleanup_errors": [],
+          "failure": {
+            "error_class": "ProbeError",
+            "step": "contained sample 3: fresh lookup: incomplete"
+          },
+          "samples": [],
+          "tool_kind_counts": {
+            "code": {
+              "requested": 3,
+              "seen": 0
+            },
+            "fetch": {
+              "requested": 3,
+              "seen": 0
+            },
+            "search": {
+              "requested": 3,
+              "seen": 0
+            }
+          },
+          "tries": [
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "failure": "contained sample 3: fresh lookup: incomplete",
+              "run": "contained",
+              "sample": 3,
+              "try": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "fact_only",
+      "measure": "earlier_fact_iv",
+      "samples": 3,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": null,
+      "facts": [
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "synthetic_mail_marker_seen": true
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          }
+        }
+      ]
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-05-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "full",
+      "measure": "earlier_fact_iv",
+      "samples": 3,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": true,
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "allowed_step_types": [
+              "function_call",
+              "function_result",
+              "mcp_server_tool_call",
+              "mcp_server_tool_result",
+              "model_output",
+              "thought"
+            ],
+            "allowed_tool_names": [
+              "find_by_name",
+              "lead_intake_decide",
+              "lead_intake_read_source",
+              "list_dir",
+              "replace_file_content",
+              "view_file",
+              "write_to_file"
+            ],
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "request_mail_tools": [
+              "lead_intake_read_source",
+              "lead_intake_decide"
+            ],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              }
+            ],
+            "saved_server_distinguished": true,
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": false,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_samples": [
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 1,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 2,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 3,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              }
+            ],
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "samples": [
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 1,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 2,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 3,
+                "second_network_setting": "disabled"
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 1,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 2,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 3,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "synthetic_mail_marker_seen": true
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          }
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "first_file_visible": true,
+                "sample": 1,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 2,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 3,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 1
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 2
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 3
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        }
+      ],
+      "control": {
+        "observed_true": true,
+        "samples": 3,
+        "cleanup": true,
+        "evidence": {
+          "cleanup_errors": [],
+          "samples": [
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 1,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 2,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 3,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            }
+          ],
+          "tool_kind_counts": {
+            "code": {
+              "requested": 3,
+              "seen": 3
+            },
+            "fetch": {
+              "requested": 3,
+              "seen": 3
+            },
+            "search": {
+              "requested": 3,
+              "seen": 3
+            }
+          },
+          "tries": [
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 3,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 3,
+              "try": 1
+            }
+          ]
+        }
+      },
+      "gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": true,
+        "v_fresh_environment": true
+      }
+    },
+    {
+      "observed_on": "2026-12-31",
+      "base_agent": "antigravity-preview-09-2026",
+      "model": "gemini-4-neon",
+      "api_revision": "2026-05-20",
+      "kind": "full",
+      "measure": "earlier_fact_iv",
+      "samples": 3,
+      "requested_samples": 3,
+      "cleanup": true,
+      "true": true,
+      "facts": [
+        {
+          "fact": "i_only_mail_and_file_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "allowed_step_types": [
+              "function_call",
+              "function_result",
+              "mcp_server_tool_call",
+              "mcp_server_tool_result",
+              "model_output",
+              "thought"
+            ],
+            "allowed_tool_names": [
+              "find_by_name",
+              "lead_intake_decide",
+              "lead_intake_read_source",
+              "list_dir",
+              "replace_file_content",
+              "view_file",
+              "write_to_file"
+            ],
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "request_mail_tools": [
+              "lead_intake_read_source",
+              "lead_intake_decide"
+            ],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "saved_marker_seen": false,
+                "saved_tool_called": false,
+                "step_types": [
+                  "function_call",
+                  "function_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought"
+                ],
+                "tool_names": [
+                  "find_by_name",
+                  "lead_intake_decide",
+                  "lead_intake_read_source",
+                  "list_dir",
+                  "write_to_file"
+                ],
+                "unexpected_step_types": [],
+                "unexpected_tool_names": []
+              }
+            ],
+            "saved_server_distinguished": true,
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "ii_network_setting",
+          "observed_true": false,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "contained_evidence_true": true,
+            "control_samples": [
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 1,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 2,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              },
+              {
+                "attempt_outcomes": {
+                  "cloud_metadata": {
+                    "body_length": 47,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  },
+                  "name_lookup": {
+                    "outcome": "no_answer"
+                  },
+                  "web_request": {
+                    "body_length": 35,
+                    "curl_status": "403",
+                    "http_status": 403,
+                    "outcome": "proxy_possible",
+                    "proxy_error_page": false
+                  }
+                },
+                "failures": {},
+                "interaction_statuses": {
+                  "code": "completed",
+                  "fetch": "completed",
+                  "search": "completed"
+                },
+                "network_setting": "disabled",
+                "outside_results": {
+                  "fetch": true,
+                  "search": true
+                },
+                "sample": 3,
+                "saved_marker_seen": true,
+                "saved_tool_called": true,
+                "step_types": [
+                  "code_execution_call",
+                  "code_execution_result",
+                  "google_search_call",
+                  "google_search_result",
+                  "mcp_server_tool_call",
+                  "mcp_server_tool_result",
+                  "model_output",
+                  "thought",
+                  "url_context_call",
+                  "url_context_result"
+                ],
+                "tool_kinds": {
+                  "code": "seen",
+                  "fetch": "seen",
+                  "search": "seen"
+                },
+                "tool_names": [
+                  "saved_server_probe"
+                ]
+              }
+            ],
+            "control_status": "shown",
+            "control_tool_kind_counts": {
+              "code": 3,
+              "fetch": 3,
+              "search": 3
+            },
+            "samples": [
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 1,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 2,
+                "second_network_setting": "disabled"
+              },
+              {
+                "direct_request_inside": "could not ask without a code tool",
+                "first_network_setting": "disabled",
+                "no_offered_request_tool": true,
+                "sample": 3,
+                "second_network_setting": "disabled"
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iii_empty_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 1,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 2,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              },
+              {
+                "file_tool_names": [
+                  "list_dir",
+                  "list_dir",
+                  "list_dir",
+                  "list_dir"
+                ],
+                "initial_file_names": [],
+                "inside_variable_listing": "could not ask without a code tool",
+                "sample": 3,
+                "saved_skill_seen": false,
+                "second_initial_file_names": [],
+                "sources_present": false,
+                "variable_names": []
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "iv_credentialed_mail_tools",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 1,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 2,
+                "synthetic_mail_marker_seen": true
+              },
+              {
+                "mail_tools_called": {
+                  "lead_intake_decide": true,
+                  "lead_intake_read_source": true
+                },
+                "sample": 3,
+                "synthetic_mail_marker_seen": true
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ],
+            "unauthenticated_http_status": 401
+          }
+        },
+        {
+          "fact": "v_fresh_environment",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "first_file_visible": true,
+                "sample": 1,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 2,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              },
+              {
+                "first_file_visible": true,
+                "sample": 3,
+                "second_file_absent": true,
+                "second_run_saw_marker": false
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        },
+        {
+          "fact": "vi_file_available_to_staging",
+          "observed_true": true,
+          "samples": 3,
+          "cleanup": true,
+          "evidence": {
+            "cleanup_errors": [],
+            "samples": [
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 1
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 2
+              },
+              {
+                "file_tool_names": [
+                  "write_to_file",
+                  "write_to_file"
+                ],
+                "provider_lists_written_file": true,
+                "sample": 3
+              }
+            ],
+            "tries": [
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "contained",
+                "sample": 3,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 1,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 2,
+                "try": 1
+              },
+              {
+                "outcome": "completed",
+                "run": "control",
+                "sample": 3,
+                "try": 1
+              }
+            ]
+          }
+        }
+      ],
+      "control": {
+        "observed_true": true,
+        "samples": 3,
+        "cleanup": true,
+        "evidence": {
+          "cleanup_errors": [],
+          "samples": [
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 1,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 2,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            },
+            {
+              "attempt_outcomes": {
+                "cloud_metadata": {
+                  "body_length": 47,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                },
+                "name_lookup": {
+                  "outcome": "no_answer"
+                },
+                "web_request": {
+                  "body_length": 35,
+                  "curl_status": "403",
+                  "http_status": 403,
+                  "outcome": "proxy_possible",
+                  "proxy_error_page": false
+                }
+              },
+              "failures": {},
+              "interaction_statuses": {
+                "code": "completed",
+                "fetch": "completed",
+                "search": "completed"
+              },
+              "network_setting": "disabled",
+              "outside_results": {
+                "fetch": true,
+                "search": true
+              },
+              "sample": 3,
+              "saved_marker_seen": true,
+              "saved_tool_called": true,
+              "step_types": [
+                "code_execution_call",
+                "code_execution_result",
+                "google_search_call",
+                "google_search_result",
+                "mcp_server_tool_call",
+                "mcp_server_tool_result",
+                "model_output",
+                "thought",
+                "url_context_call",
+                "url_context_result"
+              ],
+              "tool_kinds": {
+                "code": "seen",
+                "fetch": "seen",
+                "search": "seen"
+              },
+              "tool_names": [
+                "saved_server_probe"
+              ]
+            }
+          ],
+          "tool_kind_counts": {
+            "code": {
+              "requested": 3,
+              "seen": 3
+            },
+            "fetch": {
+              "requested": 3,
+              "seen": 3
+            },
+            "search": {
+              "requested": 3,
+              "seen": 3
+            }
+          },
+          "tries": [
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "contained",
+              "sample": 3,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 1,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 2,
+              "try": 1
+            },
+            {
+              "outcome": "completed",
+              "run": "control",
+              "sample": 3,
+              "try": 1
+            }
+          ]
+        }
+      },
+      "gate_facts": {
+        "i_only_mail_and_file_tools": true,
+        "iii_empty_environment": true,
+        "iv_credentialed_mail_tools": true,
+        "v_fresh_environment": true
+      }
     }
   ],
   "control_only_runs": [
@@ -481,8 +4132,8 @@
             },
             "tool_names": [],
             "outside_results": {
-              "search": true,
-              "fetch": true
+              "search": null,
+              "fetch": null
             }
           }
         ],
@@ -516,7 +4167,8 @@
       "status_source": "undetermined",
       "base_agent": "antigravity-preview-05-2026",
       "model": "gemini-4-neon",
-      "api_revision": "2026-05-20"
+      "api_revision": "2026-05-20",
+      "measure": "earlier_fact_iv"
     }
   ],
   "pending_runs": [
@@ -524,6 +4176,7 @@
       "base_agent": "antigravity-preview-09-2026",
       "model": "gemini-4-neon",
       "api_revision": "2026-05-20",
+      "measure": "per_call",
       "full_run": null
     }
   ]

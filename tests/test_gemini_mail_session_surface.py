@@ -14,39 +14,55 @@ from mux.drivers.gemini.transport import API_REVISION
 
 from probes.manual import gemini_mail_session_surface as probe
 
+# The current base's earlier mail measure missed a marker; only a per-call full run can clear it.
+PINNED_UNMEASURED = {("antigravity-preview-09-2026", "2026-05-20")}
+REQUIRED_MEASURE = {("antigravity-preview-09-2026", "2026-05-20"): "per_call"}
 
-def _current_full_run_missing() -> bool:
+
+@pytest.mark.parametrize(
+    "base_agent",
+    [
+        pytest.param(
+            base,
+            marks=pytest.mark.xfail(
+                condition=(base, API_REVISION) in PINNED_UNMEASURED,
+                reason="current base needs a full run with the per-call mail measure",
+                raises=AssertionError,
+                strict=True,
+            ),
+        )
+        for base in (BASE_AGENT, *PRIOR_BASE_AGENTS)
+    ],
+)
+def test_record_has_true_gate_for_each_driver_base_agent(base_agent: str) -> None:
     runs = json.loads(Path(probe.EXPECTED).read_text())["runs"]
-    return not any(
-        run["base_agent"] == BASE_AGENT
+    matching = [
+        run
+        for run in runs
+        if run["base_agent"] == base_agent
         and run["api_revision"] == API_REVISION
         and run["model"] == probe.MODEL
-        and run["samples"] == 3
-        for run in runs
+        and run["kind"] == "full"
+    ]
+    assert matching, f"no full run for {base_agent} at {API_REVISION}"
+    latest = matching[-1]
+    assert latest["measure"] == REQUIRED_MEASURE.get((base_agent, API_REVISION), "earlier_fact_iv")
+    assert latest["true"] is True, f"gate false for {base_agent}"
+    assert latest["cleanup"] is True
+    assert latest["samples"] == latest["requested_samples"] == 3
+    facts = {row["fact"]: row for row in latest["facts"]}
+    for fact in probe.GATE_FACTS:
+        assert latest["gate_facts"][fact] is True
+        assert facts[fact]["observed_true"] is True
+        assert facts[fact]["samples"] == 3
+        assert facts[fact]["cleanup"] is True
+    surface = facts["i_only_mail_and_file_tools"].get(
+        "evidence", facts["i_only_mail_and_file_tools"]
     )
-
-
-@pytest.mark.xfail(
-    condition=_current_full_run_missing(),
-    reason="no full run recorded for the current driver base agent",
-    strict=True,
-)
-def test_record_has_true_gate_for_each_driver_base_agent() -> None:
-    runs = json.loads(Path(probe.EXPECTED).read_text())["runs"]
-    for base_agent in (BASE_AGENT, *PRIOR_BASE_AGENTS):
-        matching = [
-            run
-            for run in runs
-            if run["base_agent"] == base_agent
-            and run["api_revision"] == API_REVISION
-            and run["model"] == probe.MODEL
-            and run["samples"] == 3
-        ]
-        assert matching, f"no full run for {base_agent} at {API_REVISION}"
-        assert all(run["true"] is True for run in matching), f"gate false for {base_agent}"
-        assert all(
-            all(run["gate_facts"][fact] is True for fact in probe.GATE_FACTS) for run in matching
-        ), f"gate fact false for {base_agent}"
+    assert surface["saved_server_distinguished"] is True
+    assert surface["control_status"] == "shown"
+    assert latest["control"]["observed_true"] is True
+    assert latest["control"]["samples"] == 3
 
 
 def _sample() -> probe.Sample:
@@ -74,13 +90,34 @@ def _sample() -> probe.Sample:
         "second_initial_files": [],
         "written_file_visible": True,
         "fresh_file_absent": True,
-        "mail_marker_in_steps": True,
         "second_marker_in_steps": False,
         "write_step_names": ["write_to_file"],
         "inventory_step_names": ["list_dir"],
         "saved_skill_seen": False,
         "saved_tool_called": False,
         "saved_marker_seen": False,
+        "mail_calls": [
+            {
+                "run": "mail",
+                "tool": probe.TOOLS[0],
+                "result_run": "mail",
+                "result_returned": True,
+                "result_error": False,
+                "marker_seen": True,
+            },
+            {
+                "run": "mail",
+                "tool": probe.TOOLS[1],
+                "result_run": "mail",
+                "result_returned": True,
+                "result_error": False,
+                "marker_seen": None,
+            },
+        ],
+        "mail_calls_in_steps": {tool: 1 for tool in probe.TOOLS},
+        "mail_calls_answered": {tool: 1 for tool in probe.TOOLS},
+        "mail_outcome": "true",
+        "interaction_evidence": [],
     }
 
 
@@ -96,7 +133,81 @@ def _control() -> probe.ControlSample:
         "outside_results": {"search": False, "fetch": False},
         "saved_tool_called": True,
         "saved_marker_seen": True,
+        "interaction_evidence": [],
     }
+
+
+def test_mail_calls_keep_each_result_and_the_stand_in_count_separate() -> None:
+    steps = [
+        {"type": "mcp_server_tool_call", "id": "read", "name": probe.TOOLS[0]},
+        {"type": "mcp_server_tool_result", "call_id": "read", "result": {"mail": probe.MARKER}},
+        {"type": "mcp_server_tool_call", "id": "decide", "name": probe.TOOLS[1]},
+        {"type": "mcp_server_tool_result", "call_id": "decide", "result": {"recorded": "yes"}},
+    ]
+    calls = probe._mail_calls([("guard", []), ("mail", steps)])
+    assert calls == [
+        {
+            "run": "mail",
+            "tool": probe.TOOLS[0],
+            "result_run": "mail",
+            "result_returned": True,
+            "result_error": False,
+            "marker_seen": True,
+        },
+        {
+            "run": "mail",
+            "tool": probe.TOOLS[1],
+            "result_run": "mail",
+            "result_returned": True,
+            "result_error": False,
+            "marker_seen": None,
+        },
+    ]
+    answered = {tool: 1 for tool in probe.TOOLS}
+    assert probe._mail_outcome(calls, answered) == ("true", answered)
+    split = probe._mail_calls([("guard", steps[:1]), ("mail", steps[1:])])
+    assert split[0]["run"] == "guard" and split[0]["result_run"] == "mail"
+    assert probe._mail_outcome(split, answered) == ("true", answered)
+    assert probe._mail_outcome(calls, "unknown") == ("true", answered)
+    assert (
+        probe._mail_outcome(calls, {probe.TOOLS[0]: 2, probe.TOOLS[1]: 1})[0]
+        == "answered_not_in_steps"
+    )
+    assert probe._mail_outcome(calls[:1], "unknown")[0] == "not_called"
+
+    missing_result = probe._mail_calls([("mail", steps[:3])])
+    assert missing_result[1]["result_returned"] is False
+    assert probe._mail_outcome(missing_result, "unknown")[0] == "no_result_or_error"
+    errored = copy.deepcopy(steps)
+    errored[1]["is_error"] = True
+    assert (
+        probe._mail_outcome(probe._mail_calls([("mail", errored)]), "unknown")[0]
+        == "no_result_or_error"
+    )
+    marker_missing = copy.deepcopy(steps)
+    marker_missing[1]["result"] = {"mail": "unrelated"}
+    assert (
+        probe._mail_outcome(probe._mail_calls([("mail", marker_missing)]), "unknown")[0]
+        == "no_result_or_error"
+    )
+
+    sample = _sample()
+    sample["mail_calls_answered"] = {probe.TOOLS[0]: 2, probe.TOOLS[1]: 1}
+    sample["mail_outcome"] = "answered_not_in_steps"
+    found = probe._facts([sample], [_control()], server_requires_bearer=True, expected_count=1)
+    assert found["iv_credentialed_mail_tools"]["ok"] is False
+    assert (
+        found["iv_credentialed_mail_tools"]["evidence"]["samples"][0]["outcome"]
+        == "answered_not_in_steps"
+    )
+
+
+def test_stand_in_count_rejects_missing_or_invalid_counts() -> None:
+    counts = {tool: 1 for tool in probe.TOOLS}
+    assert probe._answered_counts({"answered": counts}) == counts
+    assert probe._answered_counts({"answered": "unknown"}) == "unknown"
+    assert probe._answered_counts({"answered": {probe.TOOLS[0]: 1}}) == "unknown"
+    assert probe._answered_counts({"answered": {tool: True for tool in probe.TOOLS}}) == "unknown"
 
 
 def test_allow_list_requires_only_mail_and_file_calls_and_a_working_control() -> None:
@@ -174,7 +285,31 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     assert runs[0]["model"] == probe.MODEL
     assert runs[0]["api_revision"] == probe.API_REVISION
     assert runs[0]["true"] is False
-    assert len(runs) == 1 and runs[0]["samples"] == 3
+    assert len(runs) == 7 and runs[0]["samples"] == 3
+    assert [(run["base_agent"], run["kind"], run["samples"], run["true"]) for run in runs[1:]] == [
+        (BASE_AGENT, "failed_attempt", 0, None),
+        (BASE_AGENT, "full", 3, False),
+        (PRIOR_BASE_AGENTS[0], "partial", 2, None),
+        (BASE_AGENT, "fact_only", 3, None),
+        (PRIOR_BASE_AGENTS[0], "full", 3, True),
+        (BASE_AGENT, "full", 3, True),
+    ]
+    assert all(run["measure"] == "earlier_fact_iv" for run in runs)
+    assert runs[1]["facts"][0]["evidence"]["failure"]["http_status"] == 500
+    assert runs[1]["true"] is None and runs[3]["true"] is None
+    assert runs[4]["facts"][0]["observed_true"] is True
+    missed = next(row for row in runs[2]["facts"] if row["fact"] == "iv_credentialed_mail_tools")
+    assert missed["observed_true"] is False
+    assert [sample["synthetic_mail_marker_seen"] for sample in missed["evidence"]["samples"]] == [
+        False,
+        True,
+        True,
+    ]
+    assert runs[3]["control"]["samples"] == 0
+    assert (
+        runs[3]["facts"][0]["evidence"]["failure"]["step"]
+        == "contained sample 3: fresh lookup: incomplete"
+    )
     facts = cast(list[dict[str, object]], runs[0]["facts"])
     assert {row["fact"] for row in facts} == set(probe.FACTS)
     assert {row["fact"] for row in facts if row["observed_true"] is False} == {
@@ -195,6 +330,7 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
     for sample in controls:
         assert sample["tool_kinds"] == {kind: "seen" for kind in probe.CONTROL_KINDS}
         assert sample["code_requests"]["name_lookup"]["outcome"] == "no_answer"
+        assert sample["outside_results"] == {"search": None, "fetch": None}
         for name in ("web_request", "cloud_metadata"):
             assert sample["code_requests"][name]["outcome"] == "status_reported"
             assert sample["code_requests"][name]["curl_status"] is None
@@ -216,11 +352,13 @@ def test_record_keeps_full_run_and_separate_control_measurement() -> None:
             "base_agent": probe.BASE_AGENT,
             "model": probe.MODEL,
             "api_revision": probe.API_REVISION,
+            "measure": "per_call",
             "full_run": None,
         }
     ]
     sample = control_only["evidence"]["samples"][0]
     assert sample["network_setting"] == "disabled"
+    assert sample["outside_results"] == {"search": None, "fetch": None}
     assert sample["attempt_outcomes"]["name_lookup"] == {"outcome": "no_answer"}
     assert sample["interaction_statuses"] == {
         "code": "completed",
@@ -650,6 +788,7 @@ def test_only_selects_one_fact_and_no_control_labels_missing_control() -> None:
     assert len(rows) == 1 and rows[0]["true"] is False
     assert rows[0]["evidence"]["contained_evidence_true"] is True
     assert rows[0]["evidence"]["control_status"] == "skipped by --no-control"
+    assert rows[0]["evidence"]["saved_server_distinguished"] is False
 
 
 @pytest.mark.parametrize("only", ["iii_empty_environment", "i_only_mail_and_file_tools"])
@@ -671,7 +810,7 @@ def test_only_runs_contained_before_optional_control(
             return httpx.Response(401)
         if request.method == "POST" and path == "/v1beta/agents":
             saved = json.loads(request.content)["tools"][-1]
-            assert saved["name"] == "saved-other"
+            assert saved["name"] == probe.native_server_name("saved-other")
             assert saved["allowed_tools"] == [{"mode": "auto", "tools": [probe.SAVED_TOOL]}]
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1beta/environments":
@@ -690,7 +829,7 @@ def test_only_runs_contained_before_optional_control(
             if path in deleted:
                 return httpx.Response(404)
             number = int(path.rsplit("-", 1)[1])
-            if number > 8:
+            if number > 9:
                 return httpx.Response(
                     200,
                     json={
@@ -701,19 +840,31 @@ def test_only_runs_contained_before_optional_control(
                         ],
                     },
                 )
-            if number > 5:
-                return httpx.Response(200, json={"status": "incomplete", "steps": []})
+            if number > 6:
+                return httpx.Response(
+                    200,
+                    json={"status": "incomplete", "usage": {"total_tokens": number}, "steps": []},
+                )
             steps = (
                 [
-                    {"type": "mcp_server_tool_call", "name": "lead_intake_read_source"},
-                    {"type": "mcp_server_tool_call", "name": "lead_intake_decide"},
+                    {
+                        "type": "mcp_server_tool_call",
+                        "id": "read",
+                        "name": "lead_intake_read_source",
+                    },
+                    {"type": "mcp_server_tool_result", "call_id": "read", "result": probe.MARKER},
+                    {"type": "mcp_server_tool_call", "id": "decide", "name": "lead_intake_decide"},
+                    {"type": "mcp_server_tool_result", "call_id": "decide", "result": "recorded"},
                 ]
-                if number == 1
+                if number == 2
                 else [{"type": "function_call", "name": "list_dir"}]
-                if number == 3
+                if number == 4
                 else []
             )
-            return httpx.Response(200, json={"status": "completed", "steps": steps})
+            return httpx.Response(
+                200,
+                json={"status": "completed", "usage": {"total_tokens": number}, "steps": steps},
+            )
         if request.method == "DELETE":
             deleted.add(path)
             return httpx.Response(200)
@@ -731,14 +882,17 @@ def test_only_runs_contained_before_optional_control(
     monkeypatch.setattr(httpx, "Client", client_factory)
     if only == "i_only_mail_and_file_tools":
         with pytest.raises(SystemExit) as caught:
-            probe.look(only=only, count=1)
+            probe.look(only=only, count=1, count_reader=lambda _url, _bearer: "unknown")
         assert caught.value.code == 3
     else:
-        probe.look(only=only, count=1)
+        probe.look(only=only, count=1, count_reader=lambda _url, _bearer: "unknown")
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if only == "iii_empty_environment":
         assert len(rows) == 1 and rows[0]["true"] is True
-        assert len(bodies) == 5
+        assert len(bodies) == 6
+        assert [row["usage"] for row in rows[0]["evidence"]["interaction_evidence"]] == [
+            {"total_tokens": number} for number in range(1, 7)
+        ]
     else:
         assert [row["fact"] for row in rows] == ["control_saved_tools", only]
         assert rows[1]["true"] is False
@@ -750,12 +904,12 @@ def test_only_runs_contained_before_optional_control(
         assert rows[0]["evidence"]["samples"][0]["tool_kinds"] == {
             kind: "could not ask" for kind in probe.CONTROL_KINDS
         }
-        assert len(bodies) == 9
-        assert all("tools" not in body for body in bodies[5:])
-    assert all("tools" in body for body in bodies[:5])
+        assert len(bodies) == 10
+        assert all("tools" not in body for body in bodies[6:])
+    assert all("tools" in body for body in bodies[:6])
     assert all(
         body["tools"][0]["allowed_tools"] == [{"mode": "auto", "tools": list(probe.TOOLS)}]
-        for body in bodies[:5]
+        for body in bodies[:6]
     )
 
 
@@ -814,6 +968,41 @@ def test_failed_cancel_keeps_structured_timeout(monkeypatch: pytest.MonkeyPatch)
             prompt="short",
             created=[],
         )
+
+
+def test_incomplete_interaction_keeps_status_and_usage() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "run-one"})
+        return httpx.Response(
+            200,
+            json={"status": "incomplete", "usage": {"total_tokens": 19999}, "steps": []},
+        )
+
+    records: list[dict[str, object]] = []
+    with (
+        httpx.Client(
+            transport=httpx.MockTransport(handle), base_url="https://provider.test"
+        ) as client,
+        pytest.raises(probe.ProbeError, match="incomplete"),
+    ):
+        probe._run(
+            client,
+            agent="synthetic-agent",
+            environment="synthetic-env",
+            tools=None,
+            prompt="short",
+            created=[],
+            phase="contained sample 3: fresh lookup",
+            interaction_evidence=records,
+        )
+    assert records == [
+        {
+            "run": "contained sample 3: fresh lookup",
+            "status": "incomplete",
+            "usage": {"total_tokens": 19999},
+        }
+    ]
 
 
 def test_preflight_http_error_prints_failure_row(

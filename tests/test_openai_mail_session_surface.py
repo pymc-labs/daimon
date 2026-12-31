@@ -9,11 +9,15 @@ from probes.manual import openai_mail_session_surface as probe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_delete_status", [204, 500])
+@pytest.mark.parametrize(
+    ("session_delete_status", "allowed_tools_returned"),
+    [(204, True), (500, True), (204, False)],
+)
 async def test_probe_sends_beta_header_and_deletes_agent_after_session(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     session_delete_status: int,
+    allowed_tools_returned: bool,
 ) -> None:
     monkeypatch.setenv("DAIMON_TEST_OPENAI_API_KEY", "synthetic-key")
     seen: list[tuple[str, str]] = []
@@ -36,7 +40,11 @@ async def test_probe_sends_beta_header_and_deletes_agent_after_session(
             assert body["agent_id"] == "agent-one"
             assert body["agent"]["tools"][0]["allowed_tools"] == ["read_mail", "decide_mail"]
             session_tools = body["agent"]["tools"]
-            return httpx.Response(200, json={"id": "session-one", "agent": body["agent"]})
+            if not allowed_tools_returned:
+                session_tools = [{**session_tools[0], "allowed_tools": None}]
+            return httpx.Response(
+                200, json={"id": "session-one", "agent": {"tools": session_tools}}
+            )
         if request.method == "GET" and path == "/v1/agents/sessions/session-one":
             return httpx.Response(
                 200,
@@ -63,6 +71,9 @@ async def test_probe_sends_beta_header_and_deletes_agent_after_session(
     if session_delete_status == 500:
         with pytest.raises(httpx.HTTPStatusError):
             await probe.look()
+    elif not allowed_tools_returned:
+        with pytest.raises(AssertionError):
+            await probe.look()
     else:
         await probe.look()
     assert seen == [
@@ -73,5 +84,7 @@ async def test_probe_sends_beta_header_and_deletes_agent_after_session(
         ("DELETE", "/v1/agents/agent-one"),
     ]
     assert capsys.readouterr().out == (
-        "Session restricted to one server and two tools.\n" if session_delete_status == 204 else ""
+        "Session restricted to one server and two tools.\n"
+        if session_delete_status == 204 and allowed_tools_returned
+        else ""
     )

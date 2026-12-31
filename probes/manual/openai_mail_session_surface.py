@@ -80,6 +80,10 @@ async def look() -> None:
             found = response.json()
             assert found["agent"]["tools"] == cast(dict[str, object], session["agent"])["tools"]
             assert [tool["server_label"] for tool in found["agent"]["tools"]] == ["mail"]
+            assert found["agent"]["tools"][0].get("allowed_tools") == [
+                "read_mail",
+                "decide_mail",
+            ]
             assert found["environment"].get("skills", []) == []
         finally:
             try:
