@@ -874,3 +874,66 @@ async def test_copy_deployment_requires_checked_store_evidence(
     else:
         assert source_requests == ["list", "list", "fetch"]
         assert set(state.stores) == {copied.id}
+
+
+async def test_copy_deployment_copies_a_repeated_listed_store_once() -> None:
+    from daimon.core.workspace_move_copy import copy_deployment
+    from mux.testing.drivers.anthropic.ma import combine_handlers
+
+    source_state, target_state = FakeMemoryStoreState(), FakeMemoryStoreState()
+    source_memory = make_fake_memory_store_handler(source_state)
+    target_memory = make_fake_memory_store_handler(target_state)
+    routes = MARouter()
+    routes.add_agent_list()
+    routes.add_environment_list()
+    routes.add("GET", r"/v1/skills", lambda _request, _match: list_response([]))
+    pages: list[str | None] = []
+    creates: list[str] = []
+    mappings: dict[str, WorkspaceMoveMapRow] = {}
+
+    def source(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/memory_stores":
+            cursor = request.url.params.get("page")
+            pages.append(cursor)
+            stores = list(source_state.stores.values())
+            if cursor is None:
+                return httpx.Response(200, json={"data": stores, "next_page": "second"})
+            return list_response(stores)
+        return source_memory(request)
+
+    def target(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/memory_stores":
+            creates.append(request.url.path)
+        return target_memory(request)
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        mappings[row.old_id] = row
+
+    async with (
+        build_fake_anthropic(combine_handlers(source, routes.dispatch)) as native_source,
+        build_fake_anthropic(combine_handlers(target, routes.dispatch)) as native_target,
+    ):
+        store = await native_source.beta.memory_stores.create(
+            name="SOURCE", metadata={"daimon_tenant": TENANT}
+        )
+
+        async def run() -> CopyReport:
+            _, report = await copy_deployment(
+                Workspace.of(native_source),
+                Workspace.of(native_target),
+                tenant_ids={TENANT},
+                referenced_ids=[],
+                copies=list(mappings.values()),
+                record=record,
+                progress=lambda _: None,
+            )
+            return report
+
+        assert (await run()).created == {"memory_store": 1}
+        assert creates == ["/v1/memory_stores"]
+        assert len(mappings) == 1
+        assert list(mappings) == [store.id]
+        assert list(target_state.stores) == [mappings[store.id].new_id]
+        assert (await run()).unchanged == {"memory_store": 1}
+        assert creates == ["/v1/memory_stores"]
+        assert pages == [None, "second", None, "second"]

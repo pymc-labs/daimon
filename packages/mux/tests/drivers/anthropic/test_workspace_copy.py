@@ -455,3 +455,65 @@ async def test_memory_delete_requires_exact_raw_confirmation(
         result = await AnthropicWorkspaceCopy(client).delete_memory_store(MOVE, "memstore_1")
     assert result.confirmed is confirmed
     assert result.transmission_confirmed is transmitted
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+async def test_memory_listing_checks_repeated_store_across_pages(conflicting: bool) -> None:
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    pages: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        cursor = request.url.params.get("page")
+        pages.append(cursor)
+        store = {
+            "id": "memstore_1",
+            "type": "memory_store",
+            "metadata": {"owner": "second" if conflicting and cursor else "first"},
+        }
+        if cursor is None:
+            return _reply({"data": [store], "next_page": "second"})
+        return _reply({"data": [store]})
+
+    async with build_fake_anthropic(handler) as client:
+        result = await AnthropicWorkspaceCopy(client).list_memory_stores(
+            MOVE, include_archived=True
+        )
+    assert pages == [None, "second"]
+    if conflicting:
+        assert result is None
+    else:
+        assert result is not None
+        assert len(result) == 1
+        assert result[0] == {
+            "id": "memstore_1",
+            "type": "memory_store",
+            "metadata": {"owner": "first"},
+        }
+
+
+async def test_memory_delete_ignores_overflowing_retry_dates() -> None:
+    from mux.drivers.anthropic import MemoryStoreDeleteAttempt, retry_after_from_headers
+    from mux.state.mutation_retry import MutationFailure
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+    malformed = "Wed, 01 Jan 3000000000 08:00:00 GMT"
+    expected = MemoryStoreDeleteAttempt(
+        confirmed=False,
+        transmission_confirmed=True,
+        failure=MutationFailure("rejected", retryable=False, reason="http_409"),
+        retry_after_s=None,
+        in_use=False,
+    )
+    for headers in ({}, {"Date": malformed}):
+        async with build_fake_anthropic(
+            lambda _, headers=headers: httpx.Response(
+                409, headers=headers, json={"type": "error", "error": {"type": "conflict_error"}}
+            )
+        ) as client:
+            assert (
+                await AnthropicWorkspaceCopy(client).delete_memory_store(MOVE, "memstore_1")
+                == expected
+            )
+    assert retry_after_from_headers(httpx.Headers({"Date": malformed})) is None
+    assert retry_after_from_headers(httpx.Headers({"Retry-After": malformed})) is None

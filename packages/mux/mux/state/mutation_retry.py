@@ -197,7 +197,7 @@ def parse_retry_after(headers: Mapping[str, str], *, now: datetime) -> float | N
         return max(seconds, 0.0)
     try:
         when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)

@@ -206,7 +206,7 @@ def _server_now(headers: httpx.Headers) -> datetime:
         return datetime.now(UTC)
     try:
         parsed = cast(datetime, email.utils.parsedate_to_datetime(date))
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):
         return datetime.now(UTC)
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 

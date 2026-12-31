@@ -733,9 +733,17 @@ async def test_repeated_listing_id_is_fetched_once_or_refused(
     await db_session.commit()
     path = tmp_path / "approved.json"
     if conflicting:
-        with pytest.raises(PurgeRefused, match="repeated an id"):
+        with pytest.raises(PurgeRefused, match=r"^The provider listing failed\."):
             await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
         assert state.delete_calls == []
+        assert store.id in state.stores
+        async with db_session_factory() as session:
+            assert (
+                await session.scalar(
+                    select(WorkspaceMoveMap.new_id).where(WorkspaceMoveMap.new_id == store.id)
+                )
+                == store.id
+            )
     else:
         report = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
         assert report["stores"][0]["deletable_by_move"] == 1
@@ -2296,3 +2304,142 @@ async def test_apply_removes_own_store_and_leaves_misplaced_file_for_review(
     assert result["own_files"] == 0
     assert result["misplaced_files"] == 1
     assert result["review_stores"] == 1
+
+
+@pytest.mark.asyncio
+async def test_purge_pacing_ignores_overflowing_server_date(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.cli.commands.memory_purge import (  # pyright: ignore[reportPrivateUsage]
+        _Provider,  # pyright: ignore[reportPrivateUsage]
+    )
+    from mux.drivers.anthropic import MemoryStoreDeleteAttempt
+    from mux.state.mutation_retry import MutationFailure
+
+    requests: list[tuple[str, str]] = []
+
+    def delete_refused(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(
+            409,
+            headers={"Date": "Wed, 01 Jan 3000000000 08:00:00 GMT"},
+            json={"type": "error", "error": {"type": "conflict_error"}},
+        )
+
+    rt = _runtime(db_session_factory, FakeMemoryStoreState(), delete_refused)
+    assert await _Provider(rt).delete("memstore_1") == MemoryStoreDeleteAttempt(
+        confirmed=False,
+        transmission_confirmed=True,
+        failure=MutationFailure("rejected", retryable=False, reason="http_409"),
+        retry_after_s=None,
+        in_use=False,
+    )
+    assert requests == [("DELETE", "/v1/memory_stores/memstore_1")]
+
+
+@pytest.mark.asyncio
+async def test_verify_reports_disputed_store_in_either_selected_workspace(
+    db_schema: str,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from daimon.adapters.cli.main import app
+    from daimon.testing.db import preflight_test_database
+    from sqlalchemy.engine import make_url
+    from typer.testing import CliRunner
+
+    first = await make_tenant(db_session, workspace_id="purge-listed-owner")
+    second = await make_tenant(db_session, workspace_id="purge-fetched-owner")
+    await db_session.commit()
+    url = make_url(preflight_test_database(db_schema).url).update_query_dict(
+        {"dsn": f"postgresql:///?search_path={db_schema},public"}
+    )
+    monkeypatch.setenv("DAIMON_DATABASE__URL", url.render_as_string(hide_password=False))
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-ant-offline-test")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__BASE_URL", "https://provider.test")
+    state = FakeMemoryStoreState()
+    base = make_fake_memory_store_handler(state)
+    async with build_fake_anthropic(base) as native:
+        store = await native.beta.memory_stores.create(
+            name="DISPUTED", metadata={"daimon_tenant": str(first.id)}
+        )
+
+    async def transport(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == f"/v1/memory_stores/{store.id}":
+            return httpx.Response(
+                200, json={**state.stores[store.id], "metadata": {"daimon_tenant": str(second.id)}}
+            )
+        assert request.url.path == "/v1/memory_stores"
+        return base(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    for workspace in (first.id, second.id):
+        path = tmp_path / f"{workspace}.json"
+        options = ["--workspace-id", str(workspace), "--file", str(path), "--json"]
+        created = await asyncio.to_thread(
+            CliRunner().invoke, app, ["memory", "purge-inventory", *options]
+        )
+        assert created.exit_code == 0, (created.output, created.exception)
+        failed = await asyncio.to_thread(
+            CliRunner().invoke, app, ["memory", "purge-verify", *options]
+        )
+        assert failed.exit_code == 1, (failed.output, failed.exception)
+        result = json.loads(failed.stdout)
+        assert (
+            json.loads(result["error"].removeprefix("Verification failed: "))["review_stores"] == 1
+        )
+        assert result["summary"]["for_person"] == [
+            {
+                "store_id": store.id,
+                "workspace_id": str(workspace),
+                "kind": "unbound",
+                "reason": "listing metadata changed",
+            }
+        ]
+
+
+@pytest.mark.asyncio
+async def test_apply_counts_refused_delete_in_its_review_group(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    rt, state, tenant, store_id = await _plant(db_session, db_session_factory)
+    path = tmp_path / "approved.json"
+    await inventory(rt, path, workspace_id=tenant, all_workspaces=False)
+    state.delete_in_use.add(store_id)
+    reports: list[dict[str, Any]] = []
+
+    with pytest.raises(PurgeRefused, match=r"^Work remains\."):
+        await apply(rt, path, workspace_id=tenant, all_workspaces=False, on_summary=reports.append)
+    (report,) = reports
+    assert report["review_stores"] == 1
+    (group,) = report["stores"]
+    assert group["workspace_id"] == str(tenant)
+    assert group["kind"] == "agent"
+    assert group["for_person"] == 1
+    assert await _pointer_exists(db_session_factory, store_id)
+
+
+@pytest.mark.asyncio
+async def test_apply_counts_missing_pointer_rows_separately_from_store_ids(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="purge-two-missing-pointers")
+    store_id = "memstore_absent"
+    _add_pointer(db_session, "agent", tenant.id, store_id)
+    _add_pointer(db_session, "agent", tenant.id, store_id)
+    await db_session.commit()
+    rt = _runtime(db_session_factory, FakeMemoryStoreState())
+    path = tmp_path / "approved.json"
+
+    report = await inventory(rt, path, workspace_id=tenant.id, all_workspaces=False)
+    (group,) = report["stores"]
+    assert group["not_found_rows"] == 2
+    assert report["missing_row_ids"] == ["memstore_absent"]
+    with pytest.raises(PurgeRefused, match=r"\b2 missing rows\b"):
+        await apply(rt, path, workspace_id=tenant.id, all_workspaces=False)

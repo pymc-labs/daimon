@@ -428,13 +428,7 @@ def _foreign_file_review(entry: dict[str, Any]) -> dict[str, str | None]:
 def _unique_listing(
     listed: list[BetaManagedAgentsMemoryStore],
 ) -> dict[str, BetaManagedAgentsMemoryStore]:
-    unique: dict[str, BetaManagedAgentsMemoryStore] = {}
-    for store in listed:
-        previous = unique.get(store.id)
-        if previous is not None and (previous.metadata or {}) != (store.metadata or {}):
-            raise PurgeRefused("A provider listing repeated an id with different metadata.")
-        unique[store.id] = store
-    return unique
+    return {store.id: store for store in listed}
 
 
 async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> dict[str, Any]:
@@ -525,9 +519,12 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
             continue
         owner = _metadata_workspace(found)
         is_move = store_id in moved
-        if selected is not None and owner != selected:
+        if selected is not None and selected not in (owner, _metadata_workspace(listed_store)):
             continue
         workspace = owner if owner in local else None
+        if selected is not None and owner != selected:
+            # Listed under the selected workspace, fetched under another: its review.
+            workspace = selected
         group = counts[(workspace or "unknown", "unbound")]
         if (listed_store.metadata or {}) != (found.metadata or {}):
             group["for_person"] += 1
@@ -576,6 +573,7 @@ async def _derive(rt: CliRuntime, provider: _Provider, selected: str | None) -> 
         "row_ids": [_pair_value(row["store_id"], row["tenant_id"]) for row in rows],
         "targets": targets,
         "missing_row_ids": sorted(set(missing)),
+        "missing_rows": len(missing),
         "review_store_ids": sorted({str(item["store_id"]) for item in review}),
         "for_person": sorted(
             [*review, *[item for item in observations if item["reason"] == "store not found"]],
@@ -856,8 +854,16 @@ def _record_review(snapshot: dict[str, Any], item: dict[str, str | None]) -> Non
     def same_entry(other: dict[str, str | None]) -> bool:
         return all(item[key] == other[key] for key in ("store_id", "workspace_id", "kind"))
 
+    known = any(same_entry(other) for other in snapshot["for_person"])
     for field in ("observations", "for_person"):
         snapshot[field] = [other for other in snapshot[field] if not same_entry(other)] + [item]
+    if not known and item["kind"] != "selfhosted":
+        snapshot["counts"][
+            (
+                item["workspace_id"] if item["workspace_id"] in snapshot["local"] else "unknown",
+                str(item["kind"]),
+            )
+        ]["for_person"] += 1
     store_id = item["store_id"]
     if store_id not in snapshot["review_store_ids"]:
         snapshot["review_store_ids"].append(store_id)
@@ -872,7 +878,7 @@ def _remaining(snapshot: dict[str, Any] | None) -> str:
     return (
         f"Remaining: {len(snapshot['targets'])} targets, "
         f"{len(snapshot['own'])} own memory stores, "
-        f"{len(snapshot['missing_row_ids'])} missing rows, "
+        f"{snapshot['missing_rows']} missing rows, "
         f"{len(snapshot['review_store_ids'])} stores for a person."
     )
 

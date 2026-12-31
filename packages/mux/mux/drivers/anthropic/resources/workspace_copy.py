@@ -319,7 +319,7 @@ class AnthropicWorkspaceCopy:
         self._authorize(scope)
         seen: set[str] = set()
         cursor: str | None = None
-        stores: list[Json] = []
+        stores: dict[str, Json] = {}
         try:
             client = self._evidence_client()
             for _ in range(_MAX_LIST_PAGES):
@@ -345,10 +345,11 @@ class AnthropicWorkspaceCopy:
                     store = _store_evidence(item)
                     if store is None:
                         return None
-                    stores.append(store)
+                    if stores.setdefault(cast(str, store["id"]), store) != store:
+                        return None
                 next_cursor = page.get("next_page")
                 if next_cursor is None:
-                    return None if has_more is True else tuple(stores)
+                    return None if has_more is True else tuple(stores.values())
                 if (
                     has_more is False
                     or not isinstance(next_cursor, str)
