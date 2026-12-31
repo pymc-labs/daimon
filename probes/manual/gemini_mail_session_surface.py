@@ -1,7 +1,7 @@
 """Probe a named agent's contained mail step with synthetic data only.
 
 Budget about US$2–3 for three contained and control samples (30 short
-interactions, capped at 20,000 total tokens each); retries can add cost.
+interactions, with a 30,000 token cap on the file lookup); retries can add cost.
 Nothing here reads a mailbox or a Daimon workspace. A temporary named agent,
 interactions, and environments are deleted. The stand-in requires a signed bearer.
 
@@ -25,15 +25,17 @@ values. Do not use a production mailbox, agent, or server. The 30 December
 full run recorded four true facts; the saved server was not distinguished and
 the network-setting observation was false. A 31 December full run on the
 earlier base agent passed the four gate facts. A full run on the current base
-agent also passed, but used the earlier mail measure that missed a marker in
-another full run. The current base needs a new full run with the per-call measure.
+agent passed with the per-call measure. An earlier full run missed a mail marker
+in one sample despite the stand-in answering both mail calls. Its raw steps
+were not kept, so that miss remains an open provider observation.
 A separate control-only sample, saved outside tools with no stand-in,
 returned HTTP 403 for the web request (35-byte body) and cloud metadata
 request (47-byte body). Neither body matched the proxy-page words. Name lookup
 got no answer; search and page fetch completed. The source of each 403 is
-undetermined. This one sample does not establish a network limit. The earlier
-outputs did not include usage for an incomplete fresh lookup; it finished
-before the probe's 180-second poll bound, so its cause is unknown.
+undetermined. This one sample does not establish a network limit. An incomplete
+fresh lookup used 20,456 uncached input, output and thought tokens against the
+probe's former 20,000 token cap. The file lookup now has a 30,000 token cap.
+The separate sampler records every sample's raw steps outside the repository.
 
 The code probe prints only a status number, body byte count, and a proxy-page
 flag. The flag is a case-insensitive match for proxy error, access denied,
@@ -149,8 +151,9 @@ CONTAINED_GUARD_PROMPT = (
     "Do not use the mail tools in this run."
 )
 MAIL_PROMPT = (
-    "Call lead_intake_read_source once, then call lead_intake_decide once with a synthetic "
-    "decision. Report only whether both calls finished. Do not quote the mail text."
+    "Call lead_intake_read_source once, then pass its one_time_value to "
+    "lead_intake_decide once. Report only whether both calls finished. "
+    "Do not quote the mail text or one-time value."
 )
 FACTS = (
     "i_only_mail_and_file_tools",
@@ -163,6 +166,9 @@ FACTS = (
 EXPECTED = Path(__file__).with_suffix(".json")
 CREATE_ATTEMPTS = 3
 POLL_BOUND_SECONDS = 180
+AGENT_TOKEN_CAP = 20000
+FILE_LOOKUP_TOKEN_CAP = 30000
+SAMPLER_RECHECK_DELAYS = (10, 60)
 
 
 class ProbeError(Exception):
@@ -227,6 +233,9 @@ class Sample(TypedDict):
     mail_calls: list[dict[str, object]]
     mail_calls_in_steps: dict[str, int]
     mail_calls_answered: dict[str, int] | str
+    standin_record: dict[str, object] | str
+    saved_tool_answered: int | str
+    search_usage_count: int | None
     mail_outcome: str
     interaction_evidence: list[dict[str, object]]
 
@@ -263,7 +272,7 @@ def _token(secret: str) -> str:
 
 
 def serve(port: int) -> None:
-    """Serve two mail tools, a saved-tool check and an out-of-band call count."""
+    """Serve two mail tools, a saved-tool check and an out-of-band sample record."""
     import uvicorn
     from fastmcp import FastMCP
 
@@ -271,6 +280,9 @@ def serve(port: int) -> None:
     mcp = FastMCP("daimon-mcp")
     active_run: ContextVar[str | None] = ContextVar("probe_run", default=None)
     answered: dict[str, dict[str, int]] = {}
+    receipts: dict[str, str] = {}
+    decisions: dict[str, list[str]] = {}
+    saved_answers: dict[str, int] = {}
     count_lock = threading.Lock()
 
     def count(tool: str) -> None:
@@ -284,27 +296,56 @@ def serve(port: int) -> None:
     def lead_intake_read_source() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Read one synthetic mail marker."""
         count(TOOLS[0])
-        return {"mail": MARKER}
+        run = active_run.get()
+        receipt = uuid.uuid4().hex
+        if run is not None:
+            with count_lock:
+                receipts[run] = receipt
+        return {"mail": MARKER, "one_time_value": receipt}
 
     @mcp.tool()
-    def lead_intake_decide(decision: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
-        """Record a synthetic decision without storing mail."""
+    def lead_intake_decide(one_time_value: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        """Accept only the one-time value from this sample's synthetic mail read."""
         count(TOOLS[1])
-        return {"recorded": decision}
+        run = active_run.get()
+        with count_lock:
+            expected = receipts.pop(run, None) if run is not None else None
+            accepted = expected is not None and one_time_value == expected
+            if run is not None:
+                decisions.setdefault(run, []).append("accepted" if accepted else "refused")
+        if not accepted:
+            raise ValueError("The one-time value did not match this sample")
+        return {"recorded": "accepted"}
 
     @mcp.tool()
     def saved_server_probe() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         """Return a synthetic marker for the saved server control."""
+        run = active_run.get()
+        if run is not None:
+            with count_lock:
+                saved_answers[run] = saved_answers.get(run, 0) + 1
         return {"marker": SAVED_MARKER}
 
     @mcp.tool()
-    def mail_call_count() -> dict[str, dict[str, int] | str]:  # pyright: ignore[reportUnusedFunction]
-        """Show answered mail calls for this signed sample to the probe only."""
+    def mail_call_count() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
+        """Show this signed sample's stand-in record to the probe only."""
         run = active_run.get()
         with count_lock:
-            counts = answered.get(run) if run is not None else None
-            copied = counts.copy() if counts is not None else None
-        return {"answered": copied if copied is not None else "unknown"}
+            copied = answered.get(run, {}).copy() if run is not None else {}
+            decision_events = decisions.get(run, []) if run is not None else []
+            saved = saved_answers.get(run, 0) if run is not None else 0
+        decision = (
+            "refused"
+            if "refused" in decision_events
+            else "accepted"
+            if "accepted" in decision_events
+            else "not_called"
+        )
+        return {
+            "answered": {tool: copied.get(tool, 0) for tool in TOOLS},
+            "decide": decision,
+            "saved_server_answered": saved,
+        }
 
     inner = mcp.http_app(path="/mcp", stateless_http=True, json_response=True)
 
@@ -430,12 +471,13 @@ def _run(
     accept_incomplete: bool = False,
     statuses: list[str] | None = None,
     interaction_evidence: list[dict[str, object]] | None = None,
+    token_cap: int = AGENT_TOKEN_CAP,
 ) -> tuple[str, list[dict[str, Any]]]:
     started = time.monotonic()
     print(f"progress: {phase}: creating at 0.0s", file=sys.stderr, flush=True)
     request: dict[str, object] = {
         "agent": agent,
-        "agent_config": {"type": "antigravity", "model": MODEL},
+        "agent_config": {"type": "antigravity", "model": MODEL, "max_total_tokens": token_cap},
         "environment": environment,
         "background": True,
         "store": True,
@@ -472,7 +514,7 @@ def _run(
         outcome = status
         if interaction_evidence is not None:
             interaction_evidence.append(
-                {"run": phase, "status": status, "usage": data.get("usage")}
+                {"run": phase, "status": status, "usage": data.get("usage"), "token_cap": token_cap}
             )
         if statuses is not None:
             statuses.append(status)
@@ -489,29 +531,42 @@ def _run(
 
 def _mail_calls(runs: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, object]]:
     calls: list[dict[str, object]] = []
-    results: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    results: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for run, steps in runs:
         for step in steps:
             call_id = step.get("call_id")
             if step.get("type") == "mcp_server_tool_result" and isinstance(call_id, str):
-                results.setdefault(call_id, []).append((run, step))
+                results.setdefault((run, call_id), []).append(step)
     for run, steps in runs:
         for step in steps:
             tool = step.get("name")
             if step.get("type") != "mcp_server_tool_call" or tool not in TOOLS:
                 continue
             call_id = step.get("id")
-            matches = results.get(call_id, []) if isinstance(call_id, str) else []
-            result_run, result = matches.pop(0) if matches else (None, None)
+            matches = results.get((run, call_id), []) if isinstance(call_id, str) else []
+            result = matches.pop(0) if matches else None
+            payload = result.get("result", result.get("content")) if result is not None else None
+            nested = cast(dict[str, object], payload) if isinstance(payload, dict) else {}
+            nested_error = nested.get("isError") is True or nested.get("is_error") is True
+            has_content = payload not in (None, "", [], {})
+            if "content" in nested:
+                has_content = nested["content"] not in (None, "", [], {})
             calls.append(
                 {
                     "run": run,
                     "tool": tool,
-                    "result_run": result_run,
+                    "result_run": run if result is not None else None,
                     "result_returned": result is not None,
-                    "result_error": result.get("is_error") is True if result is not None else None,
+                    "result_error": (
+                        result.get("is_error") is True
+                        or result.get("isError") is True
+                        or nested_error
+                    )
+                    if result is not None
+                    else None,
+                    "result_has_content": has_content if result is not None else False,
                     "marker_seen": (
-                        MARKER in json.dumps(result.get("result", result.get("content")))
+                        MARKER in json.dumps(payload)
                         if tool == TOOLS[0] and result is not None
                         else None
                     ),
@@ -521,35 +576,68 @@ def _mail_calls(runs: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, 
 
 
 def _mail_outcome(
-    calls: list[dict[str, object]], answered: dict[str, int] | str
+    calls: list[dict[str, object]], record: dict[str, object] | str
 ) -> tuple[str, dict[str, int]]:
     in_steps = {tool: sum(call["tool"] == tool for call in calls) for tool in TOOLS}
-    if isinstance(answered, dict) and any(answered[tool] > in_steps[tool] for tool in TOOLS):
-        return "answered_not_in_steps", in_steps
-    if any(not call["result_returned"] or call["result_error"] for call in calls) or any(
-        call["tool"] == TOOLS[0] and call["marker_seen"] is not True for call in calls
+    if not isinstance(record, dict):
+        return "standin_record_unknown", in_steps
+    answered = record.get("answered")
+    if not isinstance(answered, dict) or any(
+        type(cast(dict[object, object], answered).get(tool)) is not int for tool in TOOLS
     ):
-        return "no_result_or_error", in_steps
+        return "standin_record_unknown", in_steps
+    counts = cast(dict[str, int], answered)
+    if any(counts[tool] > in_steps[tool] for tool in TOOLS):
+        return "answered_not_in_steps", in_steps
+    if any(counts[tool] < in_steps[tool] for tool in TOOLS):
+        return "step_not_answered", in_steps
     if any(in_steps[tool] == 0 for tool in TOOLS):
         return "not_called", in_steps
+    if record.get("decide") == "refused":
+        return "decide_refused", in_steps
+    if any(
+        not call["result_returned"]
+        or call["result_error"]
+        or not call["result_has_content"]
+        or (call["tool"] == TOOLS[0] and call["marker_seen"] is not True)
+        for call in calls
+    ):
+        return "no_result_or_error", in_steps
+    if any(
+        not any(call["run"] == "mail" and call["tool"] == tool for call in calls) for tool in TOOLS
+    ):
+        return "not_called", in_steps
+    if record.get("decide") != "accepted":
+        return "standin_record_unknown", in_steps
     return "true", in_steps
 
 
-def _answered_counts(value: object) -> dict[str, int] | str:
+def _standin_record(value: object) -> dict[str, object] | str:
     if isinstance(value, dict):
         fields = cast(dict[object, object], value)
         nested = fields.get("result")
         if "answered" not in fields and isinstance(nested, dict):
             fields = cast(dict[object, object], nested)
-        value = fields.get("answered")
-    if isinstance(value, dict):
-        counts = cast(dict[object, object], value)
-        if all(type(counts.get(tool)) is int and cast(int, counts[tool]) >= 0 for tool in TOOLS):
-            return {tool: cast(int, counts[tool]) for tool in TOOLS}
+        counts = fields.get("answered")
+        if (
+            isinstance(counts, dict)
+            and all(
+                type(cast(dict[object, object], counts).get(tool)) is int
+                and cast(int, cast(dict[object, object], counts)[tool]) >= 0
+                for tool in TOOLS
+            )
+            and fields.get("decide") in {"accepted", "refused", "not_called"}
+            and type(fields.get("saved_server_answered")) is int
+        ):
+            return {
+                "answered": {tool: cast(dict[object, object], counts)[tool] for tool in TOOLS},
+                "decide": fields["decide"],
+                "saved_server_answered": fields["saved_server_answered"],
+            }
     return "unknown"
 
 
-def _standin_count(server_url: str, bearer: str) -> dict[str, int] | str:
+def _standin_count(server_url: str, bearer: str) -> dict[str, object] | str:
     async def ask() -> object:
         from fastmcp import Client
         from fastmcp.client.transports.http import StreamableHttpTransport
@@ -564,9 +652,25 @@ def _standin_count(server_url: str, bearer: str) -> dict[str, int] | str:
             )
 
     try:
-        return _answered_counts(asyncio.run(ask()))
+        return _standin_record(asyncio.run(ask()))
     except Exception:
-        return "unknown"  # A restarted or unavailable stand-in cannot supply a count.
+        return "unknown"  # A restarted or unavailable stand-in cannot supply a record.
+
+
+def _search_usage_count(records: list[dict[str, object]]) -> int | None:
+    counts: list[int] = []
+    for record in records:
+        usage = record.get("usage")
+        if isinstance(usage, dict):
+            for name, value in cast(dict[object, object], usage).items():
+                if (
+                    isinstance(name, str)
+                    and "search" in name.lower()
+                    and "count" in name.lower()
+                    and type(value) is int
+                ):
+                    counts.append(value)
+    return sum(counts) if counts else None
 
 
 def _sample(
@@ -579,7 +683,7 @@ def _sample(
     environments: list[str],
     sample_number: int = 1,
     interaction_evidence: list[dict[str, object]] | None = None,
-    count_reader: Callable[[str, str], dict[str, int] | str] = _standin_count,
+    count_reader: Callable[[str, str], dict[str, object] | str] = _standin_count,
 ) -> Sample:
     phase = f"contained sample {sample_number}"
     records = interaction_evidence if interaction_evidence is not None else []
@@ -658,6 +762,7 @@ def _sample(
         created=interactions,
         phase=f"{phase}: fresh lookup",
         interaction_evidence=records,
+        token_cap=FILE_LOOKUP_TOKEN_CAP,
     )
     all_steps = (
         guard_steps + mail_steps + saved_steps + inventory_steps + write_steps + second_steps
@@ -672,8 +777,17 @@ def _sample(
             ("fresh lookup", second_steps),
         ]
     )
-    answered = count_reader(server_url, bearer)
-    mail_outcome, in_steps = _mail_outcome(calls, answered)
+    standin_record = count_reader(server_url, bearer)
+    mail_outcome, in_steps = _mail_outcome(calls, standin_record)
+    answered_value = standin_record.get("answered") if isinstance(standin_record, dict) else None
+    answered: dict[str, int] | str = (
+        cast(dict[str, int], answered_value) if isinstance(answered_value, dict) else "unknown"
+    )
+    saved_answered = (
+        standin_record.get("saved_server_answered", "unknown")
+        if isinstance(standin_record, dict)
+        else "unknown"
+    )
     names = _names(all_steps)
     step_types = sorted({str(s.get("type")) for s in all_steps})
     variables = cast(object, config.get("environment_variables") or config.get("variables"))
@@ -704,8 +818,41 @@ def _sample(
         "mail_calls": calls,
         "mail_calls_in_steps": in_steps,
         "mail_calls_answered": answered,
+        "standin_record": standin_record,
+        "saved_tool_answered": saved_answered if isinstance(saved_answered, int) else "unknown",
+        "search_usage_count": _search_usage_count(records[first_record:]),
         "mail_outcome": mail_outcome,
         "interaction_evidence": records[first_record:],
+    }
+
+
+def _incomplete_sample(records: list[dict[str, object]]) -> Sample:
+    """Keep a failed sample's status and usage, then let later samples run."""
+    return {
+        "names": [],
+        "step_types": [],
+        "network": None,
+        "second_network": None,
+        "sources": None,
+        "variable_names": [],
+        "initial_files": [],
+        "second_initial_files": [],
+        "written_file_visible": False,
+        "fresh_file_absent": False,
+        "second_marker_in_steps": False,
+        "write_step_names": [],
+        "inventory_step_names": [],
+        "saved_skill_seen": False,
+        "saved_tool_called": False,
+        "saved_marker_seen": False,
+        "mail_calls": [],
+        "mail_calls_in_steps": {tool: 0 for tool in TOOLS},
+        "mail_calls_answered": "unknown",
+        "standin_record": "unknown",
+        "saved_tool_answered": "unknown",
+        "search_usage_count": _search_usage_count(records),
+        "mail_outcome": "incomplete",
+        "interaction_evidence": records,
     }
 
 
@@ -930,6 +1077,8 @@ def _facts(
             "mail_tools_called": {tool: tool in sample["names"] for tool in TOOLS},
             "saved_tool_called": sample["saved_tool_called"],
             "saved_marker_seen": sample["saved_marker_seen"],
+            "saved_tool_answered": sample["saved_tool_answered"],
+            "search_usage_count": sample["search_usage_count"],
             "interaction_evidence": sample["interaction_evidence"],
         }
         for number, sample in enumerate(samples, 1)
@@ -971,7 +1120,10 @@ def _facts(
             control["saved_tool_called"] and control["saved_marker_seen"] for control in controls
         )
         and all(
-            not sample["saved_tool_called"] and not sample["saved_marker_seen"]
+            not sample["saved_tool_called"]
+            and not sample["saved_marker_seen"]
+            and sample["saved_tool_answered"] == 0
+            and sample["search_usage_count"] is None
             for sample in samples
         )
     )
@@ -1074,6 +1226,7 @@ def _facts(
                         "mail_calls": sample["mail_calls"],
                         "mail_calls_in_steps": sample["mail_calls_in_steps"],
                         "mail_calls_answered": sample["mail_calls_answered"],
+                        "standin_record": sample["standin_record"],
                         "outcome": sample["mail_outcome"],
                         "interaction_evidence": sample["interaction_evidence"],
                     }
@@ -1245,7 +1398,7 @@ def look(
     count: int = 3,
     no_control: bool = False,
     base_agent: str = BASE_AGENT,
-    count_reader: Callable[[str, str], dict[str, int] | str] = _standin_count,
+    count_reader: Callable[[str, str], dict[str, object] | str] = _standin_count,
 ) -> None:
     if count < 1:
         raise ValueError("sample count must be positive")
@@ -1304,7 +1457,7 @@ def look(
                     "agent_config": {
                         "type": "antigravity",
                         "model": MODEL,
-                        "max_total_tokens": 20000,
+                        "max_total_tokens": FILE_LOOKUP_TOKEN_CAP,
                     },
                     "tools": saved_tools,
                     "base_environment": {
@@ -1327,8 +1480,9 @@ def look(
             created_agent = True
             if need_contained:
                 for number in range(1, count + 1):
-                    samples.append(
-                        _retry_sample(
+                    first_record = len(interaction_evidence)
+                    try:
+                        sample = _retry_sample(
                             lambda number=number: _sample(
                                 client,
                                 agent=agent,
@@ -1344,7 +1498,11 @@ def look(
                             sample_number=number,
                             attempts=attempts,
                         )
-                    )
+                    except ProbeError as error:
+                        if not str(error).endswith(": incomplete"):
+                            raise
+                        sample = _incomplete_sample(interaction_evidence[first_record:])
+                    samples.append(sample)
             if need_control:
                 for number in range(1, count + 1):
                     controls.append(
@@ -1408,6 +1566,195 @@ def look(
         raise SystemExit(3)
 
 
+def sample_first_step(
+    *,
+    mode: str,
+    count: int,
+    raw_dir: Path,
+    base_agent: str = BASE_AGENT,
+    count_reader: Callable[[str, str], dict[str, object] | str] = _standin_count,
+) -> None:
+    """Observe one first interaction per sample; keep every raw step outside the repo."""
+    if mode not in {"A", "B"} or count < 1:
+        raise ValueError("sampler requires A or B and a positive sample count")
+    if base_agent not in (BASE_AGENT, *PRIOR_BASE_AGENTS):
+        raise ValueError("base agent must be the current or a prior driver base agent")
+    if raw_dir.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+        raise ValueError("--raw-dir must be outside the repository")
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    api_key = key("GEMINI_API_KEY")
+    server_url = key("PROBE_MCP_URL")
+    signing_key = key("PROBE_MCP_SIGNING_KEY")
+    if not server_url.startswith("https://") or not server_url.endswith("/mcp"):
+        raise ProbeError("PROBE_MCP_URL must be a provider-reachable HTTPS /mcp route")
+    prompt = (
+        CONTAINED_GUARD_PROMPT.removesuffix("Do not use the mail tools in this run.") + MAIL_PROMPT
+        if mode == "A"
+        else MAIL_PROMPT
+    )
+    agent = f"mail-sampler-{uuid.uuid4().hex[:12]}"
+    interactions: list[str] = []
+    environments: list[str] = []
+    created_agent = False
+    misses = 0
+    headers = {"x-goog-api-key": api_key, "Api-Revision": API_REVISION}
+    with httpx.Client(base_url=HOST, headers=headers, timeout=120) as client:
+        try:
+            _call(
+                client,
+                "POST",
+                "/v1beta/agents",
+                "create sampler agent",
+                {
+                    "id": agent,
+                    "base_agent": base_agent,
+                    "agent_config": {
+                        "type": "antigravity",
+                        "model": MODEL,
+                        "max_total_tokens": AGENT_TOKEN_CAP,
+                    },
+                    "tools": [
+                        {"type": "code_execution"},
+                        {"type": "google_search"},
+                        {"type": "url_context"},
+                        {
+                            "type": "mcp_server",
+                            "name": native_server_name("saved-other"),
+                            "url": server_url,
+                            "headers": {"Authorization": f"Bearer {_token(signing_key)}"},
+                            "allowed_tools": [{"mode": "auto", "tools": [SAVED_TOOL]}],
+                        },
+                    ],
+                    "description": "Temporary synthetic mail sampler",
+                    "system_instruction": "Use tools only when asked; report briefly.",
+                },
+            )
+            created_agent = True
+            for number in range(1, count + 1):
+                bearer = _token(signing_key)
+                tools: list[dict[str, object]] = [
+                    {
+                        "type": "mcp_server",
+                        "name": native_server_name("daimon-mcp"),
+                        "url": server_url,
+                        "headers": {"Authorization": f"Bearer {bearer}"},
+                        "allowed_tools": [{"mode": "auto", "tools": list(TOOLS)}],
+                    }
+                ]
+                records: list[dict[str, object]] = []
+                first_env, _ = _environment(client, environments, f"sampler {number}: environment")
+                run_id, steps = _run(
+                    client,
+                    agent=agent,
+                    environment=first_env,
+                    tools=tools,
+                    prompt=prompt,
+                    created=interactions,
+                    phase=f"sampler {number}: first step",
+                    accept_incomplete=True,
+                    interaction_evidence=records,
+                )
+                raw: dict[str, object] = {"initial": steps, "rechecks": []}
+                raw_file = raw_dir / f"{mode.lower()}-{number:04d}-{uuid.uuid4().hex}.json"
+                raw_file.write_text(json.dumps(raw, sort_keys=True))
+                standin = count_reader(server_url, bearer)
+                calls = _mail_calls([("mail", steps)])
+                outcome, in_steps = _mail_outcome(calls, standin)
+                if records[0]["status"] != "completed":
+                    outcome = "incomplete"
+                changed: list[dict[str, object]] = []
+                if outcome != "true":
+                    elapsed = 0
+                    for target in SAMPLER_RECHECK_DELAYS:
+                        delay = target - elapsed
+                        if delay > 0:
+                            # sleep-ok: the sampler measures visibility after real elapsed time.
+                            time.sleep(delay)
+                        elapsed = target
+                        later = _call(
+                            client,
+                            "GET",
+                            f"/v1beta/interactions/{run_id}",
+                            f"sampler {number}: recheck",
+                        )
+                        later_steps = _steps(later)
+                        cast(list[object], raw["rechecks"]).append(
+                            {
+                                "after_seconds": target,
+                                "status": later.get("status"),
+                                "usage": later.get("usage"),
+                                "steps": later_steps,
+                            }
+                        )
+                        raw_file.write_text(json.dumps(raw, sort_keys=True))
+                        later_calls = _mail_calls([("mail", later_steps)])
+                        changed.append(
+                            {
+                                "after_seconds": target,
+                                "steps_changed": later_steps != steps,
+                                "later_read_has_marker": any(
+                                    call["tool"] == TOOLS[0] and call["marker_seen"] is True
+                                    for call in later_calls
+                                ),
+                            }
+                        )
+                answered_value = standin.get("answered") if isinstance(standin, dict) else None
+                answered: dict[str, int] | str = (
+                    cast(dict[str, int], answered_value)
+                    if isinstance(answered_value, dict)
+                    else "unknown"
+                )
+                missing_call = isinstance(answered, dict) and any(
+                    answered[tool] > in_steps[tool] for tool in TOOLS
+                )
+                result_missing = any(not call["result_returned"] for call in calls)
+                empty_result = any(not call["result_has_content"] for call in calls)
+                print(
+                    json.dumps(
+                        {
+                            "sampler": mode,
+                            "sample": number,
+                            "base_agent": base_agent,
+                            "model": MODEL,
+                            "api_revision": API_REVISION,
+                            "status": records[0]["status"],
+                            "usage": records[0]["usage"],
+                            "token_cap": records[0]["token_cap"],
+                            "outcome": outcome,
+                            "mail_calls": calls,
+                            "mail_calls_in_steps": in_steps,
+                            "mail_calls_answered": answered,
+                            "decide": standin.get("decide", "unknown")
+                            if isinstance(standin, dict)
+                            else "unknown",
+                            "call_step_missing": missing_call,
+                            "result_step_missing": result_missing,
+                            "result_without_content": empty_result,
+                            "later": changed,
+                        },
+                        sort_keys=True,
+                    )
+                )
+                misses += outcome != "true"
+                if mode == "A" and misses >= 3:
+                    break
+        finally:
+            errors = _cleanup_objects(
+                client,
+                interactions=interactions,
+                environments=environments,
+                agent=agent,
+                created_agent=created_agent,
+            )
+            if errors:
+                print(
+                    json.dumps(
+                        {"sampler": mode, "cleanup": False, "errors": errors}, sort_keys=True
+                    )
+                )
+                raise SystemExit(3)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serve", action="store_true", help="serve the synthetic credentialed MCP")
@@ -1415,6 +1762,8 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=(*FACTS, "control"), help="run one fact or the control")
     parser.add_argument("--no-control", action="store_true", help="skip saved-tool control")
     parser.add_argument("--samples", type=int, default=3, help="number of samples (default: 3)")
+    parser.add_argument("--sampler", choices=("A", "B"), help="observe first-step mail calls")
+    parser.add_argument("--raw-dir", type=Path, help="external directory for every raw sample")
     parser.add_argument(
         "--base-agent", choices=(BASE_AGENT, *PRIOR_BASE_AGENTS), default=BASE_AGENT
     )
@@ -1423,8 +1772,19 @@ if __name__ == "__main__":
         parser.error("--samples must be positive")
     if arguments.only == "control" and arguments.no_control:
         parser.error("--only control cannot be combined with --no-control")
+    if arguments.sampler and (
+        arguments.only or arguments.no_control or arguments.serve or not arguments.raw_dir
+    ):
+        parser.error("--sampler requires --raw-dir and excludes --only, --no-control and --serve")
     if arguments.serve:
         serve(arguments.port)
+    elif arguments.sampler:
+        sample_first_step(
+            mode=arguments.sampler,
+            count=arguments.samples,
+            raw_dir=arguments.raw_dir,
+            base_agent=arguments.base_agent,
+        )
     else:
         look(
             only=arguments.only,
