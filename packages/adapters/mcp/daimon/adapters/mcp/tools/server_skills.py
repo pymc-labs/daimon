@@ -10,6 +10,7 @@ from typing import Annotated
 
 import httpx
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.contained_access import decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -32,6 +33,7 @@ from daimon.core.node_exchange import (
     visible_to,
     workspace_of,
 )
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.server_skills.follows import apply_held_update, set_agent_follow
 from daimon.core.server_skills.mirror import add_server_skill
 from daimon.core.server_skills.node import (
@@ -146,6 +148,8 @@ def _sync_deps(runtime: McpRuntime, node: SkillsNode) -> SyncDeps:
 
 async def _require_editor(runtime: McpRuntime, auth: AuthIdentity) -> None:
     """The web app's agent editors: anyone here but a visitor or a suspended person."""
+    if await decide_contained(runtime, auth) is not None:
+        raise ToolError(RUN_UNAVAILABLE)
     async with runtime.session_factory() as db:
         person = await web_people.get_person_for_account(
             db, tenant_id=auth.tenant_id, account_id=auth.account_id
@@ -216,8 +220,8 @@ async def _add_impl(
     origin_context_id: str | None = None,
 ) -> ServerSkills:
     # First, so a workspace the server doesn't serve is never asked to confirm anything.
-    node = _node(runtime, auth)
     await _require_editor(runtime, auth)
+    node = _node(runtime, auth)
     if skill is not None:
         # Adding reaches the whole library, so a person confirms it; listing changes nothing.
         await require_card(
@@ -272,8 +276,8 @@ async def _add_impl(
 
 
 async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) -> ServerSkillCheck:
-    node = _node(runtime, auth)
     await _require_editor(runtime, auth)
+    node = _node(runtime, auth)
     _require_library_admin(auth)
     mirror = await _mirror(runtime, auth, skill_id)
     return await _checked(
@@ -284,8 +288,8 @@ async def _check_impl(runtime: McpRuntime, auth: AuthIdentity, skill_id: str) ->
 async def _approve_impl(
     runtime: McpRuntime, auth: AuthIdentity, skill_id: str, digest: str, origin_context_id: str
 ) -> ServerSkillCheck:
-    node = _node(runtime, auth)
     await _require_editor(runtime, auth)
+    node = _node(runtime, auth)
     _require_library_admin(auth)
     # An approved update puts new scripts and allowed tools in front of everyone.
     await require_card(

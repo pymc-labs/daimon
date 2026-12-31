@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.core.connections.model import Reach
+from daimon.core.connector_relay import Connector, connectors_of
 from daimon.core.contained_run import (
     AgentIdentity,
     ContainedGrant,
@@ -32,13 +34,42 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class DeclaredTarget:
+    connector: Connector
+    tools: frozenset[str]
+    backend: str
+
+
+@dataclass(frozen=True)
+class ConnectionTarget:
+    reach: Reach
+    tools: frozenset[str]
+
+
+@dataclass(frozen=True)
 class ContainedDecision:
-    tools: Mapping[str, frozenset[str]]
+    own_tools: Mapping[str, frozenset[str]]
     skills: frozenset[tuple[str, str]]
     grant: ContainedGrant | None = None
+    declared: tuple[DeclaredTarget, ...] = ()
+    connections: tuple[ConnectionTarget, ...] = ()
 
     def permits(self, server: str, tool: str) -> bool:
-        return self.grant is not None and admits(self.grant, self.tools, server, tool)
+        return self.grant is not None and admits(self.grant, self.own_tools, server, tool)
+
+    def connection_for(self, reach: Reach) -> ConnectionTarget | None:
+        row = reach.connection
+        return next(
+            (
+                target
+                for target in self.connections
+                if (target.reach.connection.id, target.reach.connection.url) == (row.id, row.url)
+            ),
+            None,
+        )
+
+    def declared_for(self, key: str) -> DeclaredTarget | None:
+        return next((target for target in self.declared if target.connector.key == key), None)
 
 
 async def _live_connections(
@@ -46,15 +77,18 @@ async def _live_connections(
     asking: Asking,
     grant: ContainedGrant,
     definition: AgentSpec,
-) -> dict[str, frozenset[str]]:
+) -> tuple[list[DeclaredTarget], list[ConnectionTarget]]:
     """Use the turn's own connection lookup before a listed server is dialled."""
     from daimon.core.connections.agent_use import AgentUse, agent_use
-    from daimon.core.connector_relay import connectors_of
+    from daimon.core.connections.calls import unattended_read_levels
+    from daimon.core.connections.declared import server_of
+    from daimon.core.connections.moved import still_served
     from daimon.core.private_job import attached_reads, private_use
 
     reads = dict(grant.connector_reads)
     prepared = dict(grant.definition_urls)
-    allowed: dict[str, frozenset[str]] = {}
+    declared_targets: list[DeclaredTarget] = []
+    connection_targets: list[ConnectionTarget] = []
     private = asking.turn.place.private_job
     attached: Mapping[str, frozenset[str]] = (
         attached_reads(runtime.settings, proven_private_run=asking.turn.place.private_run)
@@ -62,11 +96,34 @@ async def _live_connections(
         else {}
     )
     declared = {} if private else connectors_of(definition)
+    if declared and asking.origin is not None and grant.binding is not None:
+        async with runtime.session_factory() as session:
+            served = await still_served(
+                session,
+                declared,
+                tenant_id=grant.binding.tenant_id,
+                agent_id=grant.agent_id,
+                since=asking.origin.created_at,
+            )
+        declared = {
+            key: connector
+            for key, connector in declared.items()
+            if key in served and not served[key].moved_to
+        }
+    original = (
+        connectors_of(AgentSpec.model_validate(grant.prepared_definition))
+        if grant.prepared_definition is not None
+        else {}
+    )
     for server, connector in declared.items():
+        if server in grant.connection_servers and (
+            server not in original or original[server].url != connector.url
+        ):
+            continue
         if server in reads and prepared.get(server) == connector.url:
             live = frozenset(tool for tool in reads[server] if connector.permission(tool) == "auto")
             if live:
-                allowed[server] = live
+                declared_targets.append(DeclaredTarget(connector, live, definition.model.provider))
     deps = runtime.connections
     if deps is not None:
         use = await agent_use(
@@ -76,21 +133,39 @@ async def _live_connections(
             if private:
                 use = private_use(use, attached)
             for server in grant.connection_servers:
-                if server in declared:
-                    continue
-                matches = [
-                    reach
+                matches = {
+                    reach.connection.id: reach
                     for reach in (*use.usable, *use.by_name)
                     if (reach.connection.signed_server or reach.connection.key) == server
                     and use.find(reach.handle) == reach
                     and reach.connection.url == prepared.get(server)
-                ]
+                }
                 live = reads.get(server, frozenset())
                 if private:
                     live &= attached.get(server, frozenset())
                 if len(matches) == 1 and live:
-                    allowed[server] = live
-    return allowed
+                    reach = next(iter(matches.values()))
+                    row = reach.connection
+                    signed = server_of(runtime.settings.mcp_identity, row)
+                    if row.signed_server is None or (signed is not None and signed.url == row.url):
+                        live = await unattended_read_levels(deps, reach, live)
+                        connection_targets.append(ConnectionTarget(reach, live))
+    for index, target in enumerate(declared_targets):
+        if target.connector.key not in grant.connection_servers:
+            continue
+        matching = next(
+            (
+                other
+                for other in connection_targets
+                if (other.reach.connection.signed_server or other.reach.connection.key)
+                == target.connector.key
+                and other.reach.connection.url == target.connector.url
+            ),
+            None,
+        )
+        if matching is not None:
+            declared_targets[index] = replace(target, tools=target.tools & matching.tools)
+    return declared_targets, connection_targets
 
 
 async def _live_skills(
@@ -257,11 +332,11 @@ async def decide_contained(
             if grant.prepared_definition is None:
                 return ContainedDecision({}, frozenset())
             definition = AgentSpec.model_validate(grant.prepared_definition)
-        connections = await _live_connections(runtime, asking, grant, definition)
+        declared, connections = await _live_connections(runtime, asking, grant, definition)
         skills = await _live_skills(runtime, identity, asking, grant, definition)
         own, connections_open = await _live_own(runtime, identity, asking, grant, definition)
         if not connections_open:
-            connections = {}
+            declared, connections = [], []
         if grant.kind == "watch_report":
             from daimon.core.continuity.watch_turn import watch_posture
             from daimon.core.turn.approvals import origin_rule_lookup
@@ -276,8 +351,8 @@ async def decide_contained(
                     also_urls=dict(grant.servers),
                 ),
             )
-            narrowed: dict[str, frozenset[str]] = {}
-            for server, tools in connections.items():
+
+            async def retained_tools(server: str, tools: frozenset[str]) -> frozenset[str]:
                 retained = set[str]()
                 for tool in tools:
                     candidate = ToolCall(
@@ -286,16 +361,26 @@ async def decide_contained(
                         tool_name=tool,
                         input={},
                     )
+                    if call is not None and (call.server_name, call.tool_name) == (server, tool):
+                        candidate = call
                     if (await posture.decide(candidate)).allow:
                         retained.add(tool)
-                narrowed[server] = frozenset(retained)
-            connections = narrowed
-            if call is not None and call.server_name != DAIMON_SERVER_NAME:
-                verdict = await posture.decide(call)
-                if not verdict.allow:
-                    server = call.server_name
-                    if server in connections:
-                        connections[server] -= {call.tool_name}
+                return frozenset(retained)
+
+            declared = [
+                replace(target, tools=await retained_tools(target.connector.key, target.tools))
+                for target in declared
+            ]
+            connections = [
+                replace(
+                    target,
+                    tools=await retained_tools(
+                        target.reach.connection.signed_server or target.reach.connection.key,
+                        target.tools,
+                    ),
+                )
+                for target in connections
+            ]
         if call is not None and call.server_name == DAIMON_SERVER_NAME and call.tool_name in own:
             from daimon.core.turn.approvals import (
                 agent_rule_lookup,
@@ -325,7 +410,13 @@ async def decide_contained(
                 own = own - {call.tool_name}
     except (SQLAlchemyError, ValueError, AuthorizationError):
         return ContainedDecision({}, frozenset())
-    return ContainedDecision({DAIMON_SERVER_NAME: own, **connections}, skills, grant)
+    return ContainedDecision(
+        {DAIMON_SERVER_NAME: own},
+        skills,
+        grant,
+        tuple(target for target in declared if target.tools),
+        tuple(target for target in connections if target.tools),
+    )
 
 
 async def visible_identity(
@@ -333,7 +424,7 @@ async def visible_identity(
 ) -> frozenset[str] | None:
     """None means ordinary; a contained run sees one live decision's allowance."""
     decision = await decide_contained(runtime, identity)
-    return None if decision is None else decision.tools.get(server, frozenset())
+    return None if decision is None else decision.own_tools.get(server, frozenset())
 
 
 async def visible_skills_identity(
@@ -365,7 +456,9 @@ async def admits_identity(
     )
     if decision is None:
         return True
-    return decision.permits(server, tool) if tool is not None else bool(decision.tools.get(server))
+    return (
+        decision.permits(server, tool) if tool is not None else bool(decision.own_tools.get(server))
+    )
 
 
 async def decision_claims(

@@ -19,6 +19,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HAVE, HUB_NOTE
 from daimon.adapters.mcp.contained_access import (
+    ContainedDecision,
     _live_connections,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
@@ -45,10 +46,10 @@ from daimon.core.config import (
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections import approval, chat_cards, manage, views
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Deps, Done, Person, Reach
+from daimon.core.connections.model import Deps, Done, Person
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
-from daimon.core.connector_relay import ToolsCache, connectors_of
+from daimon.core.connector_relay import ToolsCache
 from daimon.core.contained_run import ContainedGrant
 from daimon.core.continuity.wakes import claim_wake, start_wake
 from daimon.core.hub_identity import HubTenant
@@ -358,6 +359,13 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
     asking = await connection_use.live_asker(runtime, identity)
     assert asking is not None
     connection = await scene.connection()
+    async with scene.sessions.begin() as session:
+        await store.note_tools(
+            session,
+            tenant_id=connection.tenant_id,
+            connection_id=connection.id,
+            listed=[store.ToolNote("list_issues", "read", {})],
+        )
     grant = ContainedGrant(
         "watch_report",
         frozenset(),
@@ -433,6 +441,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
             grant,
             connector_reads=(("tracker", frozenset({"list_issues", "create_issue"})),),
             connection_servers=("tracker",) if state == "extension_overlap_with_override" else (),
+            prepared_definition=definition.model_dump(mode="json"),
         )
     elif state == "change_default_ask":
         async with scene.sessions.begin() as session:
@@ -449,51 +458,38 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         assert asking.turn.common
         async with scene.sessions.begin() as session:
             await connection_consents.allow(session, asking.turn.channel, connection.id)
-    assert runtime.connections is not None
-    live = await rule.agent_use(
-        runtime.connections.upstream.sessions,
-        runtime.settings,
-        asking.turn,
-        now=runtime.connections.upstream.clock(),
-    )
-    found = live.find("tracker") if isinstance(live, rule.AgentUse) else None
+    declared, connections = await _live_connections(runtime, asking, grant, definition)
     if state in {"extension_only_with_override", "extension_overlap_with_override"}:
-        connector = connectors_of(definition)["tracker"]
-        expected = {
-            "tracker": frozenset(
-                tool
-                for tool in dict(grant.connector_reads)["tracker"]
-                if connector.permission(tool) == "auto"
-            )
-        }
+        assert len(declared) == 1
+        assert declared[0].connector.key == "tracker"
+        assert declared[0].connector.url == connection.url
+        assert declared[0].tools == frozenset({"list_issues"})
     else:
-        expected = (
-            {"tracker": frozenset({"list_issues"})}
-            if isinstance(live, rule.AgentUse)
-            and isinstance(found, Reach)
-            and found in (*live.usable, *live.by_name)
-            else {}
-        )
-    assert await _live_connections(runtime, asking, grant, definition) == expected
+        assert declared == []
+    if state in {"share_revoked", "approval_revoked", "extension_only_with_override"}:
+        assert connections == []
+    else:
+        assert len(connections) == 1
+        assert connections[0].reach.connection.id == connection.id
+        assert connections[0].reach.connection.url == connection.url
+        assert connections[0].tools == frozenset({"list_issues"})
+    if state == "approved":
+        (target,) = connections
+        decision = ContainedDecision({}, frozenset(), grant, connections=(target,))
+        assert decision.connection_for(target.reach) is target
+        for update in (
+            {"id": uuid.uuid4(), "key": "other", "name": "tracker"},
+            {"id": uuid.uuid4(), "signed_server": "tracker"},
+            {"url": "https://previous.example.test/mcp"},
+        ):
+            candidate = replace(
+                target.reach, connection=target.reach.connection.model_copy(update=update)
+            )
+            assert decision.connection_for(candidate) is None
     if state == "thread_parent_consent":
         async with scene.sessions.begin() as session:
             await connection_consents.end_for_connection(session, connection_id=connection.id)
-        after = await rule.agent_use(
-            runtime.connections.upstream.sessions,
-            runtime.settings,
-            asking.turn,
-            now=runtime.connections.upstream.clock(),
-        )
-        reachable = after.find("tracker") if isinstance(after, rule.AgentUse) else None
-        narrowed = (
-            {"tracker": frozenset({"list_issues"})}
-            if isinstance(after, rule.AgentUse)
-            and isinstance(reachable, Reach)
-            and reachable in (*after.usable, *after.by_name)
-            else {}
-        )
-        assert await _live_connections(runtime, asking, grant, definition) == narrowed
-        assert narrowed != expected
+        assert await _live_connections(runtime, asking, grant, definition) == ([], [])
     if state in {"change_default_ask", "change_without_row"}:
         # Stage one admits the connection name. Stage two keeps the live default permission.
         refusal = await _refusal(scene, "use_tool", CHANGE)

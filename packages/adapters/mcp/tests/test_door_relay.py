@@ -3083,9 +3083,9 @@ async def test_room_write_from_mention_to_relay(
 
 
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
-@pytest.mark.parametrize("held", [False, True], ids=["owner", "held_connection"])
+@pytest.mark.parametrize("state", ["owner", "held_connection", "disabled_tool"])
 async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
-    read_setup: ReadSetup, signed_call, wire, call_log, held: bool
+    read_setup: ReadSetup, signed_call, wire, call_log, state: str
 ):
     """The signed sender reaches the mounted relay with only claims from the tool call."""
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
@@ -3104,18 +3104,26 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
         current_intake_execution,
         current_routine_start_private,
     )
-    from daimon.core.mcp_auth import HOLD_CLAIM, OPENAI_TEMPLATE_MCP_LABEL, mint_agent_mcp_token
+    from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, mint_agent_mcp_token
+    from daimon.core.mcp_hold import HOLD_CLAIM
     from daimon.core.mcp_identity import DmRoutineRelay
-    from daimon.core.private_job import tools_digest
+    from daimon.core.private_job import attached_reads, tools_digest
     from daimon.core.scope import DeploymentDefault
-    from daimon.core.stores.connections import create_connection, get_connection
+    from daimon.core.stores.connections import (
+        ToolNote,
+        create_connection,
+        get_connection,
+        note_tools,
+        set_level,
+    )
+    from daimon.core.turn.runtime_manifest import relayed_connectors
     from daimon.core.turn_hold import TurnHold
     from daimon.core.turn_origin import execution_origin
     from daimon.testing.asgi import mcp_session
     from daimon.testing.sim.anthropic import AnthropicAPI
     from daimon.testing.sim.script import Script
-    from mux.contracts.ids import ModelRef, Scope
-    from mux.contracts.resources import AgentSpec, MCPConnection, SkillRef
+    from mux.contracts.ids import ModelRef, Scope, SkillRef
+    from mux.contracts.resources import AgentSpec, MCPConnection
     from mux.profiles.openai import PERSISTENT_WORKSPACE
     from mux.testing.isolated_sdk import build_async_anthropic
 
@@ -3123,6 +3131,7 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     from packages.core.tests.test_door_routine import start_fire
 
     setup = read_setup
+    held = state == "held_connection"
     settings = signed_call.settings
     settings.features["provider_dm_signing"] = "on"
     now = datetime.now(UTC)
@@ -3141,37 +3150,36 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     )
     own_url = str(settings.mcp.public_url)
     relayed = str(relay_url(own_url, "tools"))
-    grant = ContainedRun(
+    ceiling = ContainedRun(
         "private_job",
         frozenset({"use_tool", "load_skill", "list_loadable_skills"}),
         frozenset(),
         ((skill_id, "1"),),
         (("tools", relayed),),
-        (("tools", frozenset({"read"})),),
+        tuple(attached_reads(settings, proven_private_run=True).items()),
         agent_id=AGENT,
         own_url=own_url,
         definition_urls=(("tools", wire.url),),
         definition_skills=((skill_id, "1"),),
         connection_servers=("tools",),
         prepared_definition=source.model_dump(mode="json"),
-    ).granted(
-        source.model_copy(
-            update={
-                "mcp_servers": (
-                    MCPConnection(
-                        name="daimon-mcp",
-                        url=own_url,
-                        tool_policy={
-                            "allowed_tools": ["use_tool", "load_skill", "list_loadable_skills"]
-                        },
-                    ),
-                    MCPConnection(
-                        name="tools", url=relayed, tool_policy={"allowed_tools": ["read"]}
-                    ),
-                )
-            }
-        )
     )
+    own = MCPConnection(
+        name="daimon-mcp",
+        url=own_url,
+        tool_policy={"allowed_tools": ["use_tool", "load_skill", "list_loadable_skills"]},
+    )
+    mounted = relayed_connectors(
+        source,
+        own,
+        provider=PERSISTENT_WORKSPACE.provider,
+        relay_on=True,
+        public_url=own_url,
+        contained=ceiling,
+    )
+    assert len(mounted) == 1
+    assert mounted[0].tool_policy == {"allowed_tools": ["read", "summary"]}
+    grant = ceiling.granted(source.model_copy(update={"mcp_servers": (own, *mounted)}))
     routine, fire_credential = await start_fire(setup, digest=tools_digest(settings), now=now)
     assert fire_credential.routine_execution is not None
     _, execution = fire_credential.routine_execution
@@ -3231,6 +3239,12 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             signed_server="tools",
             added_by=setup.room.caller.person,
             preapproved=True,
+        )
+        await note_tools(
+            session,
+            tenant_id=setup.room.tenant_id,
+            connection_id=connection.id,
+            listed=[ToolNote("read", "read", {})],
         )
         await session.execute(
             text("""
@@ -3307,6 +3321,15 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     access = await verifier.verify_token(token)
     assert access is not None
     assert (access.claims.get(HOLD_CLAIM) is not None) is held
+    if state == "disabled_tool":
+        async with setup.sessions.begin() as session:
+            assert await set_level(
+                session,
+                tenant_id=setup.room.tenant_id,
+                connection_id=connection.id,
+                name="read",
+                level="none",
+            )
     from daimon.core.stores.turn_origins import get_session_origin
 
     async with setup.sessions() as session:
@@ -3381,8 +3404,8 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
     ).encode()
     result = json.loads(RESULT)
     result["id"] = 1
-    wire.replies.extend((_json_reply(catalogue), _json_reply(json.dumps(result).encode())))
-    if not held:
+    if state == "owner":
+        wire.replies.extend((_json_reply(catalogue), _json_reply(json.dumps(result).encode())))
         setup.queue(agent_only=True)
     answer = await mcp_session(
         app,
@@ -3393,10 +3416,9 @@ async def test_contained_private_use_tool_reloads_grant_at_mounted_relay(
             "arguments": {"connection": "tools", "tool": "read", "arguments": {}},
         },
     )
-    if held:
+    if state != "owner":
         assert answer["result"]["isError"] is True, answer
-        assert not wire.calls
-        wire.replies.clear()
+        assert wire.calls == []
         await skill_runtime.client.close()
         await call_log.close()
         await identity_middleware.drain_audit()

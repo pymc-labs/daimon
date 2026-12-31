@@ -2,33 +2,38 @@
 
 from __future__ import annotations
 
+import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
-from daimon.adapters.mcp.auth.resolver import AuthIdentity, contained_identity_from_claims
+from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
-from daimon.adapters.mcp.contained_access import decide_contained
+from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
+from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.content_free_tool_reply import ContentFreeFastMCP
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._live_asker import live_asker
-from daimon.adapters.mcp.tools.connection_use import look
-from daimon.core._models import SelfHostedAgentRecord
+from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
+from daimon.core._models import SelfHostedAgentRecord, TurnOrigin
 from daimon.core.config import McpIdentitySettings, McpSettings
 from daimon.core.connections.deps import build as build_connection_deps
-from daimon.core.connector_relay import connectors_of, relay_url
+from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import ContainedGrant, ContainedRun
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
-from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.features.toolset import place_toolset
 from daimon.core.lead_intake_execution import (
     current_intake_execution,
     current_routine_start_private,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import bind_execution_session, mint_agent_mcp_token
-from daimon.core.private_job import attached_reads, tools_digest
+from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession, mcp_tool_session
+from daimon.core.private_job import tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connections as connection_store
@@ -37,20 +42,26 @@ from daimon.core.stores.connections import create_connection, delete_connection
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import get_feature_value, set_feature_value
 from daimon.core.stores.routines import get_routine
-from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.stores.turn_origins import create_origin, get_session_origin
+from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.turn.runtime_manifest import relayed_connectors
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import execution_origin
+from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
+from daimon.testing.connection_server import ConnectionServer, public_address, tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import door_settings
-from fastmcp.exceptions import ToolError
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.profiles import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from pydantic import HttpUrl, SecretStr
+from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from packages.adapters.mcp.tests.harness import production_identity_middleware
 
 from .test_contained_entrances import _watch_run  # pyright: ignore[reportPrivateUsage]
 
@@ -88,13 +99,24 @@ assert len(_GRID) == 216
 
 
 def _rows() -> list[object]:
-    return [
+    rows = [
         pytest.param(
             *case,
             marks=pytest.mark.skip(reason=_EXCLUDED[case]) if case in _EXCLUDED else (),
             id="-".join(case),
         )
         for case in (*_GRID, *_BASELINE)
+    ]
+    return [
+        *rows,
+        pytest.param(
+            "watch_report",
+            "local",
+            "declared",
+            "missing_origin",
+            "plain",
+            id="watch_report-local-declared-missing_origin-plain",
+        ),
     ]
 
 
@@ -143,7 +165,10 @@ async def test_live_turn_cut_by_real_grant(
     now = datetime.now(UTC)
     source = AgentSpec(
         name="bound",
-        model=ModelRef(provider="anthropic" if record == "agent_" else "selfhosted", id="model"),
+        model=ModelRef(
+            provider="anthropic" if record == "agent_" else PERSISTENT_WORKSPACE.provider,
+            id="model",
+        ),
         tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
         mcp_servers=(MCPConnection(name="records", url=source_url),)
         if connector in {"declared", "both"}
@@ -182,8 +207,41 @@ async def test_live_turn_cut_by_real_grant(
             channel = "dm:differential"
         else:
             run_id, channel, origin_id = await _watch_run(
-                session, tenant.id, owner.id, tenant.platform, now, "dm", agent_id
+                session,
+                tenant.id,
+                owner.id,
+                tenant.platform,
+                now,
+                "new_thread" if claim == "shared" else "dm",
+                agent_id,
             )
+            if claim == "shared":
+                await make_platform_principal(
+                    session,
+                    platform=tenant.platform,
+                    external_id="43",
+                    tenant=tenant,
+                    account=requester,
+                )
+                shared_origin = await create_origin(
+                    session,
+                    tenant_id=tenant.id,
+                    account_id=requester.id,
+                    platform=tenant.platform,
+                    parent_channel_id="4241",
+                    thread_id=channel,
+                    responder_ma_agent_id=agent_id,
+                    responder_name="bound",
+                    configuration_target_ma_agent_id=None,
+                    configuration_target_name=None,
+                    role=Role.USER,
+                    expires_at=now + timedelta(minutes=5),
+                    now=now,
+                    sender_foreign=False,
+                    shared_channel=True,
+                    attended=False,
+                )
+                origin_id = shared_origin.id
         if record == "local":
             session.add(
                 SelfHostedAgentRecord(
@@ -211,13 +269,27 @@ async def test_live_turn_cut_by_real_grant(
                 preapproved=True,
             )
             connection_id = connection.id
+            await connection_store.note_tools(
+                session,
+                tenant_id=tenant.id,
+                connection_id=connection.id,
+                listed=[connection_store.ToolNote("get_summary", "read", {})],
+            )
+            if claim == "shared":
+                await connection_store.add_share(
+                    session,
+                    tenant_id=tenant.id,
+                    connection_id=connection.id,
+                    audience="everyone",
+                    requested_by=owner.id,
+                )
         relayed = str(relay_url(str(settings.mcp.public_url), "records"))
         own: frozenset[str] = (
             frozenset({"now", "what_can_i_use", "use_tool"})
             if kind == "private_job"
             else frozenset()
         )
-        grant = ContainedRun(
+        ceiling = ContainedRun(
             kind,
             own,
             frozenset(),
@@ -228,20 +300,24 @@ async def test_live_turn_cut_by_real_grant(
             str(settings.mcp.public_url),
             definition_urls=(("records", source_url),),
             connection_servers=("records",) if connector in {"connection", "both"} else (),
-            prepared_definition=source.model_dump(mode="json") if record == "agent_" else None,
-        ).granted(
-            source.model_copy(
-                update={
-                    "mcp_servers": (
-                        MCPConnection(
-                            name="records",
-                            url=relayed,
-                            tool_policy={"allowed_tools": ["get_summary"]},
-                        ),
-                    )
-                }
-            )
+            prepared_definition=source.model_dump(mode="json"),
         )
+        daimon = MCPConnection(
+            name="daimon-mcp",
+            url=str(settings.mcp.public_url),
+            tool_policy={"allowed_tools": list[JsonValue](sorted(own))},
+        )
+        mounted = relayed_connectors(
+            source,
+            daimon,
+            provider=PERSISTENT_WORKSPACE.provider,
+            relay_on=True,
+            public_url=daimon.url,
+            contained=ceiling,
+        )
+        assert len(mounted) == 1
+        assert mounted[0].tool_policy == {"allowed_tools": ["get_summary"]}
+        grant = ceiling.granted(source.model_copy(update={"mcp_servers": (daimon, *mounted)}))
         derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
         eval_item_id = uuid.uuid4() if claim == "eval" else None
         context = current_intake_execution.set(routine_fire)
@@ -294,7 +370,7 @@ async def test_live_turn_cut_by_real_grant(
                 secret=_SECRET,
                 scope=Scope(
                     tenant_id=str(tenant.id),
-                    account_id=str(owner.id),
+                    account_id=str(requester.id),
                     principal_id="turn",
                     authorization_id="turn",
                 ),
@@ -308,7 +384,7 @@ async def test_live_turn_cut_by_real_grant(
                 secret=_SECRET,
                 scope=Scope(
                     tenant_id=str(tenant.id),
-                    account_id=str(owner.id),
+                    account_id=str(requester.id),
                     principal_id="turn",
                     authorization_id="turn",
                 ),
@@ -342,6 +418,19 @@ async def test_live_turn_cut_by_real_grant(
     assert identity.requester_account_id == (requester.id if claim == "shared" else None)
     assert (identity.eval_item_id is not None) is (claim == "eval")
     assert (identity.hold is not None) is (claim == "held")
+    if claim == "shared":
+        assert identity.chat_session_id is not None
+        async with db_session_factory() as session:
+            origin = await get_session_origin(
+                session,
+                tenant_id=tenant.id,
+                account_id=requester.id,
+                platform=tenant.platform,
+                chat_session_id=identity.chat_session_id,
+                now=now,
+            )
+        assert origin is not None and origin.shared_channel is True
+        assert origin.thread_id == "9001"
     assert record == ("agent_" if agent_id.startswith("agent_") else "local")
     assert (connection_id is not None) is (connector in {"connection", "both"})
     assert bool(source.mcp_servers) is (connector in {"declared", "both"})
@@ -442,136 +531,158 @@ async def test_live_turn_cut_by_real_grant(
             }
         )
         assert settings.tool_safety.effects["records/get_summary"] == "write"
+    elif state == "missing_origin":
+        assert origin_id is not None
+        async with db_session_factory.begin() as session:
+            row = await session.get(TurnOrigin, origin_id)
+            assert row is not None
+            row.expires_at = now - timedelta(seconds=1)
+        async with db_session_factory() as session:
+            assert (
+                await get_session_origin(
+                    session,
+                    tenant_id=tenant.id,
+                    account_id=owner.id,
+                    platform=tenant.platform,
+                    chat_session_id=str(origin_id),
+                    now=now,
+                )
+                is None
+            )
     assert record != "agent_" or verified.prepared_definition == source.model_dump(mode="json")
 
     client = no_agents()
     if record == "agent_":
+        from mux.drivers.anthropic import agent_payload
+
         provider = MARouter()
-        saved = ma_agent(id=agent_id, name="bound", tenant_id=tenant.id)
+        payload = agent_payload(source)
+        saved = ma_agent(id=agent_id, name="bound", tenant_id=tenant.id, metadata=source.metadata)
+        saved = type(saved).model_validate(
+            {
+                **saved.model_dump(),
+                "mcp_servers": payload.get("mcp_servers", []),
+                "tools": [
+                    {
+                        "type": "mcp_toolset",
+                        "mcp_server_name": "records",
+                        "default_config": {
+                            "enabled": True,
+                            "permission_policy": {"type": "always_allow"},
+                        },
+                        "configs": [],
+                    }
+                ]
+                if source.mcp_servers
+                else [],
+            }
+        )
         provider.add_agent(saved)
         provider.add_agent_list(saved)
         client = build_fake_anthropic(provider.dispatch)
+
+    upstream = ConnectionServer(tools=[tool("get_summary", reads=state != "tool_now_write")])
+    requests: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        method = str(json.loads(request.content)["method"]) if request.content else request.method
+        requests.append((request.headers["host"], method))
+        return upstream(request)
+
+    wire = httpx.MockTransport(respond)
+    deps = build_connection_deps(
+        sessions=db_session_factory, client=client, fernet=None, settings=settings
+    )
+    deps = replace(deps, upstream=replace(deps.upstream, resolve=public_address, wire=wire))
     runtime = McpRuntime(
+        db_session_factory, client, settings, DeploymentDefault(), connections=deps
+    )
+    verifier = DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory, settings=settings)
+
+    @asynccontextmanager
+    async def open_connector(url: str, bearer: str | None) -> AsyncIterator[McpToolSession]:
+        async with mcp_tool_session(
+            url, bearer, resolve=public_address, transport=wire, limits=INTERACTIVE_LIMITS
+        ) as opened:
+            yield opened
+
+    relay = build_connector_relay(
+        runtime, verifier, str(settings.mcp.public_url), open_session=open_connector
+    )
+    mcp = ContentFreeFastMCP(name="differential", auth=verifier)
+    middleware = production_identity_middleware(
         db_session_factory,
-        client,
-        settings,
-        DeploymentDefault(),
-        connections=build_connection_deps(
-            sessions=db_session_factory, client=client, fernet=None, settings=settings
-        ),
+        settings=settings,
+        tool_safety=settings.tool_safety,
+        public_url=str(settings.mcp.public_url),
     )
-    asking = await live_asker(runtime, identity)
-    decision = await decide_contained(
-        runtime,
-        identity,
-        call=ToolCall(tool_use_id="grid", server_name="records", tool_name="get_summary", input={}),
-    )
-    assert decision is not None
-    if kind == "private_job" and claim == "held":
-        assert not decision.tools.get("records"), "a held turn cannot borrow its owner's DM reads"
-    ordinary = replace(identity, contained_claim=None, contained_grant=None)
+    mcp.add_middleware(middleware)
+    mcp.add_middleware(CapabilityGateMiddleware(runtime))
+    register_connection_use_tools(mcp, runtime)
+    app = mcp.http_app(stateless_http=True, json_response=True)
+    app.add_route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])
 
-    async def visible_connection(auth: AuthIdentity) -> frozenset[str]:
-        try:
-            found = await look(runtime, auth)
-        except ToolError:
-            return frozenset()
-        return frozenset(
-            source.handle
-            for source in found.sources
-            if source.only is None or "get_summary" in source.only
-        )
-
-    ordinary_connection = await visible_connection(ordinary)
-    contained_connection = await visible_connection(identity)
-    assert contained_connection == ordinary_connection & (
-        frozenset({"records"}) if decision.tools.get("records") else frozenset()
-    )
-    ordinary_asking = await live_asker(runtime, ordinary)
-    if asking is None:
-        assert ordinary_asking is None or ordinary_asking.origin is None
-        assert not decision.tools.get("records")
-        return
-    assert ordinary_asking is not None and ordinary_asking.turn == asking.turn
-    if kind == "watch_report" and asking.origin is None:
-        assert ordinary_asking.origin is None and not decision.tools.get("records")
-        return
-    # The ordinary connection call uses `look`; the declared connector uses its live
-    # server reader. Both are narrowed by the kind's live posture at the call.
-    connection_live = frozenset[str]()
-    try:
-        found = await look(runtime, ordinary)
-        source_reach = await found.find("records")
-        if source_reach.only is None or "get_summary" in source_reach.only:
-            connection_live = frozenset({"get_summary"})
-    except ToolError:
-        pass
-    definition = source
-    if record == "local":
-        async with db_session_factory() as session:
-            row = await session.get(SelfHostedAgentRecord, agent_id)
-            assert row is not None
-            definition = AgentSpec.model_validate(row.spec)
-    declared = connectors_of(definition)
-    declared_live = frozenset[str]()
-    place = asking.turn.place
-    toolset = await place_toolset(
-        db_session_factory,
-        settings,
-        FeaturePlace.of(
-            tenant.id,
-            place.platform,
-            place.room_id,
-            place.thread_id,
-            agent_id=agent_id,
-            backend=definition.model.provider,
-            routine_id=place.routine_id,
-        ),
-        ma_agent(id=agent_id, name=definition.name, metadata=definition.metadata),
-    )
-    connections_open = (definition.metadata or {}).get(
-        MA_METADATA_KEY_ISOLATED
-    ) != "true" or toolset.connections
-    if (
-        connector in {"declared", "both"}
-        and "records" in declared
-        and kind != "private_job"
-        and declared["records"].permission("get_summary") == "auto"
-    ):
-        declared_live = frozenset({"get_summary"})
-    live: frozenset[str] = (
-        declared_live
-        if connector in {"declared", "both"} and kind != "private_job"
-        else connection_live
-    )
-    if not connections_open:
-        live = frozenset[str]()
-    if kind == "private_job":
-        live &= attached_reads(settings, proven_private_run=asking.turn.place.private_run).get(
-            "records", frozenset[str]()
-        )
-    else:
-        from daimon.core.continuity.watch_turn import watch_posture
-        from daimon.core.turn.approvals import origin_rule_lookup
-
-        assert asking.origin is not None
-        posture = watch_posture(
-            settings.tool_safety,
-            rules_for=origin_rule_lookup(
-                db_session_factory,
-                asking.origin,
-                dict(verified.definition_urls),
-                also_urls=dict(verified.servers),
-            ),
-        )
-        if not (
-            await posture.decide(
-                ToolCall(
-                    tool_use_id="grid", server_name="records", tool_name="get_summary", input={}
+    async def called(credential: str) -> tuple[bool, list[tuple[str, str]]]:
+        start = len(requests)
+        reply: object
+        if connector != "connection" and kind == "watch_report":
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://x"
+            ) as http:
+                response = await http.post(
+                    "/mcp/connectors/records",
+                    headers={"Authorization": f"Bearer {credential}"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "get_summary", "arguments": {}},
+                    },
                 )
+            reply = response.json() if response.status_code == 200 else None
+        else:
+            reply = await mcp_session(
+                app,
+                token=credential,
+                method="tools/call",
+                params={
+                    "name": "use_tool",
+                    "arguments": {"connection": "records", "tool": "get_summary", "arguments": {}},
+                },
             )
-        ).allow:
-            live = frozenset[str]()
-    assert (
-        decision.tools.get("records", frozenset()) == live & dict(grant.connector_reads)["records"]
-    )
+        done = "Done get_summary." in str(reply)
+        sent = requests[start:]
+        assert done == ((urlsplit(source_url).netloc, "tools/call") in sent)
+        return done, sent
+
+    try:
+        ordinary, _ = await called(ordinary_token)
+        contained, sent = await called(token)
+        assert all(host == urlsplit(source_url).netloc for host, _ in sent)
+        # A normal relay call does not impersonate a watch's read-only worker. These
+        # turns either have no contained authority or the named read fails that posture.
+        refusal = (
+            claim in {"eval", "shared"}
+            or state in {"missing_origin", "isolated_connections_off", "tool_now_write"}
+            or (kind == "watch_report" and connector == "connection")
+            or (connector == "both" and state in {"tool_ask", "tool_disabled"})
+            or state == "tool_ask"
+        )
+        if refusal:
+            assert contained is False
+            assert "tools/call" not in {method for _, method in sent}
+        else:
+            assert contained == ordinary
+        if (kind, record, connector, state) == (
+            "watch_report",
+            "local",
+            "declared",
+            "isolated_connections_on",
+        ) and claim in {"plain", "shared"}:
+            assert ordinary is True
+            if claim == "plain":
+                assert contained is True
+        if state == "missing_origin":
+            assert ordinary is False and sent == []
+    finally:
+        await middleware.drain_audit()

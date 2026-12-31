@@ -30,7 +30,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
 )
-from daimon.adapters.mcp.contained_access import ContainedDecision, decision_claims
+from daimon.adapters.mcp.contained_access import ConnectionTarget, DeclaredTarget, decision_claims
 from daimon.adapters.mcp.door_relay import (
     SessionRequest,
     log_hosted_refusal,
@@ -71,6 +71,7 @@ from daimon.core.connector_relay import (
     RELAY_PATH,
     Connector,
     ToolsCache,
+    record_connector_access,
     relay_verdict,
 )
 from daimon.core.db_transient import is_database_io_failure
@@ -141,8 +142,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
-_ACTIVE_CONTAINMENT: ContextVar[ContainedDecision | None] = ContextVar(
-    "active_contained_relay_decision", default=None
+_ACTIVE_CONTAINMENT: ContextVar[DeclaredTarget | ConnectionTarget | None] = ContextVar(
+    "active_contained_relay_target", default=None
 )
 
 CONNECTOR_ROUTE: Final = RELAY_PATH + "/{server_key}"
@@ -682,6 +683,8 @@ class ConnectorRelay:
         *,
         connection: bool = False,
         by_rule: bool = False,
+        connection_id: uuid.UUID | None = None,
+        connection_url: str | None = None,
     ) -> Response:
         """Resolve one contained allowance before discovery, OAuth, or an upstream request."""
         params = message.get("params")
@@ -700,15 +703,38 @@ class ConnectorRelay:
             if method == "tools/call" and isinstance(tool, str)
             else None,
         )
+        target: DeclaredTarget | ConnectionTarget | None = None
         if decision is not None:
-            allowed = decision.tools.get(key, frozenset())
-            if not allowed:
+            if connection:
+                target = next(
+                    (
+                        entry
+                        for entry in decision.connections
+                        if entry.reach.connection.signed_server == key
+                        and entry.reach.connection.id == connection_id
+                        and entry.reach.connection.url == connection_url
+                    ),
+                    None,
+                )
+            else:
+                target = decision.declared_for(key)
+                if isinstance(target, DeclaredTarget):
+                    address = target.connector.url
+                    if identity_relay_urls((address,), public_url=self._public_url) or (
+                        self._settings.github_app.app_id is not None
+                        and self._settings.github_app.private_key is not None
+                        and route_github({key: target.connector}, self._public_url)[key].url
+                        != address
+                    ):
+                        # The signed and router aliases would select a different network target.
+                        target = None
+            if target is None:
                 if method == "tools/list" and "id" in message:
                     return _reply(message["id"], {"tools": []})
                 return _error(message.get("id"), -32001, REFUSED_TEXT)
-            if method == "tools/call" and tool not in allowed:
+            if method == "tools/call" and tool not in target.tools:
                 return _error(message.get("id"), -32001, REFUSED_TEXT)
-        bound = _ACTIVE_CONTAINMENT.set(decision)
+        bound = _ACTIVE_CONTAINMENT.set(target)
         try:
             return await self._answer(
                 key, claims, message, raw_body, connection=connection, by_rule=by_rule
@@ -717,8 +743,23 @@ class ConnectorRelay:
             _ACTIVE_CONTAINMENT.reset(bound)
 
     def _contained_visible(self, server: str) -> frozenset[str] | None:
-        decision = _ACTIVE_CONTAINMENT.get()
-        return None if decision is None else decision.tools.get(server, frozenset())
+        target = _ACTIVE_CONTAINMENT.get()
+        if target is None:
+            return None
+        key = (
+            target.connector.key
+            if isinstance(target, DeclaredTarget)
+            else target.reach.connection.signed_server
+        )
+        return target.tools if key == server else frozenset()
+
+    def _contained_destination(self, url: str) -> bool:
+        target = _ACTIVE_CONTAINMENT.get()
+        if target is None:
+            return True
+        if isinstance(target, DeclaredTarget):
+            return target.connector.url == url
+        return target.reach.connection.url == url
 
     def _contained_permits(self, server: str, tool: str | None) -> bool:
         visible = self._contained_visible(server)
@@ -1031,16 +1072,31 @@ class ConnectorRelay:
             ):
                 return Response(status_code=404)
             if origin is not None and turn is not None:
+                target = _ACTIVE_CONTAINMENT.get()
+                connectors: Mapping[str, Connector] = {}
                 if hosted_receiver and self._load_hosted_agent is not None:
                     progress.lookup = "agent_lookup"
                     loaded = await self._load_hosted_agent(turn, origin)
                     if loaded is None:
                         return Response(status_code=503)
                     connectors, saved = loaded
-                else:
+                elif target is None:
                     connectors = await self._turn_connectors(turn, origin)
                 # Through the connection, a server of the agent's own never takes the call.
-                connector = None if connection else connectors.get(key)
+                if isinstance(target, DeclaredTarget):
+                    if hosted_receiver:
+                        matched = connectors.get(key)
+                        if matched is None or matched.url != target.connector.url:
+                            return _error(request_id, -32001, REFUSED_TEXT)
+                    elif not record_connector_access(
+                        target.backend,
+                        carded=turn.carded,
+                        confirmed=turn.confirmed_call_id is not None,
+                    ):
+                        return _error(request_id, -32001, REFUSED_TEXT)
+                    connector = target.connector
+                elif target is None and not connection:
+                    connector = connectors.get(key)
         progress.lookup = None
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
@@ -1088,6 +1144,10 @@ class ConnectorRelay:
                         "unattended_origin" if run is None else "attended_run",
                     ),
                     (served is not None, "receiver_unavailable"),
+                    (
+                        served is not None and self._contained_destination(served[1].url),
+                        "contained_unavailable",
+                    ),
                     (saved is not None, "saved_agent_unavailable"),
                     (
                         served is not None and served[1].workspaces == workspace,
@@ -1368,7 +1428,11 @@ class ConnectorRelay:
             return answer
         served = served_receiver(self._settings, key)
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
-        if served is not None and not is_eval_tenant(credential.tenant_id):
+        if (
+            served is not None
+            and self._contained_destination(served[1].url)
+            and not is_eval_tenant(credential.tenant_id)
+        ):
             if served[1].workspaces == frozenset({workspace}):
                 params = message.get("params")
                 tool = params.get("name") if isinstance(params, dict) else None
@@ -1836,8 +1900,14 @@ async def record_connectors(
     except ProviderError:
         return {}
     in_process = host_calls.gate_path(agent.spec.model.provider) == "in_process"
-    if derive_agent_uuid(tenant_id=turn.tenant_id, ma_agent_id=agent.ref.id) != turn.agent_id or (
-        turn.carded and in_process and turn.confirmed_call_id is None
+    if derive_agent_uuid(
+        tenant_id=turn.tenant_id, ma_agent_id=agent.ref.id
+    ) != turn.agent_id or not (
+        record_connector_access(
+            agent.spec.model.provider,
+            carded=turn.carded,
+            confirmed=turn.confirmed_call_id is not None,
+        )
     ):
         return {}
     carded = turn.carded and not in_process

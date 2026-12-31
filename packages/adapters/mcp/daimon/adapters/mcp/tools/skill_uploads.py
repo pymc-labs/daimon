@@ -36,6 +36,7 @@ import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.contained_access import decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import reachability
 from daimon.adapters.mcp.tools._channel_policy import caller_foreign_status, load_read_policy
@@ -83,6 +84,7 @@ from daimon.core.mcp_identity import (
 )
 from daimon.core.mcp_skills.install import fetch_server_skill, server_access
 from daimon.core.operation_policy import OperationKind, decide_operation
+from daimon.core.routine_place import RUN_UNAVAILABLE
 from daimon.core.skill_zip import MAX_UNCOMPRESSED_BYTES
 from daimon.core.skills.add import (
     SkillAddResult,
@@ -515,6 +517,9 @@ async def _load_mcp_skill(
     A relay server gets the relay's signed identity for the person asking: the
     agent, the workspace, the person and, from a chat turn, the channel.
     """
+    if await decide_contained(runtime, auth) is not None:
+        # A connector's tool grant does not include discovery or fetching of its resources.
+        raise ToolError(RUN_UNAVAILABLE)
     url = next((s.url for s in agent.mcp_servers if s.name == server), None)
     if url is None:
         reached = await reached_by(

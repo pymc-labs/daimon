@@ -19,6 +19,12 @@ daimon.core.turn.admission.refresh_approval_gate
 daimon.core.routine_approval.approval_for
 
 # read (Spaces, audience, access policy)
+daimon.core.contained_run.authority
+daimon.core.contained_run.verified_grant
+daimon.core.contained_run.admits
+daimon.adapters.mcp.contained_access.decide_contained
+daimon.adapters.mcp.contained_access.decision_claims
+daimon.adapters.mcp.contained_access.admits_identity
 daimon.core.door_private_execution.prepare_private_execution
 daimon.core.door_private_execution.read_private_execution_records
 daimon.core.door_private_execution.private_execution_port

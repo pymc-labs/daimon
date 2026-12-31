@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import cast
 
+import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.contained_access import decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -56,3 +58,138 @@ async def test_ordinary_credential_never_builds_a_contained_turn() -> None:
     identity = AuthIdentity(account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER)
     # A runtime without a session or provider is sufficient: the ordinary branch touches neither.
     assert await decide_contained(cast(McpRuntime, object()), identity) is None
+
+
+_ADAPTER = _CONTAINED[-1].parent
+
+# Entrance | target used before any network request, or the contained refusal.
+# what_can_i_use, find_tools | look's exact workspace Reach
+# use_tool, make_change | the exact workspace Reach, refreshed by ID and URL
+# connection sign-in and stop | the exact workspace Reach, or refusal before the card
+# connection skill copy, declared skill import | no grant for connector resources
+# direct connector list and call | the selected declared Connector, bypassing the cache
+# nested sender and hosted receiver | the workspace target with the same receiver URL
+_DIALS = {
+    "tools/connection_use.py": {
+        ("call", "self._call_at", "target.reach"),
+        ("copy_connection_skill", "copy_skill", "connection"),
+    },
+    "tools/skill_uploads.py": {
+        ("_load_mcp_skill", "fetch_server_skill", "access.endpoint"),
+    },
+    "connector_relay.py": {
+        ("_handle_message", "self._open", "connector.url"),
+    },
+    "tools/server_skills.py": {("fetch", "fetch_server_skill", "endpoint")},
+    # These use separate authorization: a watch worker, the coding tool connection
+    # hub or the ordinary connection branch, and the file access route.
+    "watch_polling.py": {("call_tool", "calls.call", "self.server.name")},
+    "connection_tools.py": {
+        ("call", "self._call_at", "self.reach.handle"),
+        ("_call_at", "calls.call", "destination"),
+    },
+    "file_access.py": {("allow", "self._open", "row")},
+}
+_SINKS = {
+    "calls.call": 2,
+    "copy_skill": 2,
+    "fetch_server_skill": 1,
+    "self._open": 0,
+    "self._call_at": 0,
+}
+
+
+def _dials(code: str) -> Counter[tuple[str, str, str]]:
+    tree = ast.parse(code)
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Import | ast.ImportFrom):
+            continue
+        for alias in node.names:
+            original = alias.name.split(".")[-1]
+            canonical = (
+                "calls.call"
+                if isinstance(node, ast.ImportFrom)
+                and node.module == "daimon.core.connections.calls"
+                and alias.name == "call"
+                else original
+            )
+            if alias.asname is not None or isinstance(node, ast.ImportFrom):
+                names[alias.asname or original] = canonical
+
+    def name(node: ast.expr) -> str:
+        parts = ast.unparse(node).split(".")
+        resolved = ".".join((names.get(parts[0], parts[0]), *parts[1:]))
+        return "partial" if resolved == "functools.partial" else resolved
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for dest in node.targets:
+                if isinstance(dest, ast.Name):
+                    source = name(node.value)
+                    if source in _SINKS or source == "partial":
+                        names[dest.id] = source
+
+    found: Counter[tuple[str, str, str]] = Counter()
+    awaited = {node.value for node in ast.walk(tree) if isinstance(node, ast.Await)}
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        body: list[ast.AST] = list(reversed(function.body))
+        while body:
+            node = body.pop()
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                continue
+            body.extend(ast.iter_child_nodes(node))
+            if not isinstance(node, ast.Call):
+                continue
+            callee, args = name(node.func), node.args
+            if callee == "partial" and args:
+                callee, args = name(args[0]), args[1:]
+            elif callee == "calls.call" and node not in awaited:
+                # The connection call is async. CallLog.call is a context manager.
+                continue
+            if callee in _SINKS:
+                index = _SINKS[callee]
+                destination = ast.unparse(args[index]) if len(args) > index else "<keyword>"
+                found[function.name, callee, destination] += 1
+    return found
+
+
+def test_contained_dial_sites_are_listed() -> None:
+    for path in _ADAPTER.rglob("*.py"):
+        relative = path.relative_to(_ADAPTER).as_posix()
+        assert _dials(path.read_text()) == Counter(_DIALS.get(relative, set())), relative
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "from daimon.core.connections import calls as live\n"
+            "async def call(): await live.call(deps, caller, unverified, tool, args)",
+            ("call", "calls.call", "unverified"),
+        ),
+        (
+            "from daimon.core.connections.calls import call as send\n"
+            "async def another(): await send(deps, caller, unverified, tool, args)",
+            ("another", "calls.call", "unverified"),
+        ),
+        (
+            "async def helper(url): return await self._open(url, token)\n"
+            "async def another(): return await helper(unverified)",
+            ("helper", "self._open", "url"),
+        ),
+        (
+            "from functools import partial as bind\n"
+            "async def another(): return bind(self._open, unverified, token)",
+            ("another", "self._open", "unverified"),
+        ),
+    ],
+)
+def test_dial_scan_rejects_unlisted_destinations(
+    source: str, expected: tuple[str, str, str]
+) -> None:
+    assert _dials(source) == Counter({expected: 1})
+    for listed in _DIALS.values():
+        assert _dials(source) - Counter(listed) == Counter({expected: 1})

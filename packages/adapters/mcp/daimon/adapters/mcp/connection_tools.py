@@ -135,8 +135,12 @@ class Connection:
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         self._require(tool)
-        key = self.reach.handle
-        return _ran(await calls.call(self.deps, self.caller, key, tool, arguments, via=via))
+        return await self._call_at(self.reach.handle, tool, arguments, via)
+
+    async def _call_at(
+        self, destination: str | Reach, tool: str, arguments: Mapping[str, JsonValue], via: Via
+    ) -> Result:
+        return _ran(await calls.call(self.deps, self.caller, destination, tool, arguments, via=via))
 
     async def read_skill(self, skill: str, path: str | None) -> str:
         self._require(None)

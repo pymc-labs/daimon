@@ -103,6 +103,7 @@ from pydantic import (
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import Settings
+    from daimon.core.contained_run import ContainedRun
     from daimon.core.neutral_resources import NeutralResourceHost
     from daimon.core.stores.domain import (
         BackendAgent,
@@ -533,6 +534,7 @@ def relayed_connectors(
     relay_on: bool,
     public_url: str,
     on_over_limit: Callable[[Sequence[str]], None] | None = None,
+    contained: ContainedRun | None = None,
 ) -> tuple[MCPConnection, ...]:
     """The target's source connectors, in mount order.
 
@@ -547,21 +549,46 @@ def relayed_connectors(
 
     if not relay_on:
         return ()
-    names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
+    declared = connectors_of(source)
+    names = set(declared)
+    reads = {} if contained is None else dict(contained.connector_reads)
+    if contained is not None:
+        names |= set(contained.connection_servers)
+        names &= reads.keys()
+    ordered = sorted(n for n in names if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
     if gemini:
-        natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
-        names = [n for n in names if natives.count(native_server_name(n)) == 1]
+        natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *ordered)]
+        ordered = [n for n in ordered if natives.count(native_server_name(n)) == 1]
     relayed: list[MCPConnection] = []
-    for index, name in enumerate(names):
+    for index, name in enumerate(ordered):
+        destination = relay_url(public_url, name)
+        allowed = reads.get(name, frozenset())
+        if contained is not None:
+            if dict(contained.servers).get(name) != destination:
+                continue
+            if name in declared:
+                connector = declared[name]
+                if connector.url != dict(contained.definition_urls).get(name):
+                    continue
+                allowed = frozenset(
+                    tool for tool in allowed if connector.permission(tool) == "auto"
+                )
+            if not allowed:
+                continue
         connection = MCPConnection(
-            name=name, url=relay_url(public_url, name), credential_ref=daimon.credential_ref
+            name=name,
+            url=destination,
+            credential_ref=daimon.credential_ref,
+            tool_policy={}
+            if contained is None
+            else {"allowed_tools": list[JsonValue](sorted(allowed))},
         )
         if provider == PERSISTENT_WORKSPACE.provider and not fits_shared_credential(
             (daimon, *relayed, connection)
         ):
             if on_over_limit is not None:
-                on_over_limit(names[index:])
+                on_over_limit(ordered[index:])
             break
         relayed.append(connection)
     return tuple(relayed)
@@ -1238,6 +1265,7 @@ async def _capture_source_capabilities(
                 relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
                 on_over_limit=over_limit.extend,
+                contained=request.admission.contained,
             )
             if over_limit and not capability_preview:
                 log.warning(

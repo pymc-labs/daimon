@@ -179,6 +179,13 @@ def harness_connectors(spec: AgentSpec) -> dict[str, Connector]:
     return found
 
 
+def record_connector_access(provider: str, *, carded: bool, confirmed: bool) -> bool:
+    """Whether a credential can relay the tools of this local record."""
+    from daimon.core.host_calls import gate_path
+
+    return not (gate_path(provider) == "in_process" and carded and not confirmed)
+
+
 @dataclass(frozen=True, slots=True)
 class RelayDecision:
     """A relayed call's verdict; `text`, what the agent reads instead of a refused result."""

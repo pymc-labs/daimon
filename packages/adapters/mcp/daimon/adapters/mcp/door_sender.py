@@ -39,10 +39,12 @@ from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.model import Person
 from daimon.core.door_registration import PersonalRegistration, personal_registration
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.mcp_tool_call import Limits, McpCallError, strict_json
 from daimon.core.stores.company_data_changes import Change
+from daimon.core.stores.connections import ConnectionRow
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token, get_context
 from pydantic import JsonValue
@@ -102,9 +104,15 @@ class DoorSender:
         self.routes: Routes | None = None
 
     def open(
-        self, server: DoorServer, caller: Person | AgentTurn, limits: Limits, *, by_rule: bool
+        self,
+        server: DoorServer,
+        caller: Person | AgentTurn,
+        limits: Limits,
+        *,
+        by_rule: bool,
+        connection: ConnectionRow,
     ) -> _Session:
-        return _Session(self, server, caller, limits, by_rule)
+        return _Session(self, server, caller, limits, by_rule, connection)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +122,7 @@ class _Session:
     caller: Person | AgentTurn
     limits: Limits
     by_rule: bool
+    connection: ConnectionRow
 
     @property
     def instructions(self) -> str | None:
@@ -166,11 +175,14 @@ class _Session:
         if routes is None:
             return _said(NO_ANSWER)
         if isinstance(caller, Person):
+            access = get_access_token()
+            if access is not None and CONTAINED_CLAIM in access.claims:
+                return _said(NOT_THIS_TURN)
             return await _worded(self._own_call(routes, caller, name, dict(arguments)))
         claims = _claims_of(caller)
         if claims is None:
             return _said(NOT_THIS_TURN)
-        if caller.where == "app":
+        if caller.where == "app" and CONTAINED_CLAIM not in claims:
             return await _worded(routes.read(self.server.name, name, dict(arguments)))
         message: dict[str, JsonValue] = {
             "jsonrpc": "2.0",
@@ -180,7 +192,14 @@ class _Session:
         }
         raw = json.dumps(message).encode()
         response = await routes.relay.answer(
-            self.server.name, claims, message, raw, connection=True, by_rule=self.by_rule
+            self.server.name,
+            claims,
+            message,
+            raw,
+            connection=True,
+            by_rule=self.by_rule,
+            connection_id=self.connection.id,
+            connection_url=self.connection.url,
         )
         return _result(bytes(response.body))
 
