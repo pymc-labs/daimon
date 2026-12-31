@@ -515,7 +515,9 @@ async def test_loader_filters_setup_thread_for_non_admin_inside_own_readers_chan
     assert card.approval_gate_note == "Approvals: Allow writes (set by the agent).", (
         "the card shows the answering agent's own value, not the workspace's"
     )
-    assert links_at.await_args.args[2].agent_id == "agent-id", "web follows the answering agent"
+    assert links_at.await_args.kwargs["place"].agent_id == "agent-id", (
+        "web follows the answering agent"
+    )
     setup_agent.assert_awaited_once()
     assert (
         here_card_module.load_agent_details.await_args.kwargs["preloaded_agent"]

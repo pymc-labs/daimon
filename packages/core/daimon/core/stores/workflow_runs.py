@@ -14,6 +14,7 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, TypedDict, Unpack
+from typing import cast as typed
 
 from daimon.core._models import (
     Tenant,
@@ -33,6 +34,7 @@ from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
     ColumnElement,
+    CursorResult,
     Text,
     and_,
     case,
@@ -773,14 +775,23 @@ async def get_attempt(session: AsyncSession, attempt_id: uuid.UUID) -> AttemptRo
 
 
 async def set_attempt_session(
-    session: AsyncSession, *, attempt_id: uuid.UUID, session_id: str, now: datetime
-) -> None:
-    """Saved before the first send, so a lost worker's successor can reattach."""
-    await session.execute(
-        update(WorkflowAttempt)
-        .where(WorkflowAttempt.id == attempt_id)
-        .values(session_id=session_id, send_intent_at=now)
+    session: AsyncSession,
+    *,
+    attempt_id: uuid.UUID,
+    session_id: str,
+    now: datetime,
+    first_only: bool = False,
+) -> bool:
+    """Saved before the first send, so a lost worker's successor can reattach. A deciding
+    attempt (`first_only`) takes one only while it runs and only its first; whether it was
+    saved."""
+    wanted = [WorkflowAttempt.id == attempt_id]
+    if first_only:
+        wanted += [WorkflowAttempt.status == "running", WorkflowAttempt.session_id.is_(None)]
+    result = await session.execute(
+        update(WorkflowAttempt).where(*wanted).values(session_id=session_id, send_intent_at=now)
     )
+    return typed(CursorResult[Any], result).rowcount == 1
 
 
 async def mark_taint(session: AsyncSession, *, step_id: uuid.UUID, taint: str) -> None:

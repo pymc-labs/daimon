@@ -32,6 +32,7 @@ from daimon.core.channel_backend import ThreadBackend
 from daimon.core.config import Settings
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.model_presets import OPUS_FAST, ModelConfig, ModelSelection, resolve_model
@@ -44,6 +45,7 @@ from daimon.core.stores.thread_models import (
     get_thread_choice,
     get_thread_consent,
     get_thread_effort,
+    get_thread_model_agent,
     set_thread_model,
 )
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
@@ -235,6 +237,7 @@ async def choose_thread_model(
     effort: str | None = None,
     agent_provider: Provider | None = None,
     agent_model: str | None = None,
+    agent_id: uuid.UUID | None = None,
 ) -> ThreadModelChange:
     """Keep `choice` and/or `effort` for this conversation; refuses before any write.
 
@@ -248,6 +251,8 @@ async def choose_thread_model(
         raise ThreadModelRefused("Pick a model, an effort, or both.")
     model_id = resolve_choice(choice) if choice is not None else None
     chosen, reset = resolve_effort(effort)
+    if agent_id is None and (model_id is not None or chosen is not None or reset):
+        raise ThreadModelRefused("This conversation has no answering agent to own that choice.")
     async with sessionmaker.begin() as session:
         if chosen is not None:
             running = (
@@ -276,6 +281,7 @@ async def choose_thread_model(
                 model=model_id,
                 effort=chosen,
                 reset_effort=reset,
+                agent_id=agent_id,
             )
         current = await get_thread_choice(
             session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
@@ -612,14 +618,23 @@ async def apply_thread_model(
             model_effort=effort,
             fell_back=False,
         )
+    picked_for = await get_thread_model_agent(
+        session, tenant_id=tenant_id, platform=platform, thread_id=conversation_id
+    )
+    own_pick = picked_for is None or picked_for == derive_agent_uuid(
+        tenant_id=tenant_id, ma_agent_id=agent.id
+    )
     if choice.provider != DEFAULT_BACKEND:
         return AppliedThreadModel(
-            agent=agent, model_override=None, model_effort=None, fell_back=not thread_applied
+            agent=agent,
+            model_override=None,
+            model_effort=None,
+            fell_back=own_pick and not thread_applied,
         )
     model_id = choice.id
     if not anthropic_backend or not is_priced_claude_model(model_id):
         return AppliedThreadModel(
-            agent=agent, model_override=None, model_effort=None, fell_back=True
+            agent=agent, model_override=None, model_effort=None, fell_back=own_pick
         )
     applied = with_model_override(agent, model_id, effort)
     return AppliedThreadModel(

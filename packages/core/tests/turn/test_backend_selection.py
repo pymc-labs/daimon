@@ -24,7 +24,11 @@ from daimon.core.turn.admission import admit_impl
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
-from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session
+from daimon.core.turn.prepare import (
+    ProviderPreparationRequest,
+    _shared_thread,  # pyright: ignore[reportPrivateUsage]
+    bind_session,
+)
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.factories import (
@@ -34,6 +38,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_tenant_config,
 )
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_router import build_turn_router
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ResourceRef, Revision, ThreadRef
@@ -142,6 +147,12 @@ async def selector_host(
         target = handover_agents.get(req.url.path.rsplit("/", 1)[-1])
         if req.method == "GET" and req.url.path.startswith("/v1/agents/") and target is not None:
             return httpx.Response(200, json=target.model_dump(mode="json"))
+        if req.method == "GET" and req.url.path == "/v1/agents" and handover_agents:
+            listed = ancillary.dispatch(req).json()
+            listed["data"].extend(
+                agent.model_dump(mode="json") for agent in handover_agents.values()
+            )
+            return httpx.Response(200, json=listed)
         return (
             memory(req) if req.url.path.startswith("/v1/memory_stores") else ancillary.dispatch(req)
         )
@@ -218,7 +229,7 @@ async def selector_host(
             await prepare_openai(
                 ProviderPreparationRequest(
                     deps,
-                    admission(),
+                    replace(admission(), agent=ma_agent(id="ag_parity_test", name="test-agent")),
                     SCOPE,
                     TENANT,
                     "slack",
@@ -245,6 +256,7 @@ async def selector_host(
                 requester_org=RequesterOrg.HOST,
                 platform="slack",
                 external_user_id="caller",
+                event_role_ids=None,
                 channel_id="channel",
                 thread_id=thread,
                 now=datetime.now(UTC),
@@ -673,6 +685,7 @@ async def test_unconfigured_admission_does_not_read_native_bindings(selector_hos
         requester_org=RequesterOrg.HOST,
         platform="slack",
         external_user_id="caller",
+        event_role_ids=None,
         channel_id="channel",
         thread_id="thread",
         now=datetime.now(UTC),
@@ -702,6 +715,7 @@ async def test_another_caller_never_selects_the_private_native_binding(selector_
         requester_org=RequesterOrg.HOST,
         platform="slack",
         external_user_id="other",
+        event_role_ids=None,
         channel_id="channel",
         thread_id="thread",
         now=datetime.now(UTC),
@@ -783,7 +797,7 @@ async def test_agent_selection_projects_the_already_authorized_source_without_an
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
-async def test_concrete_handoff_source_uses_its_identity_despite_a_historical_display_name(
+async def test_historical_handoff_name_does_not_override_the_room_answer(
     selector_host,
 ):
     from daimon.core.stores.thread_agent_bindings import create_binding
@@ -803,7 +817,7 @@ async def test_concrete_handoff_source_uses_its_identity_despite_a_historical_di
             kind="handoff",
         )
     selected = await host.admit("handoff-thread")
-    assert selected.config.agent_name == "historical-display-name"
+    assert selected.config.agent_name == "test-agent"
     assert selected.agent.id == "ag_parity_test"
     assert selected.backend_revision is not None
     assert selected.backend_revision.backend == "anthropic"
@@ -957,12 +971,12 @@ async def test_a_release_interrupted_after_its_binding_write_is_finished_not_red
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
 @pytest.mark.parametrize("slot_state", ["unbound", "retained", "released"])
-async def test_button_resend_uses_normal_provider_retention_and_confirmed_release(
+async def test_new_room_answer_uses_normal_provider_retention_and_confirmed_release(
     selector_host, slot_state
 ):
-    from daimon.core.native_admins import AdminCaller
+    from daimon.core.scope import ChannelScopeRef
+    from daimon.core.stores.scoped_config_write import set_fields
     from daimon.core.stores.task_continuations import list_pending_continuations
-    from daimon.core.thread_handoff import switch_thread_on_request
     from daimon.core.thread_release import pending_releases, request_thread_release
     from daimon.testing.ma_models import ma_agent
 
@@ -1028,20 +1042,13 @@ async def test_button_resend_uses_normal_provider_retention_and_confirmed_releas
             )
     async with host.sessions() as db:
         pending_before = await pending_releases(db, tenant_id=TENANT)
-    outcome = await switch_thread_on_request(
-        host.deps.anthropic,
-        host.sessions,
-        tenant_id=TENANT,
-        platform="slack",
-        parent_channel_id="channel",
-        thread_id="thread",
-        ma_agent_id=target_agent.id,
-        caller=AdminCaller(platform_user_id="caller", is_server_admin=True),
-        default=host.deps.deployment_default,
-        channel="this channel",
-        now=datetime.now(UTC),
-    )
-    assert outcome.switched
+    async with host.sessions.begin() as db:
+        await set_fields(
+            db,
+            tenant_id=TENANT,
+            scope=ChannelScopeRef(tenant_id=TENANT, channel_id="channel"),
+            agent_name=target_agent.name,
+        )
     async with host.sessions() as db:
         assert await pending_releases(db, tenant_id=TENANT) == pending_before
         assert (
@@ -1050,9 +1057,7 @@ async def test_button_resend_uses_normal_provider_retention_and_confirmed_releas
             )
             == []
         )
-    # The adapter integrations exercise this same ordinary admit/bind entry.
-    # A click adds no provider transition of its own: the re-sent message follows
-    # the answering agent's selection (M03), so a retained slot moves as well.
+    # A later message follows the room's new answer through ordinary admission.
     prepared = await host.prepare("thread")
     after = await host.store.get_binding(host.slot)
     assert after is not None
@@ -1067,23 +1072,20 @@ async def test_button_resend_uses_normal_provider_retention_and_confirmed_releas
         assert await pending_releases(db, tenant_id=TENANT) == []
 
 
-async def _hand_thread_to_other_agent(host):
-    """Hand "thread" to a second responder; returns its agent."""
-    from daimon.core.stores.thread_agent_bindings import create_binding
+async def _change_room_agent(host):
+    """Change the room's answer to a second agent; return its agent."""
+    from daimon.core.scope import ChannelScopeRef
+    from daimon.core.stores.scoped_config_write import set_fields
     from daimon.testing.ma_models import ma_agent
 
     other = ma_agent(id="ag_other_responder", name="other-responder", tenant_id=TENANT)
     host.handover_agents[other.id] = other
     async with host.sessions.begin() as db:
-        await create_binding(
+        await set_fields(
             db,
             tenant_id=TENANT,
-            platform="slack",
-            parent_channel_id="channel",
-            thread_id="thread",
-            responder_ma_agent_id=other.id,
-            responder_name=other.name,
-            kind="handoff",
+            scope=ChannelScopeRef(tenant_id=TENANT, channel_id="channel"),
+            agent_name=other.name,
         )
     return other
 
@@ -1137,6 +1139,7 @@ async def test_live_conversation_choice_keeps_record_validation(selector_host):
             thread_id="chosen-thread",
             provider="openai",
             model="gpt-6-luna",
+            agent_id=agent_id,
         )
         await put_thread_consent(db, platform="slack", thread_id="chosen-thread", revision=choice)
 
@@ -1154,17 +1157,17 @@ async def test_live_conversation_choice_keeps_record_validation(selector_host):
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
 async def test_a_held_revision_runs_only_for_the_agent_it_was_made_for(selector_host):
-    """Handed to another agent, a thread selects afresh: one agent's switch stays its own."""
+    """When the room's answer changes, one agent's provider choice stays its own."""
     host = selector_host
     service, agent, actor = preference_for(host)
     await service.set_backend(agent, "anthropic", 0, actor)
     first = await host.prepare("thread")
     held = first.admission.backend_revision
     assert held is not None and first.admission.backend_revision_origin == "agent", held
-    other = await _hand_thread_to_other_agent(host)
-    handed = await host.admit("thread")
-    assert handed.agent.id == other.id, "the thread answers as the new agent"
-    assert handed.backend_revision is None, "the first agent's switch does not carry over"
+    other = await _change_room_agent(host)
+    changed = await host.admit("thread")
+    assert changed.agent.id == other.id, "the thread answers as the new agent"
+    assert changed.backend_revision is None, "the first agent's switch does not carry over"
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
@@ -1193,15 +1196,15 @@ async def test_routing_passes_over_a_revision_kept_for_another_agent_as_admissio
             )
 
     assert await routed(agent.agent_id) == "openai", "the agent's own thread keeps OpenAI"
-    other = await _hand_thread_to_other_agent(host)
-    handed = await host.admit("thread")
-    assert handed.backend_revision is None, "admission selects afresh for the other agent"
+    other = await _change_room_agent(host)
+    changed = await host.admit("thread")
+    assert changed.backend_revision is None, "admission selects afresh for the other agent"
     other_id = derive_agent_uuid(tenant_id=TENANT, ma_agent_id=other.id)
     assert await routed(other_id) == "anthropic", "routing agrees: not the first agent's OpenAI"
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
-async def test_a_shared_thread_handed_to_another_agent_leaves_the_first_agents_revision(
+async def test_a_shared_thread_with_a_new_room_agent_leaves_the_first_agents_revision(
     selector_host,
 ):
     """A shared slot keeps the first agent's revision; the next agent must not inherit or trip on it."""
@@ -1218,21 +1221,45 @@ async def test_a_shared_thread_handed_to_another_agent_leaves_the_first_agents_r
     shared_slot = Slot(thread=host.slot.thread)
     before = await host.store.get_binding(shared_slot)
     assert before is not None and before.config_revision == held.local, "slot binds A's revision"
-    other = await _hand_thread_to_other_agent(host)
-    handed = await host.prepare("thread")
-    assert handed.admission.agent.id == other.id, "the thread answers as the new agent"
-    assert handed.admission.backend_revision is None, "A's revision does not carry over to B"
-    assert handed.admission.shared_owner is None, "B runs per caller, not on A's shared slot"
+    other = await _change_room_agent(host)
+    changed = await host.prepare("thread")
+    assert changed.admission.agent.id == other.id, "the thread answers as the new agent"
+    assert changed.admission.backend_revision is None, "A's revision does not carry over to B"
+    assert changed.admission.shared_owner is None, "B runs per caller, not on A's shared slot"
     after = await host.store.get_binding(shared_slot)
     assert after == before, "A's shared binding is left as it was"
     again = await host.prepare("thread")
-    assert again.admission.agent.id == other.id and again.session_ref == handed.session_ref, (
+    assert again.admission.agent.id == other.id and again.session_ref == changed.session_ref, (
         "B's next turn keeps its own session instead of selecting afresh each time"
     )
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
-async def test_a_shared_thread_handed_to_an_agent_with_its_own_switch_runs_that_switch(
+async def test_space_member_keeps_the_room_agents_shared_slot_across_name_spelling(
+    selector_host,
+) -> None:
+    host = selector_host
+    if isinstance(host.store, MemoryStateStore):
+        pytest.skip("shared bindings are written to Postgres only")
+    service, agent, actor = preference_for(host)
+    await service.set_backend(
+        agent, "anthropic", 0, actor, settings=AgentSettings(thread_mode="shared")
+    )
+    admission = await host.admit("thread")
+    space_answer = replace(
+        admission,
+        config=admission.config.model_copy(
+            update={"agent_name": "ＴＥＳＴ-ＡＧＥＮＴ", "answer_source": "space"}
+        ),
+    )
+    shared = await _shared_thread(
+        host.deps, space_answer, tenant_id=TENANT, platform="slack", thread_id="thread"
+    )
+    assert shared is not None, "the Space chose the same configured room agent"
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+async def test_a_shared_thread_with_a_new_room_agent_uses_its_own_switch(
     selector_host,
 ):
     """B's own provider switch applies after A's shared one, and keeps applying."""
@@ -1244,7 +1271,7 @@ async def test_a_shared_thread_handed_to_an_agent_with_its_own_switch_runs_that_
         agent, "anthropic", 0, actor, settings=AgentSettings(thread_mode="shared")
     )
     await host.prepare("thread")
-    other = await _hand_thread_to_other_agent(host)
+    other = await _change_room_agent(host)
     other_agent = channel_backend.BackendAgent(
         tenant_id=TENANT,
         agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=other.id),

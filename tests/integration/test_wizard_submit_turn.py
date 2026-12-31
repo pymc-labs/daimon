@@ -20,6 +20,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,8 +41,10 @@ from daimon.core.config import McpSettings, TurnQueueSettings
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.membership import Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import get_account, set_role
@@ -53,6 +56,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.thread_sessions import get_live_thread_session, list_orphaned_turns
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.stores.wizard_session import get_wizard_session
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.turn import run as run_module
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.errors import AdmissionDenied
@@ -358,6 +362,95 @@ async def test_submitting_a_form_resumes_the_threads_existing_session(
         "a normally completed wizard turn must persist its response ID and retire the intent"
     )
     assert (intent.channel_id, intent.thread_id) == (str(channel.parent_id), str(channel.id))
+
+
+@pytest.mark.parametrize("stored_record", [False, True])
+async def test_submit_with_empty_live_roles_uses_the_room_agent_over_old_role_evidence(
+    stored_record: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Live empty roles win with or without a mirrored member row."""
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800001020")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5020, parent_id=4020)
+    internal, guest = "900000000000000001", "900000000000000002"
+    async with db_session_factory() as session, session.begin():
+        if stored_record:
+            await upsert_member(
+                session,
+                tenant_id=tenant.id,
+                platform_user_id=_REQUESTER_ID,
+                is_admin=False,
+                role_ids=(internal, guest),
+                now=datetime.now(UTC),
+            )
+        await set_access_policy(
+            session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy.model_validate(
+                from_yaml_spaces(
+                    {
+                        "outside": {
+                            "rooms": [str(channel.parent_id)],
+                            "guest_roles": [guest],
+                            "agent": "space-agent",
+                        }
+                    }
+                )
+            ).model_copy(update={"internal_role_ids": (internal,)}),
+        )
+        for key in ("spaces", "audience_hold"):
+            await set_feature_value(
+                session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key=key,
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+    stream_hits: list[str] = []
+    router = _build_router(str(tenant.id), sent_events=[], stream_hits=stream_hits)
+    created: list[dict[str, Any]] = []
+
+    def create(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        created.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=ma_session(
+                id="sess_empty_roles_wizard",
+                agent_id=_AGENT_ID,
+                model=_MODEL_ID,
+                environment_id=_ENV_ID,
+            ).model_dump(mode="json"),
+        )
+
+    router.add("POST", r"/v1/sessions", create)
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    bot.membership_resolver.members[_REQUESTER_ID] = Membership(  # type: ignore[attr-defined]
+        is_member=True, role_ids=(internal, guest)
+    )
+    await bot.membership_resolver.resolve(tenant.id, tenant.external_id, _REQUESTER_ID)
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot, channel=channel, guild_id=123)
+    member = MagicMock(spec=discord.Member)
+    member.id = int(_REQUESTER_ID)
+    member.roles = []
+    member.guild_permissions.administrator = False
+    member.guild_permissions.manage_guild = False
+    interaction.user = member
+
+    item = await WizardSubmitButton.from_custom_id(interaction, MagicMock(), _submit_match(row.id))
+    assert await item.interaction_check(interaction) is True
+    await item.callback(interaction)
+    await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+
+    assert stream_hits == ["sess_empty_roles_wizard"], (
+        "empty live roles select the room agent despite old stored and cached roles"
+    )
+    assert len(created) == 1
+    agent = created[0]["agent"]
+    assert (agent if isinstance(agent, str) else agent["id"]) == _AGENT_ID
 
 
 async def test_the_wizard_turn_posts_through_the_agent_post_transport(
@@ -1805,7 +1898,7 @@ async def test_a_wizard_membership_refusal_ends_the_original_card_once(
 @pytest.mark.parametrize(
     "sealed_id", ["5001", "4001", None], ids=["sealed-thread", "sealed-parent", "open"]
 )
-async def test_wizard_origin_controls_the_actual_memory_mount(
+async def test_wizard_turn_opens_without_memory_stores(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     sealed_id: str | None,
@@ -1838,7 +1931,7 @@ async def test_wizard_origin_controls_the_actual_memory_mount(
             agent_id=_AGENT_ID,
             model=_MODEL_ID,
             environment_id=_ENV_ID,
-            resources=body["resources"],
+            resources=body.get("resources", []),
         )
         return httpx.Response(200, json=session.model_dump(mode="json"))
 
@@ -1851,13 +1944,9 @@ async def test_wizard_origin_controls_the_actual_memory_mount(
     await item.callback(interaction)
     await asyncio.gather(*list(bot._bg_tasks))
 
-    assert len(created) == 1
-    memory = next(
-        resource for resource in created[0]["resources"] if resource["type"] == "memory_store"
-    )
-    assert memory["access"] == ("read_write" if sealed_id is None else "read_only")
-    if sealed_id is not None:
-        assert "mounted read-only" in memory["instructions"]
+    (body,) = created
+    assert [r for r in body.get("resources", []) if r["type"] == "memory_store"] == []
+    assert body["metadata"].get("daimon_sealed") == sealed_id
     assert stream_hits == ["ses_wizard_policy"]
 
 

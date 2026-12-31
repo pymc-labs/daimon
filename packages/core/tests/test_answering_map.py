@@ -23,6 +23,7 @@ from daimon.core.scope import (
     DeploymentDefault,
     TenantConfigRow,
 )
+from daimon.core.spaces import SpaceSpec
 from daimon.core.stores import scoped_config_write
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -30,6 +31,22 @@ from daimon.testing.factories import make_account, make_tenant, make_tenant_conf
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _NOW = datetime(2026, 9, 14, 9, 30, tzinfo=UTC)
+
+
+def test_outside_group_answers_are_visible_without_changing_room_default() -> None:
+    answering = build_answering_map(
+        tenant=None,
+        channels=[],
+        default=DeploymentDefault(agent_name="agent-a"),
+        setup_threads=[],
+        setup_threads_truncated=False,
+        spaces=[SpaceSpec("group", rooms=("room-a",), guest_roles=("outside",), agent="agent-b")],
+    )
+    assert answering.agent_in("room-a") == ("agent-a", "deployment")
+    assert [
+        (row.space_name, row.agent_name, row.role_ids) for row in answering.outside_answers
+    ] == [("group", "agent-b", ("outside",))]
+    assert routed_agent_names(answering) == frozenset({"agent-a", "agent-b"})
 
 
 def _setup_binding(*, thread_id: str, target_name: str | None) -> ThreadAgentBindingRow:

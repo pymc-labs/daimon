@@ -10,10 +10,11 @@ from types import SimpleNamespace
 import pytest
 from pydantic import JsonValue
 
-from qa.live.config import Config, Pricing, Target
+from qa.live.config import Config, Pricing
 from qa.live.cost import Ledger
 from qa.live.discord import DiscordBackend, fingerprint, load_driver
 from qa.live.schema import Assertion, Step
+from qa.live.tests.conftest import staging_target
 from qa.live.types import Message, Pending, Turn, utcnow
 
 
@@ -26,10 +27,10 @@ class FakeDriver:
         self.baseline: list[Message] = []
         self.role = "user"
         self.permissions = ~0
-        self.category_guild = "1435062989119295640"
+        self.category_guild = "100000000000000001"
         self.trigger: Message = {"id": "trigger", "reactions": []}
         self.thread_metadata: Message = {}
-        self.qa_id = "1533049261032341668"
+        self.qa_id = "100000000000000004"
 
     def set_role(self, role: str) -> None:
         self.role = role
@@ -38,15 +39,15 @@ class FakeDriver:
         self.calls.append((method, path))
         if path == "/users/@me":
             return {"id": self.qa_id}
-        if path == "/channels/1558361838960382032":
+        if path == "/channels/100000000000000002":
             return {"guild_id": self.category_guild, "type": 4}
         if path.startswith("/guilds/") and method == "POST":
-            assert body and body["parent_id"] == "1558361838960382032"
+            assert body and body["parent_id"] == "100000000000000002"
             return {"id": "parent"}
         if path.endswith("/messages") and method == "POST":
             return {"id": "123"}
         if "/reactions/" in path and method == "GET":
-            return [{"id": "1530628070405308456"}]
+            return [{"id": "100000000000000003"}]
         if "/messages/" in path and method == "GET":
             for message in self.current:
                 if path.endswith("/" + str(message.get("id"))):
@@ -97,7 +98,7 @@ def backend(
     pricing: Pricing, driver: FakeDriver, monkeypatch: pytest.MonkeyPatch
 ) -> DiscordBackend:
     config = Config(
-        pricing=pricing, staging=Target(enabled=True), poll_interval_s=0.001, settle_s=0.001
+        pricing=pricing, staging=staging_target(), poll_interval_s=0.001, settle_s=0.001
     )
     monkeypatch.setenv(config.staging.database_env, "postgresql+asyncpg://offline-only")
     backend = DiscordBackend(config, "staging", driver=driver)
@@ -300,7 +301,7 @@ def test_log_query_is_scoped_and_fields_filtered(
         turn,
     )
     assert len(rows) == 1
-    assert "--project=pymc-daimon-staging" in calls[0]
+    assert "--project=example-qa-staging" in calls[0]
     assert "timestamp>=" in calls[0][3] and "timestamp<=" in calls[0][3]
     assert 'jsonPayload.thread_id="thread"' in calls[0][3]
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1))
@@ -376,7 +377,7 @@ def test_readonly_queries_bind_context_and_extract_scalar(
     assert result == 0
     assert calls[-1][1] == {
         "tenant_id": "qa-tenant",
-        "guild_id": "1435062989119295640",
+        "guild_id": "100000000000000001",
         "channel_id": "parent",
         "thread_id": "thread",
         "trigger_message_id": "trigger",
@@ -950,7 +951,7 @@ def latency_backend(driver: FakeDriver) -> DiscordBackend:
             pricing=Pricing(
                 per_turn_usd=0.25, judge_input_per_million=1, judge_output_per_million=5
             ),
-            staging=Target(enabled=True),
+            staging=staging_target(),
             poll_interval_s=4,
         ),
         "staging",

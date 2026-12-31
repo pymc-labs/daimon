@@ -458,3 +458,103 @@ session_create_cleanup	SessionCreateCleanup	CleanupCallerNoCleanup	violates:NoOr
 session_create_cleanup	SessionCreateCleanup	CleanupAmbiguousCommit	violates:NoArchiveNamed	22	-	residual: a commit that lands but raises makes the caller archive a session its row names
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessWindow	violates:NoWindowCleanup	8	-	witness: the window cleanup is reachable
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessSuccess	violates:NoCreatedSuccess	21	-	witness: a created session reaches a committed row
+# ---- how an admitted chat message ends (design model) ----
+message_lifecycle	MC	design_discord	clean	22720	-	design: crash, one fault, restart
+message_lifecycle	MC	design_slack	clean	16054	-	design: crash, one fault, restart
+message_lifecycle	MC	design_teams	clean	13968	-	design: crash, one fault, restart
+message_lifecycle	MC	design_discord_2faults	clean	1007	-	design: one message, two faults and a crash
+message_lifecycle	MC	design_slack_2faults	clean	803	-	design: one message, two faults and a crash
+message_lifecycle	MC	design_teams_2faults	clean	1134	-	design: one message, two faults and a crash
+message_lifecycle	MC	design_discord_replay	clean	44861	-	design, Discord startup replay on
+message_lifecycle	MC	unrecorded_tell_residue	violates:NeverBlindThenAnswer	1659	-	KNOWN LEFTOVER (Discord, startup replay on): the card cannot be posted, the person is told of a failure, the process can stop before recording it, and replay then answers the message
+message_lifecycle	MC	unrecorded_tell_rollback_residue	violates:NeverBlindThenAnswer	1828	-	KNOWN LEFTOVER: the same configuration when the commit of the hand-over may also raise; in the counterexample it raises without having committed
+message_lifecycle	MC	unrecorded_tell_teams_residue	violates:NeverBlindThenAnswer	1104	-	KNOWN LEFTOVER (Teams): an answer beside a notice told without a record; in the counterexample the commit of the hand-over raises without having committed, the person is told 'may not have been handled', and the next process replays the message
+message_lifecycle	MC	unrecorded_tell_stale	clean	3355	-	a process that may be judged dead says 'may not have been handled': it never sends a failure notice after its successor's answer
+message_lifecycle	MC	unsure_teams_wording	clean	479	-	on Teams no message has both a failure notice and an answer: a hand-over in doubt is told with the uncertain wording
+message_lifecycle	MC	no_unsureword	violates:NeverFailThenAnswer	446	-	the same told as a failure; in the counterexample the hand-over had not committed, the process stops, the next one replays and answers after the failure notice
+message_lifecycle	MC	no_staleword	violates:NoFailAfterAnswer	2577	-	that process saying 'failed' instead: a failure notice after the successor's answer
+message_lifecycle	MC	unrecorded_tell_recorded	clean	59	-	one Slack process that never stops: no second notice without a lost confirmation, and no message left silent
+message_lifecycle	MC	design_discord_dup	clean	16770	-	design with a duplicate delivery
+message_lifecycle	MC	design_slack_dup	clean	13098	-	design with a duplicate delivery
+message_lifecycle	MC	design_teams_dup	clean	6636	-	design with a duplicate delivery; no fault, so no notice is ever sent here
+message_lifecycle	MC	design_slack_3msg	clean	6974	-	design, three messages, one process
+message_lifecycle	MC	design_teams_3msg	clean	8781	-	design, three messages, one process
+message_lifecycle	MC	live_discord	clean	22720	-	every admitted message is eventually handed to a reply or its author told (no livelock)
+message_lifecycle	MC	live_slack	clean	16054	-	every admitted message is eventually handed to a reply or its author told (no livelock)
+message_lifecycle	MC	live_teams	clean	13968	-	every admitted message is eventually handed to a reply or its author told (no livelock)
+message_lifecycle	MC	live_discord_replay	clean	44861	-	the same with Discord startup replay on
+message_lifecycle	MC	live_slack_dup	clean	13098	-	the same with a duplicate delivery
+message_lifecycle	MC	steer_discord	clean	25854	-	design + offers to the running reply
+message_lifecycle	MC	steer_slack	clean	18984	-	design + offers to the running reply
+message_lifecycle	MC	steer_teams	clean	18224	-	design + offers to the running reply
+message_lifecycle	MC	steer_teams_3msg	clean	19374	-	design + offers, three messages
+message_lifecycle	MC	live_steer_slack	clean	18984	-	with offers: every admitted message is eventually handed to a reply or its author told
+message_lifecycle	MC	record_miss_residue	violates:NeverMissThenUnknown	13478	-	KNOWN LEFTOVER: the record of a taken message fails, the answer is shown, the process dies before the record is repeated: the author gets the answer and a 'may not have been handled' notice
+message_lifecycle	MC	record_miss_repeated	clean	2680	-	one process that never stops, two faults: the drain or the pass repeats the failed record until it is written
+message_lifecycle	MC	overlap_teams	clean	4032	-	design, live predecessor beside its successor: no double answer, one reply per message, and every message handed to a reply or its author told. No notice is ever sent here, so the invariants about notices are not listed
+message_lifecycle	MC	overlap_teams_steer	clean	6200	-	the same with offers, and at most one uncertainty notice. Without `NoAnswerAndNotice`: the next row pins that leftover
+message_lifecycle	MC	overlap_teams_steer_residue	violates:NoAnswerAndNotice	4855	-	KNOWN LEFTOVER: a process judged dead mid-reply still delivers its answer; a follow-up offered to that reply gets the answer and the 'may not have been handled' notice
+message_lifecycle	MC	overlap_slack_notice_residue	violates:NoticeOnce	1421	-	KNOWN LEFTOVER: wrongly judged dead while a notice is owed; both processes send it
+message_lifecycle	MC	stalled_teams	clean	7474	-	a process judged dead that does not notice (a stall): no double answer, and every message handed to a reply or its author told
+message_lifecycle	MC	stalled_teams_steer	clean	11514	-	the same with offers to its reply, and at most one uncertainty notice; without `NoAnswerAndNotice`
+message_lifecycle	MC	stalled_slack	clean	6530	-	a stalled process on Slack (the `design_*` invariants except `Healthy`)
+message_lifecycle	MC	overlap_slack	clean	23480	-	overlap on Slack: never two answers, never an answer plus a recorded failure notice, and every message handed to a reply or its author told
+message_lifecycle	MC	no_confirm	violates:HandedOrTold	74	-	no retry or takeover of unconfirmed notices: when the send fails, nobody is left to retry it and the author is told nothing
+message_lifecycle	MC	no_reserve	violates:NoRerun	2255	-	offer without a reservation: the reply's backend took it, the process died, and the successor runs it again
+message_lifecycle	MC	no_journal	violates:NoAnswerAndNotice	3894	-	taken not recorded before the answer: the message gets an answer and a notice
+message_lifecycle	MC	no_takenretry	violates:MissRecorded	786	-	a failed record of a taken message is never repeated: the row stays waiting after the answer
+message_lifecycle	MC	no_allornone	violates:NoDoubleAnswer	8545	-	one surviving key authorizes the whole composed turn: answered twice (stalled process, fence off)
+message_lifecycle	MC	no_tokens	violates:Healthy	65	-	held keys as a bare set: a duplicate delivery evicts the holder
+message_lifecycle	MC	no_release	violates:HandedOrTold	20	-	token not released after a failed write: the pass skips the message and nobody is told
+message_lifecycle	MC	no_passself	violates:HandedOrTold	6	-	pass ignores its own unheld rows: after a cancelled handler nobody is told
+message_lifecycle	MC	no_recover	violates:HandedOrTold	25	-	no dead-owner pass: after a crash nobody is told
+message_lifecycle	MC	no_fence	violates:HandedOrTold	325693	-	a stalled process may still decide (`deathrule` is off too): the run can stop with a message neither handed to a reply nor told; in the counterexample the stalled process hands it over six times, its successor reopens it each time, and no card is left when the successor takes it
+message_lifecycle	MC	no_confirm_live	violates:LiveA	366	-	the temporal property also fails with no retry or takeover of unconfirmed notices, so it is not vacuous
+message_lifecycle	MC	no_sametx	violates:NoticeOnce	412	-	a live failure recorded in one transaction and confirmed in a second: the process stops between the two and the next one tells the person again
+message_lifecycle	MC	no_workers	violates:MixedOneNotice	83	-	pass treats an old release's row as its own: a second notice for one message
+message_lifecycle	MC	no_workers_dark	violates:ReaderLeavesOldRows	33	-	the reader treats an old release's row as a writer's: it records a failure and owes a notice of this design
+message_lifecycle	MC	no_readold	violates:NoStranded	21	-	the reader passes over an old release's waiting row: it stays waiting under a dead owner
+message_lifecycle	MC	no_void	violates:NoStranded	11428	-	an offer mark kept after an old release took the row: the row stays waiting under a dead owner
+message_lifecycle	MC	mixed_discord_od	clean	863	-	releases in this order: old > dark: the reader writes nothing of this design
+message_lifecycle	MC	mixed_discord_dn	clean	3110	-	releases in this order: dark > new
+message_lifecycle	MC	mixed_discord_on	clean	3110	-	releases in this order: old > new
+message_lifecycle	MC	mixed_discord_odn	clean	7875	-	releases in this order: old > dark > new
+message_lifecycle	MC	mixed_discord_nd	clean	16972	-	releases in this order: new > dark
+message_lifecycle	MC	mixed_discord_ndn	clean	143960	-	releases in this order: new > dark > new
+message_lifecycle	MC	mixed_discord_dnd	clean	34981	-	releases in this order: dark > new > dark
+message_lifecycle	MC	mixed_discord_replay_od	clean	1727	-	releases in this order: old > dark: the reader writes nothing of this design, and no old row that startup replay reaches stays waiting under a dead owner (assumption A9)
+message_lifecycle	MC	mixed_discord_replay_dn	clean	22946	-	releases in this order: dark > new
+message_lifecycle	MC	mixed_discord_replay_on	clean	22946	-	releases in this order: old > new
+message_lifecycle	MC	mixed_discord_replay_odn	clean	103155	-	releases in this order: old > dark > new
+message_lifecycle	MC	mixed_discord_replay_nd	clean	17567	-	releases in this order: new > dark
+message_lifecycle	MC	mixed_discord_replay_ndn	clean	310557	-	releases in this order: new > dark > new
+message_lifecycle	MC	mixed_discord_replay_dnd	clean	362624	-	releases in this order: dark > new > dark
+message_lifecycle	MC	mixed_slack_od	clean	467	-	releases in this order: old > dark: the reader writes nothing of this design
+message_lifecycle	MC	mixed_slack_dn	clean	3110	-	releases in this order: dark > new
+message_lifecycle	MC	mixed_slack_on	clean	3110	-	releases in this order: old > new
+message_lifecycle	MC	mixed_slack_odn	clean	4635	-	releases in this order: old > dark > new
+message_lifecycle	MC	mixed_slack_nd	clean	11554	-	releases in this order: new > dark
+message_lifecycle	MC	mixed_slack_ndn	clean	70944	-	releases in this order: new > dark > new
+message_lifecycle	MC	mixed_slack_dnd	clean	22693	-	releases in this order: dark > new > dark
+message_lifecycle	MC	mixed_teams_od	clean	1727	-	releases in this order: old > dark: the reader writes nothing of this design, and no old row stays waiting under a dead owner
+message_lifecycle	MC	mixed_teams_dn	clean	34838	-	releases in this order: dark > new
+message_lifecycle	MC	mixed_teams_on	clean	34838	-	releases in this order: old > new
+message_lifecycle	MC	mixed_teams_odn	clean	151939	-	releases in this order: old > dark > new
+message_lifecycle	MC	mixed_teams_nd	clean	13478	-	releases in this order: new > dark
+message_lifecycle	MC	mixed_teams_ndn	clean	149941	-	releases in this order: new > dark > new
+message_lifecycle	MC	mixed_teams_dnd	clean	288214	-	releases in this order: dark > new > dark
+message_lifecycle	MC	mixed_teams_overlap_on	clean	39686	-	old Teams still running beside new
+message_lifecycle	MC	mixed_teams_overlap_nd	clean	4662	-	switch turned off while the writer still runs beside the reader
+message_lifecycle	MC	rollback_past_plan_slack	clean	36951	-	code rolled back to a release from before this design, then forward: every message that no old release held is handed to a reply or its author told
+message_lifecycle	MC	rollback_past_plan_teams	clean	108759	-	code rolled back to a release from before this design, then forward: every message that no old release held is handed to a reply or its author told
+message_lifecycle	MC	rollback_past_plan_discord	clean	49001	-	the same on Discord, where an old release's card recovery may set messages waiting again
+message_lifecycle	MC	rollback_past_plan_teams_marks	clean	23368	-	an old Teams release may take over offered rows: no row stays waiting under a dead owner, and the new releases do no harm (`NoStranded`, `NewNoHarm`)
+message_lifecycle	MC	witness_taken	violates:WitnessTaken	105	-	a row ends as taken
+message_lifecycle	MC	witness_miss_repeated	violates:WitnessMissRepeated	786	-	the record of a taken message fails once, and its row still ends as taken
+message_lifecycle	MC	witness_unknown	violates:WitnessUnknown	2460	-	the 'may not have been handled' notice is reachable
+message_lifecycle	MC	witness_reopened	violates:WitnessReopened	222	-	a card is retired and the message is answered; in the counterexample the card was never posted and startup replay ran the message
+message_lifecycle	MC	witness_adopted	violates:WitnessAdopted	112	-	a successor adopts a notice its predecessor decided, and the notice ends recorded as shown
+message_lifecycle	MC	witness_all_answered	violates:WitnessAllAnswered	578	-	three messages, each answered once
+message_lifecycle	MC	witness_repeat	violates:WitnessRepeat	223	-	a failure notice is sent twice; in the counterexample the confirming write failed (the accepted residue)
+message_lifecycle	MC	witness_reconciled	violates:WitnessReconciled	41	-	a failure told before its record is later recorded as shown
+message_lifecycle	MC	witness_reconciled_rollback	violates:WitnessReconciledWaiting	48	-	the same for a row that no hand-over reached: the waiting row is closed as shown

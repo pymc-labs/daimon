@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
+from daimon.core._models import ChannelConfig, FeatureValue, TenantConfig
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import (
     BackendActor,
     ThreadBackend,
     resolve_turn_backend,
 )
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.model_switch import SwitchRefusal
+from daimon.core.roster import load_roster
+from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import mux_state, security_audit
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AgentBackendRevision, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.thread_models import (
@@ -22,13 +30,23 @@ from daimon.core.stores.thread_models import (
     get_thread_consent,
     set_thread_model,
 )
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.thread_model_switch import (
     ThreadPick,
     pick_thread,
     pick_value,
+    thread_pick_for,
 )
-from daimon.core.thread_models import ThreadModelChange, thread_backend
+from daimon.core.thread_models import (
+    ThreadModelChange,
+    apply_thread_model,
+    choose_thread_model,
+    thread_backend,
+)
+from daimon.testing import ma_agent
+from daimon.testing.ma_models import ma_environment
 from mux.contracts.ids import ChannelRef, ModelRef
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
 from .test_declared_drop_service import owned as owned
 from .test_declared_drop_service import switching as switching
@@ -72,7 +90,7 @@ async def test_a_legacy_choice_reads_as_claude_and_clearing_drops_the_run(switch
     service, agent, actor, sessions, _, _ = switching
     where = {"tenant_id": agent.tenant_id, "platform": "discord", "thread_id": "thread"}
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, model="claude-haiku-5-5")
+        await set_thread_model(db, **where, model="claude-haiku-5-5", agent_id=agent.agent_id)
         assert await get_thread_choice(db, **where) == ModelRef(
             provider="anthropic", id="claude-haiku-5-5"
         ), "a legacy row is a Claude model"
@@ -120,6 +138,7 @@ async def test_a_pick_off_the_agents_provider_needs_the_owner_once_the_agent_tur
     await feature("on")
     change = await _keep(pick)
     assert change.model_id == "gpt-6-luna", "the pick applies"
+    assert f"{agent.name}'s replies here run on GPT-6 Luna" in change.note
     assert "Earlier messages carry over." in change.note, change.note
 
 
@@ -179,10 +198,10 @@ async def test_a_conversations_effort_runs_on_openai_as_its_own_revision(switchi
     plain = await _thread(sessions, agent)
     assert plain is not None and plain.consent is not None
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, effort="max")
+        await set_thread_model(db, **where, effort="max", agent_id=agent.agent_id)
     assert await _thread(sessions, agent) == plain, "an effort OpenAI does not take is ignored"
     async with sessions.begin() as db:
-        await set_thread_model(db, **where, effort="high")
+        await set_thread_model(db, **where, effort="high", agent_id=agent.agent_id)
     thread = await _thread(sessions, agent)
     assert thread is not None and thread.consent is not None
     assert (thread.consent.effort, thread.consent.model) == ("high", plain.consent.model)
@@ -233,6 +252,264 @@ async def test_a_claude_pick_is_kept_at_once_too(switching):
             db, tenant_id=agent.tenant_id, platform="discord", thread_id="thread"
         )
     assert choice == ModelRef(provider="anthropic", id="claude-haiku-5-5"), "kept at once"
+
+
+async def test_two_agents_share_a_claude_pick_but_need_their_own_provider_consent(owned):
+    service, template, actor, sessions = owned
+    agents = {
+        name: template.model_copy(
+            update={
+                "agent_id": derive_agent_uuid(tenant_id=template.tenant_id, ma_agent_id=name),
+                "name": name,
+            }
+        )
+        for name in ("agent-a", "agent-b")
+    }
+    ma_agents = {name: ma_agent(id=name, name=name, model="claude-sonnet-5-5") for name in agents}
+    key = {"tenant_id": template.tenant_id, "platform": "discord", "thread_id": "thread"}
+
+    # Either person can pick for the agent that answers them. One Claude choice
+    # runs on both Claude agents, independent of which one wrote the row.
+    for picker in agents:
+        async with sessions.begin() as db:
+            await clear_thread_model(db, **key)
+        change = await pick_thread(
+            _pick(service, agents[picker], actor, sessions),
+            "anthropic:claude-haiku-5-5",
+            thread_id="thread",
+            admin=False,
+        )
+        assert isinstance(change, ThreadModelChange)
+        async with sessions() as db:
+            assert await get_thread_choice(db, **key) == ModelRef(
+                provider="anthropic", id="claude-haiku-5-5"
+            )
+            for name in agents:
+                applied = await apply_thread_model(
+                    db,
+                    agent=ma_agents[name],
+                    tenant_id=template.tenant_id,
+                    platform="discord",
+                    conversation_id="thread",
+                    anthropic_backend=True,
+                )
+                assert (applied.model_override, applied.fell_back) == ("claude-haiku-5-5", False), (
+                    f"{name} runs the shared Claude choice after {picker} picks"
+                )
+
+    async with sessions.begin() as db:
+        await clear_thread_model(db, **key)
+    first = await pick_thread(
+        _pick(service, agents["agent-a"], actor, sessions),
+        LUNA,
+        thread_id="thread",
+        admin=False,
+    )
+    assert isinstance(first, ThreadModelChange)
+    async with sessions() as db:
+        assert await get_thread_consent(db, **key, agent_id=agents["agent-a"].agent_id)
+        assert await get_thread_consent(db, **key, agent_id=agents["agent-b"].agent_id) is None
+        assert (
+            await thread_backend(
+                db,
+                tenant_id=template.tenant_id,
+                platform="discord",
+                conversation_id="thread",
+                agent_id=agents["agent-a"].agent_id,
+                daimon_record=False,
+            )
+            is not None
+        )
+        assert (
+            await thread_backend(
+                db,
+                tenant_id=template.tenant_id,
+                platform="discord",
+                conversation_id="thread",
+                agent_id=agents["agent-b"].agent_id,
+                daimon_record=False,
+            )
+            is None
+        )
+        other = await apply_thread_model(
+            db,
+            agent=ma_agents["agent-b"],
+            tenant_id=template.tenant_id,
+            platform="discord",
+            conversation_id="thread",
+            anthropic_backend=True,
+        )
+        assert (other.model_override, other.fell_back) == (None, False), (
+            "the other agent keeps its own model without a notice"
+        )
+
+    second = await pick_thread(
+        _pick(service, agents["agent-b"], actor, sessions),
+        LUNA,
+        thread_id="thread",
+        admin=False,
+    )
+    assert isinstance(second, ThreadModelChange)
+    async with sessions() as db:
+        assert await get_thread_consent(db, **key, agent_id=agents["agent-a"].agent_id)
+        assert await get_thread_consent(db, **key, agent_id=agents["agent-b"].agent_id)
+        for name in agents:
+            applied = await thread_backend(
+                db,
+                tenant_id=template.tenant_id,
+                platform="discord",
+                conversation_id="thread",
+                agent_id=agents[name].agent_id,
+                daimon_record=False,
+            )
+            assert applied is not None and applied.consent is not None
+            assert applied.consent.backend == "openai"
+
+    # A pick owned by the answering agent is reported if its own run becomes
+    # unavailable; the other agent is not given that owner's notice.
+    async with sessions.begin() as db:
+        await clear_thread_model(db, **key)
+        await set_thread_model(
+            db,
+            **key,
+            model="gpt-6-luna",
+            provider="openai",
+            agent_id=agents["agent-a"].agent_id,
+        )
+    async with sessions() as db:
+        owner = await apply_thread_model(
+            db,
+            agent=ma_agents["agent-a"],
+            tenant_id=template.tenant_id,
+            platform="discord",
+            conversation_id="thread",
+            anthropic_backend=True,
+        )
+        other = await apply_thread_model(
+            db,
+            agent=ma_agents["agent-b"],
+            tenant_id=template.tenant_id,
+            platform="discord",
+            conversation_id="thread",
+            anthropic_backend=True,
+        )
+        assert owner.fell_back and not other.fell_back
+
+    back = await choose_thread_model(
+        sessions,
+        tenant_id=template.tenant_id,
+        platform="discord",
+        thread_id="thread",
+        choice="default",
+    )
+    assert back.model_id is None
+    async with sessions() as db:
+        assert await get_thread_choice(db, **key) is None
+        for name in agents:
+            assert await get_thread_consent(db, **key, agent_id=agents[name].agent_id) is None
+
+
+async def test_a_worded_pick_looks_up_the_asking_persons_answer_from_real_rows(owned):
+    service, template, actor, sessions = owned
+    room, staff_role, outside_role = (
+        "720000000000000001",
+        "710000000000000001",
+        "710000000000000002",
+    )
+    async with sessions.begin() as db:
+        db.add(ChannelConfig(tenant_id=template.tenant_id, channel_id=room, agent_name="agent-a"))
+        db.add(TenantConfig(tenant_id=template.tenant_id, agent_name="agent-a"))
+        await set_access_policy(
+            db,
+            tenant_id=template.tenant_id,
+            policy=TenantAccessPolicy.model_validate(
+                from_yaml_spaces(
+                    {
+                        "outside": {
+                            "rooms": [room],
+                            "guest_roles": [outside_role],
+                            "agent": "agent-b",
+                        }
+                    }
+                )
+            ).model_copy(update={"internal_role_ids": (staff_role,)}),
+        )
+        for key in ("spaces", "audience_hold"):
+            db.add(
+                FeatureValue(
+                    tenant_id=template.tenant_id,
+                    tier="workspace",
+                    key=key,
+                    value="on",
+                    surface="cli",
+                )
+            )
+        for user, role in (("staff", staff_role), ("outside", outside_role)):
+            await upsert_member(
+                db,
+                tenant_id=template.tenant_id,
+                platform_user_id=user,
+                is_admin=False,
+                role_ids=(role,),
+                now=datetime.now(UTC),
+            )
+    router = MARouter()
+    agents = [
+        ma_agent(id=name, name=name, tenant_id=template.tenant_id)
+        for name in ("agent-a", "agent-b")
+    ]
+    router.add_agent_list(*agents)
+    for agent in agents:
+        router.add_agent(agent)
+    for environment in (ma_environment(id="env_1", name="default", tenant_id=template.tenant_id),):
+        router.add_environment_list(environment)
+        router.add_environment(environment)
+    anthropic = build_fake_anthropic(router.dispatch)
+    for user, expected in (("staff", "agent-a"), ("outside", "agent-b")):
+        async with sessions() as db:
+            roster = await load_roster(
+                db,
+                anthropic,
+                tenant_id=template.tenant_id,
+                platform="discord",
+                channel_id=room,
+                thread_id="730000000000000001",
+                default=DeploymentDefault(agent_name="agent-a"),
+                records=sessions,
+                requester_id=user,
+            )
+        assert roster.answering is not None and roster.answering.name == expected, (
+            "/here shows the asking person's agent"
+        )
+        pick = await thread_pick_for(
+            service=service,
+            anthropic=anthropic,
+            sessionmaker=sessions,
+            settings=None,
+            default=DeploymentDefault(agent_name="agent-a"),
+            actor=actor,
+            platform="discord",
+            channel_id=room,
+            thread_id="730000000000000001",
+            platform_user_id=user,
+        )
+        assert pick is not None and pick.agent.name == expected
+        assert pick.agent.agent_id == derive_agent_uuid(
+            tenant_id=template.tenant_id, ma_agent_id=expected
+        )
+        changed = await pick_thread(pick, LUNA, thread_id="730000000000000001", admin=False)
+        assert isinstance(changed, ThreadModelChange)
+        async with sessions() as db:
+            assert (
+                await get_thread_consent(
+                    db,
+                    tenant_id=template.tenant_id,
+                    platform="discord",
+                    thread_id="730000000000000001",
+                    agent_id=pick.agent.agent_id,
+                )
+                is not None
+            ), "a request in words stores this agent's own consent"
 
 
 def test_a_typed_word_names_its_catalog_value():

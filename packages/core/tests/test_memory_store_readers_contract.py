@@ -74,7 +74,6 @@ READERS = {
     "packages/core/daimon/core/stores/agent_rekey.py": "retention and transfer",
     "packages/core/daimon/core/stores/memory_purge.py": "operator deletion",
     "packages/core/daimon/core/stores/tenant_retirement.py": "retirement",
-    "packages/core/daimon/core/turn/prepare.py": "conversation preparation",
     "packages/core/daimon/core/workspace_move_copy.py": "retention and transfer",
 }
 # Every listed module names a concrete symbol that must still exist. These generic
@@ -106,7 +105,6 @@ SYMBOLS = {
     "packages/core/daimon/core/stores/agent_rekey.py": "rekey_agent",
     "packages/core/daimon/core/stores/memory_purge.py": "pointer_rows",
     "packages/core/daimon/core/stores/tenant_retirement.py": "collect_upstream",
-    "packages/core/daimon/core/turn/prepare.py": "create_ma_session",
     "packages/core/daimon/core/workspace_move_copy.py": "copy_memory_stores",
 }
 STORAGE = {

@@ -38,7 +38,7 @@ async def test_concurrent_routines_reuse_existing_owner(
     tenant = await make_tenant(db_session)
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     now = datetime.now(UTC)
-    owner = "474903109790072844"
+    owner = "100000000000000001"
     plain = await create_routine(
         db_session,
         tenant_id=tenant.id,

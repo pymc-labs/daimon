@@ -8,6 +8,7 @@ sends must be one Teams accepts (`assert_teams_accepts`).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 from collections.abc import AsyncIterator, Callable
@@ -15,7 +16,7 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -32,7 +33,8 @@ from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.core import output_delivery
 from daimon.core.config import SupportSettings
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.scope import DeploymentDefault
+from daimon.core.scope import DeploymentDefault, TenantScopeRef
+from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import provision_workspace
@@ -207,6 +209,70 @@ async def _until(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(10):
         while not condition():
             await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("next_name", ["TEST-AGENT", "maya"], ids=["same-case", "renamed"])
+async def test_personal_ingress_uses_the_admitted_name_for_a_running_reply(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    next_name: str,
+) -> None:
+    """The real turn records the name; an offered reply models a steer-capable backend."""
+    held, release = asyncio.Event(), asyncio.Event()
+    streams = itertools.count()
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/sessions/[^/]+/events/stream",
+        lambda _request, _match: _held_stream(
+            held, release, [], turn_events(now=NOW, event_id_suffix=f"_{next(streams)}")
+        ),
+    )
+    _echo_sessions(router)
+    build_turn_router(str(TENANT), router=router)
+    runtime = build_teams_runtime(
+        db_session_factory,
+        anthropic=build_fake_anthropic(router.dispatch),
+        deployment_default=TURN_DEFAULT,
+    )
+    async with running_service(runtime, teams_api_fake) as service:
+        try:
+            await post_activity(service, make_message_activity(text="first"))
+            await held.wait()
+            processing = service.turns._processing  # pyright: ignore[reportPrivateUsage]
+            assert processing.has_responder(CONVERSATION_ID), "real admission recorded its name"
+            reply = processing._replies[CONVERSATION_ID]  # pyright: ignore[reportPrivateUsage]
+            reply.open(reply.session, AsyncMock(return_value="processed"), AsyncMock())
+            async with db_session_factory.begin() as session:
+                await set_fields(
+                    session,
+                    scope=TenantScopeRef(tenant_id=TENANT),
+                    tenant_id=TENANT,
+                    agent_name=next_name,
+                    mode="agent",
+                )
+            earlier = set(service.turns._tasks)  # pyright: ignore[reportPrivateUsage]
+            await post_activity(
+                service,
+                make_message_activity(text="second", activity_id="activity-2"),
+            )
+            new = service.turns._tasks - earlier  # pyright: ignore[reportPrivateUsage]
+            if new:
+                await asyncio.gather(*new)
+            assert ("activity-2" in reply._offers) is (  # pyright: ignore[reportPrivateUsage]
+                next_name == "TEST-AGENT"
+            )
+            async with db_session_factory.begin() as session:
+                await set_fields(
+                    session,
+                    scope=TenantScopeRef(tenant_id=TENANT),
+                    tenant_id=TENANT,
+                    agent_name=DEFAULT_AGENT_NAME,
+                    mode="agent",
+                )
+        finally:
+            release.set()
+        await finish_turns(service.turns)
 
 
 @pytest.mark.parametrize(

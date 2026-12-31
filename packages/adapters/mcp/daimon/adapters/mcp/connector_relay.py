@@ -29,6 +29,7 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_JTI_CLAIM,
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
+    verify_unmarked,
 )
 from daimon.adapters.mcp.contained_access import (
     ConnectionTarget,
@@ -635,7 +636,7 @@ class ConnectorRelay:
                     )
                     return answer
             else:
-                access = await self._auth.verify_token(token)
+                access = await verify_unmarked(self._auth, token)
         claims = access.claims if access is not None else {}
         turn = relay_turn(claims)
         credential = session_credential(claims)

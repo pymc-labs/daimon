@@ -20,6 +20,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.mcp_auth import mint_agent_mcp_token
 from daimon.core.stores import agent_backends
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
@@ -28,6 +29,8 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+
+from .harness import exact_answer, marked_twin
 
 _TENANT_ID: uuid.UUID = uuid.uuid4()
 _AGENT_ID: uuid.UUID = uuid.uuid4()
@@ -77,7 +80,9 @@ def _build_app(
     tokens: dict[str, dict[str, object]] | None = None,
     bundle_max_bytes: int = 25 * 1024 * 1024,
     bundle_uploads_per_hour: int = 20,
+    signed: bool = False,
 ) -> Starlette:
+    """`signed` checks real tokens; without it only `tokens` are known."""
     effective_tokens: dict[str, dict[str, object]] = tokens or {
         _VALID_TOKEN: {
             "client_id": "test",
@@ -98,7 +103,7 @@ def _build_app(
             ),
         ),
         sessionmaker=sessionmaker,
-        auth=StaticTokenVerifier(tokens=effective_tokens),
+        auth=None if signed else StaticTokenVerifier(tokens=effective_tokens),
         anthropic=anthropic,
     )
 
@@ -144,6 +149,44 @@ async def test_bundles_rejected_bearer_returns_401(
         )
     assert r.status_code == 401, "a token the verifier rejects must return 401"
     assert capture.upload_count == 0, "no upload should be attempted with a rejected token"
+
+
+async def test_a_content_free_credential_cannot_upload_a_bundle(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The mail-deciding step's mark makes a valid token as good as a forged one here."""
+    capture = _FilesUploadCapture()
+    app = _build_app(sessionmaker, anthropic=_client_for(capture), signed=True)
+    async with sessionmaker.begin() as db:
+        account = await make_account(db)
+        token = await mint_agent_mcp_token(
+            db,
+            account_id=account.id,
+            tenant_id=account.tenant_id,
+            agent_id=_AGENT_ID,
+            label="report",
+            secret=_SECRET.encode(),
+            now=datetime.now(UTC),
+            ttl_days=1,
+            purpose="report",
+        )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+
+        async def upload(bearer: str) -> httpx.Response:
+            return await client.put(
+                "/bundles",
+                content=gzip.compress(b"data"),
+                headers={"Authorization": f"Bearer {bearer}"},
+            )
+
+        marked = await upload(marked_twin(token, _SECRET.encode()))
+        invalid = await upload("not-a-token")
+        assert capture.upload_count == 0, "no refused request uploads"
+        unmarked = await upload(token)
+    assert exact_answer(marked) == exact_answer(invalid) == (401, [(b"content-length", b"0")], b"")
+    assert (unmarked.status_code, capture.upload_count) == (200, 1)
 
 
 async def test_bundles_missing_tenant_id_claim_returns_403(

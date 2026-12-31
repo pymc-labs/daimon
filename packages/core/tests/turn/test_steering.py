@@ -1,15 +1,18 @@
 """A message sent while a reply runs is answered once: taken by that reply, or by the next."""
 
 import asyncio
+import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core.dm_debounce import DmBurst
+from daimon.core.dm_debounce import DmAnswerIdentity, DmBurst
 from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.turn import steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.errors import ProviderError, UnsupportedCapability
@@ -224,6 +227,139 @@ async def test_a_thread_drain_finishes_what_a_reply_took_and_runs_the_rest():
     assert ran == [[("ann", "m0")], [("bob", "m2")]]
 
 
+def test_a_thread_steers_only_to_the_running_agents_reply() -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add("thread")
+    assert not held.has_responder("thread")
+    assert not held.same_responder("thread", "agent-a")
+    held.set_responder("thread", "agent-a")
+    assert held.has_responder("thread")
+    assert held.same_responder("thread", "agent-a")
+    assert not held.same_responder("thread", "agent-b")
+    held.start_turn("thread")
+    assert not held.has_responder("thread")
+    assert not held.same_responder("thread", "agent-a")
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [
+        ("agent-a", "agent-b", False),
+        ("old-name", "new-name", False),
+        ("Support", "ＳＵＰＰＯＲＴ", True),
+    ],
+    ids=["different", "renamed", "same-normalized-name"],
+)
+async def test_running_reply_steers_only_for_the_same_normalized_name(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, running_name)
+    harness = Harness("processed")
+    reply = held._replies[platform]  # pyright: ignore[reportPrivateUsage]
+    assert steering.bind("ann", "session") is reply
+    reply.open("session", harness, harness.end)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await held.offer_for_answer(platform, "ann", "next", "m1", answer=answer) is steered
+    assert bool(harness.posts) is steered
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize(
+    ("running_name", "queued_name", "steered"),
+    [("agent-a", "agent-b", False), ("Support", "ＳＵＰＰＯＲＴ", True)],
+)
+async def test_private_reply_uses_the_same_normalized_name_rule(
+    platform: str, running_name: str, queued_name: str, steered: bool
+) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = DmAnswerIdentity(
+        uuid.UUID(int=1), platform, "dm-channel", "dm-thread", running_name
+    )
+    harness = Harness("processed")
+    burst.reply = running(harness)
+
+    async def answer() -> str:
+        return queued_name
+
+    assert await burst.offer_for_answer("ann", "m1", answer) is steered
+    assert bool(harness.posts) is steered
+
+
+async def test_private_reply_without_a_recorded_answer_waits_for_the_next_turn() -> None:
+    burst = DmBurst("m0", str, str)
+    harness = Harness("processed")
+    burst.reply = running(harness)
+
+    async def answer() -> str:
+        return "agent-a"
+
+    assert not await burst.offer_for_answer("ann", "m1", answer)
+    assert harness.posts == []
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_thread_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    held: HeldThreads[str] = HeldThreads()
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    first = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    first_reply = steering.bind("ann", "s")
+    assert first_reply is not None
+    first_reply.open("s", first, first.end)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(
+        held.offer_for_answer(platform, "ann", "next", "m2", answer=answer)
+    )
+    await entered.wait()
+    held.discard(platform)
+    held.add(platform)
+    held.set_responder(platform, "agent-a")
+    second = Harness("processed")
+    steering.current.set(held._replies[platform])  # pyright: ignore[reportPrivateUsage]
+    second_reply = steering.bind("ann", "s")
+    assert second_reply is not None
+    second_reply.open("s", second, second.end)
+    release.set()
+    assert not await offered
+    assert first.posts == second.posts == []
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_dm_lookup_cannot_offer_to_the_next_turn(platform: str) -> None:
+    burst = DmBurst("m0", str, str)
+    burst.answer_identity = DmAnswerIdentity(
+        uuid.UUID(int=1), platform, "dm-channel", "dm-thread", "agent-a"
+    )
+    burst.reply = running(Harness("processed"))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def answer() -> str:
+        entered.set()
+        await release.wait()
+        return "agent-a"
+
+    offered = asyncio.create_task(burst.offer_for_answer("ann", "m1", answer))
+    await entered.wait()
+    next_reply = Harness("processed")
+    burst.reply = running(next_reply)
+    release.set()
+    assert not await offered
+    assert next_reply.posts == []
+
+
 async def test_a_dm_burst_drops_what_its_reply_took():
     burst: DmBurst[str] = DmBurst("m0", lambda m: "text " + m, lambda m: m)
     harness = Harness("queued", "processed", ENDED)
@@ -238,13 +374,18 @@ async def test_a_dm_burst_drops_what_its_reply_took():
         assert reply is not None
         reply.open("s", harness, harness.end)
         if len(answered) == 1:
+            burst.answer_identity = DmAnswerIdentity(
+                uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+            )
+            burst.add("changed")
+            assert not await burst.offer("ann", "changed", answer_name="agent-b")
             for item in ("m1", "m2"):
                 burst.add(item)
-                assert await burst.offer("ann", item)
+                assert await burst.offer("ann", item, answer_name="agent-a")
         await steering.settle(reply)
 
     await asyncio.wait_for(burst.answer(0.01, mark, answer), 5)
-    assert answered == [["m0"], ["m1"]], "m2 was taken, m1 left the turn"
+    assert answered == [["m0"], ["changed", "m1"]], "a different answer waits for the next turn"
 
 
 async def test_a_stopped_dm_reply_is_asked_again_with_what_it_took_and_nothing_twice():
@@ -262,9 +403,12 @@ async def test_a_stopped_dm_reply_is_asked_again_with_what_it_took_and_nothing_t
         reply = steering.bind("ann", "s")
         assert reply is not None
         reply.open("s", harness, harness.end)
+        burst.answer_identity = DmAnswerIdentity(
+            uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+        )
         for item in ("taken", "left"):
             burst.add(item)
-            await burst.offer("ann", item)
+            await burst.offer("ann", item, answer_name="agent-a")
         await steering.settle(reply)
         await burst.ask_again(group)
         assert steering.bind("ann", "s2") is burst.reply, "the next reply can be steered too"
@@ -288,8 +432,11 @@ async def test_an_interrupted_dm_burst_keeps_only_messages_still_waiting() -> No
         reply = steering.bind("ann", "s")
         assert reply is not None
         reply.open("s", harness, harness.end)
+        burst.answer_identity = DmAnswerIdentity(
+            uuid.UUID(int=1), "discord", "dm-channel", "dm-thread", "agent-a"
+        )
         burst.add("processed")
-        assert await burst.offer("ann", "processed")
+        assert await burst.offer("ann", "processed", answer_name="agent-a")
         burst.add("waiting")
         await steering.settle(reply)
         burst.discard_started(group)
@@ -478,3 +625,408 @@ async def test_ending_a_turn_runs_in_its_context_like_the_steer_and_a_failure_is
         await steering.settle(reply)
     assert seen[:2] == ["turn", "turn"], "the steer and the end both run in the turn's context"
     assert [entry["event"] for entry in logs].count("steering.end_failed") == 1
+
+
+# --- a caller that keeps its own record: reserve, on_taken, keeps_record, resolve --------
+
+
+class Gated(Harness):
+    """A harness whose answers wait at a gate once `hold` is called."""
+
+    def __init__(self, *answers: str | Exception) -> None:
+        super().__init__(*answers)
+        self.asked = asyncio.Event()
+        self.again = asyncio.Event()  # a second ask arrived while one was already held
+        self.gate: asyncio.Event | None = None
+
+    def hold(self) -> None:
+        self.asked.clear()
+        self.gate = asyncio.Event()
+
+    async def __call__(self, text: str, key: str, media: Any) -> str:
+        if self.gate is not None:
+            if self.asked.is_set():
+                self.again.set()
+            self.posts.append((text, key, media))
+            self.asked.set()
+            await self.gate.wait()
+            self.posts.pop()
+        return await super().__call__(text, key, media)
+
+
+def recorded(harness: Harness, seen: list[str]) -> steering.Reply:
+    """A running reply whose caller keeps its own record of each offer."""
+    reply = running(harness)
+
+    async def on_taken(key: str) -> None:
+        seen.append(key)
+
+    reply.keeps_record, reply.on_taken = True, on_taken
+    return reply
+
+
+def receipts() -> tuple[dict[str, None], dict[str, steering.Reply]]:
+    return dict(steering._taken), dict(steering._unsettled)
+
+
+async def test_a_reservation_is_made_before_the_files_are_read_and_the_offer_posted():
+    order: list[str] = []
+
+    class Posting(Harness):
+        async def __call__(self, text: str, key: str, media: Any) -> str:
+            order.append("post")
+            return await super().__call__(text, key, media)
+
+    reply = running(Posting("processed"))
+
+    async def reserve(key: str) -> bool:
+        order.append("reserve:" + key)
+        return True
+
+    async def load() -> steering.Attached:
+        order.append("load")
+        return steering.Attached("also this")
+
+    reply.reserve = reserve
+    assert await steering.offer(reply, "ann", "also this", "reserve-1", load)
+    assert order == ["reserve:reserve-1", "load", "post"]
+    await steering.settle(reply)
+    assert await steering.took("reserve-1")
+
+
+@pytest.mark.parametrize("refusal", [False, RuntimeError("the row is gone")])
+async def test_a_refused_reservation_reads_no_file_and_posts_nothing(refusal):
+    from structlog.testing import capture_logs
+
+    harness = Harness("processed")
+    reply = running(harness)
+    loads = 0
+
+    async def reserve(key: str) -> bool:
+        if isinstance(refusal, Exception):
+            raise refusal
+        return refusal
+
+    async def load() -> steering.Attached:
+        nonlocal loads
+        loads += 1
+        return steering.Attached("also this")
+
+    reply.reserve = reserve
+    with capture_logs() as logs:
+        assert await steering.offer(reply, "ann", "also this", "reserve-2", load) is False
+    await steering.settle(reply)
+    assert (harness.posts, harness.ends, loads) == ([], 0, 0)
+    assert await reply.resolve("reserve-2") == "not_taken"
+    assert not await steering.took("reserve-2")
+    failed = [entry["event"] for entry in logs].count("steering.reserve_failed")
+    assert failed == isinstance(refusal, Exception)
+
+
+async def test_a_reply_that_settles_while_reserving_posts_nothing():
+    harness = Harness("processed")
+    reply = running(harness)
+    reserving, go = asyncio.Event(), asyncio.Event()
+
+    async def reserve(key: str) -> bool:
+        reserving.set()
+        await go.wait()
+        return True
+
+    reply.reserve = reserve
+    offered = asyncio.create_task(steering.offer(reply, "ann", "also this", "reserve-3"))
+    entered = asyncio.create_task(reserving.wait())
+    async with hang_limit("the reservation to start"):
+        done, _ = await asyncio.wait({offered, entered}, return_when=asyncio.FIRST_COMPLETED)
+    assert done == {entered}, "the reservation runs before anything is posted"
+    settling = asyncio.create_task(steering.settle(reply))
+    await asyncio.sleep(0)  # settling closes the reply, then waits for the offer
+    go.set()
+    async with hang_limit("the offer and settling"):
+        assert await offered is False
+        await settling
+    assert harness.posts == []
+    assert await reply.resolve("reserve-3") == "not_taken"
+
+
+async def test_the_hook_hears_a_taken_offer_once_and_today_s_receipt_is_unchanged():
+    seen: list[str] = []
+    reply = running(Harness("queued", "processed"))
+
+    async def on_taken(key: str) -> None:
+        seen.append(key)
+
+    reply.on_taken = on_taken
+    assert await steering.offer(reply, "ann", "also this", "hook-1")
+    await steering.settle(reply)
+    assert seen == ["hook-1"]
+    await reply.confirm("hook-1")
+    await reply.confirm("never offered")
+    assert seen == ["hook-1"]
+    assert await steering.took("hook-1") and not await steering.took("hook-1")
+
+
+async def test_a_failing_hook_loses_nothing():
+    from structlog.testing import capture_logs
+
+    reply = running(Harness("processed"))
+
+    async def on_taken(key: str) -> None:
+        raise RuntimeError("the row write failed")
+
+    reply.on_taken = on_taken
+    assert await steering.offer(reply, "ann", "also this", "hook-2")
+    with capture_logs() as logs:
+        await steering.settle(reply)
+    assert [entry["event"] for entry in logs].count("steering.on_taken_failed") == 1
+    assert await reply.resolve("hook-2") == "taken"
+    assert await steering.took("hook-2")
+
+
+@pytest.mark.parametrize("first", ["recorded", "legacy"])
+async def test_a_reply_that_keeps_its_record_shares_nothing_with_today_s_receipts(first):
+    """Teams offers a channel message and a personal one under the same activity id."""
+    seen: list[str] = []
+    mine = recorded(Harness("queued", "processed"), seen)
+    assert await steering.offer(mine, "ann", "also this", "same-id")
+    theirs = Harness("queued")  # still undecided when its reply has settled
+    legacy = await asyncio.create_task(_another_reply(theirs))
+    assert await steering.offer(legacy, "ann", "also this", "same-id")
+    for reply in (mine, legacy) if first == "recorded" else (legacy, mine):
+        await steering.settle(reply)
+    assert seen == ["same-id"]
+    assert await mine.resolve("same-id") == "taken"
+    assert steering._unsettled.get("same-id") is legacy, "the other reply's receipt survives"
+    theirs.answers = ["processed"]
+    assert await steering.took("same-id") and not await steering.took("same-id")
+    assert await mine.resolve("same-id") == "taken", "its own knowledge is not consumed"
+
+
+async def _another_reply(harness: Harness) -> steering.Reply:
+    return running(harness)
+
+
+async def test_a_delivery_recorded_while_the_turn_is_being_ended_costs_no_ask():
+    seen: list[str] = []
+    ending, ended = asyncio.Event(), asyncio.Event()
+
+    class SlowEnd(Harness):
+        async def end(self) -> None:
+            ending.set()
+            await ended.wait()
+            await super().end()
+
+    harness = SlowEnd("queued")
+    reply = recorded(harness, seen)
+    assert await steering.offer(reply, "ann", "also this", "end-1")
+    settling = asyncio.create_task(steering.settle(reply))
+    async with hang_limit("settling to end the turn"):
+        await ending.wait()
+    await reply.confirm("end-1")  # the reply's events show the input delivered
+    ended.set()
+    async with hang_limit("settling"):
+        await settling
+    assert len(harness.posts) == 1 and seen == ["end-1"]
+    assert await reply.resolve("end-1") == "taken"
+
+
+@pytest.mark.parametrize(
+    ("answers", "status"),
+    [
+        (("processed",), "taken"),
+        (("queued", "processed"), "taken"),
+        (("queued", ENDED), "not_taken"),
+        (("queued", ENDED, ConnectionError()), "not_taken"),
+        (("queued", "queued"), "undecided"),
+        ((ConnectionError(), "processed"), "taken"),
+        ((ConnectionError(), ConnectionError()), "undecided"),
+        ((ENDED,), "not_taken"),
+        ((UnsupportedCapability(("steer",), "selfhosted.loop"),), "not_taken"),
+        ((FILES_REFUSED,), "not_taken"),
+        (("outcome_unknown", "processed"), "taken"),
+        (("outcome_unknown", "outcome_unknown"), "undecided"),
+    ],
+)
+async def test_resolve_reads_what_a_settled_reply_knows(answers, status):
+    seen: list[str] = []
+    harness = Harness(*answers)
+    reply = recorded(harness, seen)
+    before = receipts()
+    await steering.offer(reply, "ann", "also this", "read-1")
+    await steering.settle(reply)
+    assert await reply.resolve("read-1") == status
+    posts = len(harness.posts)
+    assert await reply.resolve("read-1") == status, "a read: the second answer is the same"
+    if status != "undecided":
+        assert len(harness.posts) == posts, "a final answer is remembered, not asked again"
+    assert await reply.resolve("never offered") == "not_taken"
+    assert seen == (["read-1"] if status == "taken" else [])
+    assert receipts() == before, "nothing is kept for today's lookup"
+    assert not await steering.took("read-1")
+
+
+async def test_a_refusal_first_learned_by_resolve_is_remembered():
+    harness = Harness("outcome_unknown", ENDED, ConnectionError())
+    reply = recorded(harness, [])
+    await steering.offer(reply, "ann", "also this", "read-4")
+    await steering.settle(reply)
+    assert len(harness.posts) == 1, "settling treats an unread response as final, as on main"
+    assert await reply.resolve("read-4") == "not_taken"
+    assert await reply.resolve("read-4") == "not_taken"
+    assert len(harness.posts) == 2, "asked once, then remembered"
+
+
+@pytest.mark.parametrize("answers", [("queued", "processed"), ("queued", ENDED)])
+async def test_resolve_leaves_today_s_receipt_alone(answers):
+    reply = running(Harness(*answers))
+    await steering.offer(reply, "ann", "also this", "read-2")
+    await steering.settle(reply)
+    before = receipts()
+    await reply.resolve("read-2")
+    assert receipts() == before
+    assert await steering.took("read-2") == (answers[-1] == "processed")
+
+
+async def test_resolve_asks_nothing_and_ends_nothing_until_the_reply_has_settled():
+    harness = Gated("queued")
+    reply = recorded(harness, [])
+    assert await steering.offer(reply, "ann", "also this", "read-3")
+    assert await reply.resolve("read-3") == "undecided"
+    assert (len(harness.posts), harness.ends) == (1, 0)
+    harness.hold()
+    settling = asyncio.create_task(steering.settle(reply))
+    async with hang_limit("settling's first ask"):
+        await harness.asked.wait()
+    reading = asyncio.create_task(reply.resolve("read-3"))
+    second = asyncio.create_task(harness.again.wait())
+    try:
+        async with hang_limit("the read while settling asks"):
+            done, _ = await asyncio.wait({reading, second}, return_when=asyncio.FIRST_COMPLETED)
+        assert done == {reading}, "settling is asking: the read asks nothing itself"
+        assert reading.result() == "undecided" and len(harness.posts) == 2
+    finally:
+        harness.answers = ["processed"]
+        assert harness.gate is not None
+        harness.gate.set()
+        second.cancel()
+        await asyncio.gather(reading, second, return_exceptions=True)
+    async with hang_limit("settling"):
+        await settling
+    assert await reply.resolve("read-3") == "taken"
+
+
+async def left_undecided(harness: Gated, seen: list[str], key: str) -> steering.Reply:
+    """A reply whose offer the backend still holds as queued when settling gives up."""
+    reply = recorded(harness, seen)
+    assert await steering.offer(reply, "ann", "also this", key)
+    await steering.settle(reply)
+    assert await reply.resolve(key) == "undecided"
+    return reply
+
+
+async def test_a_cancelled_resolve_shares_its_ask_with_the_next_caller():
+    seen: list[str] = []
+    harness = Gated("queued")
+    reply = await left_undecided(harness, seen, "share-1")
+    before = len(harness.posts)
+    harness.answers = ["processed"]
+    harness.hold()
+    first = asyncio.create_task(reply.resolve("share-1"))
+    async with hang_limit("the shared ask"):
+        await harness.asked.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second = asyncio.create_task(reply.resolve("share-1"))
+    await asyncio.sleep(0)
+    assert harness.gate is not None
+    harness.gate.set()
+    async with hang_limit("the second reader"):
+        assert await second == "taken"
+    assert len(harness.posts) == before + 1, "one ask, shared; the cancelled caller cost nothing"
+    assert seen == ["share-1"] and not reply._resolving
+
+
+@pytest.mark.parametrize("late", [ConnectionError(), ENDED], ids=["lost", "refused"])
+async def test_a_delivery_recorded_while_resolve_asks_wins_over_a_lost_answer(late):
+    seen: list[str] = []
+    harness = Gated("queued")
+    reply = await left_undecided(harness, seen, "race-1")
+    before = len(harness.posts)
+    harness.answers = [late]
+    harness.hold()
+    reading = asyncio.create_task(reply.resolve("race-1"))
+    async with hang_limit("resolve's ask"):
+        await harness.asked.wait()
+    await reply.confirm("race-1")  # the reply's events show the input delivered
+    assert harness.gate is not None
+    harness.gate.set()
+    async with hang_limit("the reader"):
+        assert await reading == "taken"
+    assert await reply.resolve("race-1") == "taken"
+    assert seen == ["race-1"]
+    assert len(harness.posts) == before + 1, "once delivered, nothing more is asked"
+
+
+async def test_a_record_write_that_hangs_is_cut_at_the_bound_and_the_offer_stays_taken():
+    harness = Gated("queued")
+    reply = await left_undecided(harness, [], "bound-1")
+    calls = 0
+
+    async def on_taken(key: str) -> None:
+        nonlocal calls
+        calls += 1
+        await asyncio.Event().wait()
+
+    reply.on_taken = on_taken
+    harness.answers = ["processed"]
+    with stopped_clock() as clock:
+        reading = asyncio.create_task(reply.resolve("bound-1"))
+        await clock.advance(steering.SETTLE_S + 1)
+        assert await clock.finish(reading) == "taken"
+    await asyncio.sleep(0)
+    assert calls == 1 and not reply._resolving
+    assert await reply.resolve("bound-1") == "taken" and calls == 1
+
+
+async def test_an_offer_cut_before_it_posted_resolves_as_not_taken():
+    harness = Harness("processed")
+    reply = recorded(harness, [])
+    loading = asyncio.Event()
+
+    async def slow() -> steering.Attached:
+        loading.set()
+        await asyncio.Event().wait()
+        raise AssertionError("settling cuts the load")
+
+    offered = asyncio.create_task(steering.offer(reply, "ann", "also", "cut-1", slow))
+    async with hang_limit("the load to start"):
+        await loading.wait()
+    with stopped_clock() as clock:
+        settling = asyncio.create_task(steering.settle(reply))
+        await clock.advance(steering.SETTLE_S + 1)
+        await clock.finish(settling)
+        assert await clock.finish(offered) is False
+        assert await clock.finish(reply.resolve("cut-1")) == "not_taken"
+    assert harness.posts == []
+
+
+async def test_an_offer_cut_after_it_posted_is_undecided_until_the_backend_answers():
+    seen: list[str] = []
+    harness = Gated("processed")
+    reply = recorded(harness, seen)
+    harness.hold()
+    offered = asyncio.create_task(steering.offer(reply, "ann", "also this", "cut-2"))
+    async with hang_limit("the post"):
+        await harness.asked.wait()
+    with stopped_clock() as clock:
+        settling = asyncio.create_task(steering.settle(reply))
+        await clock.advance(steering.SETTLE_S + 1)  # the answer to the post is lost
+        await clock.finish(settling)
+    assert await offered is False, "cut by settling: its caller is told to hold the message"
+    harness.gate = None
+    harness.answers = [ConnectionError()]
+    assert await reply.resolve("cut-2") == "undecided"
+    harness.answers = ["processed"]
+    assert await reply.resolve("cut-2") == "taken"
+    assert seen == ["cut-2"]

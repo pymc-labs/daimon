@@ -71,10 +71,16 @@ async def feature_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> in
     return found or 0
 
 
-async def lock_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+async def lock_tenant(
+    session: AsyncSession, tenant_id: uuid.UUID, *, key_share_compatible: bool = False
+) -> None:
     """Hold the workspace's row until the transaction ends, so a writer that reads a value
     before changing it is serial with every other writer of that workspace."""
-    await session.scalar(select(Tenant.id).where(Tenant.id == tenant_id).with_for_update())
+    await session.scalar(
+        select(Tenant.id)
+        .where(Tenant.id == tenant_id)
+        .with_for_update(key_share=key_share_compatible)
+    )
 
 
 async def place_values(
@@ -270,6 +276,9 @@ async def replace_agent_values(
     values: dict[str, str],
 ) -> None:
     """Make an agent's spec-set rows match its spec's `features:`; a person's rows stay."""
+    # Spec sync only changes feature rows and bumps the revision. Take the same
+    # row strength as that bump before touching any feature rows.
+    await lock_tenant(session, tenant_id, key_share_compatible=True)
     existing = await list_feature_values(
         session, tenant_id=tenant_id, keys=list(values) or [""], tier="agent", agent_id=agent_id
     )

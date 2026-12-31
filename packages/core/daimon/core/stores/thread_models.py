@@ -92,6 +92,19 @@ async def get_thread_effort(
     )
 
 
+async def get_thread_model_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> uuid.UUID | None:
+    """The agent for whom the explicit choice was made; old rows have none."""
+    return await session.scalar(
+        select(ThreadModelSetting.agent_id).where(
+            ThreadModelSetting.tenant_id == tenant_id,
+            ThreadModelSetting.platform == platform,
+            ThreadModelSetting.thread_id == thread_id,
+        )
+    )
+
+
 async def set_thread_model(
     session: AsyncSession,
     *,
@@ -100,6 +113,7 @@ async def set_thread_model(
     thread_id: str,
     model: str | None = None,
     provider: Provider | None = None,
+    agent_id: uuid.UUID | None = None,
     effort: str | None = None,
     reset_effort: bool = False,
 ) -> None:
@@ -108,11 +122,15 @@ async def set_thread_model(
     `provider` None (or Claude's) keeps the legacy Claude-only row. `reset_effort`
     returns the effort to the agent's own.
     """
+    if agent_id is None:
+        raise ValueError("a new conversation model pick needs its answering agent id")
     stored = None if provider in (None, DEFAULT_BACKEND) else provider
     chosen_effort = None if reset_effort else effort
     changes: dict[str, object] = {"updated_at": func.now()}
     if model is not None:
         changes |= {"model": model, "provider": stored}
+    if model is not None:
+        changes["agent_id"] = agent_id
     if reset_effort or effort is not None:
         changes["effort"] = chosen_effort
     stmt = (
@@ -123,6 +141,7 @@ async def set_thread_model(
             thread_id=thread_id,
             model=model,
             provider=stored if model is not None else None,
+            agent_id=agent_id,
             effort=chosen_effort,
             updated_at=func.now(),
         )

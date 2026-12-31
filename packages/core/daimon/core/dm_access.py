@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Literal
 
 import structlog
@@ -576,8 +577,10 @@ async def private_turn_hold_refusal(
     user_id: str,
     source_channel_id: str | None,
     report_shadow: bool = True,
+    now: datetime | None = None,
 ) -> Literal["client_requester", "dm_source_shared"] | None:
-    """Refuse a private turn when its requester is foreign or its source is shared."""
+    """Refuse a private turn when its requester is foreign or its source is shared, by room
+    facts judged fresh at `now` (None: the current time)."""
     principal = await find_platform_principal(
         session, tenant_id=tenant_id, platform=platform, external_id=user_id
     )
@@ -591,6 +594,7 @@ async def private_turn_hold_refusal(
                 tenant_id=tenant_id,
                 platform=platform,
                 channel_id=source_channel_id,
+                now=now,
                 report_shadow=report_shadow,
             )
         ).contained

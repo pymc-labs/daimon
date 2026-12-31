@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal, overload
 
@@ -23,20 +23,23 @@ from daimon.core._models import (
 )
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_app_auth import PermissionProfile
+from daimon.core.github_person_decisions import PersonState
 from daimon.core.github_requester_access import Access, person_level
+from daimon.core.stores.github_app_installations import get as get_app_installation
 from daimon.core.stores.github_installation_coverage import (
     installation_covers_repo,
     installation_covers_repo_sql,
 )
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_person_identity import GitHubIdentity
 from daimon.core.stores.github_person_identity import resolve as resolve_identity
-from daimon.core.stores.github_user_access import is_public
+from daimon.core.stores.github_user_access import fresh_held_answer, is_public, person_own_level
 from daimon.core.stores.github_user_access import load as load_person_access
 from daimon.core.stores.security_audit import append_event
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 
@@ -70,6 +73,116 @@ class AgentGrant(BaseModel):
     granted_by_account_id: uuid.UUID | None
     granted_at: datetime
     version: int
+
+
+@dataclass(frozen=True)
+class PersonRequestFacts:
+    """Inputs observed together for one request decision."""
+
+    mode: Literal["off", "shadow", "on"]
+    identity_matches: bool
+    person: PersonState
+    connected: AuthorizedRepo | None
+    grant: AgentGrant | None
+    own_level: Literal["none", "read", "write"] | None
+
+
+async def read_person_request_facts(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    repo_name: str,
+    expected_mode: Literal["off", "shadow", "on"],
+    expected_identity: GitHubIdentity | None,
+) -> PersonRequestFacts:
+    """Read mode, identity, limits, installation, grant and answer in one snapshot."""
+    async with sessions() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        return await read_person_request_facts_in_session(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            account_id=account_id,
+            repo_name=repo_name,
+            expected_mode=expected_mode,
+            expected_identity=expected_identity,
+        )
+
+
+async def read_person_request_facts_in_session(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    repo_name: str,
+    expected_mode: Literal["off", "shadow", "on"],
+    expected_identity: GitHubIdentity | None,
+) -> PersonRequestFacts:
+    """Read every decision fact in the caller's existing snapshot."""
+    mode = await github_person_mode(session, tenant_id, agent_id)
+    identity = await resolve_identity(session, account_id=account_id)
+    if mode != expected_mode:
+        return PersonRequestFacts(mode, False, "unsettled", None, None, None)
+    if identity is None:
+        return PersonRequestFacts(mode, identity == expected_identity, "no_tie", None, None, None)
+    if identity.status == "broken":
+        return PersonRequestFacts(
+            mode, identity == expected_identity, "broken_sign_in", None, None, None
+        )
+    if identity != expected_identity:
+        return PersonRequestFacts(mode, False, "unsettled", None, None, None)
+    reach = await request_repositories(
+        session, tenant_id=tenant_id, agent_id=agent_id, asker=account_id
+    )
+    if reach.state != "known" or not reach.settled:
+        return PersonRequestFacts(mode, True, "unsettled", None, None, None)
+    known_repos = await list_authorized_repos(session, tenant_id=tenant_id, agent_id=agent_id)
+    known = next(
+        (repo for repo in known_repos if repo.repo_full_name.casefold() == repo_name.casefold()),
+        None,
+    )
+    connected = next(
+        (
+            repo
+            for repo in known_repos
+            if repo.status == "active" and repo.repo_full_name.casefold() == repo_name.casefold()
+        ),
+        None,
+    )
+    installation = (
+        await get_app_installation(session, installation_id=known.installation_id)
+        if known is not None and known.status == "active"
+        else None
+    )
+    if connected is not None and not installation_covers_repo(
+        installation, connected.repo_full_name
+    ):
+        connected = None
+    grant = None
+    own_level = None
+    if connected is not None:
+        grant = next(
+            (
+                row
+                for row in await agent_repository_inventory(
+                    session, tenant_id=tenant_id, agent_id=agent_id, raw_grants=True
+                )
+                if row.repo_id == connected.repo_id
+            ),
+            None,
+        )
+        if grant is not None:
+            own_level = await person_own_level(
+                session,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                github_user_id=identity.github_user_id,
+                repo_id=connected.repo_id,
+            )
+    return PersonRequestFacts(mode, True, "settled", connected, grant, own_level)
 
 
 type AdmissibleGrantRows = tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...]
@@ -198,39 +311,10 @@ async def lock_agent_grants(
     )
 
 
-async def lock_tenant_grants(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Serialize every grant, authorization and installation-binding writer in a tenant."""
-    # Global grant-write order: tenant, then repository IDs, then agent UUIDs.
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"github-tenant-grants:{tenant_id}"},
-    )
-    session.info["github_tenant_grant_lock"] = (session.get_transaction(), tenant_id)
-
-
 def assert_tenant_grants_locked(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     """Catch a grant writer that bypassed the tenant lock during development."""
     held = session.info.get("github_tenant_grant_lock")
     assert held == (session.get_transaction(), tenant_id), "tenant grant lock must be first"
-
-
-async def lock_repo_grants(session: AsyncSession, *, tenant_id: uuid.UUID, repo_id: int) -> None:
-    """Serialize a new grant with a confirmed installation reassignment."""
-    assert_tenant_grants_locked(session, tenant_id=tenant_id)
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"github-repo-grants:{tenant_id}:{repo_id}"},
-    )
-
-
-async def lock_repo_grants_batch(
-    session: AsyncSession, *, tenant_id: uuid.UUID, repo_ids: set[int]
-) -> None:
-    """Take every repo lock before any agent lock in this transaction."""
-    # Within the tenant lock: repository IDs ascending, then agent UUIDs ascending.
-    # A batch must never acquire a new repository lock after its first agent lock.
-    for repo_id in sorted(repo_ids):
-        await lock_repo_grants(session, tenant_id=tenant_id, repo_id=repo_id)
 
 
 def _visible_to(agent_id: uuid.UUID | None) -> ColumnElement[bool]:
@@ -267,7 +351,13 @@ async def repo_for_agent(
         .limit(1)
     )
     if for_update:
-        query = query.with_for_update()
+        locked = await acquire_github_locks(
+            session,
+            tenant_id=tenant_id,
+            repository_ids=frozenset((repo_id,)),
+            repository_query=query,
+        )
+        return locked.repositories[0] if locked.repositories else None
     return await session.scalar(query)
 
 
@@ -325,7 +415,6 @@ class NoPerson(Enum):
     NO_ACCOUNT = "no account"
     HEADLESS_SESSION = "shared conversation"
     DECLARED_REPOSITORIES = "no account"
-    TOKEN_ROTATION = "no account"
     ROUTER_SESSION = "no account"
     SKILL_TOKEN = "no account"
     AGENT_DETAILS = "no account"
@@ -357,6 +446,8 @@ class RequestReach:
     identity: GitHubIdentity | None
     withheld: int
     would: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] | None = None
+    # Repositories whose missing facts could still raise their level, at that level.
+    undecided: tuple[tuple[AgentGrant, AuthorizedRepo, PermissionProfile], ...] = ()
 
 
 async def warm_answer_candidates(
@@ -572,27 +663,35 @@ async def request_repositories(
         repo_ids={repo.repo_id for _, repo in rows},
     )
     now = datetime.now(UTC)
-    oldest = now - timedelta(minutes=75)
     multi = len({repo.installation_id for _, repo in rows}) > 1
     settled = True
     missing_answer = False
     withheld = 0
     on_rows: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
+    undecided: list[tuple[AgentGrant, AuthorizedRepo, PermissionProfile]] = []
     for grant, repo in rows:
         fact = facts.get(repo.repo_id)
-        fact_fresh = fact is not None and fact.fresh_until > now and fact.checked_at >= oldest
+        fact_fresh = fresh_held_answer(fact, now=now)
         if not fact_fresh:
             settled = False
         public = fact_fresh and fact is not None and is_public(fact.visibility)
         answer = answers.get((asker, repo.repo_id)) if isinstance(asker, uuid.UUID) else None
-        answer_fresh = (
-            answer is not None and answer.fresh_until > now and answer.checked_at >= oldest
-        )
+        answer_fresh = fresh_held_answer(answer, now=now)
         if active and not answer_fresh:
             settled = False
             missing_answer = True
         person: Access = answer.level if active and answer_fresh and answer is not None else "none"
         level = person_level(repo.max_access, grant.ceiling_access, person, public, multi, "on")
+        most = person_level(
+            repo.max_access,
+            grant.ceiling_access,
+            "write" if active and not answer_fresh else person,
+            public or not fact_fresh,
+            multi,
+            "on",
+        )
+        if most != level and most != "none" and (not working_only or grant.is_working_repo):
+            undecided.append((grant, repo, most))
         if level == "none":
             withheld += 1
         if level in ("read", "write") and (not working_only or grant.is_working_repo):
@@ -619,6 +718,7 @@ async def request_repositories(
         identity,
         withheld,
         on if mode == "shadow" else None,
+        tuple(undecided),
     )
 
 
@@ -737,7 +837,7 @@ async def set_working_repo(
     The caller verifies that the account manages this agent. The per-agent
     grant lock serializes this selection with grant admission.
     """
-    await lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     assert_tenant_grants_locked(session, tenant_id=tenant_id)
     await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
     rows = list(
@@ -819,7 +919,7 @@ async def remove_agent_repo(
     only is disconnected too, since no other agent may use it; adding it back
     needs a new Connect. A server-wide repo stays connected for other agents.
     """
-    await lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     assert_tenant_grants_locked(session, tenant_id=tenant_id)
     await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
     removed = await remove_grant(
@@ -833,16 +933,19 @@ async def remove_agent_repo(
     if draft is not None:
         await session.delete(draft)
         removed = True
-    own = await session.scalar(
-        select(TenantGitHubRepo)
-        .where(
-            TenantGitHubRepo.tenant_id == tenant_id,
-            TenantGitHubRepo.repo_id == repo_id,
-            TenantGitHubRepo.scope_agent_id == agent_id,
-            TenantGitHubRepo.status == "active",
-        )
-        .with_for_update()
+    own_query = select(TenantGitHubRepo).where(
+        TenantGitHubRepo.tenant_id == tenant_id,
+        TenantGitHubRepo.repo_id == repo_id,
+        TenantGitHubRepo.scope_agent_id == agent_id,
+        TenantGitHubRepo.status == "active",
     )
+    locked = await acquire_github_locks(
+        session,
+        tenant_id=tenant_id,
+        repository_ids=frozenset((repo_id,)),
+        repository_query=own_query,
+    )
+    own = locked.repositories[0] if locked.repositories else None
     if own is not None:
         own.status = "revoked"
         own.status_reason = "removed from the agent in Daimon"
@@ -906,10 +1009,12 @@ async def stage_grant(
         not mount_path.startswith("/workspace/") or ".." in mount_path.split("/")
     ):
         raise ValueError("mount path must be inside /workspace")
-    await lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
     assert_tenant_grants_locked(session, tenant_id=tenant_id)
     if not repo_lock_held:
-        await lock_repo_grants(session, tenant_id=tenant_id, repo_id=repo_id)
+        await acquire_github_locks(
+            session, tenant_id=tenant_id, repository_ids=frozenset((repo_id,))
+        )
     await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
     authorized = await repo_for_agent(
         session, tenant_id=tenant_id, repo_id=repo_id, agent_id=agent_id, for_update=True
@@ -1015,7 +1120,7 @@ async def remove_grant(
     repo_id: int,
     changed_by_account_id: uuid.UUID | None = None,
 ) -> bool:
-    await lock_tenant_grants(session, tenant_id=tenant_id)
+    await acquire_github_locks(session, tenant_id=tenant_id, workspace="key_share", grants=True)
     assert_tenant_grants_locked(session, tenant_id=tenant_id)
     await lock_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id)
     row = await session.get(AgentGitHubGrant, (tenant_id, agent_id, repo_id), with_for_update=True)

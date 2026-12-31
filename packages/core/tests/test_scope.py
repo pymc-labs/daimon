@@ -379,13 +379,12 @@ def test_is_agent_reachable_false_when_no_default_and_no_rows() -> None:
     ), "with no default and no rows, no agent name should be reachable"
 
 
-def test_is_agent_reachable_is_case_sensitive() -> None:
-    """Matching is exact and case-sensitive."""
+def test_is_agent_reachable_uses_the_configured_name_key() -> None:
+    """Case and width changes still name the same configured agent."""
     tid = uuid.uuid4()
     tenant = TenantConfigRow(tenant_id=tid, agent_name="alpha", mode="agent")
-    assert not is_agent_reachable(
-        "Alpha", tenant=tenant, channels=[], default=DeploymentDefault()
-    ), "matching must be case-sensitive: 'Alpha' must not match a row named 'alpha'"
+    assert is_agent_reachable("Alpha", tenant=tenant, channels=[], default=DeploymentDefault())
+    assert is_agent_reachable("ＡＬＰＨＡ", tenant=tenant, channels=[], default=DeploymentDefault())
 
 
 # ---------------------------------------------------------------------------

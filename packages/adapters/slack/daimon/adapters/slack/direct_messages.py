@@ -14,6 +14,7 @@ import aiohttp
 import anthropic
 import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
+from daimon.adapters.slack.agent_setup.github_requests import update_requester_card
 from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_error
@@ -36,6 +37,7 @@ from daimon.core.agent_identity import (
     resolve_agent_identity,
 )
 from daimon.core.authz import Subject, build_subject
+from daimon.core.card_step import as_notice
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.continuity.continuation import WATCH_REASONS
@@ -66,10 +68,18 @@ from daimon.core.dm_access import (
     list_routable_dm_agents,
     lookup_dm_groups,
 )
-from daimon.core.dm_debounce import PICK_EXPIRED, PICK_SECONDS, DmBurst, debounce_seconds
+from daimon.core.dm_debounce import (
+    PICK_EXPIRED,
+    PICK_SECONDS,
+    DmAnswerIdentity,
+    DmBurst,
+    current_dm_answer_name,
+    debounce_seconds,
+)
 from daimon.core.dm_failures import report_dm_issue
 from daimon.core.dm_routing import DmChoose, DmDecision, DmRefused, DmStart, DmUnchecked, Route
 from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.github_request_cards import continuation_card_text
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -79,6 +89,7 @@ from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled
 from daimon.core.stores.domain import Role, TaskContinuationRow
+from daimon.core.stores.github_access_requests import added_by_admin, lookup_request
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
@@ -234,6 +245,7 @@ async def handle_dm_command(runtime: SlackRuntime, payload: dict[str, Any]) -> N
                 )
             admission = await admit(
                 runtime.turn_deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=tenant_id,
                 requester_org=RequesterOrg.HOST,
@@ -414,9 +426,21 @@ async def handle_direct_message(
     if (joined := bursts.join(key, event)) is not None:
         # The turn waiting or running here answers this message too; a running one
         # may take it at once, files and all (`daimon.core.turn.steering`).
-        await joined.offer(
+        async def answer_name() -> str | None:
+            identity = joined.answer_identity
+            if identity is None:
+                return None
+            return await current_dm_answer_name(
+                runtime.sessionmaker,
+                identity,
+                user_id=user_id,
+                default=runtime.deployment_default,
+            )
+
+        await joined.offer_for_answer(
             user_id,
             event,
+            answer_name,
             partial(_attached, runtime, event, team_id) if event.get("files") else None,
         )
         with contextlib.suppress(*TURN_ERRORS):
@@ -560,7 +584,9 @@ async def _answer_burst(
             user_id=user_id,
             groups=user_group_lookup(runtime, client, team_id=team_id),
         )
-    answer = _answerer(runtime, client, conversation, key, groups=groups, thread=thread)
+    answer = _answerer(
+        runtime, client, conversation, key, groups=groups, thread=thread, burst=burst
+    )
     await burst.answer(seconds, react, answer)
 
 
@@ -612,6 +638,7 @@ def _answerer(
     groups: frozenset[str] | None,
     thread: dict[str, Any],
     continues: TaskContinuationRow | None = None,
+    burst: DmBurst[dict[str, Any]] | None = None,
 ) -> Callable[[list[dict[str, Any]]], Awaitable[None]]:
     """One turn per group of messages in `conversation`; its failure is told, not raised.
 
@@ -621,6 +648,14 @@ def _answerer(
 
     async def on_agent(name: str) -> None:
         nonlocal identity
+        if burst is not None:
+            burst.answer_identity = DmAnswerIdentity(
+                conversation.tenant_id,
+                "slack",
+                conversation.channel_id,
+                conversation.scope_id,
+                name,
+            )
         if not identity_enabled_for(runtime.settings, "slack", team_id):
             return
         try:
@@ -739,10 +774,31 @@ async def go_on_in_private(
     tenant_id: uuid.UUID,
     team_id: str,
     scope_id: str,
+    workspace_name: Callable[[], Awaitable[str | None]],
 ) -> None:
-    """Run the queued work of the private chat `scope_id` that is its next turn."""
+    """Run the queued work of the private chat `scope_id` that is its next turn.
+
+    `workspace_name` is asked only for a card that names the workspace."""
+
+    async def show_ready(request_id: uuid.UUID) -> None:
+        async with runtime.sessionmaker() as session:
+            request = await lookup_request(session, request_id=request_id)
+            if request is None or request.status != "ready":
+                return
+            by_admin = await added_by_admin(session, request)
+        await update_requester_card(
+            runtime,
+            client,
+            tenant_id=tenant_id,
+            request_id=request.id,
+            text=continuation_card_text(request, added_by_admin=by_admin),
+            name=workspace_name,
+            can_cancel=False,
+        )
 
     async def run_turn(row: TaskContinuationRow, chat: DirectMessageRow, seed: str) -> None:
+        if row.reason == "github_access_ready":
+            await as_notice(lambda: show_ready(row.idempotency_key), call="slack.ready_card")
         user_id = chat.external_user_id
         groups = await lookup_dm_groups(
             runtime.sessionmaker,
@@ -987,6 +1043,7 @@ async def _start_cold(
         channel_id=channel_id,
         role=role,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         agent_name=agent,
         platform="slack",

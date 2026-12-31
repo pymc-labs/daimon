@@ -10,7 +10,7 @@ import type { AgentRepo, ConnectInstallation, ConnectRepo, ConnectView, Outcome,
 import { wait } from "./util"
 
 const ago = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString()
-const back = { url: "https://discord.com/channels/745261709622771773", platform: "discord" as const }
+const back = { url: "https://discord.com/channels/000000000000000000", platform: "discord" as const }
 
 let next = 1000
 const repo = (owner: string, installation: number, name: string, extra: Partial<ConnectRepo> = {}): ConnectRepo =>

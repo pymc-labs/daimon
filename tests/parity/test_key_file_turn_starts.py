@@ -202,10 +202,17 @@ def scan_one(path: str, tree: ast.Module) -> Counter[tuple[str, str, str]]:
     offer_scope = bool({"steering", "_steer"} & mentions)
     for owner, raw_name, is_attr in events:
         name = normalize(raw_name)
-        if name not in NAMES | {"send", "offer", "download", "resources.add", "resources.delete"}:
+        if name not in NAMES | {
+            "send",
+            "offer",
+            "offer_for_answer",
+            "download",
+            "resources.add",
+            "resources.delete",
+        }:
             continue
         if (
-            name in {"send", "offer", "download"}
+            name in {"send", "offer", "offer_for_answer", "download"}
             and not is_attr
             and not (name == "send" and path.startswith("mux/mux/drivers/"))
         ):
@@ -336,6 +343,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ),
     (
         "adapters/discord/daimon/adapters/discord/bot.py",
+        "DaimonBot._queue_behind_inflight_turn",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
+    (
+        "adapters/discord/daimon/adapters/discord/bot.py",
         "DaimonBot._orchestrate_observed_guarded",
         "bind_session",
     ): Row(1, frozenset(["chat turn"]), "Chat turn binds the session before sending."),
@@ -391,6 +403,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Chat adapter sends messages to people; provider turns use the shared turn boundary.",
     ),
+    (
+        "adapters/discord/daimon/adapters/discord/commands/direct_messages.py",
+        "DirectMessageCog.on_message",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running DM reply."),
     ("adapters/discord/daimon/adapters/discord/provider_actions.py", "<module>", "send"): Row(
         0,
         frozenset(["same name, not this"]),
@@ -596,9 +613,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Import, export, or declaration mentions the name without starting a turn.",
     ),
-    ("adapters/slack/daimon/adapters/slack/app.py", "SlackApp._orchestrate", "offer"): Row(
-        1, frozenset(["same turn, already running"]), "Offers control to the already running turn."
-    ),
+    (
+        "adapters/slack/daimon/adapters/slack/app.py",
+        "SlackApp._orchestrate",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Offers to a running reply."),
     (
         "adapters/slack/daimon/adapters/slack/app.py",
         "SlackApp._run_continuation_turn_observed",
@@ -627,7 +646,7 @@ TABLE: dict[tuple[str, str, str], Row] = {
     (
         "adapters/slack/daimon/adapters/slack/direct_messages.py",
         "handle_direct_message",
-        "offer",
+        "offer_for_answer",
     ): Row(
         1,
         frozenset(["same turn, already running"]),
@@ -653,6 +672,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
         frozenset(["same name, not this"]),
         "Chat adapter sends messages to people; provider turns use the shared turn boundary.",
     ),
+    (
+        "adapters/teams/daimon/adapters/teams/app.py",
+        "TeamsApp._orchestrate",
+        "offer_for_answer",
+    ): Row(2, frozenset(["same turn, already running"]), "Offers to a running reply."),
     ("adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._bind_and_run", "bind_session"): Row(
         1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
     ),
@@ -661,9 +685,6 @@ TABLE: dict[tuple[str, str, str], Row] = {
         "TeamsApp._bind_and_run",
         "run_prepared_turn",
     ): Row(1, frozenset(["chat turn"]), "Chat turn binds the session before sending."),
-    ("adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._orchestrate", "offer"): Row(
-        2, frozenset(["same turn, already running"]), "Offers control to the already running turn."
-    ),
     ("adapters/teams/daimon/adapters/teams/app.py", "TeamsApp._run_turns", "kw:initial"): Row(
         1,
         frozenset(["same name, not this"]),
@@ -748,6 +769,12 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ("core/daimon/core/agent_chat_turns.py", "drive_turn", "run_prepared_turn"): Row(
         1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
     ),
+    ("core/daimon/core/dm_debounce.py", "DmBurst.offer", "offer_for_answer"): Row(
+        1, frozenset(["same turn, already running"]), "Delegates an offer to a running reply."
+    ),
+    ("core/daimon/core/dm_debounce.py", "DmBurst.offer_for_answer", "offer_for_answer"): Row(
+        1, frozenset(["same turn, already running"]), "Fences an offer to a running DM reply."
+    ),
     (
         "core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations",
@@ -815,11 +842,6 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ),
     ("core/daimon/core/direct_messages.py", "run_channel_timer", "bind_session"): Row(
         1, frozenset(["chat turn"]), "Chat turn binds the session before sending."
-    ),
-    ("core/daimon/core/dm_debounce.py", "DmBurst.offer", "offer"): Row(
-        1,
-        frozenset(["a turn on an existing Claude session outside chat"]),
-        "Queue offers an existing turn without changing its file.",
     ),
     ("core/daimon/core/evals/runner/turns.py", "<module>", "bind_session"): Row(
         1,
@@ -1019,6 +1041,9 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ("core/daimon/core/sessions.py", "create_isolated_session", "create_session_record"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),
+    ("core/daimon/core/sessions.py", "_mail_decision_session", "create_session_record"): Row(
+        1, frozenset(["policy helper"]), "Creates a deciding session with no key file resources."
+    ),
     ("core/daimon/core/sessions.py", "create_session", "create_session_record"): Row(
         1, frozenset(["policy helper"]), "Makes, uploads, mounts, or compares a key file."
     ),
@@ -1038,11 +1063,6 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ),
     ("core/daimon/core/stores/agent_rekey.py", "<module>", "agent_notices"): Row(
         1,
-        frozenset(["same name, not this"]),
-        "Import, export, or declaration mentions the name without starting a turn.",
-    ),
-    ("core/daimon/core/thread_handoff.py", "<module>", "agent_notices"): Row(
-        2,
         frozenset(["same name, not this"]),
         "Import, export, or declaration mentions the name without starting a turn.",
     ),
@@ -1286,6 +1306,11 @@ TABLE: dict[tuple[str, str, str], Row] = {
     ("core/daimon/core/turn/steering.py", "offer", "offer"): Row(
         1, frozenset(["same turn, already running"]), "Offers control to the already running turn."
     ),
+    (
+        "core/daimon/core/turn/thread_queue.py",
+        "HeldThreads.offer_for_answer",
+        "offer_for_answer",
+    ): Row(1, frozenset(["same turn, already running"]), "Fences an offer to a running reply."),
     ("core/daimon/core/turn/thread_queue.py", "HeldThreads.offer", "offer"): Row(
         1,
         frozenset(["a turn on an existing Claude session outside chat"]),
@@ -1777,5 +1802,18 @@ def test_offer_is_scanned_with_steering_context() -> None:
     row = Row(1, frozenset({"same turn, already running"}), "Steers a live turn.")
     check_family(path, "f", row, found, {**table, (path, "f", "offer"): row})
     assert found[path, "f", "offer"] == 1
+    with pytest.raises(AssertionError, match="added"):
+        check_table(found, table)
+
+
+def test_offer_for_answer_is_scanned_without_an_import_hint() -> None:
+    path = "adapters/slack/daimon/adapters/slack/synthetic.py"
+    baseline = scan_one(path, ast.parse("def baseline():\n    run_turn()\n"))
+    table = _synthetic_table(baseline)
+    check_table(baseline, table)
+    found = scan_one(path, ast.parse("def f():\n    joined.offer_for_answer(x)\n"))
+    row = Row(1, frozenset({"same turn, already running"}), "Offers to a live turn.")
+    check_family(path, "f", row, found, {**table, (path, "f", "offer_for_answer"): row})
+    assert found[path, "f", "offer_for_answer"] == 1
     with pytest.raises(AssertionError, match="added"):
         check_table(found, table)

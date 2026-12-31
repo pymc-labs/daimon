@@ -108,6 +108,7 @@ BURST_FORWARDING = Counter(
         _flow("DirectMessageCog._reply", "DirectMessageCog._turns", "burst"): 1,
         _flow("DirectMessageCog._turns", "DirectMessageCog._make_move", "burst"): 1,
         _flow("handle_direct_message", "_answer_burst", "burst", SLACK): 1,
+        _flow("_answer_burst", "_answerer", "burst", SLACK): 1,
         _flow("_answer_burst", "_pick", "burst", SLACK): 1,
         _flow("_answer_burst", "_tell_lost_cold_start", "burst", SLACK): 1,
         _flow("handle_dm_agent_pick", "_tell_lost_cold_start", "held", SLACK): 1,
@@ -117,6 +118,7 @@ BURST_FORWARDING = Counter(
 OMITTED_BURST_ARGUMENTS = {
     (f"{DISCORD}:DirectMessageCog._pick", f"{DISCORD}:DirectMessageCog._make_move"),
     (f"{DISCORD}:DirectMessageCog.start_private_answer", f"{DISCORD}:DirectMessageCog._turns"),
+    (f"{SLACK}:go_on_in_private.run_turn", f"{SLACK}:_answerer"),
 }
 BURST_BINDINGS = {
     f"{DISCORD}:DirectMessageCog.on_message": {

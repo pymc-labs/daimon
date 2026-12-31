@@ -15,9 +15,10 @@ from collections.abc import Sequence
 from typing import Any, Literal, cast, get_args
 
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.access_policy import SPACE_POLICY_KEY
+from daimon.core.agent_names import normalize_agent_name, same_configured_agent
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.stores.access_policy import record_policy_revision
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.workflow_agent_rename import (
     count_workflow_agents,
@@ -66,7 +67,6 @@ _LIVE_NAME_COLUMNS: tuple[tuple[str, str], ...] = (
     ("watches", "agent_name"),
     ("long_job", "agent_name"),
     ("compute_sessions", "agent_name"),
-    ("web_workspace_settings", "default_agent"),
     ("web_threads", "agent_name"),
     ("dm_agent_picks", "agent_name"),
     ("dm_carry_overs", "agent_name"),
@@ -80,6 +80,8 @@ _KEYED_NAME_COLUMNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("user_skills", "agent_name", ("tenant_id", "principal_id", "name")),
 )
 _POLICY_NAME_KEYS = ("agent_rules", "agent_channel_pins")
+# Stored policy maps whose entries name an agent in a value rather than a key.
+_POLICY_AGENT_VALUE_PATHS = ((SPACE_POLICY_KEY, "agent"),)
 
 SelfHostedState = Literal["pending", "absent", "taken", "ambiguous"]
 
@@ -196,6 +198,17 @@ async def count_agent_references(
     counts["workflows.spec"] = await count_workflow_agents(
         session, tenant_id=tenant_id, old=old, new=new
     )
+    policy = await session.scalar(
+        select(TenantAccessPolicyRecord.policy).where(
+            TenantAccessPolicyRecord.tenant_id == tenant_id
+        )
+    )
+    for collection, field in _POLICY_AGENT_VALUE_PATHS:
+        entries = cast("dict[str, dict[str, Any]]", (policy or {}).get(collection) or {})
+        counts[f"policy.{collection}.{field}"] = sum(
+            isinstance(entry.get(field), str) and same_configured_agent(entry[field], old)
+            for entry in entries.values()
+        )
     return counts
 
 
@@ -242,18 +255,35 @@ def _moved_policy(
     """`policy` with `old`'s per-agent entries under `new`, and the policy keys that changed."""
     renamed = dict(policy)
     changed: list[str] = []
-    legacy, current = normalize_agent_name(old), normalize_agent_name(new)
+    distinct_names = not same_configured_agent(old, new)
     for key in _POLICY_NAME_KEYS:
         rules = cast("dict[str, object] | None", renamed.get(key))
-        if not rules or any(normalize_agent_name(name) == current for name in rules):
+        if not rules or (
+            distinct_names and any(same_configured_agent(name, new) for name in rules)
+        ):
             continue
         moved = {
-            (new if normalize_agent_name(name) == legacy else name): rule
+            (new if same_configured_agent(name, old) else name): rule
             for name, rule in rules.items()
         }
         if moved != rules:
             renamed[key] = moved
             changed.append(key)
+    for collection, field in _POLICY_AGENT_VALUE_PATHS:
+        entries = cast("dict[str, dict[str, Any]] | None", renamed.get(collection))
+        if not entries:
+            continue
+        moved_entries = {
+            name: (
+                {**entry, field: new}
+                if isinstance(entry.get(field), str) and same_configured_agent(entry[field], old)
+                else entry
+            )
+            for name, entry in entries.items()
+        }
+        if moved_entries != entries:
+            renamed[collection] = moved_entries
+            changed.append(collection)
     return renamed, changed
 
 
@@ -317,16 +347,12 @@ def _selfhosted_state(
     rows: Sequence[Row[Any]], *, old: str, new: str
 ) -> tuple[SelfHostedState, Row[Any] | None]:
     """Only a defaults-managed `old` is renamed; a member's own `old` is theirs."""
-    legacy = [
-        row
-        for row in rows
-        if normalize_agent_name(row.name) == normalize_agent_name(old) and _managed(row.spec)
-    ]
+    legacy = [row for row in rows if same_configured_agent(row.name, old) and _managed(row.spec)]
     if not legacy:
         return "absent", None
     if len(legacy) > 1:
         return "ambiguous", None
-    if any(normalize_agent_name(row.name) == normalize_agent_name(new) for row in rows):
+    if any(same_configured_agent(row.name, new) for row in rows):
         return "taken", None
     return "pending", legacy[0]
 

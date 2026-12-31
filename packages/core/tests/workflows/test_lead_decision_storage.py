@@ -196,7 +196,7 @@ runs.py|claim|append_events
 runs.py|_take_lane|workflow_runs.set_lane
 runs.py|send_change|append_events
 runs.py|fail_change|append_events
-runs.py|settle|workflow_runs.finish_attempt
+runs.py|_settle_locked|workflow_runs.finish_attempt
 runs.py|_park|workflow_runs.finish_attempt
 runs.py|_park|workflow_runs.open_wait
 runs.py|_park|asks.queue

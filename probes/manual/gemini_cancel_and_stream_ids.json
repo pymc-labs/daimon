@@ -1,0 +1,143 @@
+{
+  "cancel again once ended": {
+    "http": 200,
+    "content type": "application/json",
+    "keys": [
+      "agent",
+      "agent_config",
+      "created",
+      "environment",
+      "environment_id",
+      "id",
+      "object",
+      "status",
+      "tools",
+      "updated"
+    ],
+    "names the requested run": true,
+    "has an environment_id": true,
+    "status": "cancelled"
+  },
+  "cancel while generating": {
+    "http": 200,
+    "content type": "application/json",
+    "keys": [
+      "agent",
+      "agent_config",
+      "created",
+      "environment",
+      "environment_id",
+      "id",
+      "object",
+      "status",
+      "tools",
+      "updated"
+    ],
+    "names the requested run": true,
+    "has an environment_id": true,
+    "status": "cancelled"
+  },
+  "cancel while waiting for a tool result": {
+    "http": 200,
+    "content type": "application/json",
+    "keys": [
+      "agent",
+      "agent_config",
+      "created",
+      "environment",
+      "environment_id",
+      "id",
+      "object",
+      "status",
+      "tools",
+      "updated"
+    ],
+    "names the requested run": true,
+    "has an environment_id": true,
+    "status": "requires_action"
+  },
+  "stream of the cancelled run": {
+    "http": 200,
+    "events": [
+      [
+        "interaction.created",
+        "interaction.id, environment_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.status_update",
+        "interaction_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.completed",
+        "interaction.id, environment_id",
+        true,
+        "cancelled"
+      ],
+      [
+        "done",
+        []
+      ]
+    ],
+    "step events carry no id": true
+  },
+  "stream of the ended run": {
+    "http": 200,
+    "events": [
+      [
+        "interaction.created",
+        "interaction.id, environment_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.status_update",
+        "interaction_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.completed",
+        "interaction.id, environment_id",
+        true,
+        "completed"
+      ],
+      [
+        "done",
+        []
+      ]
+    ],
+    "step events carry no id": true
+  },
+  "stream while the run goes on": {
+    "http": 200,
+    "events": [
+      [
+        "interaction.created",
+        "interaction.id, environment_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.status_update",
+        "interaction_id",
+        true,
+        "in_progress"
+      ],
+      [
+        "interaction.completed",
+        "interaction.id, environment_id",
+        true,
+        "completed"
+      ],
+      [
+        "done",
+        []
+      ]
+    ],
+    "step events carry no id": true
+  }
+}

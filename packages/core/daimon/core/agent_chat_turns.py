@@ -230,6 +230,7 @@ async def _admit_as(
 ) -> Admission:
     return await admit(
         deps,
+        event_role_ids=None,
         tenant_id=caller.tenant_id,
         platform=caller.platform,
         external_user_id=caller.external_user_id,

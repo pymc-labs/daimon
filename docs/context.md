@@ -56,7 +56,8 @@ Memory is sent again only when it changed since the previous turn. At most 512 e
 1. Apply the database migration.
 2. Freeze writes to the old memory and import it offline with `scripts/import_repo_memory.py`. The script's docstring describes the input format. Compare the dry-run and applied manifests. Keep exports outside the repository. See [Import repository memory](imports.md#import-repository-memory).
 3. Set `DAIMON_REPO_MEMORY__LEGACY_MCP_SERVER_NAMES` to the old memory server names so its list and view tools are hidden.
-4. Set `DAIMON_REPO_MEMORY__ENABLED` on every process. Then enable or disable the feature for a workspace, agent, channel or thread in [Features](features.md#repository-memory), or turn it off deployment-wide with `DAIMON_FEATURES__REPO_MEMORY=off`.
-5. Retire existing conversations and confirm the four tools show the imported entries.
+4. If a repository keeps its reviewed facts in Git, list it in `DAIMON_REPO_MEMORY__REVIEWED_REPOSITORIES` (a JSON array) on every process. Daimon then refuses reference notes for it and asks for a pull request.
+5. Set `DAIMON_REPO_MEMORY__ENABLED` on every process. Then enable or disable the feature for a workspace, agent, channel or thread in [Features](features.md#repository-memory), or turn it off deployment-wide with `DAIMON_FEATURES__REPO_MEMORY=off`.
+6. Retire existing conversations and confirm the four tools show the imported entries.
 
 After native writes begin, a rollback requires reconciling those writes first. Turning the switch off alone restores stale memory.

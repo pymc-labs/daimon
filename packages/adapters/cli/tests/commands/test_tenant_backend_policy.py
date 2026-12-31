@@ -31,7 +31,7 @@ from typer.testing import CliRunner
 from ..harness import build_cli_runtime
 
 pytestmark = pytest.mark.no_cli_local_seed
-GUILD, USER, ROLE = "1435062989119295640", "1533287901595435129", "1533287901595435001"
+GUILD, USER, ROLE = "100000000000000001", "100000000000000002", "100000000000000003"
 
 
 @pytest.fixture
@@ -50,7 +50,7 @@ async def policy_cli(db_preflight, db_nullpool_engine, db_clean, tmp_path):
     )
     rt = build_cli_runtime(sm, settings=settings)
     facts = {
-        "guild": {"id": GUILD, "owner_id": "1533287901595435002"},
+        "guild": {"id": GUILD, "owner_id": "100000000000000004"},
         "roles": [{"id": GUILD, "permissions": "0"}, {"id": ROLE, "permissions": "32"}],
         "member": {"user": {"id": USER}, "roles": [ROLE]},
         "fault": None,

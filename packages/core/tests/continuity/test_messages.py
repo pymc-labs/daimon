@@ -16,6 +16,7 @@ from daimon.core.continuity.messages import (
     ChangeAvailability,
     ChangeKind,
     ConfigurationChange,
+    access_changed,
     render_change_confirmation,
     render_current_work_must_finish,
     render_env_import_applied,
@@ -32,6 +33,28 @@ from daimon.core.continuity.tool_messages import (
     render_tool_unsaved_work_question,
 )
 from daimon.core.env_file import EnvProblem
+
+# --- a refused turn whose access changed ------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reasons", "changed"),
+    [
+        (("seal",), True),
+        (("credential_hold",), True),
+        (("audience",), True),
+        (("credential_hold", "session_active"), True),
+        (("session_active",), False),
+        (("model", "session_active"), False),
+        (("agent_identity",), False),
+        ((), False),
+    ],
+)
+def test_access_changed_names_the_refusals_that_ask_to_send_again(
+    reasons: tuple[str, ...], changed: bool
+) -> None:
+    assert access_changed(reasons) is changed
+
 
 # --- A. key / keys_bulk / key_removed ---------------------------------------
 

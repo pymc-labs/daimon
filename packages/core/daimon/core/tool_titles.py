@@ -186,7 +186,6 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "get_workflow_run": "Check a workflow run",
     "github_connect": "Connect GitHub repos",
     "grant_admin": "Make someone an admin",
-    "hand_off_task": "Hand over to another agent",
     "issue_visitor_link": "Create a visitor sign-in link",
     "lead_intake_decide": "Decide a lead",
     "lead_intake_get": "Read a lead",

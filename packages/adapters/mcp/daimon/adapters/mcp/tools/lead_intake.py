@@ -99,7 +99,7 @@ from daimon.core.membership import Membership
 from daimon.core.permissions import home_of
 from daimon.core.stores.accounts import account_exists
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.lead_intake import IntakeStore, execution_is_active
+from daimon.core.stores.lead_intake import IntakeStore, StepNotEnded, execution_is_active
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.workflows import step_tools
@@ -292,6 +292,8 @@ class IntakeSession:
     #: The calling workflow step, when a lead intake workflow's step calls.
     step: WorkflowStep | None = None
     ended: list[str] = field(default_factory=list[str])
+    #: The decision's words, once its own transaction ended the step with them.
+    completed: list[str] = field(default_factory=list[str])
 
     async def visible(self, records: list[IntakeRecord]) -> list[IntakeRecord]:
         """The records this reader may read; the rest are omitted, never summarized."""
@@ -381,10 +383,13 @@ _READ_TTL_S: Final = 3600
 async def _in_words() -> AsyncIterator[None]:
     """Every lead intake tool's errors as the model reads them: one whose whole text is a
     refusal code (a `ToolError`, or a service's `PermissionError` or `ValueError`) becomes
-    its words (`refusal_words`), and the code goes to the log for the operator. Any other
-    error passes as it is."""
+    its words (`refusal_words`), and the code goes to the log for the operator. A step that
+    could not end with its decision says why, as `_end_step` does. Any other error passes as
+    it is."""
     try:
         yield
+    except StepNotEnded as exc:
+        raise ToolError(exc.said) from None
     except Exception as exc:
         words = refusal_words(str(exc))
         if words is None:
@@ -526,6 +531,7 @@ async def service(
         raise ToolError("lead_intake_requires_authenticated_discord_chat")
 
     ended: list[str] = []
+    completed: list[str] = []
 
     async def holds(transaction: AsyncSession | None = None) -> None:
         """Keep the first admission for the entire call, including its decision."""
@@ -566,12 +572,42 @@ async def service(
         )
         ended.append(code)
 
+    async def ends(transaction: AsyncSession, stored: IntakeRecord | NamedHoldReceipt) -> None:
+        """End the step with its decision in the transaction that stores it, or store neither."""
+        if step is None:
+            raise PermissionError(WORKFLOW_REFUSED)
+        words = decision_words(stored)
+        try:
+            await step.claim.check(transaction, lock=True)
+            grant = await step_tools.grant(
+                transaction,
+                attempt_id=step.attempt_id,
+                account_id=auth.account_id,
+                tenant_id=auth.tenant_id,
+                lock=True,
+            )
+            said = await step_tools.complete(
+                transaction,
+                grant,
+                output=None,
+                summary=words,
+                route=None,
+                reason=None,
+                now=datetime.now(UTC),
+            )
+        except step_tools.StepRefused as exc:
+            raise StepNotEnded(str(exc)) from None
+        if said != step_tools.DONE:
+            raise StepNotEnded(said)
+        completed.append(words)
+
     store = IntakeStore(
         runtime.session_factory,
         runtime.fernet,
         auth.tenant_id,
         before_decision=holds if auth.workflow_run_id is not None else None,
         decision_refused=refused if auth.workflow_run_id is not None else None,
+        after_decision=ends if auth.workflow_run_id is not None else None,
     )
     try:
         config, credentials = await store.configuration()
@@ -858,6 +894,7 @@ async def service(
             config,
             step,
             ended=ended,
+            completed=completed,
         )
 
 
@@ -1262,11 +1299,17 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     if not intake.ended:
                         await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(why + ENDED) from None
-            # An admitted attempt can replay its successful named decision without another event.
-            named_hold = isinstance(record, NamedHoldReceipt)
-            await _end_step(
-                runtime, auth, intake.step, decided=decision_words(record), named_hold=named_hold
-            )
+            if not intake.completed:
+                # Another call stored this decision, so this one still ends its step. An admitted
+                # attempt can replay its successful named decision without another event.
+                named_hold = isinstance(record, NamedHoldReceipt)
+                await _end_step(
+                    runtime,
+                    auth,
+                    intake.step,
+                    decided=decision_words(record),
+                    named_hold=named_hold,
+                )
             if isinstance(record, NamedHoldReceipt):
                 return record
             return submit_result(record, decided, capture=config.mode == "capture")

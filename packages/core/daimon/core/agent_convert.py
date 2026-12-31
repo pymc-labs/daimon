@@ -48,6 +48,7 @@ from daimon.core.skills.selfhosted import download_version
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores import thread_models
 from daimon.core.stores.agent_rekey import open_agent_work, rekey_agent
+from daimon.core.stores.feature_values import lock_tenant
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn.session_skills import OPEN_SKILLS
@@ -607,6 +608,8 @@ async def _move_rows(
             raise UserFacingError(f"{name} is still working. Try again when it's done.")
         # Built-in sandbox opt-ins name the old id: the new provider needs a new one.
         await clear_agent_opt_ins(session, tenant_id=tenant_id, agent_id=old_id)
+        # Conversion moves both the follow setting and its qualifying grants.
+        await lock_tenant(session, tenant_id, key_share_compatible=True)
         moved = await rekey_agent(session, tenant_id=tenant_id, old_id=old_id, new_id=new_id)
         # Consent covered the old record, archived next: no delete would ever find it.
         await thread_models.delete_consents_for_agent(

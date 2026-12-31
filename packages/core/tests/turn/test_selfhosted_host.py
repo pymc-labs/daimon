@@ -19,6 +19,7 @@ from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import count_recent_shared_threads, shared_owner
 from daimon.core.turn import selfhosted_host
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.notices import (
@@ -31,6 +32,7 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_agent_file
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import RecordingLifecycle, deps_for
 from daimon.testing.turn_leg import MUX_LEG
@@ -45,6 +47,7 @@ from mux.state.memory import MemoryStateStore
 from mux.state.store import StateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
+from ._room_grant import with_room_grant
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
 
@@ -489,6 +492,44 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+@pytest.mark.parametrize("recorded", ["another-agent", None], ids=["changed", "pre-change"])
+async def test_selfhosted_checks_recorded_answer_before_native_session_reuse(composed, recorded):
+    request, _, store, _ = composed
+    request = replace(request, continuity_decision=ContinuityDecision("space", True))
+    first = await prepare_selfhosted(request)
+    slot = Slot(
+        thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=SCOPE.account_id
+    )
+    old = await store.get_binding(slot)
+    assert old is not None
+    refs = {**old.native_refs}
+    if recorded is None:
+        refs.pop("answers")
+    else:
+        refs["answers"] = recorded
+    await store.put_binding(
+        old.model_copy(update={"native_refs": refs, "generation": old.generation + 1}),
+        expected_generation=old.generation,
+    )
+    next_turn = await prepare_selfhosted(request)
+    assert next_turn.session_ref != first.session_ref
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with request.deps.sessionmaker.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+            agent_id=request.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(days=1),
+        )
+    assert notices == ([RESPONDER_CHANGED_NOTICE] if recorded is not None else [])
+    assert next_turn.continuity.clean_start
+    assert not next_turn.continuity.user_prefix and not next_turn.continuity.files
+
+
 AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
 AGENT_SERVER_DOWN = "Daimon's agent server isn't available right now."
 CERTIFICATE_NOTICE = (
@@ -603,8 +644,50 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     assert told == ["notified"], "the agent hears it too"
 
 
-async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
+async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
+    composed, monkeypatch: pytest.MonkeyPatch
+):
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+
+    monkeypatch.setenv("DAIMON_FEATURES__SELFHOSTED_HARNESS", "on")
     request, _, store, _ = composed
+    async with request.deps.sessionmaker.begin() as db:
+        db.add(
+            SelfHostedEnvironmentRecord(
+                id="native-environment",
+                tenant_id=TENANT,
+                name="test",
+                spec={},
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+                archived_at=None,
+            )
+        )
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id="native-environment",
+                agent_id="native-agent",
+                harness_origin="https://harness",
+                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                default_model="gpt-6-luna",
+            ),
+        )
+    request = replace(
+        request,
+        admission=with_room_grant(
+            request.admission,
+            tenant_id=TENANT,
+            channel_id=BASE.channel.channel_id,
+            thread_id="thread",
+        ),
+        continuity_decision=None,
+    )
+    assert request.continuity.room_answer
     north = replace(request, space_binding="north")
     unlabelled = await prepare_selfhosted(request)
     first = await prepare_selfhosted(north)
@@ -621,7 +704,8 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
 
     south = await prepare_selfhosted(replace(request, space_binding="south"))
     assert south.session_ref != first.session_ref
-    assert south.continuity.crossed_space
+    assert south.continuity.clean_start
+    assert south.continuity.applied == ("space_binding",)
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
@@ -1523,6 +1607,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     assert hosted_backend(PROFILE) is not None
     admitted = await admit(
         request.deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=TENANT,
         requester_org=RequesterOrg.HOST,
@@ -3008,6 +3093,7 @@ def agent_chat_request(kind: str):
         thread_id="thread",
         role=None,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         is_dm=False,
         dm_source_channel_id=None,
@@ -3177,6 +3263,7 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
         thread_id="thread",
         role=None,
         role_ids=(),
+        event_role_ids=None,
         verified_membership=None,
         is_dm=False,
         dm_source_channel_id=None,
@@ -3474,3 +3561,260 @@ async def test_a_turn_reads_the_persisted_cursor_of_a_session_once():
     ref = ResourceRef(provider="selfhosted", kind="session", id="s", account_scope_id="a")
     assert [await cursor(ref) for _ in range(3)] == [41, 41, 41]
     assert reads == ["s", "s"], "one walk: the event, then the end"
+
+
+# --- a steered message the harness reports delivered is confirmed to its reply ----------
+
+# synthetic: the shape of a Slack message key (channel:ts); it is not a legal wire id, so
+# the driver sends a hash of it (`SelfHostedEvents._steer`).
+SLACK_KEY = "C1:1700000000.000100"
+
+
+class _Steered:
+    """A real turn the wire leaves running, a reply opened on it, and what was recorded."""
+
+    def __init__(self, request, wire, prepared, root):
+        self.request, self.wire, self.prepared, self.root = request, wire, prepared, root
+        self.session = prepared.session_ref
+        self.inputs: list[str] = []
+        self.order: list[str] = []
+        self.fail_journal = False
+        self.reply = None
+
+    def turn(self, prepared=None, *, root=True):
+        from daimon.core.turn.hosted_io import SelfHostedTurnIO
+
+        steered = self
+
+        class Persistence:
+            async def record(self, session, event, *, source_key=None):
+                if steered.fail_journal and event.type == "user.message":
+                    raise RuntimeError("the journal is down")
+                steered.order.append(f"journal:{event.type}:{event.authority}")
+
+        async def baseline(session, roots, after):
+            return (), True, 0
+
+        return SelfHostedTurnIO(
+            (prepared or self.prepared).backend,
+            SCOPE,
+            self.session,
+            persistence=Persistence(),
+            root_turn_id=self.root if root else None,
+            baseline_loader=baseline,
+        )
+
+    def delivered(self, input_id, **changes):
+        """The harness's own event for an input its loop took (observed shape:
+        `mux.drivers.selfhosted.wire.UserInputData`)."""
+        self.wire.events.append(
+            dict(
+                seq=len(self.wire.events) + 1,
+                session_id=self.session.id,
+                turn_id=self.root,
+                at=datetime.now(UTC).isoformat(),
+                type="user_input",
+                data={"input_id": input_id},
+            )
+            | changes
+        )
+
+    async def feed(self, io, change=None):
+        from mux.contracts.ids import PageRequest
+
+        page = await self.prepared.backend.events.list(SCOPE, self.session, page=PageRequest())
+        for value in page.data:
+            if change is not None and value.type == "user.message":
+                value = change(value)
+            await io.accept_record(value)
+
+
+async def _steered(composed, key=SLACK_KEY) -> _Steered:
+    from daimon.core.turn import steering
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["steer", "open_events"]
+    prepared = await prepare_selfhosted(request)
+    receipt = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="question"),)),),
+        key="steered-turn",
+    )
+    # The harness announces a delivered input only to a turn that asked for open events.
+    assert next(iter(wire.turns.values()))["open_events"] is True
+    wire.events[:] = wire.events[:1]  # status_running only: the turn has not ended
+    steered = _Steered(request, wire, prepared, receipt.turn_id)
+
+    def scripted(call):
+        if call.method != "POST" or not call.url.path.endswith("/input"):
+            return None
+        body = json.loads(call.content)
+        steered.inputs.append(body["input_id"])
+        # observed: the harness answers a queued input with 202 (apps/harness/tests/test_steer.py:99)
+        return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+
+    wire.intercept = scripted
+    io = steered.turn()
+    reply = steering.begin()
+    assert steering.bind("ann", steered.session.id, profile=PROFILE) is reply
+
+    async def on_taken(taken: str) -> None:
+        steered.order.append("taken:" + taken)
+
+    reply.keeps_record, reply.on_taken = True, on_taken
+    reply.open(steered.session.id, io._steer, io._end)
+    assert await steering.offer(reply, "ann", "also this", key)
+    steered.reply = reply
+    steered.order.clear()
+    return steered
+
+
+def _taken(steered: _Steered) -> list[str]:
+    return [entry for entry in steered.order if entry.startswith("taken:")]
+
+
+@pytest.mark.parametrize("key", [SLACK_KEY, ""])
+async def test_a_delivered_steer_is_confirmed_under_its_senders_key_live_and_on_replay(
+    composed, key
+):
+    from uuid import NAMESPACE_URL, uuid5
+
+    steered = await _steered(composed, key)
+    wire_id = "sh_input_" + str(uuid5(NAMESPACE_URL, steered.session.model_dump_json() + key))
+    assert steered.inputs == [wire_id], "the driver hashes a key that is not a legal wire id"
+    events = steered.prepared.backend.events
+    assert events.steer_key(steered.session, wire_id) == key
+    another = steered.session.model_copy(update={"id": "another-session"})
+    assert events.steer_key(another, wire_id) is None, "a receipt names its own session only"
+    assert await steered.reply.resolve(key) == "undecided"
+    steered.delivered(wire_id)
+    await steered.feed(steered.turn())
+    assert steered.order[-2:] == ["journal:user.message:record", "taken:" + key]
+    assert await steered.reply.resolve(key) == "taken", "known while the reply still runs"
+    # A reconnect reads the same event again from the harness's history.
+    await steered.turn().replay(timeout_s=10)
+    assert _taken(steered) == ["taken:" + key], "confirmed once, under the sender's key"
+    assert steered.inputs == [wire_id], "nothing more was asked of the harness"
+
+
+async def test_a_reconnects_replay_alone_confirms_a_delivered_steer(composed):
+    steered = await _steered(composed)
+    steered.delivered(steered.inputs[0])
+    await steered.turn().replay(timeout_s=10)
+    journaled = [entry for entry in steered.order if entry.startswith("journal:user.message")]
+    assert len(journaled) == 1
+    assert steered.order.index(journaled[0]) < steered.order.index("taken:" + SLACK_KEY)
+    assert _taken(steered) == ["taken:" + SLACK_KEY]
+
+
+async def test_a_later_event_waits_for_the_record_of_a_delivered_steer(composed):
+    steered = await _steered(composed)
+    writing, written = asyncio.Event(), asyncio.Event()
+
+    async def on_taken(taken: str) -> None:
+        writing.set()
+        await written.wait()
+        steered.order.append("taken:" + taken)
+
+    steered.reply.on_taken = on_taken
+    steered.delivered(steered.inputs[0])
+    steered.wire.events.append(
+        dict(
+            seq=len(steered.wire.events) + 1,
+            session_id=steered.session.id,
+            turn_id=steered.root,
+            at=datetime.now(UTC).isoformat(),
+            type="agent_message",
+            data={"message_id": "m", "parts": [{"type": "text", "text": "the answer"}]},
+        )
+    )
+    feeding = asyncio.create_task(steered.feed(steered.turn()))
+    reached = asyncio.create_task(writing.wait())
+    try:
+        async with hang_limit("the record of the delivered steer to start"):
+            done, _ = await asyncio.wait({feeding, reached}, return_when=asyncio.FIRST_COMPLETED)
+        assert done == {reached}, "the pump stops at the record; it does not run on"
+        assert not any("agent.message" in entry for entry in steered.order), "the answer waits"
+    finally:
+        written.set()
+        reached.cancel()
+        await asyncio.gather(reached, return_exceptions=True)
+    async with hang_limit("the pump"):
+        await feeding
+    taken = steered.order.index("taken:" + SLACK_KEY)
+    answer = next(i for i, entry in enumerate(steered.order) if "agent.message" in entry)
+    assert taken < answer
+
+
+@pytest.mark.parametrize(
+    "case", ["another session", "another turn", "a worker's thread", "not the reply's key"]
+)
+async def test_only_the_replys_own_delivered_steer_is_confirmed(composed, case):
+    steered = await _steered(composed)
+    if case == "another session":
+        steered.reply.session = "a helper's session"  # a helper's turn runs inside the reply
+    changes = {
+        "another turn": {"turn_id": "another-root"},
+        "a worker's thread": {"thread_id": "w1"},
+    }.get(case, {})
+    own = case != "not the reply's key"
+    steered.delivered(steered.inputs[0] if own else "unknown-input", **changes)
+    await steered.feed(steered.turn())
+    assert _taken(steered) == []
+    steered.reply.session = steered.session.id
+    assert await steered.reply.resolve(SLACK_KEY) == "undecided"
+
+
+def _payload(event, **update):
+    return event.model_copy(update={"payload": {**event.payload, **update}})
+
+
+# synthetic: shapes the harness does not send. Its only `user.message` is a delivered
+# steer, recorded, with an id and a turn (`normalize.py`, `wire.Event`); each case is what
+# another driver or a later harness could send.
+_NOT_A_DELIVERED_STEER = {
+    "not the harness's input event": lambda event: event.model_copy(
+        update={"native": event.native.model_copy(update={"event_type": "agent_message"})}
+    ),
+    "a preview": lambda event: event.model_copy(update={"authority": "preview"}),
+    "a new turn's message": lambda event: _payload(event, mode="new_turn"),
+    "no input id": lambda event: _payload(event, input_id=""),
+    "no turn": lambda event: event.model_copy(update={"turn_id": None}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NOT_A_DELIVERED_STEER))
+async def test_an_event_that_is_not_a_delivered_steer_confirms_nothing(composed, case):
+    steered = await _steered(composed)
+    steered.delivered(steered.inputs[0])
+    io = steered.turn(root=case != "no turn")
+    await steered.feed(io, _NOT_A_DELIVERED_STEER[case])
+    assert _taken(steered) == []
+    assert await steered.reply.resolve(SLACK_KEY) == "undecided"
+
+
+async def test_a_failed_journal_write_stops_the_reply_and_confirms_nothing(composed):
+    steered = await _steered(composed)
+    steered.fail_journal = True
+    steered.delivered(steered.inputs[0])
+    with pytest.raises(RuntimeError, match="the journal is down"):
+        await steered.feed(steered.turn())
+    assert _taken(steered) == []
+
+
+@pytest.mark.parametrize(("key", "confirmed"), [("plain-key-1", True), (SLACK_KEY, False)])
+async def test_after_a_restart_a_delivered_steer_is_confirmed_only_under_a_key_it_can_name(
+    composed, key, confirmed
+):
+    """A restarted driver has no receipt left to map a hashed wire id back to its key; a key
+    that is itself a legal wire id still matches."""
+    steered = await _steered(composed, key)
+    steered.delivered(steered.inputs[0])
+    restarted = await prepare_selfhosted(steered.request)
+    assert restarted.session_ref == steered.session
+    await steered.feed(steered.turn(restarted))
+    assert _taken(steered) == (["taken:" + key] if confirmed else [])
+    assert await steered.reply.resolve(key) == ("taken" if confirmed else "undecided")

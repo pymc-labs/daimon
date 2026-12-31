@@ -1,0 +1,660 @@
+"""How an admitted chat message ends: every write that moves its row.
+
+A row is waiting (`handled` false), then decided (`handled` true with an `ending`), and
+an ending that owes the person a notice is confirmed by `shown_at`. Each transition
+locks its rows and then runs one conditional UPDATE that names the exact state it
+leaves, so a write that changes no row means another process moved it first and the
+caller does nothing more. Those that recover a row also name the owner their caller
+read. The writes that decide, or that give this process work, also require in the same
+UPDATE that the process still counts as alive; those that record what already happened
+do not. The caller's transaction must be READ COMMITTED, the
+default: the UPDATE then sees what was committed while the lock was waited for.
+
+A platform supplies its table as `MessageRows`. A row decided without an `ending` was
+written by a release that does not know these columns. No transition here changes one,
+and a caller that read a row while it was waiting cannot stamp it once such a release
+has finished it; the pass never scans these rows.
+These are Core statements: a mapped object already loaded in the session keeps its old
+values until it is refreshed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from types import MappingProxyType
+from typing import Any, Literal
+from uuid import UUID
+
+from daimon.core.stores.message_workers import pin_worker, writer
+from daimon.core.stores.worker_ownership import alive
+from sqlalchemy import (
+    ARRAY,
+    Boolean,
+    ColumnElement,
+    DateTime,
+    Select,
+    Table,
+    and_,
+    case,
+    column,
+    func,
+    literal,
+    not_,
+    null,
+    or_,
+    select,
+    tuple_,
+    update,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import TableValuedAlias
+from sqlalchemy.types import TypeEngine
+
+#: One message: its values in `MessageRows.key` order, typed as the columns return them.
+Key = tuple[Any, ...]
+
+#: The endings that owe the person a notice, confirmed by `shown_at`.
+NOTICE_ENDINGS = ("failed", "unknown", "refused")
+
+#: The columns every platform's table has and only the transitions write.
+_SHARED = frozenset(
+    {
+        "owner_key",
+        "handled",
+        "ending",
+        "decided_at",
+        "shown_at",
+        "pass_seen_at",
+        "offered_intent_id",
+        "picker_id",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LiveFailure:
+    """Where the messages of a turn that failed here stand once its failure is recorded."""
+
+    #: Decided `failed` by this call, or by an earlier one, and not shown: confirm them if
+    #: the person was told, and leave them to the periodic notice if not.
+    decided: list[Key]
+    #: Not this process's to end (another owner, another ending, offered): nothing to record.
+    others: list[Key]
+    #: No row at all: nothing to record.
+    missing: list[Key]
+
+
+@dataclass(frozen=True)
+class MessageRows:
+    """One platform's admission table, as the transitions need to see it."""
+
+    table: Table
+    #: The column names that identify one message.
+    key: tuple[str, ...]
+    #: The column with the stored inbound; None where a platform keeps none.
+    body: str | None = None
+    #: The column that links a row to its card intent; None where there is none.
+    intent: str | None = None
+    #: Extra values `take_over` sets, in the platform's own columns.
+    on_takeover: Mapping[str, Any] = field(default_factory=dict[str, Any])
+
+    def __post_init__(self) -> None:
+        # A copy: what is checked here is what a takeover will write.
+        object.__setattr__(self, "on_takeover", MappingProxyType(dict(self.on_takeover)))
+        if taken := self.on_takeover.keys() & {*_SHARED, *self.key}:
+            raise ValueError(f"on_takeover may not set {', '.join(sorted(taken))}")
+
+
+async def decide(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    ending: Literal["failed", "refused"],
+    shown: bool = False,
+) -> list[Key]:
+    """End my waiting messages; `shown` when no notice is owed. Returns those decided."""
+    return await _decide(session, rows, keys, me=me, ending=ending, shown=shown)
+
+
+async def _decide(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    ending: Literal["failed", "refused"],
+    shown: bool = False,
+    locked: Collection[Key] | None = None,
+) -> list[Key]:
+    return await _move(
+        session,
+        rows,
+        keys,
+        _mine_to_decide(rows, me),
+        _with_notice(rows, ending, shown=shown),
+        locked=locked,
+    )
+
+
+async def decide_at_card(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    intent_id: UUID | None,
+) -> set[Key]:
+    """Hand every message of a composed turn to its card, or none of them.
+
+    Returns the keys that could not be decided; when there are any, no row changed and
+    the caller's transaction is still usable. Empty means all were decided.
+    """
+    wanted = set(keys)
+    if not wanted:
+        return set()
+    linked = {rows.intent: intent_id} if rows.intent and intent_id else {}
+    async with session.begin_nested() as savepoint:
+        decided = await _move(
+            session,
+            rows,
+            wanted,
+            _mine_to_decide(rows, me),
+            {
+                "handled": True,
+                "ending": "card",
+                "decided_at": _now(),
+                "shown_at": null(),
+                "pass_seen_at": null(),
+                **_no_body(rows),
+                **linked,
+            },
+        )
+        lost = wanted - set(decided)
+        if lost:
+            await savepoint.rollback()
+    return lost
+
+
+async def reserve_offer(
+    session: AsyncSession, rows: MessageRows, key: Key, *, me: int, intent_id: UUID
+) -> bool:
+    """Mark my waiting message before it is offered to the reply behind `intent_id`."""
+    return bool(
+        await _move(
+            session,
+            rows,
+            [key],
+            _mine_to_decide(rows, me),
+            {"offered_intent_id": intent_id, "pass_seen_at": null()},
+        )
+    )
+
+
+async def clear_offer(
+    session: AsyncSession, rows: MessageRows, key: Key, *, me: int, intent_id: UUID
+) -> bool:
+    """Withdraw the mark after that reply definitely did not take the message."""
+    c = rows.table.c
+    return bool(
+        await _move(
+            session,
+            rows,
+            [key],
+            and_(_waiting(rows), c.owner_key == me, c.offered_intent_id == intent_id),
+            {"offered_intent_id": null(), "pass_seen_at": null()},
+        )
+    )
+
+
+async def record_taken(
+    session: AsyncSession, rows: MessageRows, key: Key, *, intent_id: UUID
+) -> bool:
+    """Record that the reply behind `intent_id` took the message, whoever owns it."""
+    return bool(
+        await _move(
+            session,
+            rows,
+            [key],
+            and_(_waiting(rows), rows.table.c.offered_intent_id == intent_id),
+            {
+                "handled": True,
+                "ending": "taken",
+                "decided_at": _now(),
+                "pass_seen_at": null(),
+                **_no_body(rows),
+            },
+        )
+    )
+
+
+async def take_over(
+    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int, owner: int
+) -> list[Key]:
+    """Take the waiting messages of `owner`, a dead process, to run them here.
+
+    A mark left by a process that is not a writer means nothing, and only a writer may
+    run what a writer left. An old release reopens a row by clearing `handled` alone, so
+    what is left of its decision goes too.
+    """
+    c = rows.table.c
+    theirs_unwritten = not_(writer(c.owner_key))
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(
+            _waiting(rows),
+            _dead(rows, me, owner),
+            c.picker_id.is_(None),
+            or_(_unmarked(rows), theirs_unwritten),
+            or_(writer(me), theirs_unwritten),
+            alive(me),
+        ),
+        {
+            "owner_key": me,
+            "ending": null(),
+            "decided_at": null(),
+            "shown_at": null(),
+            "offered_intent_id": null(),
+            "pass_seen_at": null(),
+            **rows.on_takeover,
+        },
+        pin=me,
+    )
+
+
+async def fail_dead(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    owner: int,
+    ending: Literal["failed", "refused"] = "failed",
+    shown: bool = False,
+) -> list[Key]:
+    """End the unoffered messages of `owner`, a dead writer; `shown` when no notice is owed."""
+    c = rows.table.c
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(
+            _waiting(rows),
+            _dead(rows, me, owner),
+            writer(c.owner_key),
+            _unmarked(rows),
+            c.picker_id.is_(None),
+            alive(me),
+        ),
+        {**_with_notice(rows, ending, shown=shown), "owner_key": me},
+        pin=me,
+    )
+
+
+async def uncertain(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    owner: int,
+    ending: Literal["unknown", "refused"] = "unknown",
+    shown: bool = False,
+) -> list[Key]:
+    """Decide offered messages nobody can account for: my own, or those of a dead writer.
+
+    `shown` when no notice is owed.
+    """
+    c = rows.table.c
+    mine = owner == me
+    whose = c.owner_key == me if mine else and_(_dead(rows, me, owner), writer(c.owner_key))
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(_waiting(rows), not_(_unmarked(rows)), whose, alive(me)),
+        {**_with_notice(rows, ending, shown=shown), "owner_key": me},
+        pin=None if mine else me,
+    )
+
+
+async def adopt(
+    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int, owner: int
+) -> list[Key]:
+    """Take over the notices that `owner`, a dead process, still owed; their clock runs on."""
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(_owes_notice(rows), _dead(rows, me, owner), alive(me)),
+        {"owner_key": me},
+        pin=me,
+    )
+
+
+async def silence(
+    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int, owner: int
+) -> list[Key]:
+    """Close notices that may not be posted, my own or a dead process's, with nothing sent."""
+    mine = owner == me
+    whose = rows.table.c.owner_key == me if mine else _dead(rows, me, owner)
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(_owes_notice(rows), whose, alive(me)),
+        {**_with_notice(rows, "refused", shown=True), "owner_key": me},
+        pin=None if mine else me,
+    )
+
+
+async def confirm(
+    session: AsyncSession, rows: MessageRows, keys: Collection[Key], *, me: int
+) -> list[Key]:
+    """Record that my notice for these messages was delivered."""
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(_owes_notice(rows), rows.table.c.owner_key == me),
+        {"shown_at": _now(), "pass_seen_at": null(), **_no_body(rows)},
+    )
+
+
+async def expire(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    owner: int,
+    window_s: float,
+) -> list[Key]:
+    """Close, with nothing sent, what has been owed for longer than the notice window.
+
+    `shown_at` stays empty, because nothing was shown.
+    """
+    c = rows.table.c
+    mine = owner == me
+    whose = c.owner_key == me if mine else _dead(rows, me, owner)
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(
+            c.shown_at.is_(None),
+            c.pass_seen_at < _now() - timedelta(seconds=window_s),
+            alive(me),
+            whose,
+            or_(
+                _owes_notice(rows),
+                and_(_waiting(rows), _unmarked(rows), c.picker_id.is_(None), writer(c.owner_key)),
+            ),
+        ),
+        {
+            "handled": True,
+            "ending": "expired",
+            "decided_at": _now(),
+            "owner_key": me,
+            "pass_seen_at": null(),
+            **_no_body(rows),
+        },
+        pin=None if mine else me,
+    )
+
+
+async def card_not_posted(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    bodies: Mapping[Key, Any] | None = None,
+) -> list[Key]:
+    """Turn my messages back into failed ones when their turn's card was never posted.
+
+    `bodies` gives each message its own inbound back, since its notice needs the address.
+    """
+    return await _card_not_posted(session, rows, keys, me=me, bodies=bodies)
+
+
+async def _card_not_posted(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    bodies: Mapping[Key, Any] | None,
+    locked: Collection[Key] | None = None,
+) -> list[Key]:
+    if locked is None:
+        locked = await _lock(session, rows, keys)
+    if not locked:
+        return []
+    c = rows.table.c
+    values: dict[str, Any] = {
+        "ending": "failed",
+        "decided_at": _now(),
+        "shown_at": null(),
+        "pass_seen_at": null(),
+    }
+    among = None
+    if rows.body is not None and bodies:
+        body, order = c[rows.body], list(locked)
+        writes = [bodies[key] is not None if key in bodies else None for key in order]
+        among = _as_table(
+            rows,
+            order,
+            # A None in a JSON array arrives as the JSON value null, so `writes` says which
+            # keys get a value (true), SQL NULL (false), or keep what they have (null).
+            value=(body.type, [bodies.get(key) for key in order]),
+            writes=(Boolean(), writes),
+        )
+        values[rows.body] = case(
+            (among.c.writes.is_(None), body), (among.c.writes, among.c.value), else_=null()
+        )
+    return await _move(
+        session,
+        rows,
+        keys,
+        and_(c.handled.is_(True), c.ending == "card", c.owner_key == me),
+        values,
+        locked=locked,
+        among=among,
+    )
+
+
+async def live_failure(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    *,
+    me: int,
+    bodies: Mapping[Key, Any] | None = None,
+) -> LiveFailure:
+    """Record that a running turn failed before its card was up, and sort its messages.
+
+    Every row is locked first, which waits out a hand-over to the card that is still
+    committing. A row that appears after that is reported missing and left alone.
+    """
+    locked = await _lock(session, rows, keys)
+    missing = list(set(keys) - set(locked))
+    left = set(locked)
+    c = rows.table.c
+    key = [c[name] for name in rows.key]
+    decided = await _card_not_posted(session, rows, left, me=me, bodies=bodies, locked=left)
+    left -= set(decided)
+    decided += await _decide(session, rows, left, me=me, ending="failed", locked=left)
+    left -= set(decided)
+    if not left:
+        return LiveFailure(decided=decided, others=[], missing=missing)
+    # An earlier call may have committed and lost its answer: those are still ours to tell.
+    unshown = and_(
+        c.handled.is_(True), c.ending == "failed", c.owner_key == me, c.shown_at.is_(None)
+    )
+    found = await session.execute(
+        select(*key, func.coalesce(unshown, False)).where(tuple_(*key).in_(_among(rows, left)))
+    )
+    others: list[Key] = []
+    for *parts, is_unshown in found:
+        (decided if is_unshown else others).append(tuple(parts))
+    return LiveFailure(decided=decided, others=others, missing=missing)
+
+
+async def stamp(
+    session: AsyncSession,
+    rows: MessageRows,
+    key: Key,
+    *,
+    owner: int,
+    handled: bool,
+    ending: str | None,
+    offered_intent_id: UUID | None,
+    decided_at: datetime | None,
+) -> bool:
+    """Start the notice window of a row that is still in the state the pass read.
+
+    A row that moved on since then has a clock of its own, which must not start early.
+    """
+    c = rows.table.c
+    return bool(
+        await _move(
+            session,
+            rows,
+            [key],
+            and_(
+                c.owner_key == owner,
+                c.handled.is_(handled),
+                c.ending.is_not_distinct_from(ending),
+                c.offered_intent_id.is_not_distinct_from(offered_intent_id),
+                c.decided_at.is_not_distinct_from(decided_at),
+                c.picker_id.is_(None),
+                c.shown_at.is_(None),
+                c.pass_seen_at.is_(None),
+            ),
+            {"pass_seen_at": _now()},
+        )
+    )
+
+
+async def _lock(session: AsyncSession, rows: MessageRows, keys: Collection[Key]) -> list[Key]:
+    """Lock the rows of `keys` in key order; the keys that have one.
+
+    One order for every writer means two of them cannot deadlock.
+    """
+    wanted = set(keys)
+    if not wanted:
+        return []
+    key = [rows.table.c[name] for name in rows.key]
+    await session.flush()  # A Core statement does not flush pending mapped changes itself.
+    found = await session.execute(
+        select(*key).where(tuple_(*key).in_(_among(rows, wanted))).order_by(*key).with_for_update()
+    )
+    return [tuple(row) for row in found]
+
+
+async def _move(
+    session: AsyncSession,
+    rows: MessageRows,
+    keys: Collection[Key],
+    where: ColumnElement[bool],
+    values: Mapping[str, Any],
+    *,
+    locked: Collection[Key] | None = None,
+    among: TableValuedAlias | None = None,
+    pin: int | None = None,
+) -> list[Key]:
+    """Run one transition over `keys`; the keys whose row it changed.
+
+    The rows are locked first. A statement that waits for a row lock keeps its view of the
+    heartbeats from before the wait, so the UPDATE that judges who is alive must start
+    after it. It writes only rows it locked: one that appeared during the wait would be
+    taken out of order. `locked` are keys the caller has locked already, `among` is a
+    table of those keys with values to write from beside them, and `pin` is the
+    process that is given rows it did not own. Keys travel as arrays, so the driver's limit
+    of 32,767 parameters in one statement does not bound a batch.
+    """
+    if locked is None:
+        locked = await _lock(session, rows, keys)
+    if not locked:
+        return []
+    if pin is not None:
+        await pin_worker(session, owner_key=pin)
+    if among is None:
+        among = _as_table(rows, list(locked))
+    key = [rows.table.c[name] for name in rows.key]
+    changed = await session.execute(
+        update(rows.table)
+        # A join: a second table of the same keys could be matched to it key by key.
+        .where(*(part == among.c[part.name] for part in key), where)
+        .values({rows.table.c[name]: value for name, value in values.items()})
+        .returning(*key)
+    )
+    return [tuple(row) for row in changed]
+
+
+def _among(rows: MessageRows, keys: Collection[Key]) -> Select[Any]:
+    """`keys` as a subquery to match the key columns against."""
+    return select(*_as_table(rows, list(keys)).c)
+
+
+def _as_table(
+    rows: MessageRows, keys: Sequence[Key], **beside: tuple[TypeEngine[Any], Sequence[Any]]
+) -> TableValuedAlias:
+    """`keys`, and what goes `beside` each, as a table made from one array per column."""
+    columns = {
+        name: (rows.table.c[name].type, [key[i] for key in keys]) for i, name in enumerate(rows.key)
+    } | beside
+    # One dimension: a value that is itself a list is one element, not a row of a matrix.
+    arrays = (literal(values, ARRAY(kind, dimensions=1)) for kind, values in columns.values())
+    names = (column(name, kind) for name, (kind, _) in columns.items())
+    return func.unnest(*arrays).table_valued(*names).render_derived()
+
+
+def _now() -> ColumnElement[Any]:
+    return func.clock_timestamp(type_=DateTime(timezone=True))
+
+
+def _waiting(rows: MessageRows) -> ColumnElement[bool]:
+    return rows.table.c.handled.is_(False)
+
+
+def _unmarked(rows: MessageRows) -> ColumnElement[bool]:
+    return rows.table.c.offered_intent_id.is_(None)
+
+
+def _dead(rows: MessageRows, me: int, owner: int) -> ColumnElement[bool]:
+    """The row's owner is still `owner`, another process that no longer counts as alive."""
+    c = rows.table.c
+    return and_(c.owner_key == owner, c.owner_key != me, not_(alive(c.owner_key)))
+
+
+def _mine_to_decide(rows: MessageRows, me: int) -> ColumnElement[bool]:
+    return and_(_waiting(rows), rows.table.c.owner_key == me, _unmarked(rows), alive(me))
+
+
+def _owes_notice(rows: MessageRows) -> ColumnElement[bool]:
+    c = rows.table.c
+    return and_(c.handled.is_(True), c.ending.in_(NOTICE_ENDINGS), c.shown_at.is_(None))
+
+
+def _with_notice(rows: MessageRows, ending: str, *, shown: bool = False) -> dict[str, Any]:
+    """The values of an ending that owes a notice; `shown` when there is none to send."""
+    return {
+        "handled": True,
+        "ending": ending,
+        "decided_at": _now(),
+        "shown_at": _now() if shown else null(),
+        "pass_seen_at": null(),
+        **(_no_body(rows) if shown else {}),
+    }
+
+
+def _no_body(rows: MessageRows) -> dict[str, Any]:
+    """SQL NULL: a plain None would store the JSON value `null` in a jsonb column."""
+    return {} if rows.body is None else {rows.body: null()}

@@ -29,7 +29,8 @@ Do not use xdist for these: the calls are paced to each platform's rate limit in
 | --- | --- |
 | `SLACK_QA_BOT_TOKEN` | Slack `blocks.validate` (the QA workspace bot; needs no scopes) |
 | `DISCORD_QA_BOT_TOKEN` | Discord bot that posts to the scratch channel |
-| `DISCORD_PLATFORM_CONTRACT_CHANNEL_ID` | id of the scratch channel; the run fails if it is not in the configured QA guild (`DISCORD_PLATFORM_CONTRACT_GUILD_ID` overrides the expected guild id) |
+| `DISCORD_PLATFORM_CONTRACT_CHANNEL_ID` | id of the scratch channel; the run fails if it is not in the guild below |
+| `DISCORD_PLATFORM_CONTRACT_GUILD_ID` | id of your QA guild, required with the two above; the Discord checks fail without it |
 
 Use an isolated test workspace and a private, disposable Discord channel.
 Supply the variables above to the test process without printing their values.

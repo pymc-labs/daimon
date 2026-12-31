@@ -246,9 +246,8 @@ async def _set_setup_target_impl(
             )
         if binding.kind in ("handoff", "owner"):
             raise ToolError(
-                f"This is a handoff conversation: {binding.responder_name} answers here "
-                "because this task was handed to it, so there is no setup target to "
-                "change. Use Set up agents to pick an agent. Nothing was changed."
+                "This is not a setup conversation, so there is no setup target to change. "
+                "Use Set up agents to pick an agent. Nothing was changed."
             )
         updated_binding = await update_target(
             session,

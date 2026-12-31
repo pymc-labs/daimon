@@ -249,23 +249,22 @@ async def test_a_replaced_web_session_receives_its_history_once(
 
     sent: list[dict[str, Any]] = []
     hits: list[str] = []
-    mounts: list[dict[str, str]] = []
-    shared_instructions: list[str] = []
+    mounts: list[list[Any]] = []
     router = build_turn_router(
         str(ws.tenant_id), sent_event_bodies=sent, stream_hits=hits, fresh_event_ids=True
     )
 
     def create(request: httpx.Request, _: Any) -> httpx.Response:
         body = json_body(request)
-        resources = body["resources"]
-        mounts.append({r["memory_store_id"]: r["access"] for r in resources})
-        shared_instructions.append(
-            next(r["instructions"] for r in resources if r["memory_store_id"] == "mem_shared")
-        )
+        resources = body.get("resources", [])
+        mounts.append([r for r in resources if r["type"] == "memory_store"])
         if len(mounts) == 1 and not change_model:
-            # The first response represents a session made by the previous deployment.
-            for resource in resources:
-                resource["access"] = "read_write"
+            # The first response represents a conversation an earlier release gave a
+            # writable store.
+            resources = [
+                *resources,
+                {"type": "memory_store", "memory_store_id": "mem_shared", "access": "read_write"},
+            ]
         created = ma_session(
             id=f"sess_web_{len(mounts)}",
             agent_id=AGENT_ID,
@@ -298,6 +297,7 @@ async def test_a_replaced_web_session_receives_its_history_once(
                 platform="web",
                 thread_id=thread_key(thread.id),
                 model=next_model,
+                agent_id=ws.tenant_id,
             )
     for question in ("next question", "continue once", "continue twice"):
         async with db_session_factory.begin() as session:
@@ -313,16 +313,7 @@ async def test_a_replaced_web_session_receives_its_history_once(
 
     assert hits == ["sess_web_1", "sess_web_2", "sess_web_2", "sess_web_2"]
     assert transferred == (["sess_web_1"] if change_model else [])
-    assert mounts[1] == {
-        "mem_shared": "read_only",
-        **({"mem_personal": "read_write"} if personal_enabled else {}),
-    }
-    if personal_enabled:
-        assert "personal memory when it is writable" in shared_instructions[1]
-        assert "Do not attempt to save facts from this turn" not in shared_instructions[1]
-    else:
-        assert "Do not attempt to save facts from this turn" in shared_instructions[1]
-        assert "personal memory" not in shared_instructions[1]
+    assert mounts == [[], []], "no conversation is given a memory store"
     async with db_session_factory() as session:
         live = await get_live_thread_session(
             session,
@@ -332,8 +323,10 @@ async def test_a_replaced_web_session_receives_its_history_once(
             account_id=ws.person.account_id,
         )
     assert live is not None and live.effective_config is not None
-    assert live.effective_config.shared_memory_read_only
-    assert live.effective_config.memory_read_only is not personal_enabled
+    assert live.effective_config.memory_store_id is None
+    assert live.effective_config.personal_memory_store_id is None
+    assert not live.effective_config.shared_memory_read_only
+    assert not live.effective_config.memory_read_only
 
     prompts = [
         "".join(block.get("text", "") for block in event["content"])
@@ -675,6 +668,7 @@ async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
     turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     admission = await admit(
         turns.deps,
+        event_role_ids=None,
         tenant_id=ws.tenant_id,
         platform="web",
         external_user_id=principal.external_id,

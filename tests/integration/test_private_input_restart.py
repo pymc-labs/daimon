@@ -42,7 +42,11 @@ from daimon.adapters.discord import credential_modals as credential_modals_mod
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
 from daimon.adapters.discord.credential_modals import EnvCredentialModal
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.continuity.continuation import ContinuationDecision, claim_continuation
+from daimon.core.continuity.continuation import (
+    ContinuationDecision,
+    RecentMessages,
+    claim_continuation,
+)
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.discord_card import component_text
 from daimon.core.github_credentials import build_multifernet
@@ -235,7 +239,7 @@ async def test_a_crash_between_the_commit_and_the_dispatch_leaves_the_turn_recov
     thread = _origin_thread()
     monkeypatch.setattr(
         "daimon.adapters.discord.continuation_dispatch._latest_human_message_at",
-        AsyncMock(return_value=None),
+        AsyncMock(return_value=RecentMessages()),
     )
     for _attempt in range(2):
         await dispatch_pending_continuations(

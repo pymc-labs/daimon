@@ -53,7 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 WEB_ROW_ID = WEB_PLACE_ID
 """The one row web chat gets."""
 
-ValueSource = Literal["channel", "workspace", "deployment"]
+ValueSource = Literal["channel", "space", "workspace", "deployment"]
 """Where a cascaded value comes from: the channel's own, the workspace default, or the
 deployment's."""
 ChannelStatusName = Literal["active", "gone", "direct"]
@@ -69,6 +69,7 @@ anyone who can open it. `locked`: only its own agents read it
 _SOURCES: Mapping[ConfigTier, ValueSource] = {
     "thread": "channel",
     "channel": "channel",
+    "space": "space",
     "tenant": "workspace",
     "deployment": "deployment",
 }

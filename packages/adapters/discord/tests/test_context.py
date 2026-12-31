@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -131,6 +133,49 @@ async def test_merged_query_messages_are_absent_from_history(delta: bool) -> Non
     assert "second queued instruction" not in history
     assert "first queued instruction" in result.split("<user_query")[1]
     assert "second queued instruction" in result.split("<user_query")[1]
+
+
+@pytest.mark.parametrize("delta", [False, True])
+async def test_bot_history_names_only_posts_with_an_agent_record(delta: bool) -> None:
+    recorded = _make_message(msg_id=1, content="first answer", is_bot=True)
+    unknown = _make_message(msg_id=2, content="unknown answer", is_bot=True)
+    trigger = _make_message(msg_id=3, content="next question")
+    thread = _make_thread([recorded, unknown, trigger])
+
+    async def post_agent(message: discord.Message) -> str | None:
+        return "agent-a" if message.id == recorded.id else None
+
+    if delta:
+        result, _ = await build_delta_xml(
+            thread, trigger, after_message_id=0, post_agent=post_agent
+        )
+    else:
+        result, _ = await build_context_xml(thread, trigger, post_agent=post_agent)
+    assert 'agent="agent-a"' in result
+    assert result.count(' agent="') == 1, "an unrecorded bot post gets no guessed agent"
+
+
+async def test_history_batches_thread_and_parent_reply_target_before_naming_posts() -> None:
+    history = _make_message(msg_id=1, content="first answer", is_bot=True)
+    parent = _make_message(msg_id=2, channel_id=800, content="earlier answer", is_bot=True)
+    trigger = _make_message(msg_id=3, content="continue", reply_to=parent)
+    thread = _make_thread([history, trigger])
+
+    class Names:
+        def __init__(self) -> None:
+            self.prepared: list[list[int]] = []
+
+        async def prepare(self, messages: list[discord.Message]) -> None:
+            self.prepared.append([message.id for message in messages])
+
+        async def __call__(self, message: discord.Message) -> str | None:
+            assert self.prepared, "all posts are fetched before history is rendered"
+            return "agent-a" if message.author.bot else None
+
+    names = Names()
+    result, _ = await build_context_xml(thread, trigger, post_agent=names)
+    assert names.prepared == [[1, 2]]
+    assert result.count(' agent="agent-a"') == 2
 
 
 def _make_text_channel(messages: list[discord.Message]) -> discord.TextChannel:
@@ -263,8 +308,14 @@ class TestBuildContextXml:
         that exact keyword shape directly, because test_orchestration.py mocks the
         builders wholesale and cannot see a missed keyword at that call site.
         """
+        alpha = _make_message(msg_id=1, content="Alpha said this", is_bot=True)
+        beta = _make_message(msg_id=2, content="Beta said this", is_bot=True)
+        unknown = _make_message(msg_id=3, content="unrecorded", is_bot=True)
         trigger = _make_message(msg_id=10, content="recover this thread")
-        thread = _make_thread([trigger])
+        thread = _make_thread([alpha, beta, unknown, trigger])
+
+        async def post_agent(message: discord.Message) -> str | None:
+            return {1: "Alpha", 2: "Beta"}.get(message.id)
 
         result, _ = await build_context_xml(
             thread,
@@ -274,12 +325,36 @@ class TestBuildContextXml:
             bot_display_name="daimon",
             omit_oversized_image_urls=True,
             is_admin=True,
+            post_agent=post_agent,
         )
 
         assert 'is_admin="true"' in result, (
             "the dead-session recovery reseed path must carry is_admin exactly as the "
             "ordinary turn it replaces does"
         )
+        assert 'agent="Alpha"' in result and 'agent="Beta"' in result
+        assert 'agent="unrecorded"' not in result
+        source = Path(__file__).resolve().parents[1] / "daimon/adapters/discord/bot.py"
+        tree = ast.parse(source.read_text())
+        reseed = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_reseed_user_message"
+        )
+        calls = [
+            node
+            for node in ast.walk(reseed)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "build_context_xml"
+        ]
+        assert len(calls) == 1
+        assert any(
+            keyword.arg == "post_agent"
+            and isinstance(keyword.value, ast.Name)
+            and keyword.value.id == "post_agent"
+            for keyword in calls[0].keywords
+        ), "dead-session recovery must name recorded bot authors"
 
     @pytest.mark.asyncio
     async def test_build_context_xml_channel_id_is_parent_channel_id(self) -> None:
@@ -1409,7 +1484,7 @@ async def test_oversized_history_image_is_marked_and_warned() -> None:
     """A history image over the pixel cap must not look like a safe URL.
 
     The agent otherwise curls it, ``read``s it at full size, and MA terminates
-    the session — which is how staging thread 1535185295245582356 died.
+    the session — which is how a staging thread died.
     """
     huge = _make_attachment(
         filename="huge.jpg", content_type="image/jpeg", width=12000, height=4000
@@ -2121,6 +2196,99 @@ async def test_a_reply_target_in_the_same_channel_needs_the_askers_read_history(
     assert (found is target) is allowed, (
         "a reply target is an earlier message: only for a person with Read Message History"
     )
+
+
+@pytest.mark.parametrize("builder", ["initial-or-reseed", "delta", "channel"])
+async def test_a_batch_names_its_person_as_the_newest_message_does(builder: str) -> None:
+    noon = datetime(2026, 4, 28, 12, 0, 0, tzinfo=UTC)
+    first = _make_message(
+        msg_id=31, content="first ask", author_name="Old Name", timestamp=noon, reply_to=5
+    )
+    second = _make_message(
+        msg_id=32,
+        content="second ask",
+        author_name="New Name",
+        timestamp=noon + timedelta(minutes=1),
+        reply_to=6,
+    )
+    thread, channel = _make_thread([]), _make_text_channel([])
+    channel.id, channel.fetch_message = 900, AsyncMock(return_value=None)
+    kwargs = dict(
+        query_text="first ask\n\nsecond ask",
+        query_message_ids=(31, 32),
+        query_messages=(first, second),
+    )
+    if builder == "delta":
+        result, _ = await build_delta_xml(thread, first, after_message_id=1, **kwargs)
+    elif builder == "channel":
+        result, _ = await build_channel_context_xml(channel, first, thread=thread, **kwargs)
+    else:
+        result, _ = await build_context_xml(thread, first, **kwargs)
+
+    assert (
+        '<user_query message_id="31" channel_id="900" author_name="New Name" user_id="100"'
+        ' timestamp="2026-04-28T12:00:00+00:00" is_admin="false">first ask\n\nsecond ask'
+        '<query_sources><message message_id="31" channel_id="900" reply_to="5">first ask</message>'
+        '<message message_id="32" channel_id="900" reply_to="6">second ask</message>'
+        "</query_sources></user_query>"
+    ) in result
+    assert (
+        '<message id="5" unavailable="true" reply_from="31" reply_from_author="New Name"'
+        ' reply_from_excerpt="first ask"/>\n'
+        '<message id="6" unavailable="true" reply_from="32" reply_from_author="New Name"'
+        ' reply_from_excerpt="second ask"/>'
+    ) in result
+    assert "Old Name" not in result
+
+
+@pytest.mark.parametrize("builder", ["initial-or-reseed", "delta", "channel"])
+@pytest.mark.parametrize("prepared", [False, True], ids=["resolved-late", "resolved-first"])
+@pytest.mark.parametrize(
+    ("readers", "included"),
+    [((True, False), False), ((False, True), True)],
+    ids=["lost-before-the-newest", "gained-by-the-newest"],
+)
+async def test_a_batch_reads_earlier_messages_as_its_newest_author(
+    builder: str, prepared: bool, readers: tuple[bool, bool], included: bool
+) -> None:
+    target = _make_message(msg_id=4, content="replied-to secret")
+    earlier = _make_message(msg_id=5, content="earlier secret")
+    first = _make_message(msg_id=31, content="first ask", reply_to=target)
+    second = _make_message(msg_id=32, content="second ask")
+    for message in (first, second):  # each its own copy of one uncached member
+        message.author = MagicMock(spec=discord.Member, display_name="Alice", bot=False)
+        message.author.id = 100
+        message.author.guild_permissions.administrator = False
+    history = [earlier, first, second]
+    thread, channel = _make_thread(history), _make_text_channel(history)
+    channel.id = 900
+    may_read = {
+        id(message.author): allowed
+        for message, allowed in zip((first, second), readers, strict=True)
+    }
+    for place in (thread, channel):
+        cast(MagicMock, place).permissions_for = MagicMock(
+            side_effect=lambda author: SimpleNamespace(
+                read_message_history=may_read[id(author)], manage_threads=False
+            )
+        )
+    post_agent = AsyncMock(return_value=None) if prepared else None
+    kwargs = dict(
+        query_text="first ask\n\nsecond ask",
+        query_message_ids=(31, 32),
+        query_messages=(first, second),
+        post_agent=post_agent,
+    )
+    if builder == "delta":
+        result, _ = await build_delta_xml(thread, first, after_message_id=1, **kwargs)
+    elif builder == "channel":
+        result, _ = await build_channel_context_xml(channel, first, thread=thread, **kwargs)
+    else:
+        result, _ = await build_context_xml(thread, first, **kwargs)
+
+    assert ("earlier secret" in result) is included
+    assert ("replied-to secret" in result) is included, "a quoted earlier message alike"
+    assert "first ask\n\nsecond ask" in result, "the batch itself is always there"
 
 
 def test_an_administrator_may_read_history_whatever_the_channel_says() -> None:

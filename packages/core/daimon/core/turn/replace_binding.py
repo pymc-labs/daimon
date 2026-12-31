@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -46,9 +47,12 @@ from daimon.core.session_compat import (
 )
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
+from daimon.core.turn.binding_origin import binding_origin
+from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
+from daimon.core.who_answers import Origin
 from mux.contracts.events import (
     AgentMessagePayload,
     Event,
@@ -62,6 +66,7 @@ from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
 from mux.errors import BindingConflict, MuxError, ProviderError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.store import ERA_REF, SESSION_REF, StateStore
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -106,7 +111,9 @@ class BindingFacts:
     space_binding: str | None = None
 
 
-def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> BindingFacts:
+def recorded_facts(
+    binding: ProviderBinding, *, source: Origin | None, environment: bool = False
+) -> BindingFacts:
     """What `binding` was created with; `environment` reads its environment ref too."""
     refs = binding.native_refs
     return BindingFacts(
@@ -119,7 +126,7 @@ def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> Bi
         model=refs.get("model", ""),
         plan_digest=refs.get("plan_digest", ""),
         env_sha256=refs.get(ENV_REF, ""),
-        space_binding=refs.get("space_binding"),
+        space_binding=source.space if source is not None else None,
     )
 
 
@@ -279,9 +286,12 @@ async def adopt_space_binding(
     space: str | None,
     *,
     now: datetime,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
 ) -> ProviderBinding:
     """Stamp an old provider binding in place, keeping its native session and work."""
-    if space is None or binding.native_refs.get("space_binding") is not None:
+    source = await binding_origin(binding, tenant_id=tenant_id, sessions=sessions)
+    if space is None or (source is not None and source.space is not None):
         return binding
     async with hold_slot(store, slot, now):
         current = await store.get_binding(slot)
@@ -581,21 +591,26 @@ async def replace_binding(
     now: datetime,
     model_id: str,
     agent_name: str,
+    now_origin: Origin,
+    continuity_decision: ContinuityDecision,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
     target_artifacts: Uploads | None = None,
     files_dir: str = CARRIED_FILES_DIR,
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
-    crossed_space: bool = False,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
     `carry_workspace` puts the old working files in the successor; when it cannot, the
-    old session's output files are carried instead. With `crossed_space` (the room changed
-    Space), nothing of the old session is read or carried.
+    old session's output files are carried instead. The old binding's recorded
+    origin decides whether any of its work may be read.
     """
+    source = await binding_origin(old.binding, tenant_id=tenant_id, sessions=sessions)
+    clean_start = not continuity_decision.permits(old.binding, source, now_origin)
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
         current = await store.get_binding(slot)
@@ -613,7 +628,7 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            conversation = None if crossed_space else await read_turns(reading_scope, old)
+            conversation = None if clean_start else await read_turns(reading_scope, old)
             workspace = (
                 await carry_workspace(old, reading_scope, era)
                 if carry_workspace is not None and conversation is not None
@@ -646,7 +661,7 @@ async def replace_binding(
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
     carried = (
         None
-        if crossed_space
+        if clean_start
         else carry_framing(
             conversation=conversation,
             files=files,
@@ -686,8 +701,8 @@ async def replace_binding(
         else ContinuityOutcome(
             state="replaced",
             applied=reasons,
-            # Named only so its unsent framing is dropped with it (`crossed_space`).
+            # Named only so its unsent framing is dropped with it (`clean_start`).
             predecessor_session_id=old.session_id,
-            crossed_space=True,
+            clean_start=True,
         ),
     )

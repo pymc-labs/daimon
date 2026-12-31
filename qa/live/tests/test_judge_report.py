@@ -14,6 +14,7 @@ from qa.live.config import Alerts, Pricing
 from qa.live.judge import HaikuJudge
 from qa.live.models import ModelPolicy
 from qa.live.report import Alerter, Result, report
+from qa.live.tests.conftest import staging_target
 from qa.live.types import Check, Pending, utcnow
 
 JUDGE_MODEL = ModelPolicy().backends["anthropic"].primary
@@ -101,7 +102,7 @@ def test_judge_execution_pending_counts_toward_threshold(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     alerts = Alerter(
-        Alerts(inbox=str(tmp_path / "inbox"), command=["fake-tsend", "%618"]),
+        Alerts(inbox=str(tmp_path / "inbox"), command=["fake-tsend", "%0"]),
         tmp_path / "state.json",
     )
     result = Result(
@@ -201,7 +202,7 @@ def test_alert_fail_dedupe_recovery_and_retry(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     alerts = Alerter(
-        Alerts(inbox=str(tmp_path / "inbox"), command=["fake-tsend", "%618"]),
+        Alerts(inbox=str(tmp_path / "inbox"), command=["fake-tsend", "%0"]),
         tmp_path / "state.json",
     )
     result = Result(
@@ -288,14 +289,14 @@ def test_catalog_continues_after_alert_inbox_error(
     import sys
 
     from qa.live import __main__ as cli
-    from qa.live.config import Config, Pricing, Target
+    from qa.live.config import Config, Pricing
     from qa.live.schema import Scenario
     from qa.live.tests.conftest import FakeBackend, FakeJudge
 
     config = Config(
         live_lock=str(tmp_path / "live.lock"),
         pricing=Pricing(per_turn_usd=0.01, judge_input_per_million=1, judge_output_per_million=5),
-        staging=Target(enabled=True),
+        staging=staging_target(),
     )
     scenarios = [
         Scenario.model_validate(

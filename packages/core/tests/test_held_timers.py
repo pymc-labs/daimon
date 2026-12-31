@@ -291,6 +291,7 @@ async def test_a_model_picked_in_a_thread_decides_for_the_timers_held_there(
             thread_id="900",
             model="gpt-5",
             provider="openai",
+            agent_id=tenant.id,
         )
         await put_thread_consent(
             session,

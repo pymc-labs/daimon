@@ -14,6 +14,7 @@ from daimon.core.github_connect_cards import (
     connect_attachment,
 )
 from daimon.core.github_panel import CONNECT_COPY
+from daimon.core.github_request_cards import slack_dm_connect_card
 from daimon.core.ma_identity import derive_tenant_uuid
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -30,7 +31,9 @@ async def send_link(
     line: str = CONNECT_COPY,
     card: ConnectCard | None = None,
     app_root_url: str | None = None,
+    dm: tuple[str | None, str] | None = None,
 ) -> None:
+    """`dm` is the workspace's name and the repo of the direct message's request."""
     if card is None:
         if app_root_url is None:
             raise ValueError("GitHub connection page is unavailable")
@@ -40,6 +43,8 @@ async def send_link(
             avatar_url=None,
             public_base_url=app_root_url,
         )
+    if dm is not None:
+        card = slack_dm_connect_card(card, server=dm[0], repo=dm[1])
     kwargs: dict[str, Any] = {
         "channel": channel_id,
         "user": user_id,

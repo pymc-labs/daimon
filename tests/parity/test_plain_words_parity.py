@@ -6,6 +6,10 @@ another), so this is the guard that they stay word for word the same.
 
 from __future__ import annotations
 
+import ast
+import uuid
+from pathlib import Path
+
 import anthropic
 import httpx
 import pytest
@@ -13,6 +17,14 @@ from daimon.adapters.discord import credential_repo_bind as discord_repo_bind
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.errors import error_lines as discord_error_lines
+from daimon.adapters.mcp.tools.github_request_delivery import (
+    _discord_card,  # pyright: ignore[reportPrivateUsage]
+    _slack_blocks,  # pyright: ignore[reportPrivateUsage]
+    person_denial_card,
+)
+from daimon.adapters.mcp.tools.github_requests import (
+    _person_wait_card,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.slack import agent_policy as slack_policy
 from daimon.adapters.slack.agent_setup.coding_tools import NEEDS_ADMIN_MESSAGE
 from daimon.adapters.slack.errors import render_error_text as slack_error_text
@@ -54,6 +66,19 @@ TEAMS_CODING_TOOLS = (
     "Only an admin can make a coding key here.\n\n"
     'Ask an admin to open this agent\'s Details and press "Use from your coding tools".'
 )
+
+
+@pytest.mark.parametrize("state", ["no_tie", "broken_sign_in", "unsettled", "denied"])
+def test_personal_github_request_words_match_discord_and_slack(state: str) -> None:
+    card = person_denial_card() if state == "denied" else _person_wait_card(state)  # type: ignore[arg-type]
+    request_id = uuid.uuid4()
+    discord_words = str(
+        _discord_card(card, request_id=request_id, link_url="https://link.test").to_components()
+    )
+    slack_words = str(_slack_blocks(card, request_id=request_id, link_url="https://link.test"))
+    for words in (discord_words, slack_words):
+        assert card.text in words
+        assert (card.primary or "Cancel request") in words
 
 
 def test_starting_agent_refusal_is_the_same_everywhere() -> None:
@@ -239,3 +264,69 @@ def test_slack_and_discord_word_a_provider_failure_alike(
     assert slack_error_text(error, request_id="") == "\n\n".join(lines)
     for raised in (error, TurnError(kind="upstream", cause=error)):
         assert ai_failure_copy(raised) == lines
+
+
+def _reads_reasons_itself(tree: ast.Module) -> list[int]:
+    """The lines that read a refusal's `pending_reasons` for anything but `access_changed`."""
+    asked = {
+        id(argument)
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "access_changed"
+        for argument in call.args
+    }
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == "pending_reasons"
+        and id(node) not in asked
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "lines"),
+    [
+        pytest.param("refusal = busy\nsealed = 'seal' in refusal.pending_reasons", [2], id="alias"),
+        pytest.param(
+            "def sealed(busy):\n    return 'seal' in busy.pending_reasons", [2], id="helper"
+        ),
+        pytest.param("show_busy_copy(busy.pending_reasons)", [1], id="other-caller"),
+    ],
+)
+def test_busy_copy_scan_rejects_reasons_read_outside_the_shared_rule(
+    source: str, lines: list[int]
+) -> None:
+    assert _reads_reasons_itself(ast.parse(source)) == lines
+
+
+def test_every_chat_app_asks_the_one_rule_whether_access_changed() -> None:
+    """A busy refusal names a takeover or asks to send again by `access_changed` alone. Each
+    app's own tests hold the words (`test_continuity_orchestration`, `test_continuity_copy`,
+    `test_thread_handoff`)."""
+    adapters = Path(__file__).parents[2] / "packages" / "adapters"
+    trees = {
+        path.relative_to(adapters).as_posix(): ast.parse(source)
+        for path in sorted(adapters.glob("*/daimon/**/*.py"))
+        if "pending_reasons" in (source := path.read_text())
+        or "render_current_work_must_finish" in source
+    }
+    asking = {
+        name
+        for name, tree in trees.items()
+        if any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "access_changed"
+            for node in ast.walk(tree)
+        )
+    }
+    assert asking == {
+        "discord/daimon/adapters/discord/bot.py",
+        "slack/daimon/adapters/slack/app.py",
+        "teams/daimon/adapters/teams/app.py",
+    }
+    assert {
+        name: lines for name, tree in trees.items() if (lines := _reads_reasons_itself(tree))
+    } == {}

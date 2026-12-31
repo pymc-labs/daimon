@@ -114,12 +114,16 @@ from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
+    HumanMessage,
+    RecentMessages,
     check_wake_responder,
     continuation_attended,
     load_asking_agent_id,
 )
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
 from daimon.core.continuity.messages import (
+    access_changed,
+    render_access_changed_try_again,
     render_current_work_must_finish,
     render_preparation_failed,
     render_responder_changed_without_handoff,
@@ -145,6 +149,7 @@ from daimon.core.participation_gates import ParticipationGates
 from daimon.core.routine_delivery import RoutinePoster, run_delivery_poller
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.agent_posts import list_recent_posts
+from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.domain import (
     Role,
     TaskContinuationRow,
@@ -312,6 +317,10 @@ _DENIALS: dict[AdmissionDenialReason, str] = {
     "allowance_exhausted": "turn.skipped.allowance_exhausted",
     "invoker_not_allowed": "turn.skipped.invoker_not_allowed",
     "membership_unavailable": "turn.skipped.membership_unavailable",
+    "several_agents": "turn.skipped.several_agents",
+    "not_their_space": "turn.skipped.not_their_space",
+    "no_private_agent": "turn.skipped.no_private_agent",
+    "outside_private_place": "turn.skipped.outside_private_place",
     "runs_elsewhere": "turn.skipped.runs_elsewhere",
     "channel_budget_exceeded": "turn.skipped.channel_budget_exceeded",
     "writers_none": "turn.skipped.writers_none",
@@ -560,9 +569,9 @@ class TeamsApp:
         self._wake_poller: asyncio.Task[None] | None = None
         self._delivery_poller: asyncio.Task[None] | None = None
         self._budget_alert_poller: asyncio.Task[None] | None = None
-        # When each busy conversation last got a message: a newer one supersedes
-        # queued continuation work (Bot Framework cannot list a chat's history).
-        self._last_message_at: dict[str, datetime] = {}
+        # Bot Framework cannot list a chat's history. Keep each person's last
+        # message so only the requester's newer message can replace their work.
+        self._last_message_at: dict[str, dict[str, datetime]] = {}
         # Dispatches that found their chat busy, by thread key: the service URL to
         # use and whether the cap holds them back (only wakes; a saved input wins).
         self._deferred_dispatch: dict[str, tuple[uuid.UUID, str | None, bool]] = {}
@@ -1320,7 +1329,7 @@ class TeamsApp:
                 reason="unprompted_at_cap",
             )
             return
-        self._last_message_at[key] = datetime.now(UTC)
+        self._remember_message(trigger)
         async with self._holding(key, ticket):
             # Written on admission, not on answer: a turn that ends silent still spent.
             if self._participation is not None:
@@ -1512,23 +1521,57 @@ class TeamsApp:
         if personal and (burst := self._dm_bursts.join(key, inbound)) is not None:
             # The turn waiting or running here answers this message too; a running one
             # may take it at once.
-            self._last_message_at[key] = datetime.now(UTC)
+            self._remember_message(inbound)
+
+            async def answer_name() -> str | None:
+                return await current_answer_name(
+                    self.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="teams",
+                    channel_id=inbound.channel_id,
+                    thread_id=inbound.thread_id,
+                    user_id=inbound.user_id,
+                    default=self.runtime.deployment_default,
+                )
+
             if _steerable(inbound):
-                await self._processing.offer(
-                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+                await self._processing.offer_for_answer(
+                    key,
+                    inbound.user_id,
+                    inbound.text,
+                    inbound.activity_id,
+                    answer=answer_name,
+                    load=self._load(inbound),
                 )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
         if key in self._processing:
-            self._last_message_at[key] = datetime.now(UTC)
+            self._remember_message(inbound)
             self._thread_queue.enqueue(key, inbound)
             allowed = functools.partial(self._may_start_turn, inbound, tenant_id)
             self._reactions.mark_queued(inbound, allowed=allowed)
             generation = self._processing.generation(key)
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
-            if _steerable(inbound) and await self._processing.offer(
-                key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+
+            async def answer_name() -> str | None:
+                return await current_answer_name(
+                    self.runtime.sessionmaker,
+                    tenant_id=tenant_id,
+                    platform="teams",
+                    channel_id=inbound.channel_id,
+                    thread_id=inbound.thread_id,
+                    user_id=inbound.user_id,
+                    default=self.runtime.deployment_default,
+                )
+
+            if _steerable(inbound) and await self._processing.offer_for_answer(
+                key,
+                inbound.user_id,
+                inbound.text,
+                inbound.activity_id,
+                answer=answer_name,
+                load=self._load(inbound),
             ):
                 # 👀 for ⌛ says the running reply took it.
                 self._reactions.clear_queued([inbound])
@@ -1561,7 +1604,7 @@ class TeamsApp:
             if await self._finish([inbound]):
                 await self._say(inbound, _SHED)
             return
-        self._last_message_at[key] = datetime.now(UTC)
+        self._remember_message(inbound)
         self._supersede_batch(inbound)
         async with self._holding(key, ticket):
             if personal:
@@ -1659,6 +1702,11 @@ class TeamsApp:
         """
         if inbound.kind == "channel" and self._participation is not None:
             self._participation.cancel(inbound.conversation_id)
+
+    def _remember_message(self, inbound: TeamsInbound) -> None:
+        self._last_message_at.setdefault(inbound.conversation_id, {})[inbound.user_id] = (
+            datetime.now(UTC)
+        )
 
     @contextlib.asynccontextmanager
     async def _holding(self, key: str, ticket: TurnTicket) -> AsyncIterator[None]:
@@ -1821,6 +1869,7 @@ class TeamsApp:
         try:
             admission = await admit(
                 deps,
+                event_role_ids=None,
                 tenant_id=tenant_id,
                 platform="teams",
                 external_user_id=inbound.user_id,
@@ -1849,6 +1898,8 @@ class TeamsApp:
             if reraise:
                 raise AdmissionDenied(reason="invoker_not_allowed")
             return
+        if admission.config.agent_name is not None:
+            self._processing.set_responder(inbound.conversation_id, admission.config.agent_name)
         if continuation is not None:
             # A wake runs only as the agent it was queued for: refused before any card.
             check_wake_responder(
@@ -2051,12 +2102,17 @@ class TeamsApp:
         *,
         direct_chat: bool,
         tenant_id: uuid.UUID,
+        queued: bool = False,
     ) -> tuple[str, tuple[ExecuteAction, ...]]:
-        """The notice for a refused bind, and the Hand over button when the agent changed."""
+        """The notice for a refused bind, and the Hand over button when the agent changed.
+
+        `queued` work is tried again by its dispatcher, so it is never told to send again."""
         name = agent.name
         if isinstance(error, SessionPreparationFailed):
             return render_preparation_failed(name), ()
         if isinstance(error, SessionBusyError):
+            if access_changed(error.pending_reasons) and not queued:
+                return render_access_changed_try_again(), ()
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
         with contextlib.suppress(
@@ -2121,6 +2177,7 @@ class TeamsApp:
                 admission.agent,
                 direct_chat=inbound.kind == "dm",
                 tenant_id=tenant_id,
+                queued=continuation is not None,
             )
             await lifecycle.close_with_notice(
                 text, actions=actions, error=isinstance(error, SessionPreparationFailed)
@@ -2466,8 +2523,13 @@ class TeamsApp:
             with contextlib.suppress(*TEAMS_SEND_ERRORS):
                 await self._sender.send(key, notice_card(text), service_url=service_url)
 
-        async def latest_message_at(_row: TaskContinuationRow) -> datetime | None:
-            return self._last_message_at.get(key)
+        async def latest_message_at(_row: TaskContinuationRow) -> RecentMessages:
+            return RecentMessages(
+                tuple(
+                    HumanMessage(user_id, sent_at)
+                    for user_id, sent_at in self._last_message_at.get(key, {}).items()
+                )
+            )
 
         async def run(row: TaskContinuationRow, seed: str) -> None:
             await self._run_continuation(row, seed, tenant_id, service_url)

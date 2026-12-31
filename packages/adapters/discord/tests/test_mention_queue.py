@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+import httpx
 import pytest
 import pytest_asyncio
+from daimon.adapters.discord import bot as discord_bot
 from daimon.adapters.discord.bot import (  # pyright: ignore[reportPrivateUsage]
     GLOBAL_CAP_NOTICE,
     DaimonBot,
@@ -23,20 +27,37 @@ from daimon.adapters.discord.bot import (  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.discord.context import compose_queued_content
 from daimon.adapters.discord.reactions import QUEUED
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.config import McpSettings
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.domain import FeatureTarget, Role
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.turn.admission import StandingRequest
+from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.slots import wait_for_slot
 from daimon.testing.builders import provision_workspace
+from daimon.testing.discord_builders import discord_runtime
+from daimon.testing.factories import make_ledger_entry, make_tenant_config
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_fakes import deps_for
+from daimon.testing.turn_router import build_turn_router
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, json_body
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from .conftest import make_tenant
 from .harness import make_bot
+from .shared_fakes import AsyncIter
 
 
 def _make_runtime(
@@ -482,6 +503,336 @@ async def test_three_queued_mentions_merge_into_single_composite_turn(
     assert len(calls) == 2, "three queued mentions must merge into ONE follow-up turn"
     _, composite = calls[1]
     assert composite == "A\n\nB\n\nC"
+
+
+_INTERNAL_ROLE, _GUEST_ROLE = 710000000000000001, 710000000000000002
+_QUEUE_ROOM, _QUEUE_THREAD = 720000000000000001, 730000000000000001
+
+
+def _author_with(role_id: int | None, *, admin: bool = False) -> discord.Member | discord.User:
+    """One message's own copy of its author, as Discord sends it for an uncached member;
+    without roles, the bare user a message read back over REST carries."""
+    member = MagicMock(spec=discord.User if role_id is None else discord.Member)
+    member.id, member.bot, member.display_name = 42, False, "Alice"
+    if role_id is None:
+        return member
+    member.guild_permissions.administrator = admin
+    member.guild_permissions.manage_guild = False
+    member.roles = [SimpleNamespace(id=role_id, is_default=lambda: False)]
+    return member
+
+
+_UNCHECKED = "I couldn't check your access just now.\n\nTry again in a minute."
+_OUT_OF_DATE = "This channel's setup is out of date.\n\nAsk an admin to check `/agent-setup`."
+
+
+@dataclass(frozen=True)
+class _Batch:
+    """Two queued messages' roles (None: a bare user), and the one turn they get."""
+
+    roles: tuple[int, int | None]
+    space_agent: str
+    used: tuple[str, ...] | None
+    standing: str | None
+    ran: str | None = None
+    refused: str | None = None
+    stored: int | None = None
+    admins: tuple[bool, bool] = (False, False)
+    admitted_as: Role = Role.USER
+    fetched: Membership = Membership(is_member=True, role_ids=(str(_INTERNAL_ROLE),))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _GUEST_ROLE),
+                space_agent="gone-agent",
+                used=("710000000000000002",),
+                standing=None,
+                refused=_OUT_OF_DATE,
+            ),
+            id="internal-then-guest-of-a-missing-agent",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _GUEST_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000002",),
+                standing="not_internal",
+                ran="ag_space",
+            ),
+            id="internal-then-guest",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_GUEST_ROLE, _INTERNAL_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000001",),
+                standing="internal",
+                ran="ag_room",
+            ),
+            id="guest-then-internal",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_GUEST_ROLE, _GUEST_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000002",),
+                standing="not_internal",
+                ran="ag_space",
+            ),
+            id="guest-unchanged",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _INTERNAL_ROLE),
+                space_agent="gone-agent",
+                used=("710000000000000001",),
+                standing="internal",
+                ran="ag_room",
+            ),
+            id="internal-unchanged",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, None),
+                space_agent="space-agent",
+                used=None,
+                standing="not_internal",
+                ran="ag_space",
+                stored=_GUEST_ROLE,
+            ),
+            id="no-role-data-reads-the-stored-record-before-a-fetch",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, None),
+                space_agent="space-agent",
+                used=None,
+                standing="not_internal",
+                ran="ag_space",
+                fetched=Membership(is_member=True, role_ids=(str(_GUEST_ROLE),)),
+            ),
+            id="no-role-data-and-no-record-fetches",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, None),
+                space_agent="space-agent",
+                used=None,
+                standing=None,
+                refused=_UNCHECKED,
+                fetched=Membership(),
+            ),
+            id="no-role-data-anywhere-refuses",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _INTERNAL_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000001",),
+                standing="internal",
+                ran="ag_room",
+                admins=(True, False),
+                admitted_as=Role.USER,
+            ),
+            id="admin-then-not",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _INTERNAL_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000001",),
+                standing="internal",
+                ran="ag_room",
+                admins=(False, True),
+                admitted_as=Role.ADMIN,
+            ),
+            id="not-then-admin",
+        ),
+        pytest.param(
+            _Batch(
+                roles=(_INTERNAL_ROLE, _INTERNAL_ROLE),
+                space_agent="space-agent",
+                used=("710000000000000001",),
+                standing="internal",
+                ran="ag_room",
+                admins=(True, True),
+                admitted_as=Role.ADMIN,
+            ),
+            id="admin-unchanged",
+        ),
+    ],
+)
+async def test_a_queued_batch_is_admitted_once_as_its_newest_message(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    case: _Batch,
+) -> None:
+    """Who the person is now (roles, standing, admin) decides for all they queued."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    await make_tenant_config(
+        db_session, tenant=tenant, agent_name="room-agent", environment_name="default"
+    )
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {"outside": {"guest_roles": [str(_GUEST_ROLE)], "agent": case.space_agent}}
+            )
+        ).model_copy(update={"internal_role_ids": (str(_INTERNAL_ROLE),)}),
+    )
+    for key in ("spaces", "audience_hold"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    if case.stored is not None:
+        await upsert_member(
+            db_session,
+            tenant_id=tenant.id,
+            platform_user_id="42",
+            is_admin=False,
+            role_ids=(str(case.stored),),
+            now=datetime.now(UTC),
+        )
+    await db_session.commit()
+
+    router, started, sent = MARouter(), [], []
+    agents = [
+        ma_agent(id=agent_id, name=name, tenant_id=tenant.id)
+        for agent_id, name in (("ag_room", "room-agent"), ("ag_space", "space-agent"))
+    ]
+    router.add_agent_list(*agents)
+    for agent in agents:
+        router.add_agent(agent)
+    environment = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
+    router.add_environment_list(environment)
+    router.add_environment(environment)
+
+    def start(request: httpx.Request, _match: object) -> httpx.Response:
+        started.append(json_body(request)["agent"])
+        return httpx.Response(200, json=ma_session(id="sess_queue").model_dump(mode="json"))
+
+    router.add("POST", r"/v1/sessions", start)
+    build_turn_router(str(tenant.id), sent_event_bodies=sent, router=router)
+    anthropic = build_fake_anthropic(router.dispatch)
+    settings = mock_settings()
+    settings.mcp = McpSettings()
+    settings.billing.markup = Decimal("1.0")
+    settings.discord = MagicMock(
+        max_concurrent_turns_per_tenant=100,
+        thread_open_notice_after_s=3.0,
+        bot_display_name="daimon",
+    )
+    settings.thread_naming = ThreadNamingSettings(enabled=False)
+    cache = new_resolver_cache()
+    bot = make_bot(
+        discord_runtime(
+            settings=settings,
+            anthropic=anthropic,
+            sessionmaker=sessions,
+            resolver_cache=cache,
+            turn_deps=build_turn_deps(
+                settings,
+                anthropic,
+                sessions,
+                deployment_default=DeploymentDefault(),
+                resolver_cache=cache,
+                billing_config=None,
+            ),
+        )
+    )
+
+    async def fetch(_tenant_id, _guild_id, user_id):
+        assert user_id == "42"
+        return case.fetched
+
+    bot.membership_resolver = CachedMembershipResolver(fetch)
+    bot.runtime = replace(
+        bot.runtime,
+        turn_deps=replace(bot.runtime.turn_deps, membership_resolver=bot.membership_resolver),
+    )
+    admissions, standings, guards, offers = [], [], [], []
+    real_offer = discord_bot._private_offer_for
+    real_guard = discord_bot.guard_selfhosted_channel
+    real_admit = discord_bot.admit
+
+    async def recorded(*args, **kwargs):
+        admissions.append((kwargs["standing"], kwargs["event_role_ids"], kwargs["role"]))
+        admission = await real_admit(*args, **kwargs)
+        standings.append(admission.person)
+        return admission
+
+    def guarded(*args, **kwargs):
+        guards.append(kwargs["event_role_ids"])
+        return real_guard(*args, **kwargs)
+
+    def offered(*args, **kwargs):
+        offer = real_offer(*args, **kwargs)
+        offers.append(offer.role_ids)
+        return offer
+
+    monkeypatch.setattr(discord_bot, "admit", recorded)
+    monkeypatch.setattr(discord_bot, "_private_offer_for", offered)
+    monkeypatch.setattr(discord_bot, "guard_selfhosted_channel", guarded)
+
+    thread = MagicMock(spec=discord.Thread)
+    thread.id, thread.parent_id = _QUEUE_THREAD, _QUEUE_ROOM
+    thread.history = MagicMock(side_effect=lambda **_: AsyncIter([]))
+    thread.starter_message = None
+    card = MagicMock(spec=discord.Message, webhook_id=None, application_id=None)
+    card.id = 4242
+    card.edit = AsyncMock(return_value=card)
+    thread.send = AsyncMock(return_value=card)
+    messages = []
+    for number, (role_id, admin, words) in enumerate(
+        zip(case.roles, case.admins, ("first ask", "second ask"), strict=True)
+    ):
+        message = _make_thread_message(content=words)
+        message.id = 1001 + number
+        message.author = _author_with(role_id, admin=admin)
+        message.channel, message.reference = thread, None
+        message.message_snapshots = []
+        messages.append(message)
+    note = MagicMock(spec=discord.Attachment, size=3, content_type="application/zip")
+    note.filename, note.url = "second.zip", "https://cdn.example.com/second.zip"
+    messages[1].attachments = [note]
+    bot._pending[_QUEUE_THREAD] = messages
+
+    await bot._drain_pending_mentions(_QUEUE_THREAD, "123456", tenant.id)
+
+    assert admissions == [(StandingRequest(case.used), case.used, case.admitted_as)]
+    assert guards == [case.used], "the backend guard reads the same agent's"
+    assert standings == ([] if case.standing is None else [case.standing])
+    assert offers == ([] if case.standing is None else [case.used]), "and the private offer"
+    asked = [
+        block["text"]
+        for body in sent
+        for event in body["events"]
+        if event["type"] == "user.message"
+        for block in event["content"]
+        if block["type"] == "text"
+    ]
+    if case.refused is not None:
+        assert (started, asked) == ([], []), "no agent receives a word or a file of the batch"
+        (refusal,) = thread.send.await_args_list
+        assert "\n".join(component_text(refusal.kwargs["view"].to_components())) == case.refused
+        return
+    assert [agent["id"] if isinstance(agent, dict) else agent for agent in started] == [case.ran]
+    assert len(asked) == 1
+    assert "first ask\n\nsecond ask" in asked[0] and "second.zip" in asked[0]
 
 
 @pytest.mark.asyncio

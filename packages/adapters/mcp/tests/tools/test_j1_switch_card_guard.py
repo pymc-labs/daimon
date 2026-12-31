@@ -1,13 +1,5 @@
-"""Guard (smoke-5 P0): after "switch yourself to GPT" -> the copy offer -> "yes, make the
-copy", the copy is switched in that same turn, with no card.
-
-No runtime rows: only code defaults (each provider's deployment key is set). The
-agent's MCP tools are called as its model would call them; everything behind them is
-the production path, with fake provider HTTP edges: the built-in Daimon refuses to
-switch the whole server and offers a copy; "yes" makes a NEW copy (owned by whoever
-asked), and its switch hands this thread to it and switches it to GPT, in one
-step (a hand-off first is refused); the next message is
-admitted to the copy on OpenAI. Any refusal on this path is a product bug.
+"""Copied agents keep the current conversation, while room answer changes use the
+new agent's provider. Provider calls use the shared HTTP stand-ins.
 """
 
 from __future__ import annotations
@@ -248,166 +240,16 @@ async def _switch_tool_description(runtime) -> str:
     return tool.description or ""
 
 
-async def test_after_yes_make_the_copy_the_switch_applies_in_that_turn(fresh_chat, monkeypatch):
-    """Offer, copy, switch: one call hands this thread to the copy on GPT."""
-    from dataclasses import replace
-    from unittest.mock import AsyncMock
-
-    from daimon.adapters.mcp.tools.task_continuity import (
-        _hand_off_task_impl,  # pyright: ignore[reportPrivateUsage]
-    )
-    from daimon.core.channel_backend import AgentBackendService, load_backend_agent
-    from daimon.core.stores.mux_state import PostgresStateStore
-    from daimon.core.turn import openai_deployment
-    from daimon.core.turn.admission import admit
-    from daimon.core.turn.prepare import bind_session_impl
-    from daimon.core.turn.run import run_prepared_turn
-    from daimon.core.turn.runtimes import build_channel_runtime
-    from daimon.core.turn_hold import RequesterOrg
-    from daimon.testing.turn_fakes import RecordingLifecycle, deps_for_pinned_mux
-
-    from packages.core.tests.turn.test_openai_full_source import FullWire
-    from packages.core.tests.turn.test_openai_runtime_transport import clients_for
-    from packages.core.tests.turn.test_openai_tenant_environment import (
-        DEPLOYMENT,
-        FakeEnvironments,
-    )
-
+async def test_switching_a_new_copy_keeps_the_current_conversation(fresh_chat):
     chat = fresh_chat
-    # 1. The built-in agent answers every channel: it won't switch the server, it
-    #    offers a copy, and nothing changes.
-    with pytest.raises(ToolError) as offered:
-        await _request_agent_backend_switch_impl(
-            chat.runtime,
-            chat.auth,
-            agent_name="Daimon",
-            target_backend="openai",
-            origin_context_id=str(chat.origin.id),
-        )
-    assert "make a copy of me on OpenAI" in str(offered.value)
-    assert "Nothing changed" in str(offered.value)
-    # 2. "yes": a NEW copy, owned by whoever asked.
-    copy = await _fork_agent_impl(
-        chat.runtime,
-        chat.auth,
-        "Daimon",
-        "Daimon",
-        expected_ma_agent_id="agent_daimon",
-        new_copy_if_taken=True,
-        origin_context_id=str(chat.origin.id),
-    )
-    assert copy.name == "Daimon-2"
-    # 3. The BAD order (smoke-6 J1): handing this thread to the copy before its switch.
-    #    Refused, with the plain next step, and nothing changes: the copy would otherwise
-    #    answer the next message on Claude instead of on GPT.
-    with pytest.raises(ToolError) as early:
-        await _hand_off_task_impl(
-            chat.runtime, chat.auth, origin_context_id=str(chat.origin.id), agent_id=copy.id
-        )
-    assert "switch it now instead" in str(early.value)
-    assert "Nothing was changed" in str(early.value)
-    # 4. The copy switches to GPT in one call, which hands it this thread.
-    changed = await _request_agent_backend_switch_impl(
-        chat.runtime,
-        chat.auth,
-        agent_name=copy.name,
-        target_backend="openai",
-        origin_context_id=str(chat.origin.id),
-        expected_revision=0,
-    )
-    assert changed.status == "changed", "the switch applies at once"
-    assert "This conversation moves to OpenAI from the next message" in changed.summary
-    # The reply names what is off there, as information.
-    off = changed.summary.split("Off on OpenAI: ", 1)[-1]
-    assert "memory" in off and "sandbox" in off, changed.summary
-    description = await _switch_tool_description(chat.runtime)
-    assert "confirms on a card" in " ".join(description.split()), description
-    # The server's default agent is unchanged, for everyone.
-    service = AgentBackendService(chat.runtime.session_factory, enabled=True)
-    daimon = await load_backend_agent(
-        chat.runtime.client,
-        chat.runtime.session_factory,
-        tenant_id=chat.auth.tenant_id,
-        agent_name="Daimon",
-    )
-    current = await service.current(daimon)
-    assert current is None or current.backend in (None, "anthropic")
-    # 5. The next message in this thread runs on the copy, on OpenAI: the code-default
-    #    row, the tenant's hosted environment created once, no runtime rows.
-    wire = FullWire(str(chat.auth.tenant_id))
-    clients_for(monkeypatch, wire.handle)
-    monkeypatch.setattr(openai_deployment, "_deployment_id", AsyncMock(return_value=DEPLOYMENT))
-    from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
+    copy = await _new_copy(chat)
 
-    class NativeTemplate(FakeEnvironments):
-        """The tenant environment the OpenAI fake serves (its hosted template)."""
+    changed = await _switch(chat, copy.name)
 
-        def _environment(self, tenant_id, name):
-            made = super()._environment(tenant_id, name)
-            ref = made.ref.model_copy(
-                update={"id": "native-template", "account_scope_id": DEFAULT_PROJECT}
-            )
-            return made.model_copy(update={"ref": ref})
-
-    environments = NativeTemplate()
-    monkeypatch.setattr(
-        openai_deployment, "_environments", lambda _key, _clients, _project: environments
-    )
-    sm = chat.runtime.session_factory
-    deps = replace(
-        deps_for_pinned_mux(chat.runtime.client, sm),
-        agent_backends=True,
-        deployment_default=chat.runtime.deployment_default,
-        state_store=PostgresStateStore(sm),
-        turn_runtimes={},
-        turn_runtime_factory=build_channel_runtime,
-    )
-    admission = await admit(
-        deps,
-        origin="chat",
-        tenant_id=chat.auth.tenant_id,
-        requester_org=RequesterOrg.HOST,
-        platform="discord",
-        external_user_id="123",
-        channel_id="fresh-channel",
-        thread_id="thread",
-        now=datetime.now(UTC),
-    )
-    assert admission.agent.id == copy.id
-    assert admission.backend_revision is not None
-    assert admission.backend_revision.backend == "openai"
-    prepared = await bind_session_impl(
-        deps,
-        admission,
-        tenant_id=chat.auth.tenant_id,
-        platform="discord",
-        external_user_id="123",
-        thread_id="thread",
-        session_account_id=chat.auth.account_id,
-        reuse_existing=True,
-    )
-    assert prepared.session_ref.provider == "openai"
-
-    async def no_recovery():
-        pytest.fail("the turn changed its admitted source/session")
-
-    outcome = await run_prepared_turn(
-        deps,
-        prepared,
-        tenant_id=chat.auth.tenant_id,
-        platform="discord",
-        thread_id="thread",
-        external_user_id="123",
-        user_message="Which model are you on?",
-        lifecycle=RecordingLifecycle(),
-        cancel=__import__("asyncio").Event(),
-        reseed_user_message=no_recovery,
-        recovery_lifecycle=lambda _: RecordingLifecycle(),
-        operation_key="j1-next",
-    )
-    assert outcome.state.error is None
-    (session_create,) = wire.posts
-    assert "spend_control" not in session_create  # a GPT agent's own turn (#1394)
+    assert changed.status == "changed"
+    assert "this conversation is unchanged." in changed.summary
+    assert await _provider_of(chat, copy.name) == "openai"
+    assert await _handed_to(chat) is None
 
 
 async def _new_copy(chat: Chat, *, here: bool = True, as_helper: bool = False):
@@ -472,27 +314,18 @@ async def test_a_refused_switch_leaves_the_thread_with_the_root(fresh_chat):
     assert await _provider_of(chat, copy.name) in (None, "anthropic")
 
 
-async def test_a_repo_bound_thread_answers_the_unsaved_work_question_before_the_switch(
+async def test_a_repo_bound_thread_stays_put_when_its_copy_changes_provider(
     fresh_chat,
 ):
-    """A thread with a repo bound: the uncommitted-work question comes first, and the
-    switch called again with the person's answer applies that answer."""
+    """Changing a copy's provider does not transfer a bound repository."""
     from daimon.core.stores.thread_sessions import get_live_thread_session
 
     chat = fresh_chat
     await _bind_a_repo(chat)
     copy = await _new_copy(chat)
-    with pytest.raises(
-        ToolError, match="uncommitted changes in https://github.com/acme/data"
-    ) as asked:
-        await _switch(chat, copy.name)
-    # The question names the tool whose retry carries the answer, never the hand-off
-    # that refuses a copy awaiting its switch.
-    assert "call request_agent_backend_switch again with unsaved_work" in str(asked.value)
-    assert await _handed_to(chat) is None, "nothing moves before the answer"
-    changed = await _switch(chat, copy.name, unsaved_work="leave")
-    assert "This conversation moves to OpenAI from the next message" in changed.summary
-    assert await _handed_to(chat) == copy.name
+    changed = await _switch(chat, copy.name)
+    assert "this conversation is unchanged." in changed.summary
+    assert await _handed_to(chat) is None
     async with chat.runtime.session_factory() as session:
         live = await get_live_thread_session(
             session,
@@ -501,7 +334,7 @@ async def test_a_repo_bound_thread_answers_the_unsaved_work_question_before_the_
             thread_id="thread",
             account_id=chat.auth.account_id,
         )
-    assert live is not None and live.pending_unsaved_work == "leave"
+    assert live is not None and live.pending_unsaved_work is None
 
 
 @pytest.mark.parametrize("made", ("elsewhere", "unstamped"))
@@ -591,6 +424,7 @@ async def _admitted(chat: Chat) -> str:
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=chat.auth.tenant_id,
         requester_org=RequesterOrg.HOST,
         platform="discord",
@@ -666,34 +500,6 @@ async def _bind_a_repo(chat: Chat) -> None:
             ),
             {"config": snapshot.model_dump_json()},
         )
-
-
-async def test_a_hand_off_that_fails_after_the_switch_says_the_switch_landed(
-    fresh_chat, monkeypatch
-):
-    """The switch landed but writing the hand-off failed (a database error): the reply
-    says where the copy is now and where to find it (#1463 r2 b)."""
-    from daimon.adapters.mcp.tools import task_continuity
-    from sqlalchemy.exc import OperationalError
-
-    chat = fresh_chat
-    real = task_continuity._hand_off_task_impl  # pyright: ignore[reportPrivateUsage]
-
-    async def failing(*args, **kwargs):
-        if kwargs.get("switch") == "commit":
-            raise OperationalError("INSERT", {}, Exception("connection lost"))
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(task_continuity, "_hand_off_task_impl", failing)
-    copy = await _new_copy(chat)
-    with pytest.raises(ToolError) as failed:
-        await _switch(chat, copy.name)
-    assert str(failed.value) == (
-        f"{copy.name} now uses OpenAI, but this conversation couldn't be handed to it: "
-        f"something went wrong on our side. Ask {copy.name} in a new conversation."
-    )
-    assert await _provider_of(chat, copy.name) == "openai"
-    assert await _handed_to(chat) is None
 
 
 async def _switch_outside_chat(chat: Chat, name: str, backend: str, model: str) -> None:
@@ -834,6 +640,7 @@ async def _message(chat: Chat, key: str):
     )
     admission = await admit(
         deps,
+        event_role_ids=None,
         tenant_id=chat.auth.tenant_id,
         requester_org=RequesterOrg.HOST,
         platform="discord",
@@ -930,14 +737,10 @@ async def test_m03_a_switch_outside_chat_moves_this_thread_once_and_keeps_it_the
         assert wires.openai.posts[0]["agent"]["model"] == model  # pyright: ignore[reportAttributeAccessIssue]
 
 
-async def test_r08_the_hand_over_button_moves_this_thread_to_its_agents_provider(
-    fresh_chat, monkeypatch
-):
-    """R08 (Astra review): the panel's hand-over button gave a Claude thread to an agent
-    switched to Gemini, and the thread kept running on Claude. Now the next message is
-    that agent's, on its own provider and model, and says so; the next one stays."""
-    from daimon.core.native_admins import AdminCaller
-    from daimon.core.thread_handoff import switch_thread_on_request
+async def test_a_room_agent_change_uses_the_new_agents_provider(fresh_chat, monkeypatch):
+    """The room's new agent answers the next message on its own provider and model."""
+    from daimon.core.scope import ChannelScopeRef
+    from daimon.core.stores.scoped_config_write import set_fields
 
     chat = fresh_chat
     chat.ma.agents["agent_daimon"]["model"] = {"id": "claude-haiku-5-5", "speed": "standard"}
@@ -949,27 +752,20 @@ async def test_r08_the_hand_over_button_moves_this_thread_to_its_agents_provider
     )
     chat.ma.agents["agent_flash"] = flash
     await _switch_outside_chat(chat, "flash-helper", "gemini", "gemini-3.8-flash")
-    switched = await switch_thread_on_request(
-        chat.runtime.client,
-        chat.runtime.session_factory,
-        tenant_id=chat.auth.tenant_id,
-        platform="discord",
-        parent_channel_id="fresh-channel",
-        thread_id="thread",
-        ma_agent_id="agent_flash",
-        caller=AdminCaller(platform_user_id="123", is_server_admin=True),
-        default=chat.runtime.deployment_default,
-        channel="fresh-channel",
-        now=datetime.now(UTC),
-    )
-    assert switched.switched, switched.text
+    async with chat.runtime.session_factory.begin() as session:
+        await set_fields(
+            session,
+            tenant_id=chat.auth.tenant_id,
+            scope=ChannelScopeRef(tenant_id=chat.auth.tenant_id, channel_id="fresh-channel"),
+            agent_name="flash-helper",
+        )
     wires = _wires(chat, monkeypatch)
     try:
-        first = await _message(chat, "r08-1")
+        first = await _message(chat, "room-change-1")
         assert first[0].agent.id == "agent_flash"
         assert first[0].backend_follow is not None and first[0].backend_follow.kind == "moved"
         _says_and_runs(*first, "gemini", "gemini-3.8-flash")
-        second = await _message(chat, "r08-2")
+        second = await _message(chat, "room-change-2")
         assert second[0].backend_follow is None and second[1].session_ref == first[1].session_ref
         _says_and_runs(*second, "gemini", "gemini-3.8-flash")
     finally:
@@ -1105,6 +901,7 @@ async def test_m03_a_switch_mid_message_keeps_its_move_when_the_follow_fails(
     with pytest.raises(AdmissionDenied):
         await admit(
             deps,
+            event_role_ids=None,
             tenant_id=chat.auth.tenant_id,
             requester_org=RequesterOrg.HOST,
             platform="discord",

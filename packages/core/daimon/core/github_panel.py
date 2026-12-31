@@ -208,6 +208,7 @@ _PUBLIC_ERRORS = frozenset(
         PINNED_AGENT_MESSAGE,
         SERVER_WIDE_GRANT_MESSAGE,
         PERSON_WAIT_ERROR,
+        "This request couldn't be saved just now. Try the button again.",
     }
 )
 

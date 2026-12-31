@@ -319,11 +319,11 @@ async def _desired_memory_stores(
     memory_hold: TurnHold | None,
     identity: SessionIdentity = DEFAULT_IDENTITY,
 ) -> tuple[str | None, str | None]:
-    """The `(memory_store_id, personal_memory_store_id)` a session now would mount.
+    """The `(memory_store_id, personal_memory_store_id)` the pointer rows name now.
 
-    A held place mounts its channel's store alone. Otherwise the agent-wide
-    store, and a chat session also the caller's personal one beside it. A store
-    whose feature is off in `identity` is not mounted.
+    No conversation is given them: one that already holds a store is compared with
+    them. A held place has its channel's store alone, any other place the agent-wide
+    store and the caller's personal one. A feature off in `identity` names none.
     """
     if memory_hold is not None:
         if not identity.channel_memory:
@@ -387,7 +387,7 @@ async def desired_snapshot_for(
 
     `account_id` also selects the caller's personal memory store, one more
     primary-key read. A session recorded without one is not replaced to add
-    it (`session_compat`); the caller's next new session mounts it.
+    it (`session_compat`): no conversation is given a memory store.
 
     `identity` is the session's identity features: the recorded session's own for a
     live one, so changing them never replaces it. `channel_skills`, `loadable_skills`
@@ -434,18 +434,11 @@ async def desired_snapshot_for(
         )
 
     shared_memory_read_only = shared_memory_read_only and memory_hold is None
-    if (
-        shared_memory_read_only
-        and recorded is not None
-        and recorded.ma_agent_id == agent.id
-        and recorded.memory_scope is None
-    ):
-        # A live private session with a missing mount is already safe. Retry mounting
-        # on its next fresh session, even if a store binding now exists in the DB.
-        if recorded.memory_store_id is None:
-            memory_store_id = None
-        if recorded.personal_memory_store_id is None:
-            personal_memory_store_id = None
+    # No conversation is given a store. One keeps the store it has while its row names it.
+    if recorded is None or recorded.memory_store_id != memory_store_id:
+        memory_store_id = None
+    if recorded is None or recorded.personal_memory_store_id != personal_memory_store_id:
+        personal_memory_store_id = None
 
     excluded = (
         valid_unavailable_repo_urls(recorded, now=dt.datetime.now(dt.UTC))

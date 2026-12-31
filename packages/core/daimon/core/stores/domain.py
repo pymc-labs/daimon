@@ -2365,6 +2365,8 @@ class PendingCarryOverRow(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
+    agent_id: str | None
+    space_binding: str | None
     user_prefix: str
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...]
 

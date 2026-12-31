@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from qa.live.config import Config, Pricing
 from qa.live.models import BackendName, ModelPolicy
+from qa.live.tests.conftest import prod_target
 
 
 @pytest.mark.parametrize(
@@ -76,17 +77,10 @@ def test_mutated_policy_refuses_before_judge_or_model_admission(pricing: Pricing
 
 
 def test_scenario_b_prod_canary_remains_haiku_only(pricing: Pricing) -> None:
-    from qa.live.config import Target
-
     with pytest.raises(ValidationError, match="Claude Haiku"):
         Config(
             pricing=pricing,
-            prod=Target(
-                backend="openai",
-                enabled=True,
-                guild_id="745261709622771773",
-                guild_allowlist=["745261709622771773"],
-            ),
+            prod=prod_target(backend="openai"),
         )
 
 

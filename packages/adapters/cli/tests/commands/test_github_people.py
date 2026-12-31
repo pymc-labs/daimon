@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import UTC, datetime, timedelta
 from io import StringIO
+from pathlib import Path
 
 import httpx
 import pytest
@@ -20,7 +22,13 @@ from daimon.adapters.cli.commands.github import (
 )
 from daimon.adapters.cli.commands.github_people_report import report_agent
 from daimon.core import github_person_answers
-from daimon.core.config import AnthropicSettings, DatabaseSettings, GithubAppSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    GithubAppSettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.db import read_only_snapshot
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
@@ -36,11 +44,17 @@ from daimon.core.stores import (
 )
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.github_access_requests import get_request, request_access, resume_settled
+from daimon.core.stores.github_app_installations import upsert
 from daimon.core.stores.github_user_access import DueAnswer, put_answer, put_visibility
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.builders import new_agent_file, new_thread_session
 from daimon.testing.factories import (
     make_account,
+    make_agent_github_grant,
+    make_github_account_access,
     make_github_app_installation,
+    make_github_repo_facts,
     make_mcp_token,
     make_platform_principal,
     make_routine,
@@ -52,7 +66,7 @@ from daimon.testing.github_api import GitHubUsers
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, ProviderBinding
 from mux.profiles import MANAGED_AGENTS
-from pydantic import PostgresDsn, SecretStr
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from rich.console import Console
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
@@ -1202,3 +1216,117 @@ async def test_report_reads_one_snapshot_after_its_fill(
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", observe_statement)
     assert snapshots == 2  # one account list for fill, then one complete report snapshot
+
+
+async def test_cli_pairing_wakes_settled_person_wait_once(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime.now(UTC)
+    settings = Settings.model_validate(
+        {
+            "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
+            "github_app": GithubAppSettings(),
+            "mcp": McpSettings(public_url=HttpUrl("https://mcp.test/mcp")),
+        }
+    )
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        admin = await make_account(session, tenant=tenant)
+        person = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, tenant=tenant, account=person, platform="discord", external_id="member"
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent")
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="github_user_access",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await upsert(
+            session, installation_id=71, account_login="sample", repo_full_names=["sample/repo"]
+        )
+        await make_tenant_github_repo(
+            session, tenant_id=tenant.id, repo_id=101, full_name="sample/repo", installation_id=71
+        )
+        await make_agent_github_grant(session, tenant_id=tenant.id, agent_id=agent_id, repo_id=101)
+        await make_github_repo_facts(session, tenant_id=tenant.id, repo_id=101, checked_at=now)
+        await make_github_account_access(
+            session,
+            tenant_id=tenant.id,
+            account_id=person.id,
+            repo_id=101,
+            github_user_id=801,
+            checked_at=now,
+            level="write",
+        )
+        request = await request_access(
+            session,
+            tenant_id=tenant.id,
+            requester_account_id=person.id,
+            requester_platform_user_id="member",
+            platform="discord",
+            parent_channel_id="room",
+            thread_id="thread",
+            agent_id=agent_id,
+            ma_agent_id="agent",
+            agent_name="Helper",
+            repo_name="sample/repo",
+            requested_work="Continue the task",
+            required_ability="write",
+            is_admin=False,
+            waits_for="person",
+        )
+    async with committing_sessionmaker.begin() as session:
+        target = await _pair_target(
+            session, tenant_id=tenant.id, account_id=None, platform="discord", user_id="member"
+        )
+        assert target == person.id
+        await github_person_identity.pair(
+            session,
+            tenant_id=tenant.id,
+            account_id=target,
+            platform="discord",
+            platform_user_id="member",
+            github_user_id=801,
+            login="member-gh",
+            made_by=admin.id,
+        )
+    _, first = await resume_settled(committing_sessionmaker, settings, None, tenant.id, target)
+    _, second = await resume_settled(committing_sessionmaker, settings, None, tenant.id, target)
+    assert first == {request.id} and second == set()
+    async with committing_sessionmaker() as session:
+        saved = await get_request(session, tenant_id=tenant.id, request_id=request.id)
+        assert saved is not None and saved.status == "ready"
+        assert await get_continuation(session, idempotency_key=request.id) is not None
+
+
+def test_cli_pair_command_calls_the_same_resumer() -> None:
+    source = Path(__file__).resolve().parents[2] / "daimon/adapters/cli/commands/github.py"
+    tree = ast.parse(source.read_text())
+    command = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_people_command"
+    )
+    calls = [
+        node
+        for node in ast.walk(command)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "resume_settled"
+    ]
+    assert len(calls) == 1
+    guards = [
+        node
+        for node in ast.walk(command)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "target"
+        and any(isinstance(item, ast.IsNot) for item in node.test.ops)
+    ]
+    assert len(guards) == 1 and calls[0] in list(ast.walk(guards[0]))

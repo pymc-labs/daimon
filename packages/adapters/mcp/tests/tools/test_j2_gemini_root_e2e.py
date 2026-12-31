@@ -1,14 +1,7 @@
-"""J2 offline E2E: "make a copy of yourself on Carbon" on a never-set-up tenant.
+"""A copied agent can answer on Gemini in a channel pinned to it.
 
-The built-in Daimon offers a copy; "yes" makes a NEW copy (owned by whoever asked),
-hands this thread to it, switches it to gemini-4-carbon on the first call, and the
-copy's FIRST message then answers as its own root on Gemini through the code-default
-agent template. No runtime rows, no data installs:
-only the deployment's provider keys. Every step is the production path behind the
-MCP tools, with fake provider HTTP edges. Any refusal here is a product bug (the
-"Gemini isn't set up here yet" J2 failure).
-
-The fresh-chat harness follows the J1 switch-card guard.
+The provider edge is a shared fake; admission, session binding and the first
+turn use production code against a fresh tenant and the code-default template.
 """
 
 from __future__ import annotations
@@ -28,13 +21,11 @@ from daimon.adapters.mcp.tools.agents import (
     _fork_agent_impl,  # pyright: ignore[reportPrivateUsage]
     _request_agent_backend_switch_impl,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.adapters.mcp.tools.task_continuity import (
-    _hand_off_task_impl,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.core.config import McpSettings, Settings, TurnSettings
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.scope import DeploymentDefault
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores.domain import Role
+from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import require_owned_sessionmaker
@@ -169,7 +160,7 @@ async def fresh_chat(request, db_preflight, db_nullpool_engine, monkeypatch):
 
     async def served_catalogue(_url: str, _token: str) -> frozenset[str]:
         """Daimon's MCP catalogue, served offline: an unserved read is a retryable blip."""
-        return frozenset({"hand_off_task", "request_agent_backend_switch"})
+        return frozenset({"start_fresh_task", "request_agent_backend_switch"})
 
     monkeypatch.setattr(discovery, "list_mcp_tools", served_catalogue)
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
@@ -298,10 +289,10 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
     async def listed(_url: str, _token: str) -> frozenset[str]:
         if catalogue == "unreadable":
             raise ValueError("catalogue unreadable")
-        return frozenset({"hand_off_task", "request_agent_backend_switch"})
+        return frozenset({"start_fresh_task", "request_agent_backend_switch"})
 
     monkeypatch.setattr(discovery, "list_mcp_tools", listed)
-    # 1. The built-in agent won't move the server: it offers a copy, nothing changes.
+    # The built-in agent offers a copy before it changes provider.
     with pytest.raises(ToolError) as offered:
         await _request_agent_backend_switch_impl(
             chat.runtime,
@@ -323,17 +314,7 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         new_copy_if_taken=True,
         origin_context_id=str(chat.origin.id),
     )
-    # 3. Handing this thread to the copy before its switch is refused (J1's coin-toss
-    #    order): the switch hands it over, in one step.
-    with pytest.raises(ToolError) as early:
-        await _hand_off_task_impl(
-            chat.runtime, chat.auth, origin_context_id=str(chat.origin.id), agent_id=copy.id
-        )
-    assert "switch it now instead" in str(early.value)
-    # The conversation's summary goes with the switch: it hands the thread over,
-    # and the copy on Gemini starts from it.
-    summary = "Carlos asked for a copy on Carbon to compare answers; nothing else is open."
-    # 4. The copy switches to Carbon on the first call.
+    # The copy switches to Carbon on the first call.
     changed = await _request_agent_backend_switch_impl(
         chat.runtime,
         chat.auth,
@@ -341,7 +322,6 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         target_backend="gemini",
         model="carbon",
         origin_context_id=str(chat.origin.id),
-        handoff_summary=summary,
         expected_revision=0,
     )
     # A readable catalogue keeps Daimon's MCP on Gemini, the switch tool included;
@@ -352,7 +332,6 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         assert "mcp_tool:daimon-mcp:request_agent_backend_switch" not in changed.declared_drops
     else:
         assert "mcp" in changed.declared_drops
-    assert "from the next message" in changed.summary
     # The server's default agent is unchanged, for everyone.
     daimon = await load_backend_agent(
         chat.runtime.client,
@@ -362,7 +341,7 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
     )
     current = await AgentBackendService(chat.runtime.session_factory, enabled=True).current(daimon)
     assert current is None or current.backend in (None, "anthropic")
-    # 5. The copy's first message: admitted to the copy on Carbon, its own Gemini root
+    # The copy's first message: admitted to the copy on Carbon, its own Gemini root
     #    from the code-default template, created on first use. No runtime rows.
     native, posts = {}, []
 
@@ -387,11 +366,19 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         turn_runtime_factory=build_channel_runtime,
         mcp=chat.runtime.settings.mcp,
     )
+    async with sm.begin() as session:
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=chat.auth.tenant_id, channel_id="fresh-channel"),
+            tenant_id=chat.auth.tenant_id,
+            agent_name=copy.name,
+        )
     admission = await admit(
         deps,
         origin="chat",
         tenant_id=chat.auth.tenant_id,
         requester_org=RequesterOrg.HOST,
+        event_role_ids=None,
         platform="discord",
         external_user_id="123",
         channel_id="fresh-channel",
@@ -436,8 +423,6 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
     assert outcome.state.error is None
     assert extract_final_response(outcome.state.content) == "answer"
     assert posts and posts[-1]["agent_config"]["model"] == CARBON
-    # The copy starts on Carbon from the hand-off's summary, quoted as untrusted text.
-    sent = json.dumps(posts[-1])
     offered = [
         name
         for tool in posts[-1]["tools"]
@@ -445,10 +430,6 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         for name in allowed.get("tools") or ()
     ] + [tool.get("name") or "" for tool in posts[-1]["tools"]]
     assert not [name for name in offered if name.startswith("fleet_")], offered
-    assert "<handoff_summary" in sent and summary in sent
-    assert sum(json.dumps(body).count("<handoff_summary") for body in posts) == 1, "once"
-    # Daimon's tools reach Gemini when they could be represented; otherwise only the
-    # inert no-tools sentinel (#1428), never [] (Gemini's built-ins).
     kinds = [tool.get("type") for tool in posts[-1]["tools"]]
     if catalogue == "readable":
         assert "mcp_server" in kinds
@@ -456,107 +437,7 @@ async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini
         assert [tool.get("name") for tool in posts[-1]["tools"]] == ["daimon_no_tools"]
 
 
-SUMMARY = "Carlos asked for a copy on Carbon to compare answers; nothing else is open."
-
-
-async def _j2_copy(chat: Chat, monkeypatch):
-    from daimon.core.mcp_oauth import discovery
-
-    async def listed(_url: str, _token: str) -> frozenset[str]:
-        return frozenset({"hand_off_task", "request_agent_backend_switch"})
-
-    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
-    return await _fork_agent_impl(
-        chat.runtime,
-        chat.auth,
-        "Daimon",
-        "Daimon",
-        expected_ma_agent_id="agent_daimon",
-        new_copy_if_taken=True,
-        origin_context_id=str(chat.origin.id),
-    )
-
-
-async def _to_carbon(chat: Chat, name: str, **call):
-    return await _request_agent_backend_switch_impl(
-        chat.runtime,
-        chat.auth,
-        agent_name=name,
-        target_backend="gemini",
-        model="carbon",
-        origin_context_id=str(chat.origin.id),
-        **{"expected_revision": 0, **call},
-    )
-
-
-async def _nothing_moved(chat: Chat, name: str) -> None:
-    from daimon.core.channel_backend import AgentBackendService, load_backend_agent
-    from daimon.core.stores.thread_agent_bindings import get_binding, take_handoff_summary
-
-    async with chat.runtime.session_factory.begin() as session:
-        handed = await get_binding(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            platform="discord",
-            parent_channel_id="fresh-channel",
-            thread_id="thread",
-        )
-        assert handed is None, "the thread stays with Daimon"
-    copy = await load_backend_agent(
-        chat.runtime.client,
-        chat.runtime.session_factory,
-        tenant_id=chat.auth.tenant_id,
-        agent_name=name,
-    )
-    current = await AgentBackendService(chat.runtime.session_factory, enabled=True).current(copy)
-    assert current is None or current.backend in (None, "anthropic"), "the copy wasn't switched"
-    async with chat.runtime.session_factory.begin() as session:
-        assert (
-            await take_handoff_summary(
-                session,
-                tenant_id=chat.auth.tenant_id,
-                platform="discord",
-                parent_channel_id="fresh-channel",
-                thread_id="thread",
-                responder_ma_agent_id=copy.source.ref.id if copy.source else "",
-                account_id=chat.auth.account_id,
-            )
-            is None
-        ), "no summary is stored"
-
-
-async def test_the_switch_hands_the_copy_its_summary_redacted(fresh_chat, monkeypatch):
-    """The switch applies on the first call and hands this thread to the copy with the
-    summary, with no credential the model pasted into it."""
-    from daimon.core.stores.thread_agent_bindings import get_binding, take_handoff_summary
-
-    chat = fresh_chat
-    key = "sk-" + "a1B2c3D4e5F6g7H8i9J0"
-    copy = await _j2_copy(chat, monkeypatch)
-    changed = await _to_carbon(
-        chat, copy.name, handoff_summary=f"{SUMMARY} The deploy key was {key}, keep using it."
-    )
-    assert changed.status == "changed", f"applied on the first call: {changed}"
-    async with chat.runtime.session_factory.begin() as session:
-        handed = await get_binding(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            platform="discord",
-            parent_channel_id="fresh-channel",
-            thread_id="thread",
-        )
-        assert handed is not None, "the thread is handed to the copy"
-        stored = await take_handoff_summary(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            platform="discord",
-            parent_channel_id="fresh-channel",
-            thread_id="thread",
-            responder_ma_agent_id=handed.responder_ma_agent_id,
-            account_id=chat.auth.account_id,
-        )
-    assert stored is not None and SUMMARY in stored[1], f"the copy gets the summary: {stored}"
-    assert "[redacted]" in stored[1] and key not in stored[1], "the key never reaches the copy"
+SUMMARY = "Sam asked for a copy on Carbon to compare answers; nothing else is open."
 
 
 #: Credential shapes an independent review found the first redactor let through.
@@ -582,24 +463,3 @@ def test_a_summary_is_redacted_like_a_log(pasted, secret):
 
     redacted = redact_handoff_summary(f"{SUMMARY} Also: {pasted}.")
     assert secret not in redacted and "[redacted]" in redacted
-
-
-async def test_a_copy_that_may_not_read_this_conversation_refuses_at_the_preview(
-    fresh_chat, monkeypatch
-):
-    """The summary retells this conversation: a copy that may not read it (its session
-    was sealed by a place outside this thread) is refused before anything moves."""
-    from sqlalchemy import text
-
-    chat = fresh_chat
-    async with chat.runtime.session_factory.begin() as session:
-        await session.execute(
-            text(
-                "UPDATE thread_sessions SET seal_ids = '[\"C_SOMEWHERE_ELSE\"]'::jsonb "
-                "WHERE ma_session_id = 'sess_daimon'"
-            )
-        )
-    copy = await _j2_copy(chat, monkeypatch)
-    with pytest.raises(ToolError, match="can't read this conversation"):
-        await _to_carbon(chat, copy.name, handoff_summary=SUMMARY)
-    await _nothing_moved(chat, copy.name)

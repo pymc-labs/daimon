@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -37,6 +37,7 @@ from daimon.core.session_snapshot import (
     token_scope_identity,
     token_scope_parts,
 )
+from daimon.core.who_answers import starts_over
 
 type ChangeReason = Literal[
     "agent_identity",
@@ -66,6 +67,12 @@ type ChangeReason = Literal[
     "delivery_unknown",
     "provider_turn_paused",
 ]
+
+#: A turn never runs on a conversation that differs from it in one of these, not even while
+#: the replacement waits. Memory has its own two tests: tightening it and leaving a store.
+ISOLATING_REASONS: Final[frozenset[ChangeReason]] = frozenset(
+    {"agent_identity", "budget_channel", "space_binding", "credential_hold"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +176,40 @@ def _without(urls: tuple[str, ...], excluded: tuple[str, ...]) -> tuple[str, ...
     return tuple(url for url in urls if url not in excluded) if excluded else urls
 
 
+def has_writable_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a store it can write: an unknown record may, and a
+    record with no store has none."""
+    if recorded is None:
+        return True
+    return not recorded.memory_read_only and (
+        recorded.memory_store_id is not None or recorded.personal_memory_store_id is not None
+    )
+
+
+def has_writable_shared_memory(recorded: SessionSnapshot | None) -> bool:
+    """Whether the session may hold a shared store it can write: an unknown record may."""
+    if recorded is None:
+        return True
+    return (
+        recorded.memory_scope is None
+        and recorded.memory_store_id is not None
+        and not (recorded.shared_memory_read_only or recorded.memory_read_only)
+    )
+
+
+def adoptable(recorded: SessionSnapshot | None, *, scope: str | None, hold: str | None) -> bool:
+    """Whether a turn may take over a conversation another turn made, without preparing it:
+    only one that holds no store, in the turn's own memory scope and under its own credential
+    hold. An unknown record may differ in any of them."""
+    return (
+        recorded is not None
+        and recorded.memory_store_id is None
+        and recorded.personal_memory_store_id is None
+        and recorded.memory_scope == scope
+        and recorded.mcp_hold == hold
+    )
+
+
 def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
     return desired.shared_memory_read_only and (
         recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)
@@ -181,7 +222,10 @@ def identity_change_reasons(
     """Every identity-axis field that differs, in a fixed, user-facing order."""
     excluded = () if now is None else valid_unavailable_repo_urls(recorded, now=now)
     checks: tuple[tuple[bool, ChangeReason], ...] = (
-        (recorded.ma_agent_id != desired.ma_agent_id, "agent_identity"),
+        (
+            starts_over(recorded.ma_agent_id, desired.ma_agent_id),
+            "agent_identity",
+        ),
         (
             recorded.model_id != desired.model_id
             or recorded.model_speed != desired.model_speed
@@ -219,9 +263,8 @@ def identity_change_reasons(
         ),
         (
             # A session running without the caller's personal store keeps
-            # running: adding it is no reason to end a live conversation, and
-            # the caller's next new session mounts it. One that has a store
-            # and should now have another (or none) is replaced, because a
+            # running: no conversation is given a memory store. One that has a
+            # store and should now have another (or none) is replaced, because a
             # stale personal mount is the one memory difference that could
             # expose a person's memory where it no longer belongs.
             recorded.personal_memory_store_id is not None

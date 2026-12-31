@@ -80,6 +80,8 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.routing import Route
 
+from .harness import exact_answer, marked_twin
+
 #: A send whose session carries no provenance stamp.
 NO_PROVENANCE = SessionProvenance(grant=None, channel_id=None, account_id=None)
 
@@ -1372,6 +1374,38 @@ async def test_unknown_server_and_bad_credentials_never_reach_a_server(
         (401, ((b"content-length", b"0"),), ()),
     ], "each relay refusal returns its exact answer"
     assert upstream.requests == [], "nothing was forwarded"
+
+
+async def test_a_content_free_credential_is_no_credential_here(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mail-deciding step's mark makes a session's relay credential as good as a forged
+    one: nothing is forwarded, and an unknown server's refusal names no tenant."""
+    reported: list[OpsEvent] = []
+    monkeypatch.setattr(
+        identity_relay, "report_ops_event", lambda sm, event, *, logged: reported.append(event)
+    )
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    upstream = _Upstream()
+    async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+
+        async def ping(bearer: str, server: str = "tools") -> httpx.Response:
+            return await client.post(
+                f"/mcp-identity/{server}",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"authorization": f"Bearer {bearer}"},
+            )
+
+        bearers = (marked_twin(token, SECRET), "not-a-token", token)
+        marked, invalid = await ping(bearers[0]), await ping(bearers[1])
+        assert upstream.requests == [], "no refused request is forwarded"
+        unmarked = await ping(token)
+        unknown = [await ping(bearer, "other") for bearer in bearers]
+    assert exact_answer(marked) == exact_answer(invalid) == (401, [(b"content-length", b"0")], b"")
+    assert (unmarked.status_code, len(upstream.requests)) == (200, 1)
+    assert [answer.status_code for answer in unknown] == [404, 404, 404]
+    assert [event.tenant_id for event in reported] == [None, None, person.tenant_id]
 
 
 async def test_unreachable_server_is_a_bad_gateway_and_a_full_pool_a_retry(

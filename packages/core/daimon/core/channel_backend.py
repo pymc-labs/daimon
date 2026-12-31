@@ -376,6 +376,8 @@ async def answering_agent(
     channel_id: str,
     thread_id: str | None,
     default: DeploymentDefault,
+    caller_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> AnsweringAgent | None:
     """The agent that answers here, read locally as admission picks it: the thread's
     private copy or responder, else a Daimon record the name holds, else the name's own
@@ -384,24 +386,25 @@ async def answering_agent(
     from daimon.core.defaults.owned import owned_scope
     from daimon.core.ma_resolver import named_record
     from daimon.core.scope import ScopeContext
+    from daimon.core.stores.answering import requester_fields, resolve_asking_person
     from daimon.core.stores.scoped_config_read import resolve
-    from daimon.core.stores.thread_agent_bindings import get_binding
     from daimon.core.stores.thread_models import named_thread_consent
 
     async with sessionmaker() as session:
-        binding = (
-            await get_binding(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                parent_channel_id=channel_id,
-                thread_id=thread_id,
-            )
-            if thread_id is not None
+        person = (
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=caller_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
+            if caller_id is not None
             else None
         )
-        if binding is not None and binding.kind == "owner" and not binding.deleted:
-            return AnsweringAgent.of(tenant_id, binding.responder_ma_agent_id)
         try:
             config = await resolve(
                 session,
@@ -410,6 +413,7 @@ async def answering_agent(
                     channel_id=channel_id,
                     platform=platform,
                     thread_id=thread_id,
+                    **requester_fields(person),
                 ),
                 default=default,
             )

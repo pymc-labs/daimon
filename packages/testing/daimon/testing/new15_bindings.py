@@ -150,6 +150,7 @@ class New15Bindings:
         try:
             admitted = await admit(
                 self.deps,
+                event_role_ids=None,
                 origin="chat",
                 tenant_id=uuid.UUID(self.scope.tenant_id),
                 requester_org=RequesterOrg.HOST,

@@ -38,6 +38,9 @@ from anthropic.types.beta.session_create_params import Resource
 from anthropic.types.beta.sessions.beta_managed_agents_agent_message_event import (
     BetaManagedAgentsAgentMessageEvent,
 )
+from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource import (
+    BetaManagedAgentsMemoryStoreResource,
+)
 from anthropic.types.beta.sessions.beta_managed_agents_session_end_turn import (
     BetaManagedAgentsSessionEndTurn,
 )
@@ -78,13 +81,19 @@ from daimon.core.stores import usage_events
 from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.agent_memory_stores import (
-    get_memory_store_id,
-    get_personal_memory_store_id,
+    clear_memory_store,
+    clear_personal_memory_store,
+    insert_channel_memory_store,
     insert_memory_store,
+    insert_personal_memory_store,
 )
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, ThreadSessionRow
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.pending_carry_overs import (
+    get_pending_carry_over,
+    record_pending_carry_over,
+)
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.core.stores.thread_session_lineage import request_fresh_start
@@ -104,7 +113,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import DmSourceSealedError, SessionBusyError
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
@@ -120,6 +129,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import (
     FakeSessionsState,
+    SessionResource,
     make_fake_sessions_handler,
     session_turn_sse,
 )
@@ -250,7 +260,6 @@ class _Transport:
         self.fail_message = "boom"
         # A skill id the provider refuses to resolve on any create that sends it.
         self.refuse_skill: str | None = None
-        self.fail_shared_memory_create = False
         self.retrieve_error: int | None = None
         # Extra transport handlers, tried after the recorder and before the stock fakes.
         self.extra_handlers: list[Any] = []
@@ -286,18 +295,6 @@ class _Transport:
                 and path.count("/") == 3
             ):
                 self.updates.append(json.loads(request.content))
-            if (
-                self.fail_shared_memory_create
-                and (request.method, path) == ("POST", "/v1/memory_stores")
-                and not json.loads(request.content)["name"].startswith("personal ")
-            ):
-                return httpx.Response(
-                    400,
-                    json={
-                        "type": "error",
-                        "error": {"type": "invalid_request_error", "message": "outage"},
-                    },
-                )
             if self.refuse_skill is not None and (request.method, path) == ("POST", "/v1/sessions"):
                 agent = json.loads(request.content)["agent"]
                 sent = agent.get("skills", []) if isinstance(agent, dict) else []
@@ -424,6 +421,49 @@ def _session_gate(transport: _Transport, session_id: str) -> tuple[bool, str, li
 
 
 _GATED = (True, "always_ask", ["always_ask"])
+
+
+async def test_bind_session_refuses_mail_terms_without_a_backend_revision(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.prepare import bind_session
+    from daimon.core.workflows.spec import AgentNode
+    from daimon.core.workflows.step_session_terms import for_step
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    admission = _admission(account=account)
+    assert admission.backend_revision is None
+    node = AgentNode(
+        kind="agent",
+        instructions="Decide mail",
+        tools=["daimon-mcp/lead_intake_decide", "daimon-mcp/lead_intake_read_source"],
+    )
+    terms = for_step(node, run_id=uuid.uuid4(), step_id=uuid.uuid4(), execution_id=uuid.uuid4())
+    assert terms is not None
+    transport = _Transport()
+    _register(transport.state, admission.agent)
+    deps = _deps(db_session_factory, transport)
+    try:
+        with pytest.raises(AdmissionDenied) as refused:
+            await bind_session(
+                deps,
+                admission,
+                tenant_id=tenant.id,
+                platform="discord",
+                external_user_id="user-1",
+                thread_id="thread-1",
+                session_account_id=account.id,
+                reuse_existing=False,
+                session_terms=terms,
+            )
+        assert refused.value.reason == "backend_unsupported"
+        assert ("POST", "/v1/sessions") not in transport.calls
+    finally:
+        await deps.anthropic.close()
 
 
 async def test_a_tool_safety_session_is_not_drifted_on_its_next_turn(
@@ -794,12 +834,56 @@ async def test_a_held_turn_never_shares_a_session_with_an_unheld_one(
     assert isinstance(other, PreparedTurn)
     assert other.ma_session_id != first.ma_session_id
     assert other.continuity.state == "replaced"
-    # The hold also moves the memory: a held turn mounts its channel's store alone.
-    assert other.continuity.applied == (
-        ("memory_store", "credential_hold", "memory_scope")
-        if first_held
-        else ("memory_store", "personal_memory_store", "credential_hold", "memory_scope")
+    assert other.continuity.applied == ("credential_hold", "memory_scope")
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param({}, {"client": True}, id="member-then-client"),
+        pytest.param({"client": True}, {}, id="client-then-member"),
+        pytest.param({}, {"relay": True}, id="plain-then-relay"),
+        pytest.param({"relay": True}, {}, id="relay-then-plain"),
+    ],
+)
+async def test_a_turn_never_runs_under_another_hold_of_its_own_channel(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    before: dict[str, bool],
+    after: dict[str, bool],
+    active: bool,
+) -> None:
+    """Both holds share one memory scope, so only the credential tells them apart: the
+    session is replaced, and while it still runs the turn waits, never deferred onto it."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    plain = _admission(account=account)
+    first = await _prepare(
+        deps, replace(plain, hold=replace(_HELD, **before)), tenant=tenant, account=account
     )
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    if active:
+        async with db_session_factory.begin() as session:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+
+    second = await _prepare(
+        deps, replace(plain, hold=replace(_HELD, **after)), tenant=tenant, account=account
+    )
+
+    if active:
+        assert isinstance(second, PreparationBusy)
+        assert second.pending_reasons == ("credential_hold",)
+        assert transport.creates == 1
+    else:
+        assert isinstance(second, PreparedTurn)
+        assert not second.reused and second.ma_session_id != first.ma_session_id
+        assert second.continuity.applied == ("credential_hold",)
 
 
 async def test_a_compatible_session_is_reused_without_touching_ma(
@@ -1837,7 +1921,6 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
         space_binding="north" if space_change else None,
     )
     assert isinstance(first, PreparedTurn)
-    assert _mounted_stores(transport, first)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
     async with db_session_factory() as session, session.begin():
@@ -1869,8 +1952,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
 
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "starting over means a new session"
-    if workspace:
-        assert not _mounted_stores(transport, second), "no store or its instructions"
+    assert not _mounted_stores(transport, second), "no store or its instructions"
     again = await _prepare(deps, current, tenant=tenant, account=account, transfer=_transfer)
     assert isinstance(again, PreparedTurn)
     assert again.reused and again.ma_session_id == second.ma_session_id
@@ -1881,7 +1963,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     assert retired.status == "retired", "a fresh start retires the old row, it is not superseded"
     assert retired.fresh_start_requested_at is None, "the request is cleared once honoured"
     assert second.continuity.applied == (), "a fresh start is not a configuration change"
-    assert second.continuity.crossed_space is space_change
+    assert second.continuity.clean_start is space_change
 
 
 async def _released_openai(
@@ -2306,6 +2388,65 @@ async def test_a_failed_replacement_backs_off_and_leaves_the_old_session_live(
     assert transport.creates == creates_after_failure + 1, (
         "once the backoff expires the replacement is attempted again"
     )
+
+
+@pytest.mark.parametrize("second_try", ["busy", "sealed", "fails"])
+async def test_a_deferred_retry_leaves_no_backoff_and_a_second_failure_doubles_it(
+    second_try: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On separate connections, as in production: a shared one would roll the retry's
+    own writes back with the preparation lock when the deferral raises."""
+    async with committing_sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+    transport = _Transport()
+    deps = _deps(committing_sessionmaker, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    moved = _admission(account=account, agent=_agent(model_id="claude-opus-5"))
+    _register(transport.state, moved.agent)
+    due = _NOW + timedelta(minutes=2)
+
+    async def attempt(now: datetime) -> Any:
+        return await _prepare(deps, moved, tenant=tenant, account=account, now=now)
+
+    transport.fail_session_create = True
+    failed = await attempt(_NOW)
+    assert isinstance(failed, PreparationFailure) and failed.stage == "create"
+    assert transport.creates == 2
+
+    if second_try == "fails":
+        assert isinstance(await attempt(due), PreparationFailure)
+        assert transport.creates == 3, "the first failure was waited out in two minutes"
+        refused = await attempt(due)
+        assert isinstance(refused, PreparationFailure)
+        assert refused.retry_after == due + timedelta(minutes=4)
+        assert transport.creates == 3
+        return
+
+    deferral = (
+        SessionBusyError(pending_reasons=("seal",), retry_after=due)
+        if second_try == "busy"
+        else DmSourceSealedError("a source was sealed")
+    )
+
+    async def deferred(*args: Any, **kwargs: Any) -> Any:
+        raise deferral
+
+    transport.fail_session_create = False
+    with monkeypatch.context() as patched:
+        patched.setitem(globals(), "_OPS", replace(_OPS, create_fresh=deferred))
+        with pytest.raises(type(deferral)):
+            await attempt(due)
+    assert transport.creates == 2
+
+    prepared = await attempt(due)
+    assert isinstance(prepared, PreparedTurn), prepared
+    assert prepared.ma_session_id != first.ma_session_id
+    assert prepared.continuity.applied == ("model",)
+    assert transport.creates == 3
 
 
 async def test_a_replacement_for_a_deleted_channel_skill_names_it_instead_of_retrying(
@@ -2804,7 +2945,7 @@ async def test_retired_github_key_session_starts_fresh_without_its_env_mount(
     assert old is not None and old.status == "retired"
 
 
-async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace_alone(
+async def test_a_responder_change_without_a_handoff_binding_starts_a_fresh_workspace(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -2819,17 +2960,60 @@ async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace
     other = _agent(agent_id="ag_other")
     _register(transport.state, other)
 
-    with pytest.raises(SessionAgentMismatch):
-        await _prepare(
-            deps, _admission(account=account, agent=other), tenant=tenant, account=account
-        )
-
-    row = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert row is not None and row.ma_session_id == first.ma_session_id, (
-        "one agent's workspace is not another's to take over"
+    second = await _prepare(
+        deps, _admission(account=account, agent=other), tenant=tenant, account=account
     )
+
+    assert isinstance(second, PreparedTurn)
+    assert second.ma_session_id != first.ma_session_id
+    assert second.continuity.state == "replaced"
+    assert second.continuity.transfer_kind is None
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None and row.ma_session_id == second.ma_session_id
     assert row.status == "live"
-    assert transport.creates == 1
+    assert transport.creates == 2
+
+
+async def test_an_unsent_claude_predecessors_framing_stays_with_its_responder(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.turn.run import _with_pending_carry_over  # pyright: ignore[reportPrivateUsage]
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await record_pending_carry_over(
+            session,
+            tenant_id=tenant.id,
+            session_id=first.ma_session_id,
+            account_id=account.id,
+            agent_id=first.admission.agent.id,
+            space_binding=first.space_binding,
+            user_prefix="PRIVATE UNSENT FRAMING",
+            system_blocks=(),
+        )
+    other = _agent(agent_id="ag_other")
+    _register(transport.state, other)
+    second = await _prepare(
+        deps, _admission(account=account, agent=other), tenant=tenant, account=account
+    )
+    assert isinstance(second, PreparedTurn)
+    restored, waits = await _with_pending_carry_over(deps, second, tenant_id=tenant.id)
+    assert not waits and not restored.continuity.user_prefix
+    assert restored.continuity.clean_start
+    async with db_session_factory() as session:
+        assert (
+            await get_pending_carry_over(
+                session, tenant_id=tenant.id, session_id=first.ma_session_id
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize("space_change", [False, True])
@@ -2873,7 +3057,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     assert handed.ma_session_id != first.ma_session_id, "under the new agent's own session"
     assert handed.continuity.state == "replaced"
     assert handed.continuity.applied == ("agent_identity",)
-    assert handed.continuity.crossed_space is space_change
+    assert handed.continuity.clean_start, "a different responder starts without private work"
     superseded = await get_thread_session_by_id(db_session, id=old_row.id)
     assert superseded is not None and superseded.status == "superseded"
     assert await _count_live_rows(db_session_factory, tenant=tenant, account=account) == 1
@@ -3062,6 +3246,13 @@ async def test_tightening_memory_access_never_runs_the_writable_session(
     admission = _admission(account=account)
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_shared", personal_id=None
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id="memstore_shared", personal_id=None
+        )
     row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert row is not None
     if active:
@@ -3088,7 +3279,8 @@ async def test_tightening_memory_access_never_runs_the_writable_session(
         assert second.continuity.applied == (() if fresh_start else ("memory_access",))
         current = await _live_row(db_session_factory, tenant=tenant, account=account)
         assert current is not None and current.effective_config is not None
-        assert current.effective_config.memory_read_only
+        assert current.effective_config.memory_store_id is None
+        assert _mounted_stores(transport, second) == []
         third = await _prepare(deps, restricted, tenant=tenant, account=account)
         assert isinstance(third, PreparedTurn)
         assert third.ma_session_id == second.ma_session_id
@@ -3104,7 +3296,6 @@ async def test_existing_private_chat_tightens_shared_memory_at_most_once(
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
-    transport.fail_shared_memory_create = memory == "shared-unavailable"
     deps = _deps(db_session_factory, transport)
     admission = _admission(account=account)
     if memory == "shared-only":
@@ -3112,20 +3303,22 @@ async def test_existing_private_chat_tightens_shared_memory_at_most_once(
     if memory == "shared-off":
         admission = _with_features(admission, memory_shared="off")
     scope = "dm:private-chat"
-    # Create the pre-deployment resources in the same slot without the new mount policy.
     old = await _prepare(deps, admission, tenant=tenant, account=account, thread_id=scope)
     assert isinstance(old, PreparedTurn)
+    shared_id = "memstore_shared" if memory in ("both", "shared-only") else None
+    personal_id = None if memory == "shared-only" else "memstore_personal"
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, old, shared_id=shared_id, personal_id=personal_id
+        )
+        await _insert_memory_pointers(
+            session,
+            tenant=tenant,
+            account=account,
+            shared_id="memstore_shared" if memory != "shared-off" else None,
+            personal_id=personal_id,
+        )
     assert all(mount.access == "read_write" for mount in _mounted_stores(transport, old))
-    if memory == "shared-unavailable":
-        assert old.snapshot is not None and old.snapshot.memory_store_id is None
-        # A store becomes available after this session failed to mount it.
-        async with db_session_factory.begin() as session:
-            await insert_memory_store(
-                session,
-                tenant_id=tenant.id,
-                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=admission.agent.id),
-                memory_store_id="memstore_recovered",
-            )
 
     async def forbidden_checkpoint(**kwargs: Any) -> Any:
         pytest.fail("the predecessor must not execute a checkpoint with writable shared memory")
@@ -3144,22 +3337,370 @@ async def test_existing_private_chat_tightens_shared_memory_at_most_once(
         assert next_turn.ma_session_id != old.ma_session_id
         assert next_turn.continuity.applied == ("memory_access",)
         assert next_turn.continuity.transfer_kind is None
-        assert next_turn.snapshot is not None and next_turn.snapshot.shared_memory_read_only
-        shared_id = next_turn.snapshot.memory_store_id
-        personal_id = next_turn.snapshot.personal_memory_store_id
-        mounts = {
-            mount.memory_store_id: mount.access for mount in _mounted_stores(transport, next_turn)
-        }
-        assert shared_id is not None and mounts[shared_id] == "read_only"
-        if memory == "both":
-            assert personal_id is not None and mounts[personal_id] == "read_write"
+        assert next_turn.admission.private_dm_id == scope
+        assert _mounted_stores(transport, next_turn) == []
     else:
         assert next_turn.ma_session_id == old.ma_session_id
+        (personal,) = _mounted_stores(transport, next_turn)
+        assert personal.memory_store_id == "memstore_personal"
+        assert personal.access == "read_write"
 
     third = await _prepare(deps, private, tenant=tenant, account=account, thread_id=scope)
     assert isinstance(third, PreparedTurn)
     assert third.ma_session_id == next_turn.ma_session_id
     assert transport.creates == (2 if memory in ("both", "shared-only") else 1)
+
+
+@pytest.mark.parametrize("place", ["dm", "web"])
+async def test_an_unknown_session_never_serves_a_private_chat_while_its_turn_runs(
+    place: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A row with no snapshot, whose session cannot be read, may hold a writable shared store."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = NULL, budget_channel_id = '' "
+                "WHERE id = :id"
+            ),
+            {"id": first.mapping_id},
+        )
+        await mark_turn_active(
+            session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+        )
+    transport.retrieve_error = 400
+    private = (
+        replace(admission, private_dm_id="dm:private-chat")
+        if place == "dm"
+        else replace(admission, origin_channel_id="web:person")
+    )
+    assert not private.memory_read_only and private.hold is None
+    before = len(transport.calls)
+
+    second = await _prepare(deps, private, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparationBusy)
+    assert second.pending_reasons == ("memory_access",)
+    assert transport.creates == 1
+    assert [call for call in transport.calls[before:] if call[0] != "GET"] == []
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+@pytest.mark.parametrize(
+    ("place", "reasons", "mcp_hold"),
+    [
+        ("held-channel", ("credential_hold",), "slack:C-SYN-1:member"),
+        ("held-shared-thread", ("credential_hold",), None),
+        ("relay-without-hold", ("memory_access",), None),
+    ],
+    ids=["held-channel", "held-shared-thread", "relay-without-hold"],
+)
+async def test_a_turn_never_runs_on_an_unknown_session_it_replaces(
+    place: str,
+    reasons: tuple[str, ...],
+    mcp_hold: str | None,
+    active: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A row with no snapshot, whose session cannot be read, may differ from the turn in
+    anything: the turn waits while it runs, and gets a fresh session once it is idle."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    unreadable: list[bool] = []
+
+    async def fail_one_read(request: httpx.Request) -> None:
+        reads = request.method == "GET" and request.url.path.startswith("/v1/sessions/")
+        transport.retrieve_error = 400 if reads and unreadable and unreadable.pop() else None
+
+    transport.before_request = fail_one_read
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = NULL, budget_channel_id = '' "
+                "WHERE id = :id"
+            ),
+            {"id": first.mapping_id},
+        )
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+    turn = {
+        "held-channel": replace(admission, hold=_HELD),
+        "held-shared-thread": replace(admission, hold=_HELD, shared_owner=account.id),
+        "relay-without-hold": replace(admission, relay_scoped=True),
+    }[place]
+    unreadable.append(True)
+    before = len(transport.calls)
+
+    async def forbidden_checkpoint(**kwargs: Any) -> Any:
+        pytest.fail("an unknown session must not execute a checkpoint")
+
+    second = await _prepare(
+        deps, turn, tenant=tenant, account=account, transfer=forbidden_checkpoint
+    )
+
+    assert unreadable == [], "the provider read failed"
+    if active:
+        assert isinstance(second, PreparationBusy), second
+        assert second.pending_reasons == reasons
+        assert transport.creates == 1
+        assert [call for call in transport.calls[before:] if call[0] != "GET"] == []
+        return
+    assert isinstance(second, PreparedTurn)
+    assert not second.reused and second.ma_session_id != first.ma_session_id
+    assert second.continuity == ContinuityOutcome(
+        state="replaced", applied=reasons, predecessor_session_id=first.ma_session_id
+    ), "no transcript, files or prefix; only the id of the replaced session"
+    assert second.snapshot is not None and second.snapshot.mcp_hold == mcp_hold
+    old = await get_thread_session_by_id(db_session, id=first.mapping_id)
+    assert old is not None and old.status == "superseded"
+
+
+@pytest.mark.parametrize(
+    ("change", "reasons"),
+    [
+        ("hold", ("credential_hold", "session_active")),
+        ("model", ("model", "session_active")),
+    ],
+    ids=["hold", "model"],
+)
+async def test_a_replacement_the_provider_still_runs_is_refused_with_its_own_reasons(
+    change: str,
+    reasons: tuple[str, ...],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """No turn is marked on the row, but the provider says the session still runs."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    member = replace(_admission(account=account), hold=_HELD)
+    first = await _prepare(deps, member, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    sessions = transport.state.sessions
+    sessions[first.ma_session_id] = sessions[first.ma_session_id].model_copy(
+        update={"status": "running"}
+    )
+    changed = (
+        replace(member, hold=replace(_HELD, client=True))
+        if change == "hold"
+        else replace(member, agent=_agent(model_id="claude-opus-5"))
+    )
+    _register(transport.state, changed.agent)
+
+    with pytest.raises(SessionBusyError) as busy:
+        await _prepare(deps, changed, tenant=tenant, account=account)
+
+    assert busy.value.pending_reasons == reasons
+    assert transport.creates == 1
+    live = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert live is not None and live.ma_session_id == first.ma_session_id
+
+
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+async def test_a_private_handoff_never_runs_the_old_agents_writable_shared_store(
+    active: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    successor_agent = _agent(agent_id="ag_successor")
+    _register(transport.state, successor_agent)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_shared", personal_id=None
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id="memstore_shared", personal_id=None
+        )
+        await insert_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_successor"),
+            memory_store_id="memstore_successor",
+        )
+        binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+    checkpointed: list[str] = []
+
+    async def transfer(**kwargs: Any) -> PreparedReplacement:
+        checkpointed.append(kwargs["old_session_id"])
+        return _prepared_replacement(user_prefix="old work")
+
+    handed = await _prepare(
+        deps,
+        replace(
+            _admission(account=account, agent=successor_agent, thread_binding_id=binding.id),
+            private_dm_id="dm:private-chat",
+        ),
+        tenant=tenant,
+        account=account,
+        transfer=transfer,
+    )
+
+    assert checkpointed == [], "a checkpoint runs the old session, which can write shared memory"
+    if active:
+        assert isinstance(handed, PreparationBusy)
+        assert handed.pending_reasons == ("agent_identity",)
+        assert transport.creates == 1
+        return
+    assert isinstance(handed, PreparedTurn)
+    assert not handed.reused and handed.ma_session_id != first.ma_session_id
+    assert handed.continuity.state == "replaced"
+    assert handed.continuity.applied == ("agent_identity",)
+    assert handed.continuity.transfer_kind is None
+    assert "old work" not in handed.continuity.user_prefix
+    assert _mounted_stores(transport, handed) == []
+
+
+@pytest.mark.parametrize("handed_over", [False, True], ids=["same-agent", "handoff"])
+@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
+async def test_a_held_places_session_never_runs_for_an_unheld_private_chat(
+    active: bool,
+    handed_over: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Its store is the channel's, so leaving the held place is what guards it."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(
+        deps, replace(_admission(account=account), hold=_HELD), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn) and first.mapping_id is not None
+    admission = _admission(account=account)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_channel", personal_id=None
+        )
+        await insert_channel_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+            platform=_HELD.platform,
+            channel_id=_HELD.channel_id,
+            memory_store_id="memstore_channel",
+        )
+        if handed_over:
+            successor_agent = _agent(agent_id="ag_successor")
+            _register(transport.state, successor_agent)
+            binding = await _binding(session, tenant_id=tenant.id, parent_channel_id="channel-1")
+            admission = _admission(
+                account=account, agent=successor_agent, thread_binding_id=binding.id
+            )
+        if active:
+            await mark_turn_active(
+                session, id=first.mapping_id, active_turn_message_id="in-flight", now=_NOW
+            )
+
+    async def forbidden_checkpoint(**kwargs: Any) -> Any:
+        pytest.fail("a held place's session must not run for a private chat")
+
+    second = await _prepare(
+        deps,
+        replace(admission, private_dm_id="dm:private-chat"),
+        tenant=tenant,
+        account=account,
+        transfer=forbidden_checkpoint,
+    )
+
+    reasons = (
+        ("agent_identity",) if handed_over else ("memory_store", "credential_hold", "memory_scope")
+    )
+    if active:
+        assert isinstance(second, PreparationBusy)
+        assert second.pending_reasons == reasons
+        assert transport.creates == 1
+    else:
+        assert isinstance(second, PreparedTurn)
+        assert second.ma_session_id != first.ma_session_id
+        assert second.continuity.applied == reasons
+        assert second.continuity.transfer_kind is None
+        assert _mounted_stores(transport, second) == []
+
+
+@pytest.mark.parametrize("memory", ["none", "read-only-shared", "held-channel"])
+async def test_a_private_chat_keeps_a_session_that_cannot_write_shared_memory(
+    memory: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    admission = replace(_admission(account=account), private_dm_id="dm:private-chat")
+    if memory == "held-channel":
+        admission = replace(admission, hold=_HELD)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        if memory == "held-channel":
+            await insert_channel_memory_store(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+                platform=_HELD.platform,
+                channel_id=_HELD.channel_id,
+                memory_store_id="memstore_1",
+            )
+        else:
+            await _insert_memory_pointers(
+                session, tenant=tenant, account=account, shared_id="memstore_1", personal_id=None
+            )
+        if memory != "none":
+            await _seed_legacy_memory(
+                session,
+                transport,
+                first,
+                shared_id="memstore_1",
+                personal_id=None,
+                read_only=memory == "read-only-shared",
+            )
+
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparedTurn)
+    assert second.reused and second.ma_session_id == first.ma_session_id
+    assert second.continuity == ContinuityOutcome()
+    assert transport.creates == 1
+    assert [(m.memory_store_id, m.access) for m in _mounted_stores(transport, second)] == {
+        "none": [],
+        "read-only-shared": [("memstore_1", "read_only")],
+        "held-channel": [("memstore_1", "read_write")],
+    }[memory]
 
 
 async def _repoint_shared_store(
@@ -3206,6 +3747,13 @@ async def test_leaving_a_memory_store_carries_nothing_and_never_reruns_the_old_s
     )
     first = await _prepare(deps, first_admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_shared", personal_id=None
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id="memstore_shared", personal_id=None
+        )
     row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert row is not None
     if active:
@@ -3229,9 +3777,7 @@ async def test_leaving_a_memory_store_carries_nothing_and_never_reruns_the_old_s
         assert isinstance(second, PreparedTurn)
         assert second.ma_session_id != first.ma_session_id
         assert reason in second.continuity.applied
-        mounted = transport.state.sessions[second.ma_session_id].resources
-        stores = [r for r in mounted if r.type == "memory_store"]
-        assert [getattr(r, "memory_store_id", None) for r in stores][:1] == ["memstore_elsewhere"]
+        assert _mounted_stores(transport, second) == []
 
 
 @pytest.mark.parametrize(
@@ -3307,7 +3853,7 @@ def test_only_a_mounted_store_that_changes_is_a_memory_boundary(
         "open-slack-dm",
     ],
 )
-async def test_admission_origin_controls_the_actual_memory_mount(
+async def test_admission_origin_controls_restriction_without_mounting_memory(
     sealed: bool,
     is_dm: bool,
     dm_read_only: bool,
@@ -3367,17 +3913,11 @@ async def test_admission_origin_controls_the_actual_memory_mount(
         thread_id="thread-1",
         session_account_id=admission.account_id,
     )
-    assert fresh.snapshot.memory_store_id is not None
-    assert fresh.snapshot.memory_read_only is expected
+    assert admission.memory_read_only is expected
+    assert fresh.snapshot.memory_store_id is None
+    assert fresh.snapshot.personal_memory_store_id is None
     observed = await deps.anthropic.beta.sessions.retrieve(fresh.ma_session_id)
-    mounts = {r.memory_store_id: r.access for r in observed.resources if r.type == "memory_store"}
-    assert fresh.snapshot.personal_memory_store_id is not None
-    assert mounts[fresh.snapshot.memory_store_id] == (
-        "read_only" if expected or is_dm else "read_write"
-    )
-    assert mounts[fresh.snapshot.personal_memory_store_id] == (
-        "read_only" if expected else "read_write"
-    )
+    assert [r for r in observed.resources if r.type == "memory_store"] == []
 
 
 async def test_restricted_turn_replaces_a_missing_legacy_session_safely(
@@ -3402,7 +3942,10 @@ async def test_restricted_turn_replaces_a_missing_legacy_session_safely(
     assert prepared.ma_session_id != legacy.ma_session_id
     row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert row is not None and row.effective_config is not None
-    assert row.effective_config.memory_read_only
+    assert prepared.admission.memory_read_only
+    assert row.effective_config.memory_store_id is None
+    assert row.effective_config.personal_memory_store_id is None
+    assert _mounted_stores(transport, prepared) == []
 
 
 # --- the seal a successor inherits -------------------------------------------
@@ -3723,18 +4266,16 @@ async def _admit_next(admission_deps: TurnDeps, tenant: TenantRow) -> Admission:
 
 
 @pytest.mark.parametrize(
-    ("old_seal", "carried"),
-    [("vault", True), ("vault-elsewhere", False)],
+    "old_seal",
+    ["vault", "vault-elsewhere"],
     ids=["inside-the-seal", "outside-the-seal"],
 )
 async def test_a_handoff_carries_the_old_work_only_to_an_agent_inside_its_seal(
     old_seal: str,
-    carried: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The old session ran under `old_seal`; the new agent runs in thread-1 under vault.
-    Its transcript reaches the new agent only when the new agent could read it there."""
+    """A new agent gets no predecessor transcript, even inside the same seal."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -3771,13 +4312,9 @@ async def test_a_handoff_carries_the_old_work_only_to_an_agent_inside_its_seal(
 
     assert isinstance(handed, PreparedTurn)
     assert handed.continuity.state == "replaced"
-    if carried:
-        assert calls == [first.ma_session_id]
-        assert handed.continuity.transfer_kind == "transcript"
-    else:
-        assert calls == [], "nothing from outside the new agent's seal is built or carried"
-        assert handed.continuity.transfer_kind is None
-        assert handed.continuity.user_prefix == ""
+    assert calls == [], "the old agent's transcript is never carried"
+    assert handed.continuity.transfer_kind is None
+    assert handed.continuity.user_prefix == ""
 
 
 async def _handoff_policy(factory, tenant_id, value):
@@ -3803,6 +4340,18 @@ async def test_replacement_retries_when_source_status_is_unavailable(
     admission = _admission(account=account)
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    if reason == "memory_access":
+        async with db_session_factory.begin() as session:
+            await _seed_legacy_memory(
+                session, transport, first, shared_id="memstore_shared", personal_id=None
+            )
+            await _insert_memory_pointers(
+                session,
+                tenant=tenant,
+                account=account,
+                shared_id="memstore_shared",
+                personal_id=None,
+            )
     changed = (
         replace(admission, agent=_agent(model_id="claude-opus-5"))
         if reason == "model"
@@ -4635,53 +5184,13 @@ async def test_turn_queued_behind_long_replacements_waits_then_runs(
         await engine.dispose()
 
 
-async def test_chat_sessions_in_one_thread_each_mount_only_their_callers_personal_store(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    alice = await make_account(db_session, tenant=tenant)
-    bob = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-
-    prepared = {}
-    for account in (alice, bob):
-        turn = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
-        assert isinstance(turn, PreparedTurn)
-        prepared[account.id] = turn
-
-    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_agent().id)
-    async with db_session_factory() as session:
-        shared = await get_memory_store_id(session, tenant_id=tenant.id, agent_id=agent_uuid)
-        personal = {
-            account.id: await get_personal_memory_store_id(
-                session, tenant_id=tenant.id, agent_id=agent_uuid, account_id=account.id
-            )
-            for account in (alice, bob)
-        }
-    for account in (alice, bob):
-        session_id = prepared[account.id].ma_session_id
-        mounted = {
-            r.memory_store_id
-            for r in transport.state.sessions[session_id].resources
-            if r.type == "memory_store"
-        }
-        assert mounted == {shared, personal[account.id]}, "own store and the shared one, only"
-        row = await _live_row(db_session_factory, tenant=tenant, account=account)
-        assert row is not None and row.effective_config is not None
-        assert row.effective_config.memory_store_id == shared
-        assert row.effective_config.personal_memory_store_id == personal[account.id]
-
-
 async def test_a_session_from_before_personal_memory_is_reused_not_replaced(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """Deploying personal memory must not end live conversations. A session
     recorded without a personal store keeps running, with no MA call, even once
-    the caller has one; only a new session mounts it."""
+    the caller has one."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -4699,6 +5208,10 @@ async def test_a_session_from_before_personal_memory_is_reused_not_replaced(
             ),
             {"id": first.mapping_id},
         )
+    async with db_session_factory.begin() as session:
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id=None, personal_id="memstore_personal"
+        )
     before = len(transport.calls)
 
     second = await _prepare(deps, admission, tenant=tenant, account=account)
@@ -4715,19 +5228,25 @@ async def test_a_writable_personal_only_mount_is_not_reused_for_a_read_only_turn
     db_session_factory: async_sessionmaker[AsyncSession],
     active: bool,
 ) -> None:
-    """The shared store failed to provision, so the session holds only the caller's
-    writable personal store. Once the caller's turn must be read-only (a seal, or
+    """The old session holds only the caller's writable personal store.
+    Once the caller's turn must be read-only (a seal, or
     the DM policy), an idle session is replaced and an active one refuses the
     turn, exactly as for a writable shared mount."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
-    transport.fail_shared_memory_create = True
     deps = _deps(db_session_factory, transport)
     admission = _admission(account=account)
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id=None, personal_id="memstore_personal"
+        )
+        await _insert_memory_pointers(
+            session, tenant=tenant, account=account, shared_id=None, personal_id="memstore_personal"
+        )
     mounted = transport.state.sessions[first.ma_session_id].resources
     assert [r.access for r in mounted if r.type == "memory_store"] == ["read_write"]
     if active:
@@ -4744,17 +5263,14 @@ async def test_a_writable_personal_only_mount_is_not_reused_for_a_read_only_turn
         assert isinstance(second, PreparationBusy), "never run it on writable personal memory"
     else:
         assert isinstance(second, PreparedTurn) and second.ma_session_id != first.ma_session_id
-        fresh = transport.state.sessions[second.ma_session_id].resources
-        assert [r.access for r in fresh if r.type == "memory_store"] == ["read_only"]
+        assert _mounted_stores(transport, second) == []
 
 
-async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
+async def test_changed_room_agent_starts_a_fresh_conversation_in_place(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The channel now answers with research-bot. Before the switch every turn in
-    the old thread is refused; after it the next turn runs as research-bot in the
-    same thread, with the old work handed over, and the old session is closed."""
+    """The next turn uses the new room agent without carrying the old workspace."""
     tenant, transport, deps, admission_deps, first = await _changed_channel_agent(
         db_session, db_session_factory
     )
@@ -4762,11 +5278,8 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
 
     stuck = await _admit_next(admission_deps, tenant)
     assert stuck.agent.id == "ag_research"
-    with pytest.raises(SessionAgentMismatch):
-        await _prepare(deps, stuck, tenant=tenant, account=account)
-
     outcome = await _click_hand_over(admission_deps, tenant)
-    assert outcome.switched, outcome.text
+    assert not outcome.switched and "Daimon picks the agent now." in outcome.text
 
     carried: list[str] = []
 
@@ -4776,7 +5289,7 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
 
     handed = await _prepare(
         deps,
-        await _admit_next(admission_deps, tenant),
+        stuck,
         tenant=tenant,
         account=account,
         transfer=_transfer,
@@ -4785,7 +5298,20 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
     assert handed.admission.agent.id == "ag_research", "the thread now answers as research-bot"
     assert transport.state.sessions[handed.ma_session_id].agent.id == "ag_research"
     assert handed.continuity.state == "replaced"
-    assert carried == [first.ma_session_id], "the old conversation was handed over"
+    assert carried == [], "the new agent cannot receive the old conversation"
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    async with db_session_factory.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            agent_id="ag_research",
+            since=_NOW,
+        )
+    assert notices == [RESPONDER_CHANGED_NOTICE]
     assert first.mapping_id is not None
     old = await get_thread_session_by_id(db_session, id=first.mapping_id)
     assert old is not None and old.status == "superseded", "the old session is closed"
@@ -4798,7 +5324,78 @@ async def test_a_member_hands_the_thread_to_the_channels_new_agent_in_place(
     assert again.ma_session_id == handed.ma_session_id, "later messages stay with research-bot"
 
 
-async def test_a_sealed_thread_handed_over_keeps_its_seal_and_read_only_memory(
+async def test_deleted_agents_model_pick_sends_no_fallback_to_its_replacement(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.stores.thread_models import (
+        delete_consents_for_agent,
+        get_thread_model_agent,
+        set_thread_model,
+    )
+    from daimon.core.turn.agent_notices import RESPONDER_CHANGED_NOTICE
+
+    tenant, _, deps, admission_deps, first = await _changed_channel_agent(
+        db_session, db_session_factory
+    )
+    former_owner = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=first.admission.agent.id)
+    async with db_session_factory.begin() as session:
+        await set_thread_model(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            model="gpt-6-luna",
+            provider="openai",
+            agent_id=former_owner,
+        )
+        await delete_consents_for_agent(session, agent_id=former_owner)
+        assert (
+            await get_thread_model_agent(
+                session, tenant_id=tenant.id, platform="discord", thread_id="thread-1"
+            )
+            == former_owner
+        )
+    account = await _account_of(db_session_factory, first.admission.account_id)
+    next_turn = await _admit_next(admission_deps, tenant)
+    assert next_turn.agent.id == "ag_research" and not next_turn.model_fell_back
+
+    async def _transfer(**_kwargs: Any) -> PreparedReplacement:
+        return _prepared_replacement(user_prefix="<previous_session>...</previous_session>")
+
+    changed = await _prepare(deps, next_turn, tenant=tenant, account=account, transfer=_transfer)
+    assert isinstance(changed, PreparedTurn) and changed.ma_session_id != first.ma_session_id
+    async with db_session_factory.begin() as session:
+        notices = await take_agent_notices(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-1",
+            agent_id="ag_research",
+            since=_NOW,
+        )
+    assert notices == [RESPONDER_CHANGED_NOTICE]
+    again = await _prepare(
+        deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
+    )
+    assert isinstance(again, PreparedTurn) and again.ma_session_id == changed.ma_session_id
+    async with db_session_factory.begin() as session:
+        assert (
+            await take_agent_notices(
+                session,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                agent_id="ag_research",
+                since=_NOW,
+            )
+            == []
+        )
+
+
+async def test_a_sealed_thread_handed_over_keeps_its_seal(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -4808,7 +5405,7 @@ async def test_a_sealed_thread_handed_over_keeps_its_seal_and_read_only_memory(
     account = await _account_of(db_session_factory, first.admission.account_id)
     assert _sealed_stamp(transport, first.ma_session_id) == "channel-1"
 
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
 
     handed = await _prepare(
         deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
@@ -4819,8 +5416,7 @@ async def test_a_sealed_thread_handed_over_keeps_its_seal_and_read_only_memory(
         "the new session carries the thread's seal ids"
     )
     observed = await deps.anthropic.beta.sessions.retrieve(handed.ma_session_id)
-    memory = next(r for r in observed.resources if r.type == "memory_store")
-    assert memory.access == "read_only", "research-bot's memory is read-only in a sealed thread"
+    assert [r for r in observed.resources if r.type == "memory_store"] == []
 
 
 async def test_old_session_cannot_be_written_after_successor_exists(db_session, db_session_factory):
@@ -4887,17 +5483,10 @@ async def test_inherited_sealed_transcript_keeps_read_only_memory_after_unseal(
     )
     new = await deps.anthropic.beta.sessions.retrieve(handed.ma_session_id)
     old = await deps.anthropic.beta.sessions.retrieve(first.ma_session_id)
-    # Shared and personal mounts alike: a sealed origin keeps both read-only.
-    assert [r.access for r in old.resources if r.type == "memory_store"] == [
-        "read_only",
-        "read_only",
-    ]
+    assert [r for r in old.resources if r.type == "memory_store"] == []
     assert _sealed_stamp(transport, handed.ma_session_id) == "channel-1"
     assert handed.admission.memory_read_only
-    new_memory = [r.access for r in new.resources if r.type == "memory_store"]
-    assert new_memory == ["read_only", "read_only"], (
-        "sealed content is carried into the new agent with writable shared memory"
-    )
+    assert [r for r in new.resources if r.type == "memory_store"] == []
 
 
 async def test_unseal_during_preparation_retains_inherited_memory_restriction(
@@ -4911,7 +5500,7 @@ async def test_unseal_during_preparation_retains_inherited_memory_restriction(
     )
     account = await _account_of(factory, first.admission.account_id)
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     queued = await _admit_next(admission_deps, tenant)
     assert not queued.memory_read_only
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy(sealed_channel_ids=("channel-1",)))
@@ -4940,11 +5529,7 @@ async def test_unseal_during_preparation_retains_inherited_memory_restriction(
     assert isinstance(successor, PreparedTurn)
     assert _sealed_stamp(transport, successor.ma_session_id) == "channel-1"
     assert successor.admission.memory_read_only
-    assert [
-        r.access
-        for r in transport.state.sessions[successor.ma_session_id].resources
-        if r.type == "memory_store"
-    ] == ["read_only", "read_only"]
+    assert _mounted_stores(transport, successor) == []
 
 
 async def test_prepared_turn_cannot_resume_retired_session(
@@ -5038,7 +5623,7 @@ async def test_failed_handoff_create_keeps_predecessor_writable(db_session, db_c
         db_session, factory
     )
     account = await _account_of(factory, first.admission.account_id)
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     transport.fail_session_create = True
     result = await _prepare(
         deps, await _admit_next(admission_deps, tenant), tenant=tenant, account=account
@@ -5059,7 +5644,7 @@ async def test_create_fence_rechecks_inherited_seals(db_session, db_committing_e
     )
     account = await _account_of(factory, first.admission.account_id)
     await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     original = prepare_module.agent_key_file
     stamped = False
 
@@ -5099,11 +5684,7 @@ async def test_create_fence_rechecks_inherited_seals(db_session, db_committing_e
         {"channel-1", "thread-1"}
     )
     assert successor.admission.memory_read_only
-    assert [
-        r.access
-        for r in transport.state.sessions[successor.ma_session_id].resources
-        if r.type == "memory_store"
-    ] == ["read_only", "read_only"]
+    assert _mounted_stores(transport, successor) == []
 
 
 async def test_handoff_waits_for_an_inflight_handle_send(
@@ -5128,7 +5709,7 @@ async def test_handoff_waits_for_an_inflight_handle_send(
         db_session, factory
     )
     account = await _account_of(factory, first.admission.account_id)
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     router = MARouter()
     router.add_agent_list(first.admission.agent)
     router.add_agent(first.admission.agent)
@@ -5222,7 +5803,7 @@ async def _review_replacement(db, factory, *, sealed=False, lift=False):
     account = await _account_of(factory, first.admission.account_id)
     if lift:
         await _handoff_policy(factory, tenant.id, TenantAccessPolicy())
-    assert (await _click_hand_over(admission_deps, tenant)).switched
+    assert not (await _click_hand_over(admission_deps, tenant)).switched
     transfers = []
 
     async def carry(**kw):
@@ -5237,6 +5818,7 @@ async def _review_replacement(db, factory, *, sealed=False, lift=False):
         transfer=carry,
     )
     assert isinstance(handed, PreparedTurn)
+    assert transfers == [], "replacement must not carry the former agent's transcript"
     return tenant, transport, deps, admission_deps, first, handed, transfers
 
 
@@ -5278,6 +5860,7 @@ async def test_a_conversations_model_choice_is_frozen_kept_and_dropped_by_replac
         platform="discord",
         thread_id="thread-1",
         choice="opus",
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
     )
     second = await _prepare(deps, await admitted(), tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)
@@ -5346,81 +5929,6 @@ async def _bound_store_ids(
         }
 
 
-async def test_a_held_turn_mounts_its_channel_store_and_no_personal_one(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-
-    prepared = await _prepare(
-        deps, replace(_admission(account=account), hold=_HELD), tenant=tenant, account=account
-    )
-
-    assert isinstance(prepared, PreparedTurn)
-    bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-    assert bound["shared"] == [] and bound["personal"] == [], (
-        "a held session provisions neither the agent-wide nor a personal store"
-    )
-    (mounted,) = _mounted_stores(transport, prepared)
-    assert [mounted.memory_store_id] == bound["channel"]
-    assert mounted.access == "read_write"
-    assert "including people from another organisation" in (mounted.instructions or "")
-
-
-async def test_an_unheld_turn_mounts_the_agent_wide_and_personal_stores_never_a_channels(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-
-    prepared = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
-
-    assert isinstance(prepared, PreparedTurn)
-    bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-    assert bound["channel"] == []
-    assert sorted(m.memory_store_id for m in _mounted_stores(transport, prepared)) == sorted(
-        [*bound["shared"], *bound["personal"]]
-    )
-    assert len(bound["shared"]) == 1 and len(bound["personal"]) == 1
-
-
-async def test_two_held_channels_get_different_stores(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-    other = TurnHold(platform="slack", channel_id="C-SYN-2", client=False)
-
-    ids = []
-    for thread, hold in (("thread-1", _HELD), ("thread-2", other)):
-        prepared = await _prepare(
-            deps,
-            replace(_admission(account=account), hold=hold),
-            tenant=tenant,
-            account=account,
-            thread_id=thread,
-        )
-        assert isinstance(prepared, PreparedTurn)
-        ids.append(_mounted_stores(transport, prepared)[0].memory_store_id)
-
-    assert ids[0] != ids[1]
-    assert sorted(ids) == sorted(
-        (await _bound_store_ids(db_session_factory, tenant=tenant))["channel"]
-    )
-
-
 async def test_a_channel_store_session_is_reused_on_the_next_held_turn(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -5430,10 +5938,27 @@ async def test_a_channel_store_session_is_reused_on_the_next_held_turn(
     await db_session.commit()
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
-    admission = replace(_admission(account=account), hold=_HELD)
+    admission = replace(_admission(account=account), hold=_HELD, memory_read_only=True)
 
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await insert_channel_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=admission.agent.id),
+            platform=_HELD.platform,
+            channel_id=_HELD.channel_id,
+            memory_store_id="memstore_channel",
+        )
+        await _seed_legacy_memory(
+            session,
+            transport,
+            first,
+            shared_id="memstore_channel",
+            personal_id=None,
+            read_only=True,
+        )
     creates = transport.creates
     second = await _prepare(deps, admission, tenant=tenant, account=account)
 
@@ -5441,6 +5966,9 @@ async def test_a_channel_store_session_is_reused_on_the_next_held_turn(
     assert second.ma_session_id == first.ma_session_id and second.reused
     assert second.continuity == ContinuityOutcome(), "a channel-store session is not churned"
     assert transport.creates == creates
+    (mount,) = _mounted_stores(transport, second)
+    assert mount.memory_store_id == "memstore_channel"
+    assert mount.access == "read_only"
 
 
 @pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
@@ -5459,6 +5987,17 @@ async def test_a_channel_turning_shared_replaces_its_agent_wide_session_without_
     deps = _deps(db_session_factory, transport)
     first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session, transport, first, shared_id="memstore_shared", personal_id="memstore_personal"
+        )
+        await _insert_memory_pointers(
+            session,
+            tenant=tenant,
+            account=account,
+            shared_id="memstore_shared",
+            personal_id="memstore_personal",
+        )
     row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert row is not None
     if active:
@@ -5484,16 +6023,14 @@ async def test_a_channel_turning_shared_replaces_its_agent_wide_session_without_
         assert isinstance(second, PreparedTurn)
         assert second.ma_session_id != first.ma_session_id
         assert {"memory_store", "personal_memory_store"} <= set(second.continuity.applied)
-        bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-        assert [m.memory_store_id for m in _mounted_stores(transport, second)] == bound["channel"]
+        assert "memory_scope" in second.continuity.applied
+        assert _mounted_stores(transport, second) == []
 
 
-async def test_a_shared_thread_in_a_held_place_mounts_the_channel_store(
+async def test_a_shared_thread_records_the_held_place_without_memory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A shared thread's session has no caller (and so no credential to hold), but
-    its memory is still the place's."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -5504,34 +6041,32 @@ async def test_a_shared_thread_in_a_held_place_mounts_the_channel_store(
     prepared = await _prepare(deps, admission, tenant=tenant, account=account)
 
     assert isinstance(prepared, PreparedTurn)
-    bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-    assert bound["shared"] == [] and bound["personal"] == []
-    assert [m.memory_store_id for m in _mounted_stores(transport, prepared)] == bound["channel"]
+    assert prepared.snapshot is not None
+    assert prepared.snapshot.memory_scope == "channel:slack:C-SYN-1"
+    assert _mounted_stores(transport, prepared) == []
 
 
 _OTHER_HELD = TurnHold(platform="slack", channel_id="C-SYN-2", client=False)
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "carried"),
+    ("before", "after"),
     [
-        (None, _HELD, False),
-        (_HELD, None, False),
-        (_HELD, _OTHER_HELD, False),
-        (_HELD, _HELD, True),
-        (None, None, True),
+        (None, _HELD),
+        (_HELD, None),
+        (_HELD, _OTHER_HELD),
+        (_HELD, _HELD),
+        (None, None),
     ],
     ids=["entering", "leaving", "other-held-channel", "same-held-channel", "unheld"],
 )
 async def test_a_handoff_carries_nothing_across_the_isolation_boundary(
     before: TurnHold | None,
     after: TurnHold | None,
-    carried: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A permitted handoff still carries the old work to a new agent on the same
-    side of memory isolation, and nothing into, out of or between held places."""
+    """Changing agents never carries old work across any memory boundary."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -5564,21 +6099,19 @@ async def test_a_handoff_carries_nothing_across_the_isolation_boundary(
 
     assert isinstance(handed, PreparedTurn)
     assert handed.continuity.state == "replaced"
-    assert calls == ([first.ma_session_id] if carried else [])
+    assert calls == []
 
 
-async def test_a_held_place_whose_store_never_provisioned_still_has_its_scope(
+async def test_a_held_place_without_a_store_still_has_its_scope(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """With the channel store down nothing mounts, so no store id tells two held
-    places apart. The recorded scope does: the same place reuses its session,
-    another place replaces it with nothing carried over."""
+    """The same held place reuses its session. Another place replaces it
+    with nothing carried over."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     transport = _Transport()
-    transport.fail_shared_memory_create = True
     deps = _deps(db_session_factory, transport)
 
     async def prepare(hold: TurnHold | None) -> Any:
@@ -5646,6 +6179,166 @@ def test_an_unscoped_snapshot_serialises_without_a_scope() -> None:
 _NO_MEMORY = {"memory_personal": "off", "memory_shared": "off", "memory_channel": "off"}
 
 
+async def _insert_memory_pointers(
+    session: AsyncSession,
+    *,
+    tenant: TenantRow,
+    account: AccountRow,
+    shared_id: str | None,
+    personal_id: str | None,
+) -> None:
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID)
+    if shared_id is not None:
+        await insert_memory_store(
+            session, tenant_id=tenant.id, agent_id=agent_id, memory_store_id=shared_id
+        )
+    if personal_id is not None:
+        await insert_personal_memory_store(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            account_id=account.id,
+            memory_store_id=personal_id,
+        )
+
+
+async def _seed_legacy_memory(
+    session: AsyncSession,
+    transport: _Transport,
+    first: PreparedTurn,
+    *,
+    shared_id: str | None,
+    personal_id: str | None,
+    read_only: bool = False,
+    identity_features: tuple[tuple[str, str], ...] | None = None,
+) -> None:
+    """Give the saved row and remote session the same historical mounts."""
+    assert first.mapping_id is not None and first.snapshot is not None
+    snapshot = first.snapshot.model_copy(
+        update={
+            "memory_store_id": shared_id,
+            "personal_memory_store_id": personal_id,
+            "memory_read_only": read_only,
+            "identity_features": (
+                first.snapshot.identity_features if identity_features is None else identity_features
+            ),
+        }
+    )
+    await session.execute(
+        text(
+            "UPDATE thread_sessions SET effective_config = CAST(:snapshot AS jsonb) WHERE id = :id"
+        ),
+        {"id": first.mapping_id, "snapshot": snapshot.model_dump_json()},
+    )
+    mounts = [
+        BetaManagedAgentsMemoryStoreResource(
+            type="memory_store",
+            memory_store_id=store_id,
+            access="read_only" if read_only else "read_write",
+        )
+        for store_id in (shared_id, personal_id)
+        if store_id is not None
+    ]
+    remote = transport.state.sessions[first.ma_session_id]
+    resources: list[SessionResource] = [
+        *(resource for resource in remote.resources if resource.type != "memory_store"),
+        *mounts,
+    ]
+    transport.state.resources[first.ma_session_id] = resources
+    transport.state.sessions[first.ma_session_id] = remote.model_copy(
+        update={"resources": resources}
+    )
+
+
+@pytest.mark.parametrize(
+    ("shared_id", "personal_id", "shared_pointer", "personal_pointer", "replace_reason"),
+    [
+        ("memstore_1", None, "memstore_1", None, None),
+        ("memstore_1", None, None, None, "memory_store"),
+        (None, "memstore_p", None, None, "personal_memory_store"),
+        (None, None, "memstore_1", "memstore_p", None),
+    ],
+    ids=["kept-shared", "deleted-shared", "deleted-personal", "no-store"],
+)
+async def test_a_conversation_keeps_its_store_but_none_gains_one(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    shared_id: str | None,
+    personal_id: str | None,
+    shared_pointer: str | None,
+    personal_pointer: str | None,
+    replace_reason: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    admission = _admission(account=account)
+    creates: list[dict[str, Any]] = []
+
+    def capture_create(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            creates.append(json.loads(request.content))
+        raise NotHandled
+
+    transport.extra_handlers.append(capture_create)
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(
+        deps, _with_features(admission, **_NO_MEMORY), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn)
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session,
+            transport,
+            first,
+            shared_id=shared_id,
+            personal_id=personal_id,
+            identity_features=(
+                ("memory_shared", "on"),
+                ("memory_personal", "on"),
+                ("memory_channel", "on"),
+            ),
+        )
+        await _insert_memory_pointers(
+            session,
+            tenant=tenant,
+            account=account,
+            shared_id=shared_pointer or shared_id,
+            personal_id=personal_pointer or personal_id,
+        )
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=admission.agent.id)
+        if replace_reason == "memory_store":
+            await clear_memory_store(session, tenant_id=tenant.id, agent_id=agent_id)
+        if replace_reason == "personal_memory_store":
+            await clear_personal_memory_store(
+                session, tenant_id=tenant.id, agent_id=agent_id, account_id=account.id
+            )
+
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(second, PreparedTurn)
+    if replace_reason is None:
+        assert second.reused and second.ma_session_id == first.ma_session_id
+        assert second.continuity.applied == ()
+        assert [mount.memory_store_id for mount in _mounted_stores(transport, second)] == (
+            ["memstore_1"] if shared_id is not None else []
+        )
+        if shared_id is None:
+            third = await _prepare(deps, admission, tenant=tenant, account=account)
+            assert isinstance(third, PreparedTurn)
+            assert third.reused and third.ma_session_id == first.ma_session_id
+            assert third.continuity.applied == ()
+    else:
+        assert not second.reused and second.ma_session_id != first.ma_session_id
+        assert second.continuity.applied == (replace_reason,)
+        _, replacement = creates
+        assert [r for r in replacement.get("resources", []) if r["type"] == "memory_store"] == []
+        row = await _live_row(db_session_factory, tenant=tenant, account=account)
+        assert row is not None and row.effective_config is not None
+        assert row.effective_config.memory_store_id is None
+        assert row.effective_config.personal_memory_store_id is None
+
+
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
 @pytest.mark.parametrize("snapshot_state", ["saved", "null"])
 @pytest.mark.parametrize("locked", [True, False], ids=["locked-off", "not-locked"])
@@ -5678,10 +6371,41 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     )
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
-    assert len(_mounted_stores(transport, first)) == 1
+    assert _mounted_stores(transport, first) == []
     assert first.snapshot is not None
     assert SessionIdentity.frozen(first.snapshot.identity_features).on(f"memory_{kind}")
     assert first.mapping_id is not None
+    # An older conversation: its record, the provider's session and its pointer row name a store.
+    async with db_session_factory.begin() as session:
+        await _seed_legacy_memory(
+            session,
+            transport,
+            first,
+            shared_id=None if kind == "personal" else "memstore_old",
+            personal_id="memstore_old" if kind == "personal" else None,
+        )
+        if kind == "channel":
+            await insert_channel_memory_store(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID),
+                platform=_HELD.platform,
+                channel_id=_HELD.channel_id,
+                memory_store_id="memstore_old",
+            )
+        else:
+            await _insert_memory_pointers(
+                session,
+                tenant=tenant,
+                account=account,
+                shared_id="memstore_old" if kind == "shared" else None,
+                personal_id="memstore_old" if kind == "personal" else None,
+            )
+    assert (await _bound_store_ids(db_session_factory, tenant=tenant))[kind] == ["memstore_old"]
+    kept = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(kept, PreparedTurn)
+    assert kept.reused and kept.ma_session_id == first.ma_session_id
+    assert [m.memory_store_id for m in _mounted_stores(transport, kept)] == ["memstore_old"]
 
     table = {
         "shared": "agent_memory_store",
@@ -5714,14 +6438,10 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
     second = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "the deleted binding replaces the session"
-    assert len(transport.paths("POST", "/v1/memory_stores")) - before_creates == (
-        0 if locked else 1
-    )
+    assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates == 0
     bound = await _bound_store_ids(db_session_factory, tenant=tenant)
-    assert len(bound[kind]) == (0 if locked else 1)
-    if locked:
-        assert all(not ids for ids in bound.values())
-        assert _mounted_stores(transport, second) == []
+    assert all(not ids for ids in bound.values())
+    assert _mounted_stores(transport, second) == []
 
     async def answer(prepared: PreparedTurn, message: str) -> None:
         transport.state.stream_scripts[prepared.ma_session_id] = [
@@ -5753,14 +6473,13 @@ async def test_deleted_memory_pointer_is_not_recreated_under_a_deployment_lock(
         )
 
     await answer(second, "second")
-    if locked:
-        third = await _prepare_message(deps, second, tenant=tenant, account=account)
-        assert third.ma_session_id == second.ma_session_id and third.reused
-        await answer(third, "third")
-        assert len(transport.paths("POST", "/v1/memory_stores")) == before_creates
-        assert all(
-            not ids for ids in (await _bound_store_ids(db_session_factory, tenant=tenant)).values()
-        )
+    third = await _prepare_message(deps, second, tenant=tenant, account=account)
+    assert third.ma_session_id == second.ma_session_id and third.reused
+    await answer(third, "third")
+    assert len(transport.paths("POST", "/v1/memory_stores")) == 0
+    assert all(
+        not ids for ids in (await _bound_store_ids(db_session_factory, tenant=tenant)).values()
+    )
 
 
 async def test_a_relay_agents_channel_turns_never_reuse_a_session_or_carry_work(
@@ -5902,11 +6621,8 @@ async def test_a_handoff_carries_nothing_out_of_or_into_a_relay_agents_turn(
     handed = await _prepare(deps, new, tenant=tenant, account=account, transfer=_transfer)
 
     assert isinstance(handed, PreparedTurn) and handed.continuity.state == "replaced"
-    if direction == "neither":
-        assert calls == [first.ma_session_id]
-    else:
-        assert calls == []
-        assert handed.continuity.transfer_kind is None and handed.continuity.user_prefix == ""
+    assert calls == []
+    assert handed.continuity.transfer_kind is None and handed.continuity.user_prefix == ""
 
 
 @pytest.mark.parametrize("change", ["servers", "hold"])
@@ -5956,10 +6672,11 @@ async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_
         return now_contained
 
     monkeypatch.setattr(prepare_module, "reauthorize", contained)
-    with pytest.raises(SessionBusyError):
+    with pytest.raises(SessionBusyError) as busy:
         await prepare_module._decide_reuse_again(  # pyright: ignore[reportPrivateUsage]
             deps, reused, now=lambda: datetime.now(UTC)
         )
+    assert busy.value.pending_reasons == ("audience",)
 
     async def unchanged(_deps: object, admission: object) -> object:
         return admission
@@ -6570,7 +7287,11 @@ async def test_claude_carries_from_another_provider_only_into_a_continued_thread
         thread=slot.thread,
         provider="openai",
         profile="openai.persistent_workspace",
-        native_refs={"session": "old-session", "account_scope": "scope-1"},
+        native_refs={
+            "session": "old-session",
+            "account_scope": "scope-1",
+            "answers": admission.agent.id,
+        },
         generation=1,
         config_revision=0,
         legacy_account_id=str(account_id),
@@ -6622,7 +7343,7 @@ async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
 
 
 def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
-    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    state = ContinuityOutcome(state="replaced", clean_start=True).session_state()
     assert state.lost == (
         "earlier conversation",
         "tool results",

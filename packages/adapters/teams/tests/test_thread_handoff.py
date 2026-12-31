@@ -17,6 +17,7 @@ from daimon.adapters.teams.thread_handoff import VERB
 from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicUnconfigured
+from daimon.core.continuity.messages import ACCESS_CHANGED_REASONS
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
@@ -24,17 +25,15 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_notices import take_agent_notices
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.core.thread_handoff import HANDOVER_FALLBACK_SEED, handover_seed
-from daimon.core.turn.agent_notices import HANDED_OVER_NOTICE
-from daimon.core.turn.errors import SessionAgentMismatch
+from daimon.core.thread_handoff import handover_seed
+from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
-    AAD_OBJECT_ID,
     CHANNEL_ID,
     CONVERSATION_ID,
     ENTRA_TENANT_ID,
@@ -45,7 +44,6 @@ from .conftest import (
     bot_token,
     build_teams_runtime,
     make_card_action,
-    make_channel_activity,
     make_inbound,
     patched_admission,
     post_activity,
@@ -159,91 +157,34 @@ async def test_the_responder_changed_notice_offers_hand_over(
     assert f'"verb": "{VERB}"' in notice, "the button routes to the hand-over handler"
 
 
-async def test_a_click_hands_the_thread_to_the_channels_agent(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
-) -> None:
-    answer, responder = await _hand_over(db_session_factory, teams_api_fake)
-
-    assert _OFFER in json.dumps(answer), "the offer keeps its words"
-    assert "handed this conversation over" not in json.dumps(answer), "Daimon posts no success line"
-    assert '"verb"' not in json.dumps(answer), "the replaced card loses its button"
-    assert responder == "ag_research", "later messages go to research-bot"
-    async with db_session_factory.begin() as session:
-        notices = await take_agent_notices(
-            session,
-            tenant_id=TENANT,
-            platform="teams",
-            thread_id=THREAD_ID,
-            agent_id="ag_research",
-            since=datetime.now(UTC) - timedelta(hours=1),
-        )
-    assert notices == [HANDED_OVER_NOTICE], "research-bot hears of the hand-over instead"
-
-
-async def test_a_refused_click_answers_privately_and_writes_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
-) -> None:
-    answer, responder = await _hand_over(
-        db_session_factory,
-        teams_api_fake,
-        policy=TenantAccessPolicy(protected_channel_ids=(CHANNEL_ID,)),
-    )
-
-    assert "Nothing was changed" in json.dumps(answer), "only the clicker is told why"
-    assert responder is None, "no binding was written"
-    async with db_session_factory.begin() as session:
-        notices = await take_agent_notices(
-            session,
-            tenant_id=TENANT,
-            platform="teams",
-            thread_id=THREAD_ID,
-            agent_id="ag_research",
-            since=datetime.now(UTC) - timedelta(hours=1),
-        )
-    assert notices == [], "a refused click tells the agent nothing"
-
-
-async def test_a_click_in_a_1_1_chat_hands_over_the_chat(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
-) -> None:
-    answer, responder = await _hand_over(
-        db_session_factory,
-        teams_api_fake,
-        click=make_card_action(VERB, "hand_over", agent="ag_research"),
-        channel_id=CONVERSATION_ID,
-        thread_id=CONVERSATION_ID,
-    )
-
-    assert responder == "ag_research", "the chat itself is the conversation handed over"
-    assert "being sent to research-bot" in json.dumps(answer), "a card with no offer: a pop-up"
-
-
-@pytest.mark.parametrize("latest", [None, "yes", "research-bot"])
-async def test_a_click_with_nothing_to_resend_tells_the_agent_of_the_hand_over_once(
+@pytest.mark.parametrize("personal,protected", [(False, False), (False, True), (True, False)])
+async def test_a_switch_click_explains_the_rule_and_writes_nothing(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
-    latest: str | None,
+    personal: bool,
+    protected: bool,
 ) -> None:
-    """The notice is the one carrier: the resent turn in front of it says nothing of it."""
-    received: list[TeamsInbound] = []
-    _, responder = await _hand_over(
-        db_session_factory, teams_api_fake, latest=latest, received=received
+    answer, responder = await _hand_over(
+        db_session_factory,
+        teams_api_fake,
+        click=make_card_action(VERB, "hand_over", agent="ag_research") if personal else None,
+        channel_id=CONVERSATION_ID if personal else CHANNEL_ID,
+        thread_id=CONVERSATION_ID if personal else THREAD_ID,
+        policy=TenantAccessPolicy(protected_channel_ids=(CHANNEL_ID,)) if protected else None,
     )
 
-    assert responder == "ag_research"
-    (resent,) = received
-    assert resent.text == HANDOVER_FALLBACK_SEED
-    assert "hand" not in resent.text.lower(), "the resent turn does not restate the notice"
+    assert answer["value"] == "Daimon picks the agent now."
+    assert responder is None
     async with db_session_factory.begin() as session:
         notices = await take_agent_notices(
             session,
             tenant_id=TENANT,
             platform="teams",
-            thread_id=THREAD_ID,
+            thread_id=CONVERSATION_ID if personal else THREAD_ID,
             agent_id="ag_research",
             since=datetime.now(UTC) - timedelta(hours=1),
         )
-    assert notices == [HANDED_OVER_NOTICE], "research-bot hears of it once, from the notice"
+    assert notices == []
 
 
 async def test_a_channel_click_without_its_notice_writes_nothing(
@@ -316,6 +257,65 @@ async def test_a_previous_agent_whose_record_is_gone_still_gets_the_notice(
     assert len(actions) == 1
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            "agent_identity",
+            "Agent takes over from your next message here.\n"
+            "The message I'm working on now finishes with me.",
+        ),
+        *(
+            (
+                reason,
+                "This channel's access settings changed while I was getting ready.\n"
+                "Send your message again and I'll answer under the new settings.",
+            )
+            for reason in sorted(ACCESS_CHANGED_REASONS)
+        ),
+    ],
+    ids=["agent_identity", *sorted(ACCESS_CHANGED_REASONS)],
+)
+async def test_a_busy_refusal_names_a_takeover_only_when_the_agent_changes(
+    db_session_factory: async_sessionmaker[AsyncSession], reason: str, expected: str
+) -> None:
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    busy = SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC))
+    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+        busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT
+    )
+    assert text == expected
+    assert actions == ()
+
+
+@pytest.mark.parametrize("reason", sorted(ACCESS_CHANGED_REASONS))
+async def test_queued_work_refused_for_changed_access_is_not_told_to_send_again(
+    db_session_factory: async_sessionmaker[AsyncSession], reason: str
+) -> None:
+    """Its dispatcher tries queued work again: a second copy from the person would be answered
+    too."""
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    busy = SessionBusyError(pending_reasons=(reason,), retry_after=datetime.now(UTC))
+    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+        busy, ma_agent(name="Agent"), direct_chat=False, tenant_id=TENANT, queued=True
+    )
+    assert text == (
+        "Agent takes over from your next message here.\n"
+        "The message I'm working on now finishes with me."
+    )
+    assert actions == ()
+
+
 async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -362,159 +362,3 @@ async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(
         for _ in range(5):
             await asyncio.sleep(0)
     final.release_controls.assert_awaited_once()
-
-
-@pytest.mark.parametrize("busy,later", [(False, False), (True, False), (False, True), (True, True)])
-async def test_click_and_following_mention_use_normal_ingress_in_order(
-    busy: bool,
-    later: bool,
-    db_nullpool_engine: AsyncEngine,
-    teams_api_fake: TeamsApiFake,
-) -> None:
-    from decimal import Decimal
-
-    from daimon.adapters.teams.reactions import HOURGLASS
-    from daimon.core.stores import tenant_ledger
-    from daimon.core.stores.task_continuations import list_pending_continuations
-    from daimon.core.turn.run import RunOutcome
-    from daimon.core.turn.state import TurnState
-    from daimon.testing.ma import resolved_agent_env_router
-    from daimon.testing.ma_models import ma_environment
-    from mux.testing.drivers.anthropic.ma_models import ma_session
-
-    db_session_factory = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
-    agent = ma_agent(id="ag_research", name="research-bot", tenant_id=TENANT)
-    environment = ma_environment(id="env_handover", name="default", tenant_id=TENANT)
-    router = resolved_agent_env_router(agent, environment)
-    runtime = build_teams_runtime(
-        db_session_factory,
-        anthropic=build_fake_anthropic(router.dispatch),
-        deployment_default=_DEFAULT,
-    )
-    async with db_session_factory.begin() as session:
-        await set_fields(
-            session,
-            scope=ChannelScopeRef(tenant_id=TENANT, channel_id=CHANNEL_ID),
-            tenant_id=TENANT,
-            agent_name="research-bot",
-        )
-        await tenant_ledger.insert_entry(
-            session,
-            tenant_id=TENANT,
-            delta_usd=Decimal("100"),
-            reason="trial",
-            idempotency_key="busy-handover-credit",
-        )
-    started, release = asyncio.Event(), asyncio.Event()
-    order: list[str] = []
-    real_turn = TeamsApp._run_turn
-
-    async def turn(self: TeamsApp, inbound: Any, *args: Any, **kwargs: Any) -> None:
-        if inbound.handover_agent_id is not None:
-            await real_turn(self, inbound, *args, **kwargs)
-        else:
-            order.append(inbound.text)
-            if "running turn" in inbound.text:
-                started.set()
-                await release.wait()
-
-    async def create(*args: Any, **kwargs: Any) -> Any:
-        await kwargs["before_create"]()
-        return ma_session(id="session_handover", agent=agent, environment_id=environment.id)
-
-    async def answer(deps: Any, prepared: Any, **kwargs: Any) -> Any:
-        assert prepared.admission.agent.id == "ag_research"
-        assert "Please finish the analysis." in kwargs["user_message"]
-        order.append("button")
-        if not busy and later:
-            started.set()
-            await release.wait()
-        await kwargs["lifecycle"].on_terminal_success(TurnState())
-        return RunOutcome(
-            state=TurnState(),
-            ma_session_id=prepared.ma_session_id,
-            mapping_id=prepared.mapping_id,
-            recovered=False,
-        )
-
-    with (
-        patch.object(TeamsApp, "_run_turn", turn),
-        patch.object(
-            ThreadReader,
-            "latest_user_message",
-            AsyncMock(return_value="Please finish the analysis."),
-        ),
-        patch("daimon.core.turn.prepare.create_session", side_effect=create),
-        patch.object(app_module, "admit", wraps=app_module.admit) as admitted,
-        patch.object(app_module, "bind_session", wraps=app_module.bind_session) as bound,
-        patch.object(app_module, "run_prepared_turn", side_effect=answer) as ran,
-    ):
-        async with running_service(runtime, teams_api_fake) as service:
-            if busy:
-                await post_activity(
-                    service, make_channel_activity(text="running turn", activity_id="owner")
-                )
-                await asyncio.wait_for(started.wait(), 20)
-            await post_activity(service, _click())
-            await post_activity(service, _click())
-            if busy:
-                async with asyncio.timeout(20):
-                    while not service.turns._pending.get(THREAD_ID):
-                        await asyncio.sleep(0.01)
-                async with asyncio.timeout(20):
-                    while not any(HOURGLASS in request.url for request in teams_api_fake.requests):
-                        await asyncio.sleep(0.01)
-                ran.assert_not_awaited()
-            elif later:
-                await asyncio.wait_for(started.wait(), 20)
-            if later:
-                await post_activity(
-                    service, make_channel_activity(text="Later request.", activity_id="later-human")
-                )
-                async with asyncio.timeout(20):
-                    while not any(
-                        i.text == "Later request."
-                        for i in service.turns._pending.get(THREAD_ID, [])
-                    ):
-                        await asyncio.sleep(0.01)
-            release.set()
-            await asyncio.gather(*list(service.turns._tasks))
-            await settle(service.turns)
-            assert THREAD_ID not in service.turns._processing
-            assert not service.turns._pending.get(THREAD_ID)
-    assert order == (["running turn"] if busy else []) + ["button"] + (
-        ["Later request."] if later else []
-    )
-    admitted.assert_awaited_once()
-    assert admitted.await_args.kwargs["external_user_id"] == AAD_OBJECT_ID
-    bound.assert_awaited_once()
-    ran.assert_awaited_once()
-    async with db_session_factory() as session:
-        assert (
-            await list_pending_continuations(
-                session, tenant_id=TENANT, platform="teams", thread_id=THREAD_ID
-            )
-            == []
-        )
-
-
-async def test_foreign_channel_click_preserves_sender_identity_and_bot_display_name(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
-) -> None:
-    home = "11111111-2222-3333-4444-555555555555"
-    click = _click()
-    sender, recipient = click["from"], click["recipient"]
-    assert isinstance(sender, dict) and isinstance(recipient, dict)
-    sender["tenantId"] = home
-    recipient["name"] = "  Daimon   Preview  "
-    received: list[TeamsInbound] = []
-
-    _, responder = await _hand_over(
-        db_session_factory, teams_api_fake, click=click, received=received
-    )
-
-    assert responder == "ag_research"
-    assert len(received) == 1
-    assert received[0].is_foreign is True
-    assert received[0].home_tenant_id == home
-    assert received[0].bot_name == "Daimon Preview"

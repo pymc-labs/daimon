@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import uuid
@@ -9,11 +10,11 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
+import asyncpg
 import httpx
 import pytest
 from cryptography.fernet import Fernet
@@ -24,6 +25,7 @@ from daimon.core.config import (
     AnthropicSettings,
     CryptoSettings,
     DatabaseSettings,
+    DiscordSettings,
     GithubAppSettings,
     McpSettings,
     Settings,
@@ -39,20 +41,32 @@ from daimon.core.native_admins import AdminAttestationUnavailable
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners, github_access, github_app_installations, github_connect
 from daimon.core.stores.accounts import get_account_with_tenant, set_role
+from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.domain import AccountIdentityRow, Role
+from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.admin_facts import GUILD, MEMBER, OWNER
 from daimon.testing.factories import (
     make_account,
     make_github_app_installation,
     make_platform_principal,
     make_tenant,
+    make_tenant_github_repo,
     mark_principal_foreign,
     set_github_installation_snapshot,
 )
+from daimon.testing.hang_limit import hang_limit
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.sim.discord import DiscordAPI
+from daimon.testing.sim.network import ProviderNetwork
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
+
+from packages.core.tests.test_github_lock_recording import LockEvent, SqlRecorder, _locks
 
 WRITE_INSTALLATION = {
     "metadata": "read",
@@ -112,7 +126,12 @@ class _Editor:
     platform: Literal["discord", "slack"]
 
     async def page(
-        self, *, requester_platform_user_id: str = "editor", status: int = 200
+        self,
+        *,
+        requester_platform_user_id: str = "editor",
+        status: int = 200,
+        operator_issued: bool = False,
+        workspace_wide: bool = False,
     ) -> tuple[dict[str, str], str]:
         async with self.sessionmaker.begin() as session:
             invitation = await github_connect.mint_invitation(
@@ -121,11 +140,11 @@ class _Editor:
                 requester_account_id=self.account_id,
                 requester_label="Admin",
                 requester_platform_user_id=requester_platform_user_id,
-                agent_id=self.agent_id,
-                agent_name="Editor",
-                agent_ma_id="ag_editor",
+                agent_id=None if workspace_wide else self.agent_id,
+                agent_name=None if workspace_wide else "Editor",
+                agent_ma_id=None if workspace_wide else "ag_editor",
                 agent_manager_verified=True,
-                operator_issued=False,
+                operator_issued=operator_issued,
                 origin_platform=self.platform,
             )
         start = await self.browser.get(f"/oauth/github/connect/{invitation}")
@@ -163,19 +182,31 @@ async def _editor(
     *,
     platform: Literal["discord", "slack"] = "discord",
     requester: Literal["admin", "owner", "co_owner", "member"] = "admin",
+    workspace_id: str = "perm-workspace",
+    discord_user_id: str | None = None,
 ) -> AsyncIterator[_Editor]:
-    monkeypatch.setattr(github_connect_flow, "attest_native_admin", AsyncMock(return_value=True))
+    if discord_user_id is None:
+        monkeypatch.setattr(
+            github_connect_flow, "attest_native_admin", AsyncMock(return_value=True)
+        )
+    else:
+        assert platform == "discord"
+        workspace_id = GUILD
     tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_editor")
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(
-            session, id=tenant_id, workspace_id="perm-workspace", platform=platform
+            session, id=tenant_id, workspace_id=workspace_id, platform=platform
         )
         account = await make_account(session, tenant=tenant, id=account_id)
         if requester == "admin":
             await set_role(session, account_id, Role.ADMIN)
         await make_platform_principal(
-            session, platform=platform, external_id="editor", tenant=tenant, account=account
+            session,
+            platform=platform,
+            external_id=discord_user_id or "editor",
+            tenant=tenant,
+            account=account,
         )
         if requester == "owner":
             await agent_owners.set_owner(
@@ -207,6 +238,8 @@ async def _editor(
             return httpx.Response(204)
         if path == "/user":
             return httpx.Response(200, json={"id": 17})
+        if path.startswith("/user/memberships/orgs/"):
+            return httpx.Response(200, json={"state": "active", "role": "admin"})
         if path == "/user/installations":
             return paged(
                 request,
@@ -248,21 +281,22 @@ async def _editor(
                 )
         raise AssertionError(path)
 
-    async def find_agent(
-        _client: object, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, records: object = None
-    ) -> object:
-        return SimpleNamespace(name="Editor", metadata={})
-
-    monkeypatch.setattr(github_connect_flow, "find_agent_by_derived_uuid", find_agent)
+    agents = MARouter()
+    agents.add_agent_list(ma_agent(id="ag_editor", name="Editor", tenant_id=tenant_id))
     monkeypatch.setattr(github_connect_flow, "build_app_jwt", lambda *_args, **_kwargs: "app-jwt")
     key = Fernet.generate_key().decode()
+    settings = _settings(key)
+    if discord_user_id is not None:
+        settings = settings.model_copy(
+            update={"discord": DiscordSettings(bot_token=SecretStr("test-bot-token"))}
+        )
     connect, callback, setup, confirm = build_oauth_github_routes(
-        settings=_settings(key),
+        settings=settings,
         sessionmaker=sessionmaker,
         fernet=build_multifernet((key,)),
         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(github_handler)),
         deployment_default=DeploymentDefault(),
-        anthropic=object(),  # type: ignore[arg-type]
+        anthropic=build_fake_anthropic(agents.dispatch),
     )
     app = Starlette(
         routes=[
@@ -275,7 +309,14 @@ async def _editor(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://mcp.test"
     ) as browser:
-        yield _Editor(browser, sessionmaker, tenant_id, agent_id, account_id, platform)
+        editor = _Editor(browser, sessionmaker, tenant_id, agent_id, account_id, platform)
+        if discord_user_id is None:
+            yield editor
+        else:
+            discord = DiscordAPI(guild=int(GUILD), owner=int(OWNER))
+            discord.members[discord_user_id] = False
+            with ProviderNetwork({discord.host: discord}).installed():
+                yield editor
 
 
 @pytest.mark.asyncio
@@ -795,6 +836,340 @@ async def test_an_owner_saves_repos_for_their_agent_without_being_a_platform_adm
             )
         assert account is not None and account.role == Role.USER, "an owner is never promoted"
         assert [repo.scope for repo in repos] == ["agent"], "an owner's repos are agent-scoped"
+
+
+def test_server_wide_save_authority_requires_the_live_attestation() -> None:
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    invitation = github_connect.Invitation(
+        token_hash=github_connect.digest("test-invitation"),
+        tenant_id=tenant_id,
+        requester_account_id=account_id,
+        workspace_label="Test workspace",
+        requester_label="Editor",
+        requester_platform_user_id=MEMBER,
+        agent_id=None,
+        agent_name=None,
+        operator_issued=False,
+        connected_repo_count=None,
+        origin_platform="discord",
+        origin_parent_channel_id=None,
+        origin_thread_id=None,
+        origin_ma_agent_id=None,
+        origin_responder_name=None,
+        requested_work=None,
+        requested_repo=None,
+        encrypted_origin_followup=None,
+        origin_followup_expires_at=None,
+        connected_repos=None,
+        notice_claimed_at=None,
+        notice_delivered_at=None,
+        notice_attempts=0,
+        notice_next_attempt_at=None,
+        encrypted_token=None,
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+        used_at=None,
+    )
+    requester = AccountIdentityRow(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        role=Role.USER,
+        platform="discord",
+        external_id=GUILD,
+        platform_user_id=MEMBER,
+    )
+    decide = github_connect_flow._may_save_agent_now
+    facts = dict(
+        entered_as_owner=False,
+        owns_now=False,
+        follow_save=False,
+        live_agent_read=False,
+        deployment_default_set=False,
+    )
+    assert decide(invitation, requester, attested=False, **facts) == (
+        "You can no longer manage this agent."
+    )
+    assert decide(invitation, requester, attested=True, **facts) is None
+
+
+@pytest.mark.asyncio
+async def test_attested_platform_admin_with_stored_user_role_saves_agent_editor(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], requester="member", discord_user_id=OWNER
+    ) as editor:
+        hidden, _ = await editor.page(requester_platform_user_id=OWNER)
+        saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200, saved.text[:300]
+        assert await editor.grants() == {101: "write"}
+
+
+async def _editor_waits_for_grants(
+    editor: _Editor, writer_pid: int, save: asyncio.Task[httpx.Response]
+) -> None:
+    engine = editor.sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    watcher = await asyncpg.connect(
+        dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    )
+    try:
+        async with hang_limit("editor to wait on the grants writer"):
+            while not await watcher.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                "$1::integer = ANY(pg_blocking_pids(pid)) "
+                "AND query LIKE '%pg_advisory_xact_lock%')",
+                writer_pid,
+            ):
+                assert not save.done(), "editor finished before acquiring the grants lock"
+    finally:
+        await watcher.close()
+
+
+async def _editor_waits_for_row(
+    editor: _Editor, holder_pid: int, save: asyncio.Task[httpx.Response], table: str
+) -> None:
+    engine = editor.sessionmaker.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    watcher = await asyncpg.connect(
+        dsn=engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    )
+    try:
+        async with hang_limit(f"editor to wait on the {table} row"):
+            while not await watcher.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE "
+                "$1::integer = ANY(pg_blocking_pids(pid)))",
+                holder_pid,
+            ):
+                assert not save.done(), f"editor finished before the {table} lock"
+    finally:
+        await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_remove_save_refuses_a_real_agent_conversion_during_its_lock_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        adding, _ = await editor.page()
+        assert (await editor.save(adding, repo="101")).status_code == 200
+        removing, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="write"
+            )
+            pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(removing, remove="101"))
+            try:
+                await _editor_waits_for_grants(editor, pid, saving)
+                await rekey_agent(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    old_id="ag_editor",
+                    new_id="ag_converted",
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("converted editor save"):
+            refused = await saving
+        assert refused.status_code == 409
+        assert "The agent's repos changed. Reload and try again." in html.unescape(refused.text)
+        async with editor.sessionmaker() as session:
+            grants = await github_access.list_agent_grants(
+                session,
+                tenant_id=editor.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=editor.tenant_id, ma_agent_id="ag_converted"),
+            )
+            status, _ = await github_connect.invitation_status(session, removing["invitation"])
+        assert [grant.repo_id for grant in grants] == [101]
+        assert status == "active"
+
+
+@pytest.mark.asyncio
+async def test_owner_removed_during_confirmation_invitation_wait_is_refused(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], requester="owner", discord_user_id=MEMBER
+    ) as editor:
+        async with editor.sessionmaker.begin() as session:
+            await set_role(session, editor.account_id, Role.ADMIN)
+        hidden, _ = await editor.page(requester_platform_user_id=MEMBER)
+        async with editor.sessionmaker.begin() as writer:
+            locked_invitation = await writer.scalar(
+                text(
+                    "SELECT token_hash FROM github_connect_invitations "
+                    "WHERE token_hash = :hash FOR UPDATE"
+                ),
+                {"hash": hidden["invitation"]},
+            )
+            assert locked_invitation == hidden["invitation"]
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, repo="101"))
+            try:
+                await _editor_waits_for_row(
+                    editor, writer_pid, saving, "github_connect_invitations"
+                )
+                await agent_owners.clear_owner(
+                    writer, tenant_id=editor.tenant_id, agent_id=editor.agent_id
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to refuse after confirmation's invitation lock"):
+            denied = await saving
+        assert denied.status_code == 403
+        assert await editor.grants() == {}
+        async with editor.sessionmaker() as session:
+            assert (
+                await session.scalar(
+                    text("SELECT count(*) FROM tenant_github_repos WHERE tenant_id = :tenant"),
+                    {"tenant": editor.tenant_id},
+                )
+                == 0
+            )
+            assert (await github_connect.invitation_status(session, hidden["invitation"]))[
+                0
+            ] == "active"
+
+
+@pytest.mark.asyncio
+async def test_editor_save_with_a_new_lower_repo_answers_changed(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(100, "admin"), (201, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        first, _ = await editor.page()
+        assert (await editor.save(first, repo="201")).status_code == 200
+        stale, _ = await editor.page()
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(stale, working="clear"))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await set_github_installation_snapshot(
+                    writer,
+                    installation_id=77,
+                    repo_full_names=["alpha/repo-100", "alpha/repo-201"],
+                    refreshed_at=datetime.now(UTC),
+                )
+                await make_tenant_github_repo(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    repo_id=100,
+                    full_name="alpha/repo-100",
+                    installation_id=77,
+                )
+                await github_app_installations.upsert_github_app(
+                    writer,
+                    installation_id=77,
+                    account_id=55,
+                    account_login="alpha",
+                    account_type="Organization",
+                    repository_selection="all",
+                    suspended_at=None,
+                )
+                await github_access.stage_grant(
+                    writer,
+                    tenant_id=editor.tenant_id,
+                    agent_id=editor.agent_id,
+                    repo_id=100,
+                    baseline_access="none",
+                    ceiling_access="write",
+                    granted_by_account_id=editor.account_id,
+                )
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to answer after grant insertion"):
+            response = await saving
+        assert response.status_code == 409, (response.status_code, response.text[:300])
+        assert "The agent's repos changed. Reload and try again." in html.unescape(response.text)
+
+
+@pytest.mark.asyncio
+async def test_operator_issued_save_refuses_a_demoted_admin_after_the_grants_wait(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(
+        committing_sessionmaker, monkeypatch, [org], discord_user_id=MEMBER
+    ) as editor:
+        hidden, _ = await editor.page(operator_issued=True, requester_platform_user_id=MEMBER)
+        async with editor.sessionmaker.begin() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '2s'"))
+            await acquire_github_locks(
+                writer, tenant_id=editor.tenant_id, grants=True, workspace="share"
+            )
+            writer_pid = int(await writer.scalar(text("SELECT pg_backend_pid()")))
+            saving = asyncio.create_task(editor.save(hidden, repo="101"))
+            try:
+                await _editor_waits_for_grants(editor, writer_pid, saving)
+                await set_role(writer, editor.account_id, Role.USER)
+            except BaseException:
+                saving.cancel()
+                await asyncio.gather(saving, return_exceptions=True)
+                raise
+        async with hang_limit("editor to answer after admin demotion"):
+            response = await saving
+        assert response.status_code == 403
+        assert await editor.grants() == {}
+
+
+@pytest.mark.asyncio
+async def test_agent_editor_save_records_outer_then_workspace_lock(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        hidden, _page = await editor.page()
+        engine = editor.sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        with SqlRecorder(engine) as recorder:
+            saved = await editor.save(hidden, repo="101")
+        assert saved.status_code == 200
+        assert _locks(recorder.events)[:2] == [
+            LockEvent(f"github-tenant-grants:{editor.tenant_id}", "exclusive", "wait"),
+            LockEvent(f"tenants:{editor.tenant_id}", "SHARE", "wait"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_remove_only_editor_save_never_strengthens_its_workspace_lock(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    org = _Org(77, 55, "alpha", WRITE_INSTALLATION, [(101, "admin")])
+    async with _editor(committing_sessionmaker, monkeypatch, [org]) as editor:
+        adding, _ = await editor.page()
+        assert (await editor.save(adding, repo="101")).status_code == 200
+        removing, _page = await editor.page()
+        engine = editor.sessionmaker.kw["bind"]
+        assert isinstance(engine, AsyncEngine)
+        with SqlRecorder(engine) as removal:
+            removed = await editor.save(removing, remove="101")
+        assert removed.status_code == 200
+        workspace_locks = [
+            lock
+            for lock in _locks(removal.events)
+            if lock.resource == f"tenants:{editor.tenant_id}"
+        ]
+        assert workspace_locks[0].strength == "SHARE"
+        assert all(lock.strength in ("SHARE", "KEY SHARE") for lock in workspace_locks)
+        assert await editor.grants() == {}
 
 
 @pytest.mark.asyncio

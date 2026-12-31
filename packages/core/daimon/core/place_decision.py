@@ -344,10 +344,10 @@ async def decide_operation(
     clock: Callable[[], datetime],
 ) -> PlaceDecision:
     """The one decision for `operation` by `caller`. The switch is read once; only On reads
-    more, in a snapshot of its own. Both read on connections of their own (`_own_factory`).
+    more, in a snapshot of its own. Both read on connections of their own (`own_factory`).
     Any failure of a read, its checkout and cleanup included, is `Unreadable`, never Off; a
     cancelled caller is cancelled."""
-    own = _own_factory(sessions)
+    own = own_factory(sessions)
     try:
         on = await _switch_on(own, caller.tenant_id)
     except Exception as err:  # boundary: any failure of the switch read is Unreadable, never Off
@@ -379,17 +379,35 @@ async def room_space_binding(
     `decide_operation` does. The hold mode narrows what is read in a room, never its Space."""
     if not caller.known:
         return None
-    own = _own_factory(sessions)
+    own = own_factory(sessions)
     try:
         if not await _switch_on(own, caller.tenant_id):
             return None
         async with read_only_snapshot(own) as session:
-            if not await spaces_on(session, caller.tenant_id):
-                return None
-            now = clock()
-            raw = await raw_facts_in(session, caller.tenant_id)
+            return await room_space_in(session, caller, clock=clock)
+    except Exception as err:  # boundary: any failure leaves the Space unknown, never ""
+        log.warning("place_decision.room_space_unreadable", error_type=type(err).__name__)
+        return None
+
+
+async def room_space_in(
+    session: AsyncSession,
+    caller: CallPlace,
+    *,
+    clock: Callable[[], datetime],
+    policy: TenantAccessPolicy | None = None,
+) -> str | None:
+    """`room_space_binding` inside the caller's snapshot, on the `policy` it already loaded
+    there. Make it the snapshot's last read: a failed one leaves the Space unknown (None) and
+    the transaction unusable."""
+    try:
+        if not await spaces_on(session, caller.tenant_id):
+            return None
+        now = clock()
+        raw = await raw_facts_in(session, caller.tenant_id)
+        if policy is None:
             policy, _ = await load_access_policy_and_revision(session, tenant_id=caller.tenant_id)
-            ids = await space_ids(session, tenant_id=caller.tenant_id)
+        ids = await space_ids(session, tenant_id=caller.tenant_id)
         facts = {**_server_facts(raw, policy, now), "audience_hold": "off"}
         return spaces.room_space_name(
             facts, caller.spaces_call(None), stored_named_pins=_named_pins(ids)
@@ -399,7 +417,7 @@ async def room_space_binding(
         return None
 
 
-def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
+def own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
     """`sessions`, or for a factory bound to one connection (a caller's, as tests bind
     theirs) the same factory on that connection's engine: a decision reads on connections of
     its own, so it never touches a caller's transaction."""
@@ -696,7 +714,9 @@ __all__ = [
     "Unplaced",
     "Unreadable",
     "decide_operation",
+    "own_factory",
     "room_facts_for",
     "room_space_binding",
+    "room_space_in",
     "rule_for",
 ]

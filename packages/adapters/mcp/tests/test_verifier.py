@@ -16,10 +16,12 @@ import ast
 import datetime as dt
 import json
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import jwt as pyjwt
 import pytest
+from daimon.adapters.mcp.auth import verifier as verifier_module
 from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import (
     CONTAINED_GRANT_KEY,
@@ -1860,3 +1862,29 @@ async def test_row_refusal_rejects_personal_kind_even_over_ordinary_rows(
     assert token_row_refusal(row, claims={"kind": "personal_read"}, identity=identity, now=now) == (
         "personal_read_credential"
     )
+
+
+def test_every_route_but_the_mcp_endpoint_refuses_a_content_free_credential() -> None:
+    """FastMCP checks the endpoint's bearer itself. Any other route that reads one must go
+    through `verify_unmarked`, or `verify_receiver_token`, which both refuse the mark."""
+    package = Path(verifier_module.__file__).parents[1]
+    uses = {
+        name: Counter[str]()
+        for name in ("verify_token", "verify_receiver_token", "verify_unmarked")
+    }
+    for path in package.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", None)
+            if name in uses:
+                uses[name][path.relative_to(package).as_posix()] += 1
+    assert uses == {
+        # `_verify`'s signature check, and the one `verify_unmarked` makes.
+        "verify_token": {"auth/verifier.py": 2},
+        "verify_receiver_token": {"connector_relay.py": 1},
+        "verify_unmarked": {
+            "bundles.py": 1,
+            "checkout.py": 1,
+            "connector_relay.py": 1,
+            "identity_relay.py": 2,
+        },
+    }

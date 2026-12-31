@@ -561,7 +561,6 @@ async def test_answering_bindings_keep_closed_threads_and_drop_deleted_and_dms(
 
     assert [(row.parent_channel_id, row.thread_id) for row in rows] == [
         ("channel-a", "archived"),
-        ("channel-a", "handoff"),
         ("channel-a", "locked"),
         ("channel-b", "setup"),
-    ], "deleted bindings, DM scopes, other platforms and other tenants are left out"
+    ], "historical hand-overs, deleted bindings, DM scopes and other tenants are left out"

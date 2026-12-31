@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -71,6 +72,7 @@ from mux.testing.drivers.anthropic.ma import (
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from sqlalchemy import event as sa_event
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
@@ -4739,6 +4741,7 @@ async def binding_clock(
     ],
 )
 async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
+    request: pytest.FixtureRequest,
     db_session: AsyncSession,
     binding_clock: OriginClock | None,
     db_committing_engine: AsyncEngine,
@@ -4906,7 +4909,18 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 ma_session_id="session-recovered",
                 ma_agent_id=agent.id,
                 channel_id="mapping-channel",
-                effective_config=session_snapshot("session-recovered", "recovery-grant"),
+                effective_config=session_snapshot("session-recovered", "recovery-grant").model_copy(
+                    update={
+                        # Another turn of the held room made it, so it records the room's
+                        # scope and the hold.
+                        "memory_scope": "channel:discord:C1",
+                        "mcp_hold": "discord:C1:client"
+                        if kind == "superseded-client-hold"
+                        else "discord:C1:member",
+                    }
+                    if kind in ("superseded-shared-channel", "superseded-client-hold")
+                    else {}
+                ),
             )
 
     acquire = PostgresStateStore.acquire_lease
@@ -5011,7 +5025,22 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 raise session_fence_retry.FenceUnavailable(asyncio.get_running_loop().time() + 1)
             await lock_preparation(db, **kwargs)
             authorization.append("locked")
+            holder.append((await db.connection()).sync_connection)
 
+        holder: list[Any] = []
+
+        def snapshot(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+            if "REPEATABLE READ" in statement:
+                authorization.append("snapshot")
+
+        def unlocked(conn: Any) -> None:
+            if conn in holder:
+                authorization.append("unlocked")
+
+        engine = committing_sessionmaker.kw["bind"].sync_engine
+        for name, heard in (("before_cursor_execute", snapshot), ("commit", unlocked)):
+            sa_event.listen(engine, name, heard)
+            request.addfinalizer(functools.partial(sa_event.remove, engine, name, heard))
         monkeypatch.setattr(run_module, "lock_preparation", observe_preparation_lock)
         monkeypatch.setattr(session_fence_retry.random, "uniform", lambda _low, _high: 0.0)
 
@@ -6028,7 +6057,10 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             assert observed == [("recovery-grant", replacement_lease.fence)]
         locked = authorization.index("locked")
         assert "authorized" in authorization[:locked], "authorization precedes the lock"
-        assert "authorized" in authorization[locked + 1 :], "adoption reauthorizes under the lock"
+        unlocked_at = authorization.index("unlocked", locked)
+        assert "snapshot" in authorization[locked + 1 : unlocked_at], (
+            "adoption reauthorizes under the lock"
+        )
         assert attempts == ["session-recovered"]
         if kind == "superseded-after-lease-queue":
             assert waits == [session_id]
@@ -6853,7 +6885,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="c1",
-            thread_id="t1",
+            thread_id="dm:thread",
             responder_ma_agent_id="ag_dest",
             responder_name="dest",
             kind="handoff",
@@ -6863,7 +6895,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             tenant_id=tenant.id,
             platform="discord",
             parent_channel_id="c1",
-            thread_id="t1",
+            thread_id="dm:thread",
             responder_ma_agent_id="ag_dest",
             account_id=account.id,
             from_name="old",
@@ -6875,6 +6907,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
             agent=SimpleNamespace(id="ag_dest"),
             account_id=account.id,
             relay_scoped=relay,
+            config=SimpleNamespace(thread_binding_kind="handoff"),
         )
     )
     deps = SimpleNamespace(sessionmaker=db_session_factory)
@@ -6884,7 +6917,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
         prepared,  # pyright: ignore[reportArgumentType]
         tenant_id=tenant.id,
         platform="discord",
-        thread_id="t1",
+        thread_id="dm:thread",
         user_message="hello",
     )
 
@@ -6896,7 +6929,7 @@ async def test_a_handoff_summary_is_seeded_into_a_non_relay_turn_and_dropped_for
                 tenant_id=tenant.id,
                 platform="discord",
                 parent_channel_id="c1",
-                thread_id="t1",
+                thread_id="dm:thread",
                 responder_ma_agent_id="ag_dest",
                 account_id=account.id,
             )
@@ -7055,6 +7088,7 @@ async def test_an_attached_data_server_pauses_on_the_session_that_runs(
             ma_agent_id=agent.id,
             effective_config=frozen,
             seal_ids=frozenset(),
+            budget_channel_id=parent,
             place=SessionPlace("discord", parent, thread, True),
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import hmac
@@ -9,11 +10,13 @@ import json
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from collections.abc import Set as AbstractSet
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, NoReturn, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
 import httpx
@@ -23,6 +26,8 @@ from google.genai._interactions import APIConnectionError, APIError, APIStatusEr
 from pydantic import JsonValue
 
 from mux.contracts.errors import ProviderErrorCategory, bounded_retry_after, redact_native_text
+from mux.contracts.ids import ModelRef, SkillRef
+from mux.drivers.clients import key_digest
 from mux.drivers.gemini.mcp_auth import (
     RedactedCredential,
     contains_secret,
@@ -30,6 +35,10 @@ from mux.drivers.gemini.mcp_auth import (
     refresh_bound_request,
 )
 from mux.errors import ProviderError
+
+if TYPE_CHECKING:
+    from google.genai._interactions._response import AsyncAPIResponse
+    from google.genai._interactions.types import Interaction
 
 API_REVISION = "2026-05-20"
 STREAM_TIMEOUT = httpx.Timeout(60.0, read=1200.0)
@@ -51,8 +60,218 @@ MAX_LISTING_PAGE_BYTES = 8 * 1024 * 1024
 A page of 1,000 entries, which it honours, was 258 KB (observed 2026-12-25)."""
 PATH_NOT_FOUND = "path_not_found"
 """The `native_code` of a `not_found` for a path in an environment that does exist."""
+UNSAFE_IDENTITY = "unsafe_identity"
+"""The `native_code` of a checked reply that gave an id holding a secret."""
 log = logging.getLogger(__name__)
 type Object = dict[str, JsonValue]
+
+
+class DispatchCheck(Protocol):
+    """Raise ContainmentRefused to stop the run. Report only ids, kinds, counts or digests.
+
+    A create made for no session (a self-hosted environment) has no `dispatch_facts`.
+    `made` must not raise for it: the environment's one-time key is returned once, and
+    a raise here loses it.
+    """
+
+    async def session(self, session_id: str) -> None: ...
+    async def request(self, final: Mapping[str, JsonValue]) -> None: ...
+    async def environment(self, config: Mapping[str, JsonValue]) -> None: ...
+    async def upload(self, environment_id: str, path: str, archive: bytes) -> None: ...
+    async def made(
+        self, kind: Literal["interaction", "environment"], provider_id: str, key_digest: str
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class DispatchFacts:
+    session_id: str
+    environment_id: str | None
+    previous_interaction_id: str | None
+    pin: SkillRef | None = None
+
+
+dispatch_facts: ContextVar[DispatchFacts | None] = ContextVar("dispatch_facts", default=None)
+
+
+def _unsafe_identity() -> ProviderError:
+    return ProviderError("upstream", retryable=False, native_code=UNSAFE_IDENTITY)
+
+
+def _malformed_interaction() -> ProviderError:
+    return ProviderError("upstream", retryable=False, native_code="malformed_interaction")
+
+
+def _malformed_environment() -> ProviderError:
+    return ProviderError("upstream", retryable=False, native_code="malformed_environment")
+
+
+def _given(identity: JsonValue) -> str | None:
+    return identity if isinstance(identity, str) and identity else None
+
+
+def usable_id(identity: str) -> bool:
+    """Whether this id can be the one path segment of a request that names its resource.
+
+    Quoting leaves `.` and `..` as they are, and the client then resolves them to
+    another resource: `/environments/../files` is the project's file list. It can't
+    encode a lone surrogate, which a JSON escape can carry."""
+    if identity in ("", ".", ".."):
+        return False
+    try:
+        quote(identity, safe="")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+MAX_NEW_ID = 512
+
+
+def admitted_id(identity: JsonValue) -> str | None:
+    """A new id from a checked reply, if we may record it; any other is as good as none.
+
+    Asked once, where an id enters our records. An id we already hold is only compared:
+    whatever recorded it, it was stored and sent before this rule."""
+    given = _given(identity)
+    # It must be sent back later, and stored: PostgreSQL refuses NUL, and an index row above
+    # 2,704 bytes. The event that ends a turn is journaled under its run's and its root's id
+    # in one key, so two ids and the rest of a key must fit.
+    if given is None or not usable_id(given) or "\x00" in given:
+        return None
+    return given if len(quote(given, safe="")) <= MAX_NEW_ID else None
+
+
+def named_environment(request: Mapping[str, JsonValue]) -> str | None:
+    """The environment a request names: a reused or self-hosted one. None for a new one."""
+    named = request.get("environment")
+    if isinstance(named, dict):
+        # Authenticated storage names a reused environment inside an object.
+        named = named.get("environment_id")
+    return _given(named)
+
+
+def _reply_fields(response: httpx.Response) -> Object:
+    """A reply's own fields; none when its body can't be read, whatever reading it raised."""
+    try:
+        return object_value(cast(JsonValue, response.json()))
+    except (ValueError, RecursionError):
+        return {}
+
+
+@dataclass(frozen=True)
+class Judged:
+    """One id a checked reply gave: the id when it passed, else why it did not."""
+
+    id: str | None = None
+    fault: Literal["absent", "not_text", "unsafe", "refused"] | None = None
+
+
+@dataclass(frozen=True)
+class ReplyIdentities:
+    """What one checked create's reply named, read once, beside what its request named.
+
+    An id is None when the reply gave none, or none that is admitted.
+    """
+
+    interaction: str | None = None
+    environment: str | None = None
+    requested_environment: str | None = None
+    model: ModelRef | None = None
+    """The model a create's final request named, so a fallback's own model."""
+    unsafe_interaction: bool = False
+    unsafe_environment: bool = False
+    malformed_environment: bool = False
+    """Present, but not admitted: a defect, never another environment."""
+
+    @property
+    def new_environment(self) -> str | None:
+        """The environment the reply named and the request did not."""
+        return self.environment if self.environment != self.requested_environment else None
+
+    def replaces(self, recorded: str | None) -> bool:
+        """Whether the reply named another environment than the request or the record."""
+        return self.environment is not None and any(
+            expected not in (None, self.environment)
+            for expected in (self.requested_environment, recorded)
+        )
+
+    def require_interaction(self) -> str:
+        """The run this create started; a reply that names none stops here."""
+        if self.unsafe_interaction:
+            raise _unsafe_identity()
+        if self.interaction is None:
+            raise _malformed_interaction()
+        return self.interaction
+
+    def require_sound_environment(self) -> None:
+        if self.unsafe_environment:
+            raise _unsafe_identity()
+        if self.malformed_environment:
+            raise _malformed_interaction()
+
+
+@dataclass
+class DispatchCompletion:
+    """Keep a post-acceptance failure until the driver records the provider id."""
+
+    error: Exception | asyncio.CancelledError | None = None
+    identities: ReplyIdentities | None = None
+    """Set by a checked interaction create only."""
+    identity_only: bool = False
+
+    @property
+    def accepted(self) -> bool:
+        """A checked create returned a safe interaction id and reported it."""
+        return self.identities is not None and self.identities.interaction is not None
+
+    def defer(self, error: Exception | asyncio.CancelledError) -> None:
+        """Keep the first error."""
+        if self.error is None:
+            self.error = error
+
+    def finish(self) -> None:
+        if self.error is not None:
+            raise self.error
+
+    @asynccontextmanager
+    async def surfacing(self) -> AsyncIterator[None]:
+        """Raise the kept error once the body, and the save inside it, is done."""
+        yield
+        self.finish()
+
+
+_dispatch_completion: ContextVar[DispatchCompletion | None] = ContextVar(
+    "dispatch_completion", default=None
+)
+
+
+@contextmanager
+def settling_dispatch() -> Iterator[DispatchCompletion]:
+    """Keep acceptance errors outside the attempt's refusal handlers."""
+    existing = _dispatch_completion.get()
+    if existing is not None:
+        yield existing
+        return
+    completion = DispatchCompletion()
+    token = _dispatch_completion.set(completion)
+    try:
+        yield completion
+        completion.finish()
+    finally:
+        _dispatch_completion.reset(token)
+
+
+@contextmanager
+def dispatching(facts: DispatchFacts) -> Iterator[DispatchCompletion]:
+    completion = DispatchCompletion()
+    facts_token = dispatch_facts.set(facts)
+    completion_token = _dispatch_completion.set(completion)
+    try:
+        yield completion
+    finally:
+        _dispatch_completion.reset(completion_token)
+        dispatch_facts.reset(facts_token)
 
 
 @dataclass(frozen=True)
@@ -733,11 +952,8 @@ async def close_iterator(source: AsyncIterator[object]) -> None:
 
 
 def path_segment(identity: str, what: str) -> str:
-    """`identity` as one path segment of a request.
-
-    Quoting leaves `.` and `..` as they are, and the client then resolves them to
-    another resource: `/environments/../files` is the project's file list."""
-    if not identity or identity in (".", ".."):
+    """`identity` as one path segment of a request."""
+    if not usable_id(identity):
         raise ValueError(f"{what} id is required")
     return quote(identity, safe="")
 
@@ -794,7 +1010,9 @@ class SDKTransport:
         storage_tokens: set[RedactedCredential] | None = None,
         mount_echoes: MountEchoBook | None = None,
         mcp_tokens: set[RedactedCredential] | None = None,
+        dispatch_check: DispatchCheck | None = None,
     ) -> None:
+        self.dispatch_check = dispatch_check
         self._protect_storage_credentials = protect_storage_credentials
         self._storage_tokens: set[RedactedCredential] = (
             storage_tokens if storage_tokens is not None else set()
@@ -810,6 +1028,160 @@ class SDKTransport:
         self._interactions = nextgen.with_options(max_retries=0).interactions
         self._raw = nextgen.with_options(max_retries=0)
         self._models = client.aio.models
+
+    async def _finish_create[T](self, call: Coroutine[Any, Any, T]) -> T:
+        """Keep a checked POST alive until its reply and notification settle."""
+        if self.dispatch_check is None:
+            return await call
+        driver_completion = _dispatch_completion.get()
+        completion = driver_completion or DispatchCompletion()
+        # The child shares the completion slot. The caller still owns accounting
+        # and recording the acceptance, including when it was cancelled.
+        token = _dispatch_completion.set(completion)
+        try:
+            create = asyncio.create_task(call)
+        finally:
+            _dispatch_completion.reset(token)
+        while not create.done():
+            try:
+                await asyncio.shield(create)
+            except asyncio.CancelledError as error:
+                completion.error = error
+            except Exception:
+                break  # Read the provider failure from the task below.
+        try:
+            result = create.result()
+        except Exception:
+            if isinstance(completion.error, asyncio.CancelledError):
+                completion.finish()  # A cancelled caller must not attempt a fallback.
+            # A refused `made` is not a refused create: the provider may be running it.
+            raise
+        if driver_completion is None:
+            completion.finish()
+        return result
+
+    def _holds_secret(self, identity: str, sent: httpx.Request) -> bool:
+        api_key = sent.headers.get("x-goog-api-key")
+        secrets = {*self._storage_tokens, *self._mcp_tokens, *([api_key] if api_key else [])}
+        return any(secret in identity for secret in secrets)
+
+    def _judge(
+        self,
+        identity: JsonValue,
+        sent: httpx.Request,
+        asks: Literal["admit", "match", "defer"],
+        held: str | None = None,
+    ) -> Judged:
+        """The one order for every id a checked reply gives: is it text; does it hold a
+        secret; only then the entrance's question. A secret too long or too odd to be an id
+        is so still named as one.
+
+        `match`: is it the held id? `admit`: or else, may we record it as a new one?
+        `defer`: the driver asks, since only it knows what the session holds.
+        """
+        if identity is None:
+            return Judged(fault="absent")
+        given = _given(identity)
+        if given is None:
+            return Judged(fault="not_text")
+        if self._holds_secret(given, sent):
+            return Judged(fault="unsafe")
+        if asks == "defer" or given == held or (asks == "admit" and admitted_id(given) is not None):
+            return Judged(given)
+        return Judged(fault="refused")
+
+    def _admit(
+        self,
+        reply: Object,
+        sent: httpx.Request,
+        *,
+        request: Mapping[str, JsonValue] | None = None,
+        makes_environment: bool = False,
+    ) -> ReplyIdentities:
+        """What a checked create's reply made: its ids are new, so they are admitted here.
+
+        Never raises. The environment the request itself named is held, not new.
+        """
+        asked = request or {}
+        held, config = named_environment(asked), asked.get("agent_config")
+        run = Judged() if makes_environment else self._judge(reply.get("id"), sent, "admit")
+        named = reply.get("id" if makes_environment else "environment_id")
+        environment = self._judge(named, sent, "admit", held)
+        model = _given(asked.get("model") or (isinstance(config, dict) and config.get("model")))
+        return ReplyIdentities(
+            interaction=run.id,
+            environment=environment.id,
+            requested_environment=held,
+            model=None if model is None else ModelRef(provider="gemini", id=model),
+            unsafe_interaction=run.fault == "unsafe",
+            unsafe_environment=environment.fault == "unsafe",
+            malformed_environment=environment.fault in ("not_text", "refused"),
+        )
+
+    def _match(self, reply: Object, sent: httpx.Request, held: str) -> None:
+        """A checked read's or cancel's reply is about the run we asked for, or stops here.
+
+        A stream event is no such reply: the driver takes nothing of a run from one.
+        """
+        match self._judge(reply.get("id"), sent, "match", held).fault:
+            case None:
+                return
+            case "unsafe":
+                raise _unsafe_identity()
+            case "refused":
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="interaction_identity_mismatch"
+                )
+            case _:
+                raise _malformed_interaction()
+
+    def _sound_environment(self, reply: Object, sent: httpx.Request) -> None:
+        """A checked read names its environment safely, or not at all.
+
+        Whether it is the one the session holds, or a new one, only the driver knows."""
+        match self._judge(reply.get("environment_id"), sent, "defer").fault:
+            case "unsafe":
+                raise _unsafe_identity()
+            case "not_text":
+                raise _malformed_interaction()
+            case _:
+                return
+
+    async def _read_reply(
+        self,
+        response: AsyncAPIResponse[Interaction],
+        interaction_id: str | None,
+        protected: bool,
+    ) -> Object:
+        """Decode a raw SDK response; with a check, a body the SDK can't render is malformed."""
+        try:
+            if protected:
+                return self._protected_interaction(response.http_response, interaction_id)
+            parsed = await response.parse()
+            return object_value(cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True)))
+        except (ValueError, TypeError, RecursionError):
+            if self.dispatch_check is None:
+                raise
+            raise _malformed_interaction() from None
+
+    async def _made(
+        self,
+        kind: Literal["interaction", "environment"],
+        identity: str,
+        response: httpx.Response,
+    ) -> None:
+        check = self.dispatch_check
+        if check is None:
+            return
+        completion = _dispatch_completion.get()
+        assert completion is not None, "checked creates own an acceptance completion"
+        try:
+            key = response.request.headers.get("x-goog-api-key")
+            if not key:
+                raise ValueError("checked dispatch requires an API key")
+            await check.made(kind, identity, key_digest(key))
+        except (Exception, asyncio.CancelledError) as error:
+            completion.defer(error)
 
     def mount_echo_digests(self, interaction_id: str) -> frozenset[str]:
         """Digests of the mount headers this transport sent for `interaction_id`."""
@@ -865,43 +1237,50 @@ class SDKTransport:
         tail = f"/files/{quote(path)}" if path else ""
         return f"{prefix}/{self._raw.api_version}/environments/{name}{tail}"
 
-    async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
-        response = await provider_call(
-            self._raw.post(
-                f"/{self._raw.api_version}/environments",
-                cast_to=httpx.Response,
-                body=dict(config),
-                options={"headers": {"Api-Revision": API_REVISION}},
+    async def _create_environment[T](self, body: Object, read: Callable[[Object], T]) -> T:
+        """Post one environment and `read` its reply; a check learns the id first."""
+        if self.dispatch_check is not None:
+            await self.dispatch_check.environment(body)
+
+        async def create() -> T:
+            response = await provider_call(
+                self._raw.post(
+                    f"/{self._raw.api_version}/environments",
+                    cast_to=httpx.Response,
+                    body=body,
+                    options={"headers": {"Api-Revision": API_REVISION}},
+                )
             )
-        )
-        try:
-            return string(object_value(cast(JsonValue, response.json()))["id"])
-        except (KeyError, ValueError, TypeError):
-            raise ProviderError(
-                "upstream", retryable=False, native_code="malformed_environment"
-            ) from None
+            answer = _reply_fields(response)
+            if self.dispatch_check is not None:
+                identities = self._admit(answer, response.request, makes_environment=True)
+                if identities.unsafe_environment:
+                    raise _unsafe_identity()
+                if identities.environment is None:
+                    raise _malformed_environment()
+                await self._made("environment", identities.environment, response)
+            try:
+                return read(answer)
+            except (KeyError, ValueError):
+                raise _malformed_environment() from None
+
+        return await self._finish_create(create())
+
+    async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
+        return await self._create_environment(dict(config), lambda made: string(made["id"]))
 
     async def create_self_hosted_environment(self) -> tuple[str, str]:
-        response = await provider_call(
-            self._raw.post(
-                f"/{self._raw.api_version}/environments",
-                cast_to=httpx.Response,
-                body={"mode": "self_hosted"},
-                options={"headers": {"Api-Revision": API_REVISION}},
-            )
+        return await self._create_environment(
+            {"mode": "self_hosted"},
+            lambda made: (string(made["id"]), string(made["environment_key"])),
         )
-        try:
-            made = object_value(cast(JsonValue, response.json()))
-            return string(made["id"]), string(made["environment_key"])
-        except (KeyError, ValueError, TypeError):
-            raise ProviderError(
-                "upstream", retryable=False, native_code="malformed_environment"
-            ) from None
 
     async def upload_archive(
         self, environment_id: str, path: str, archive: bytes, *, overwrite: bool
     ) -> None:
         params = {"extract": "true", **({"overwrite": "true"} if overwrite else {})}
+        if self.dispatch_check is not None:
+            await self.dispatch_check.upload(environment_id, path, archive)
         await provider_call(
             self._raw.put(
                 # A trailing slash names the directory the archive unpacks into.
@@ -1091,43 +1470,84 @@ class SDKTransport:
             or bool(self._mcp_tokens)
             or network_transform_present(bounded)
         )
-        if model_request(bounded):
-            response = await provider_call(
-                self._interactions.with_raw_response.create(
-                    model=string(bounded["model"]),
-                    input=[],
-                    background=True,
-                    store=True,
-                    extra_body=bounded,
-                    extra_headers={"Api-Revision": API_REVISION},
+        capped = model_request(bounded)
+        selector = string(bounded["model" if capped else "agent"])
+        if self.dispatch_check is not None:
+            # Include the SDK's default fields in its merge order, so the check
+            # sees the full body even when a caller omitted one of them.
+            if capped:
+                body: Object = {"input": [], "model": selector, "background": True, "store": True}
+            else:
+                body = {"input": [], "background": True, "store": True, "agent": selector}
+            bounded = {**body, **bounded}
+            await self.dispatch_check.request(bounded)
+
+        async def create() -> Object:
+            if capped:
+                response = await provider_call(
+                    self._interactions.with_raw_response.create(
+                        model=selector,
+                        input=[],
+                        background=True,
+                        store=True,
+                        extra_body=bounded,
+                        extra_headers={"Api-Revision": API_REVISION},
+                    )
                 )
-            )
-        else:
-            response = await provider_call(
-                self._interactions.with_raw_response.create(
-                    agent=string(bounded["agent"]),
-                    input=[],
-                    background=True,
-                    store=True,
-                    extra_body=bounded,
-                    extra_headers={"Api-Revision": API_REVISION},
+            else:
+                response = await provider_call(
+                    self._interactions.with_raw_response.create(
+                        agent=selector,
+                        input=[],
+                        background=True,
+                        store=True,
+                        extra_body=bounded,
+                        extra_headers={"Api-Revision": API_REVISION},
+                    )
                 )
-            )
-        if protected:
-            created = self._protected_interaction(response.http_response)
-        else:
-            parsed = await response.parse()
-            created = object_value(
-                cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True))
-            )
-        identity = created.get("id")
-        if token is not None and isinstance(identity, str) and identity:
-            # Keyed to the accepted interaction, so it can clear only that echo later.
-            self._mount_echoes.add(identity, {mount_header_digest("Bearer " + token)})
-        if isinstance(identity, str) and identity:
-            # Persisted with the acceptance, so a restarted worker can clear this echo.
-            self._mount_echoes.add(identity, {mcp_header_digest("Bearer " + t) for t in mcp_sent})
-        return created
+
+            created: Object | None = None
+            if self.dispatch_check is not None:
+                http_response = response.http_response
+                completion = _dispatch_completion.get()
+                assert completion is not None, "checked creates own an acceptance completion"
+                identities = self._admit(
+                    _reply_fields(http_response), http_response.request, request=bounded
+                )
+                completion.identities = identities
+                # Report everything the provider made before anything below can raise.
+                if (environment := identities.new_environment) is not None:
+                    await self._made("environment", environment, http_response)
+                # Before decoding: whatever else the body says, a run may have started.
+                interaction = identities.require_interaction()
+                await self._made("interaction", interaction, http_response)
+                try:
+                    identities.require_sound_environment()
+                    if completion.error is None:
+                        reply = await self._read_reply(response, None, protected)
+                        if not isinstance(status := reply.get("status"), str) or not status:
+                            raise _malformed_interaction()
+                        created = reply
+                except Exception as error:
+                    completion.defer(error)
+                if created is None:
+                    # The accepted id is enough to account and journal the send.
+                    completion.identity_only = True
+                    created = {"id": interaction}
+            else:
+                created = await self._read_reply(response, None, protected)
+            identity = created.get("id")
+            if token is not None and isinstance(identity, str) and identity:
+                # Keyed to the accepted interaction, so it can clear only that echo later.
+                self._mount_echoes.add(identity, {mount_header_digest("Bearer " + token)})
+            if isinstance(identity, str) and identity:
+                # Persisted with the acceptance, so a restarted worker can clear this echo.
+                self._mount_echoes.add(
+                    identity, {mcp_header_digest("Bearer " + t) for t in mcp_sent}
+                )
+            return created
+
+        return await self._finish_create(create())
 
     async def get(self, interaction_id: str) -> Object:
         response = await provider_call(
@@ -1136,10 +1556,11 @@ class SDKTransport:
                 extra_headers={"Api-Revision": API_REVISION},
             )
         )
-        if self._protects(interaction_id):
-            return self._protected_interaction(response.http_response, interaction_id)
-        parsed = await response.parse()
-        return object_value(cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True)))
+        if self.dispatch_check is not None:
+            reply, sent = _reply_fields(response.http_response), response.http_response.request
+            self._match(reply, sent, interaction_id)
+            self._sound_environment(reply, sent)
+        return await self._read_reply(response, interaction_id, self._protects(interaction_id))
 
     async def cancel(self, interaction_id: str) -> Object:
         response = await provider_call(
@@ -1149,10 +1570,11 @@ class SDKTransport:
                 extra_headers={"Api-Revision": API_REVISION},
             )
         )
-        if self._protects(interaction_id):
-            return self._protected_interaction(response.http_response, interaction_id)
-        parsed = await response.parse()
-        return object_value(cast(JsonValue, parsed.model_dump(mode="json", exclude_none=True)))
+        if self.dispatch_check is not None:
+            # The driver records nothing of this reply, but an attempt's hold can end with it.
+            reply, sent = _reply_fields(response.http_response), response.http_response.request
+            self._match(reply, sent, interaction_id)
+        return await self._read_reply(response, interaction_id, self._protects(interaction_id))
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None
@@ -1193,6 +1615,10 @@ class SDKTransport:
                         )
             except (APIError, httpx.HTTPError) as error:
                 raise normalize_error(error) from None
+            except (ValueError, TypeError, RecursionError):
+                if self.dispatch_check is None:
+                    raise
+                raise _malformed_interaction() from None
             finally:
                 await source.close()
 

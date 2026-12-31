@@ -127,6 +127,7 @@ daimon.adapters.mcp.tools._owner.may_own
 daimon.core.turn.admission.admit
 daimon.core.turn.admission.admit_impl
 daimon.core.turn.admission.reauthorize
+daimon.core.turn.admission.reauthorize_in_room
 daimon.core.turn.admission.decide_before_send
 daimon.core.direct_messages.require_dm_enabled
 daimon.core.direct_messages.admit_cold_dm

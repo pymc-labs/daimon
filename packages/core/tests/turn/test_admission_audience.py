@@ -109,6 +109,69 @@ async def _admit(
     )
 
 
+async def test_space_agent_missing_at_provider_keeps_the_space_answer_until_recreated(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A missing Space agent refuses; a later agent under that name answers it."""
+    from daimon.core._models import FeatureValue
+    from daimon.core.ma_resolver import MAResolverMissError
+    from daimon.core.spaces import SpaceSpec
+    from daimon.core.stores.access_policy import set_access_policy
+    from mux.testing.drivers.anthropic.ma import MARouter
+
+    role = "710000000000000001"
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(
+            spaces={"guests": SpaceSpec("guests", guest_roles=(role,), agent="Support").to_json()}
+        ),
+    )
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    await db_session.commit()
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    room_agent = ma_agent(id="ag_room", name="daimon", tenant_id=tenant.id)
+    space_agent = ma_agent(id="ag_space", name="Support", tenant_id=tenant.id)
+    environment = ma_environment(id="env_1", name="default", tenant_id=tenant.id)
+
+    def router(with_space: bool) -> MARouter:
+        offered = (room_agent, space_agent) if with_space else (room_agent,)
+        result = MARouter()
+        result.add_agent_list(*offered)
+        for agent in offered:
+            result.add_agent(agent)
+        result.add_environment_list(environment)
+        result.add_environment(environment)
+        return result
+
+    async def ask(with_space: bool) -> Admission:
+        return await admit_chat(
+            _deps(
+                sessionmaker=db_session_factory, defaults_root=tmp_path, router=router(with_space)
+            ),
+            tenant,
+            platform="discord",
+            external_user_id=USER,
+            channel_id=ROOM,
+            requester_org=RequesterOrg.OUTSIDER,
+            event_role_ids=(role,),
+            role=Role.USER,
+            now=_NOW,
+        )
+
+    with pytest.raises(MAResolverMissError) as missing:
+        await ask(False)
+    assert missing.value.daimon_tag == "Support"
+    admitted = await ask(True)
+    assert admitted.agent.id == space_agent.id
+
+
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
@@ -874,6 +937,7 @@ async def _relay_agent_admit(
     CACHE.clear()
     admission = await admit(
         deps,
+        event_role_ids=None,
         origin="chat",
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
@@ -1267,8 +1331,8 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
 
     async def person(
         tenant_row: TenantRow, linked: str | None, org: RequesterOrg = RequesterOrg.HOST
-    ) -> tuple[str, str | None]:
-        return await _turn_person(
+    ) -> tuple[str, str | None, tuple[str, ...] | None]:
+        mode, standing, roles_read = await _turn_person(
             db_session,
             deps,
             tenant_id=tenant_row.id,
@@ -1280,11 +1344,12 @@ async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_se
             mode="off",
             event_role_ids=None,
         )
+        return mode, standing, roles_read
 
-    assert await person(tenant, "discord") == ("shadow", "not_internal")
-    assert await person(tenant, "web") == ("shadow", "not_internal"), "not linked: no member"
-    assert await person(tenant, "web", RequesterOrg.OTHER) == ("shadow", "not_internal")
-    assert await person(slack, "web") == ("off", None), "a Slack workspace has no room rule"
+    assert await person(tenant, "discord") == ("shadow", "not_internal", ("1",))
+    assert await person(tenant, "web") == ("shadow", "not_internal", None), "not linked: no member"
+    assert await person(tenant, "web", RequesterOrg.OTHER) == ("shadow", "not_internal", None)
+    assert await person(slack, "web") == ("off", None, None), "a Slack workspace has no room rule"
 
 
 async def test_the_standing_comes_from_the_persons_roles_not_the_organisation_passed_in(

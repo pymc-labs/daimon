@@ -28,7 +28,9 @@ from daimon.core.session_compat import (
     ReuseAsIs,
     RotateAppTokens,
     UpdateInPlace,
+    adoptable,
     decide_session_compatibility,
+    has_writable_shared_memory,
     identity_change_reasons,
 )
 from daimon.core.session_snapshot import (
@@ -755,6 +757,61 @@ def test_a_session_whose_personal_store_changed_or_went_away_is_replaced(
 def test_an_unchanged_personal_store_reuses_the_session() -> None:
     snapshot = make_snapshot(personal_memory_store_id="memstore_alice")
     assert _decide_session_compatibility(recorded=snapshot, desired=snapshot) == ReuseAsIs()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "writable"),
+    [
+        (None, True),
+        ({}, True),
+        ({"personal_memory_store_id": "memstore_personal"}, True),
+        ({"memory_store_id": None}, False),
+        ({"memory_store_id": None, "personal_memory_store_id": "memstore_personal"}, False),
+        ({"shared_memory_read_only": True}, False),
+        ({"memory_read_only": True}, False),
+        ({"memory_scope": "channel:slack:C-SYN-1"}, False),
+    ],
+    ids=[
+        "unknown",
+        "shared",
+        "shared-and-personal",
+        "no-store",
+        "personal-only",
+        "shared-read-only",
+        "all-read-only",
+        "held-channel",
+    ],
+)
+def test_writable_shared_memory_is_read_from_the_recorded_session(
+    recorded: dict[str, Any] | None, writable: bool
+) -> None:
+    snapshot = None if recorded is None else make_snapshot(**recorded)
+    assert has_writable_shared_memory(snapshot) is writable
+
+
+@pytest.mark.parametrize(
+    ("recorded", "scope", "hold", "expected"),
+    [
+        ({"memory_store_id": None}, None, None, True),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, "channel:a", None, True),
+        (None, None, None, False),
+        ({"memory_read_only": True}, None, None, False),
+        ({"memory_store_id": None, "personal_memory_store_id": "personal"}, None, None, False),
+        ({"memory_scope": "channel:a"}, "channel:a", None, False),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, None, None, False),
+        ({"memory_store_id": None}, "channel:a", None, False),
+        ({"memory_store_id": None, "memory_scope": "channel:a"}, "channel:b", None, False),
+        ({"memory_store_id": None, "mcp_hold": "a:member"}, None, "a:member", True),
+        ({"memory_store_id": None, "mcp_hold": "a:member"}, None, "a:client", False),
+        ({"memory_store_id": None, "mcp_hold": "a:member"}, None, None, False),
+        ({"memory_store_id": None}, None, "a:member", False),
+    ],
+)
+def test_only_a_conversation_without_a_store_in_the_same_scope_and_hold_is_adoptable(
+    recorded: dict[str, Any] | None, scope: str | None, hold: str | None, expected: bool
+) -> None:
+    snapshot = None if recorded is None else make_snapshot(**recorded)
+    assert adoptable(snapshot, scope=scope, hold=hold) is expected
 
 
 def test_a_difference_in_the_mounted_credentials_hold_replaces_the_session() -> None:

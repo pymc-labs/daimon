@@ -363,12 +363,11 @@ async def test_model_change_uses_specialist_identity_and_retains_admin_gate(
         assert not updates, "setup entry does not grant members new editing permissions"
 
 
-async def test_setup_target_refuses_in_a_handoff_thread_and_names_who_answers(
+async def test_setup_target_refuses_in_a_historical_handoff_thread_without_naming_an_answer(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A handed-over thread has a responder but no configuration target; saying
-    'this is not a setup conversation' would leave the caller guessing why."""
+    """A historical room record cannot claim its responder still answers here."""
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
     await create_binding(
@@ -409,7 +408,7 @@ async def test_setup_target_refuses_in_a_handoff_thread_and_names_who_answers(
         responder_ma_agent_id="agent_research",
         responder_name="research-bot",
     ) as origin:
-        with pytest.raises(ToolError, match="handoff conversation: research-bot answers here"):
+        with pytest.raises(ToolError, match="not a setup conversation"):
             await _set_setup_target_impl(
                 runtime, auth, origin_context_id=str(origin.id), agent_id="agent_new"
             )

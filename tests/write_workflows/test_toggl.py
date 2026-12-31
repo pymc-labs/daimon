@@ -275,7 +275,7 @@ def test_bulk_partial_result_names_success_and_failed_ids_without_vendor_message
     assert "synthetic-secret" not in str(error.value)
 
 
-def test_403_names_workspace_admin_role_and_does_not_retry(load_workflow, monkeypatch):
+def test_403_is_reported_generically_and_not_retried(load_workflow, monkeypatch):
     import io
     from urllib.error import HTTPError
 
@@ -290,7 +290,7 @@ def test_403_names_workspace_admin_role_and_does_not_retry(load_workflow, monkey
             )
 
     monkeypatch.setattr(runtime, "build_opener", lambda *_: Opener())
-    with pytest.raises(runtime.Failure, match="workspace administrator") as error:
+    with pytest.raises(runtime.Failure, match="Provider HTTP 403") as error:
         runtime.fetch(
             "PUT", "https://api.track.toggl.com/api/v9/workspaces/10/time_entries/30", {}, b"{}"
         )

@@ -5,7 +5,7 @@ description: Send or draft Gmail and create or edit Google Drive files, Docs and
 
 Use for a concrete user's requested write. Reads already available through a
 connected tool need no new credential. This script acts as the operator-bound
-Google identity, normally daimon@, and never as the requester. Run on the
+Google identity, and never as the requester. Run on the
 operator's dedicated `workspace-writer` agent; do not add shared credentials to
 default Daimon. Every user of a bound agent can mint its tokens and use their
 scopes directly. Script refusals do not restrict arbitrary sandbox code.

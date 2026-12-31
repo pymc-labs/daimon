@@ -155,6 +155,10 @@ async def _where_am_i_impl(
             # to everyone there. Admin-only views belong in private surfaces.
             is_admin=False,
             caller_account_id=auth.account_id,
+            requester_id=auth.platform_user_id
+            if auth.signed_in_person or auth.is_chat_execution
+            else None,
+            event_role_ids=auth.answer_role_ids,
             # Teams has no live name lookup here; the card then uses the stored name.
             resolve_setter_display=None
             if auth.platform == "teams"

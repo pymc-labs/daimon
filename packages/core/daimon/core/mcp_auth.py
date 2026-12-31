@@ -279,6 +279,7 @@ def mint_jwt(
     workflow_run_id: uuid.UUID | None = None,
     host_builtins: bool = False,
     isolated: bool = False,
+    content_free: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -342,6 +343,10 @@ def mint_jwt(
     elif workflow_run_id is not None and execution_id is not None:
         claims["workflow_run_id"] = str(workflow_run_id)
         claims["execution_id"] = str(execution_id)
+    if content_free:
+        if workflow_run_id is None or execution_id is None:
+            raise ValueError("a content-free token needs its workflow step")
+        claims[CONTENT_FREE_CLAIM] = True
     if chat_session_id is not None:
         claims["chat_session_id"] = chat_session_id
         if session_kind is not None:
@@ -697,6 +702,7 @@ async def mint_chat_mcp_token(
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
     isolated: bool = False,
+    content_free: bool = False,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -750,6 +756,8 @@ async def mint_chat_mcp_token(
         or (current_intake_execution.get() if chat_session_id else None)
     )
     run = isinstance(execution, WorkflowExecution)
+    if content_free and not run:
+        raise ValueError("a content-free token needs its workflow step")
     # Explicit None keeps an older vault's credential claim-free during refresh.
     started_private = (
         (routine_start_private(execution) if not run else None)
@@ -766,6 +774,7 @@ async def mint_chat_mcp_token(
         anthropic_disabled=anthropic_disabled,
         host_builtins=host_builtins,
         isolated=isolated,
+        content_free=content_free,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,
@@ -814,6 +823,7 @@ async def mint_agent_mcp_token(
     private_kind: bool = False,
     contained_grant: ContainedGrant | None = None,
     contained_id: uuid.UUID | None = None,
+    content_free: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -948,6 +958,8 @@ async def mint_agent_mcp_token(
         raise ValueError("only a provider-turn credential carries turn flags")
     if workflow_execution is not None and routine_fire is not None:
         raise ValueError("a turn runs in a routine's fire or a workflow's step, never both")
+    if content_free and workflow_execution is None:
+        raise ValueError("a content-free token needs its workflow step")
     from daimon.core.features.snapshot import deployment_on
 
     dm_facts: dict[str, str | bool] | None = None
@@ -1040,6 +1052,8 @@ async def mint_agent_mcp_token(
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
+        if content_free:
+            claims[CONTENT_FREE_CLAIM] = True
         if action_step:
             claims[ACTION_STEP_CLAIM] = True
     if routine_fire is not None:

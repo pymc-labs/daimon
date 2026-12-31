@@ -3,8 +3,9 @@
 Flow: pick the lane (a busy one gets a lane of its own), continue its session or start one,
 save the session on the attempt before the brief is sent, drive the turn through `LaneTurn`
 (the scheduler's headless runner), then settle from what `complete_step`, `fail_step` or
-`finish_early` recorded. No result earns one nudge, after preflight passes again; still
-none fails `no_result`. A question (`ask_human`) parks the step until a person answers,
+`finish_early` recorded. A mail decision with no result fails with `no_result` after
+the first turn. Other steps get one nudge after preflight passes again, then fail with
+`no_result` if still empty. A question (`ask_human`) parks the step until a person answers,
 as do a turn's asks to write (a rule per tool); the answer, or what became of the approved
 calls, is the session's next message. A lost worker's attempt keeps its session and
 reattaches to the turn in flight. A failed turn replaces its lane, so the retry starts fresh
@@ -47,6 +48,7 @@ from daimon.core.lead_intake_execution import (
     RESEARCH_STEP_TOOLS,
     is_decide_step,
     is_research_step,
+    lane_grant,
     research_item,
 )
 from daimon.core.mux_backend import resource_scope
@@ -103,7 +105,6 @@ from daimon.core.workflows.action_step import (
     waived,
 )
 from daimon.core.workflows.brief import (
-    DECIDE_NUDGE,
     NUDGE,
     RESEARCH_NUDGE,
     render_brief,
@@ -125,6 +126,7 @@ from daimon.core.workflows.preflight import Refusal, check
 from daimon.core.workflows.runs import (
     ENGINE,
     MAY_HAVE_CHANGED,
+    WORKER_STOPPED,
     Park,
     Sessions,
     StepWork,
@@ -147,7 +149,8 @@ from daimon.core.workflows.step_calls import (
     outcome_of,
     recorded_text,
 )
-from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
+from daimon.core.workflows.step_errors import SESSION_LOST, Restart, classify_step_error
+from daimon.core.workflows.step_session_terms import StepSessionTerms, for_step
 from daimon.core.workflows.taint import SkillPin, named_tools, reads_company_data
 from daimon.core.workflows.unattended import (
     CREATED,
@@ -164,6 +167,10 @@ from daimon.core.workflows.unattended import (
 )
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
+
+DECIDING_ATTEMPT_LEFT: Final = (
+    "This step's worker stopped before the mail was decided. The next attempt starts again."
+)
 
 READ_BUILTINS: Final = frozenset({"read", "glob", "grep", "web_fetch", "web_search"})
 #: The mounted personal memory is files; with no way to read them the step cannot use it. No
@@ -327,25 +334,43 @@ class LaneTurn(Protocol):
     ) -> LaneReply | engine.Failed: ...
 
 
-CONTENT_FREE_TURN_PATHS: Final = frozenset({"managed_agents"})
+def content_free_path_refusal(content_free: bool, *, profile: str | None) -> engine.Failed | None:
+    """A provider path runs a deciding step only when its creator consumes issued terms."""
+    from daimon.core.turn.runtimes import hosted_backend
 
-
-def step_turn_path(place: StepPlace) -> str:
-    """The selected path at step start, after the current agent is admitted."""
-    if place.admitted is not None and place.admitted.native is not None:
-        return "provider_lane"
-    return "managed_agents"
-
-
-def content_free_path_refusal(content_free: bool, *, path: str) -> engine.Failed | None:
-    """A closed path gate shared by the executor and the scheduler's turn entry."""
-    if content_free and path not in CONTENT_FREE_TURN_PATHS:
+    supported = profile is None or bool(
+        (backend := hosted_backend(profile)) and backend.mail_session_terms
+    )
+    if content_free and not supported:
         return engine.Failed(
             "gate",
             mail_step_storage.PATH_UNSUPPORTED_MESSAGE,
             mail_step_storage.PATH_UNSUPPORTED_REASON,
         )
     return None
+
+
+def content_free_provider_refusal(
+    content_free: bool, *, provider: str | None
+) -> engine.Failed | None:
+    """An unknown provider cannot enter a deciding step before its brief is built."""
+    from daimon.core.turn.runtimes import hosted_backend
+    from mux.profiles import PROFILES
+
+    if not content_free or provider is None:
+        return None
+    supported = any(
+        (backend := hosted_backend(profile.profile_id)) is not None and backend.mail_session_terms
+        for profile in PROFILES.values()
+        if profile.provider == provider
+    )
+    if supported:
+        return None
+    return engine.Failed(
+        "gate",
+        mail_step_storage.PATH_UNSUPPORTED_MESSAGE,
+        mail_step_storage.PATH_UNSUPPORTED_REASON,
+    )
 
 
 def no_result_message(node: AgentNode) -> str:
@@ -1169,14 +1194,20 @@ class AgentStepExecutor:
         return await connections_line(self.sm, self.settings, turn, only=only)
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
-        if is_decide_step(work.node):
+        terms = for_step(
+            work.node,
+            run_id=work.run.id,
+            step_id=work.step.id,
+            execution_id=lane_grant(work.run.id, lane_of(work)),
+        )
+        if terms is not None:
             # Both lane turn implementations run under this context, including their
             # driver tasks and inline session-loss recovery.
             with marked():
-                return await self._run(work)
-        return await self._run(work)
+                return await self._run(work, terms)
+        return await self._run(work, terms)
 
-    async def _run(self, work: StepWork) -> engine.Outcome | Park:
+    async def _run(self, work: StepWork, terms: StepSessionTerms | None) -> engine.Outcome | Park:
         node = work.node
         assert isinstance(node, AgentNode), "the agent executor runs agent nodes"
         if (held := await reviewed(self.sm, work)) is not None:
@@ -1184,15 +1215,22 @@ class AgentStepExecutor:
                 self.sm, self.settings, self.tools, work, held, self.clock()
             )
         key = _key(work)
+        attempt_left = DECIDING_ATTEMPT_LEFT if is_decide_step(node) else WORKER_STOPPED
         async with self.sm.begin() as s:
             attempt = await workflow_runs.running_attempt(s, work.step.id)
-            assert attempt is not None, "a claimed step has a running attempt"
+            if attempt is None or attempt.number != work.attempt:
+                # This claim was lost, whether or not another opened an attempt since.
+                return engine.Failed("retryable", attempt_left, "restarted")
             await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
-            session_id = attempt.session_id or await workflow_runs.get_lane(
-                s, run_id=work.run.id, lane=lane
-            )
+            session_id = attempt.session_id
+            if session_id is None and not is_decide_step(node):
+                session_id = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             before = await self._before(s, work, attempt.session_id is not None)
+        if terms is not None and attempt.session_id is not None:
+            # A deciding attempt has one conversation. Finding it saved means its worker was
+            # lost with nothing recorded (`runs` settles what was): the next attempt starts afresh.
+            return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -1203,7 +1241,10 @@ class AgentStepExecutor:
         place = await self.turn.admit(work)
         if isinstance(place, engine.Failed):
             return place
-        if refused := content_free_path_refusal(is_decide_step(node), path=step_turn_path(place)):
+        if refused := content_free_provider_refusal(
+            is_decide_step(node),
+            provider=place.admitted.native if place.admitted is not None else None,
+        ):
             return refused
         skills = await self._skills(work, node)
         if isinstance(skills, engine.Failed):
@@ -1230,17 +1271,28 @@ class AgentStepExecutor:
 
         async def on_session(sid: str) -> None:
             async with self.sm.begin() as s:
-                await workflow_runs.set_attempt_session(
-                    s, attempt_id=attempt.id, session_id=sid, now=self.clock()
-                )
-                await workflow_runs.put_lane(
+                if terms is not None:
+                    # The run before its attempt, as `runs.reclaim` locks them: the event below
+                    # locks the run too, and taken last the two can deadlock.
+                    await workflow_runs.get_run(s, work.run.id, lock=True)
+                saved = await workflow_runs.set_attempt_session(
                     s,
-                    tenant_id=work.run.tenant_id,
-                    run_id=work.run.id,
-                    lane=lane,
-                    agent_id=agent_of(work.spec, node) or "",
+                    attempt_id=attempt.id,
                     session_id=sid,
+                    now=self.clock(),
+                    first_only=terms is not None,
                 )
+                if not saved:
+                    raise Restart(attempt_left)
+                if not is_decide_step(node):
+                    await workflow_runs.put_lane(
+                        s,
+                        tenant_id=work.run.tenant_id,
+                        run_id=work.run.id,
+                        lane=lane,
+                        agent_id=agent_of(work.spec, node) or "",
+                        session_id=sid,
+                    )
                 if not resume:
                     data: dict[str, JsonValue] = {
                         "attempt": str(attempt.id),
@@ -1272,7 +1324,7 @@ class AgentStepExecutor:
             decide=decide,
             workflow_run_id=work.run.id,
             workflow_step_id=work.step.id,
-            content_free=is_decide_step(node),
+            session_terms=terms,
             on_session=on_session,
             resume=resume and asked is None,
             on_render=activity,
@@ -1290,6 +1342,7 @@ class AgentStepExecutor:
                 isinstance(reply, engine.Failed)
                 and reply.reason == SESSION_LOST
                 and session_id is not None
+                and terms is None
             ):
                 # The provider dropped the lane's conversation while it waited (A18): its
                 # lane is closed, so start afresh from the brief and the latest answer.
@@ -1321,7 +1374,7 @@ class AgentStepExecutor:
                 session_id = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             step = replace(step, resume=False)
         outcome = step_tools.outcome(result) if result is not None else replied(node, reply.text)
-        if outcome is None:
+        if outcome is None and not is_decide_step(node):
             refused = await self._recheck(work)
             if refused is not None:
                 return refused
@@ -1329,13 +1382,7 @@ class AgentStepExecutor:
                 await self._event(s, work, key, "step.nudged", {"attempt": str(attempt.id)})
                 lane_session = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             nudge = replace(step, resume=False)
-            again = (
-                DECIDE_NUDGE
-                if is_decide_step(node)
-                else RESEARCH_NUDGE
-                if is_research_step(node)
-                else NUDGE
-            )
+            again = RESEARCH_NUDGE if is_research_step(node) else NUDGE
             reply = await self._drive(work, lane, place, again, lane_session, nudge, policy)
             if isinstance(reply, engine.Failed):
                 return reply

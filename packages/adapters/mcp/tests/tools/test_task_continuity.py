@@ -10,6 +10,8 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from anthropic import AsyncAnthropic
@@ -28,12 +30,13 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.scope import ChannelScopeRef, DeploymentDefault
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
 from daimon.core.security_audit import capture_decision
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Platform, Role
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
+from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.task_continuations import list_pending_continuations
 from daimon.core.stores.thread_agent_bindings import (
@@ -751,6 +754,7 @@ async def test_fresh_start_marks_the_callers_live_session_without_tearing_it_dow
     )
 
     async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
+        await _asked_by_person(committing_sessionmaker, origin.id)
         result = await _start_fresh_task_impl(runtime, auth, origin_context_id=str(origin.id))
 
     assert "Starting fresh from your next message here." in result.confirmation, (
@@ -800,6 +804,7 @@ async def test_fresh_start_confirms_even_when_the_caller_has_no_live_session(
     )
 
     async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
+        await _asked_by_person(committing_sessionmaker, origin.id)
         result = await _start_fresh_task_impl(runtime, auth, origin_context_id=str(origin.id))
 
     assert "Starting fresh from your next message here." in result.confirmation, (
@@ -841,6 +846,7 @@ async def test_fresh_start_does_not_change_who_answers_in_the_thread(
         responder_ma_agent_id=_DESTINATION_ID,
         responder_name=_DESTINATION_NAME,
     ) as origin:
+        await _asked_by_person(committing_sessionmaker, origin.id)
         await _start_fresh_task_impl(runtime, auth, origin_context_id=str(origin.id))
 
     async with committing_sessionmaker() as session:
@@ -1323,7 +1329,7 @@ async def test_a_policy_refused_handoff_is_audited_as_an_authz_denial(
     ), "the refusal is audited as the policy's denial, not a tool error"
 
 
-_SUMMARY = "Carlos asked for a copy on Argon; we agreed to keep the same prompt and skills."
+_SUMMARY = "Sam asked for a copy on Argon; we agreed to keep the same prompt and skills."
 
 
 async def _unsealed(db_session: AsyncSession, ma_session_id: str) -> None:
@@ -1497,19 +1503,16 @@ async def test_a_hand_off_to_another_provider_moves_only_with_a_summary(
         assert taken == ("daimon", _SUMMARY, None) and again is None, "taken once"
 
 
-@pytest.mark.parametrize("next_space", ["north", "south"])
-async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
+async def test_historical_room_handoff_neither_moves_provider_nor_delivers_summary(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
-    next_space: str,
 ) -> None:
-    """J2 in the other order: hand to the copy while both are on Claude (nothing
-    moves, the summary waits), then the copy's confirmed switch moves this
-    conversation, and its first turn there still has the summary."""
+    """An old room hand-over cannot release or seed the current answer's turn."""
     from daimon.adapters.mcp.tools.agents import _move_this_thread
     from daimon.core.stores.thread_agent_bindings import take_handoff_summary
     from daimon.core.stores.thread_sessions import record_snapshot
     from daimon.core.thread_release import pending_releases
+    from daimon.core.turn.run import _with_handoff_summary
     from daimon.testing.factories import make_thread_session
 
     tenant = await make_tenant(db_session)
@@ -1560,11 +1563,40 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
         moved = await _move_this_thread(
             runtime, auth, origin, "research-bot", "gemini", pinned_here=False
         )
-    assert moved.startswith("This conversation moves to Gemini")
-    assert "continues from the summary" in moved, "a copy doesn't keep the earlier messages"
+    assert "isn't the one answering here" in moved
+    async with committing_sessionmaker() as session:
+        config = await resolve_config(
+            session,
+            context=ScopeContext(
+                tenant_id=tenant.id,
+                platform="discord",
+                channel_id="C_PARENT",
+                thread_id="T_THREAD",
+                account_id=caller.id,
+            ),
+            default=DeploymentDefault(agent_name="daimon"),
+        )
+    assert config.agent_name == "daimon" and config.thread_binding_kind is None
+    message, seeded = await _with_handoff_summary(
+        cast(Any, SimpleNamespace(sessionmaker=committing_sessionmaker)),
+        cast(
+            Any,
+            SimpleNamespace(
+                admission=SimpleNamespace(
+                    origin_channel_id="C_PARENT",
+                    config=config,
+                ),
+            ),
+        ),
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="T_THREAD",
+        user_message="new request",
+    )
+    assert (message, seeded) == ("new request", None)
     async with committing_sessionmaker.begin() as session:
-        assert len(await pending_releases(session, tenant_id=tenant.id)) == 1
-        taken = await take_handoff_summary(
+        assert await pending_releases(session, tenant_id=tenant.id) == []
+        historical = await take_handoff_summary(
             session,
             tenant_id=tenant.id,
             platform="discord",
@@ -1572,9 +1604,9 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
             thread_id="T_THREAD",
             responder_ma_agent_id=_DESTINATION_ID,
             account_id=caller.id,
-            space_binding=next_space,
+            space_binding="north",
         )
-    assert taken == (("daimon", _SUMMARY, "north") if next_space == "north" else None)
+    assert historical == ("daimon", _SUMMARY, "north"), "the current turn did not consume it"
 
 
 @pytest.mark.parametrize(
@@ -1957,7 +1989,7 @@ def test_a_summary_carries_no_turn_ids_or_credentials_and_isnt_a_stub() -> None:
     from daimon.adapters.mcp.tools.task_continuity import _clean_summary
 
     cleaned = _clean_summary(
-        "Carlos wants a copy on Argon. Key sk-ant-api03-abcdefghijklmnopqrstuv was set; "
+        "Sam wants a copy on Argon. Key sk-ant-api03-abcdefghijklmnopqrstuv was set; "
         "token ghp_abcdefghijklmnopqrstuvwxyz0123 and Bearer eyJabcdefghijk.lmnopqrstuv.wx "
         "and AKIAABCDEFGHIJKLMNOP.\n\n\n\nOpen: confirm the switch."
     )

@@ -56,10 +56,13 @@ from mux.drivers.gemini.transport import (
     NO_TOOLS_FUNCTION,
     NO_TOOLS_TOOL,
     DeleteTransport,
+    DispatchCheck,
+    DispatchFacts,
     EnvironmentTransport,
     SDKTransport,
     SelfHostedTransport,
     Transport,
+    dispatch_facts,
 )
 from mux.errors import UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE as PROFILE
@@ -186,6 +189,8 @@ class GeminiManagedAgents:
 __all__ = [
     "BASE_AGENT",
     "DeleteTransport",
+    "DispatchCheck",
+    "DispatchFacts",
     "EnvironmentTransport",
     "SelfHostedTransport",
     "self_hosted_id",
@@ -228,6 +233,7 @@ __all__ = [
     "configured_catalog_transport",
     "configured_completions",
     "configured_transport",
+    "dispatch_facts",
     "downscoped_storage_token",
     "native_server_name",
     "verify_retained_deployments",

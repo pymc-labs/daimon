@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Final, Literal, cast
 
 from cryptography.fernet import MultiFernet
 from daimon.core._models import GitHubAppSessionVault, GitHubIssuedToken, ThreadSession
-from daimon.core.github_app_auth import group_repository_access
+from daimon.core.github_app_auth import PERMISSION_PROFILES, group_repository_access
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot, token_scope_parts
+from daimon.core.shared_threads import bound_shared_owners
 from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.github_access import (
-    AskerNotKnown,
+    AdmissibleGrantRows,
+    Asker,
+    NoPerson,
     admissible_grant_rows,
     request_repositories,
 )
@@ -23,6 +27,7 @@ from daimon.core.stores.github_router_sessions import (
     GITHUB_ROUTER_SESSION_TTL,
     router_session_id_for_ma_session,
 )
+from daimon.core.stores.github_router_sessions import get as get_router_session
 from daimon.core.stores.github_router_sessions import renew as renew_router_session
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import CursorResult, and_, delete, func, or_, select, text, update
@@ -405,12 +410,77 @@ async def select_stale_tokens(
     return [IssuedToken.model_validate(row) for row in rows]
 
 
+async def session_asker(session: AsyncSession, session_id: str) -> Asker:
+    """Resolve the person from the session's records, in order of authority."""
+    owners = (
+        await session.execute(
+            select(ThreadSession.account_id, ThreadSession.tenant_id).where(
+                ThreadSession.ma_session_id == session_id, ThreadSession.status == "live"
+            )
+        )
+    ).all()
+    account_id = None
+    if owners:
+        if len({owner.account_id for owner in owners}) == 1:
+            account_id, tenant_id = owners[0]
+            if account_id is not None and str(account_id) in await bound_shared_owners(
+                session, tenant_id=tenant_id
+            ):
+                return NoPerson.SHARED_CONVERSATION
+    else:
+        account_id = await session.scalar(
+            select(GitHubAppSessionVault.account_id).where(
+                GitHubAppSessionVault.session_id == session_id
+            )
+        )
+        if account_id is None:
+            router_id = await router_session_id_for_ma_session(session, ma_session_id=session_id)
+            if router_id is not None:
+                router = await get_router_session(session, router_session_id=router_id)
+                if router is not None and router.closed_at is None:
+                    account_id = router.account_id
+    if account_id is None:
+        return NoPerson.NO_ACCOUNT
+    return account_id
+
+
+def tokens_wider(
+    held_by_repo: Mapping[int, Mapping[str, str]],
+    desired_by_repo: Mapping[int, Mapping[str, str]],
+) -> bool:
+    """Whether any held permission exceeds the desired level for that repository."""
+    level = {"none": 0, "read": 1, "write": 2}
+    return any(
+        level.get(desired_by_repo.get(repo_id, {}).get(key, "none"), 0) < level.get(value, 0)
+        for repo_id, permissions in held_by_repo.items()
+        for key, value in permissions.items()
+    )
+
+
+def tokens_too_wide(
+    current_rows: Iterable[IssuedToken], target_rows: AdmissibleGrantRows
+) -> set[int]:
+    """Compare the supplied tokens with admissible reach, one token at a time."""
+    target: dict[int, dict[int, Mapping[str, str]]] = {}
+    for _, repo, profile in target_rows:
+        target.setdefault(repo.installation_id, {})[repo.repo_id] = PERMISSION_PROFILES[profile]
+    too_wide: set[int] = set()
+    for row in current_rows:
+        desired = target.get(row.installation_id, {})
+        held = dict.fromkeys(row.repo_ids, row.permissions)
+        if not held.keys() <= desired.keys() or tokens_wider(held, desired):
+            too_wide.add(row.installation_id)
+    return too_wide
+
+
 async def session_token_needs_rotation(session: AsyncSession, *, session_id: str) -> bool:
     """Detect a revoked, missing, or changed current token before a live turn runs."""
     tokens = await list_session_tokens(session, session_id=session_id)
     now = datetime.now(UTC)
-    current = [row for row in tokens if row.superseded_at is None and row.expires_at > now]
-    if not current:
+    if not any(
+        row.status == "delivered" and row.superseded_at is None and row.expires_at > now
+        for row in tokens
+    ):
         return True
     return bool(await session_installations_needing_rotation(session, session_id=session_id))
 
@@ -418,7 +488,7 @@ async def session_token_needs_rotation(session: AsyncSession, *, session_id: str
 async def session_installations_needing_rotation(
     session: AsyncSession, *, session_id: str
 ) -> tuple[int, ...]:
-    """Return only installations whose current token is stale or undelivered."""
+    """Return installations with stale, missing, undelivered or overbroad tokens."""
     tokens = await list_session_tokens(session, session_id=session_id)
     now = datetime.now(UTC)
     current = [row for row in tokens if row.superseded_at is None and row.expires_at > now]
@@ -449,28 +519,84 @@ async def session_installations_needing_rotation(
         .order_by(GitHubIssuedToken.created_at)
         .limit(1)
     )
-    live_grants = (
-        (
-            await request_repositories(
-                session,
-                tenant_id=session_token.tenant_id,
-                agent_id=session_token.agent_id,
-                asker=AskerNotKnown.TOKEN_ROTATION,
-            )
-        ).rows
-        if session_token is not None
-        else ()
-    )
-    admissible, _ = admissible_grant_rows(
-        tuple(
-            (
-                grant,
-                repo,
-                profile,
-            )
-            for grant, repo, profile in live_grants
+    reach = (
+        await request_repositories(
+            session,
+            tenant_id=session_token.tenant_id,
+            agent_id=session_token.agent_id,
+            asker=await session_asker(session, session_id),
         )
+        if session_token is not None
+        else None
     )
+    admissible, _ = admissible_grant_rows(reach.rows if reach is not None else ())
+    differing_installations: set[int] = set()
+    recorded_installations: set[int] = set()
+    if reach is not None and reach.mode == "on":
+        # A session's `stored` row was minted but never handed over: renewing the
+        # session cannot change it, and nothing in the session holds its token.
+        current = [row for row in current if row.status == "delivered"]
+        if snapshot is not None:
+            recorded_installations = {scope[0] for scope in snapshot.token_scopes}
+        # Checked while answers are missing too: a running tool may still hold it.
+        retained = (
+            row
+            for row in tokens
+            if row.status == "delivered"
+            and row.superseded_at is not None
+            and row.expires_at > now
+            and (row.revoke_after is None or row.revoke_after > now)
+        )
+        # A known loss counts while another answer is missing; a missing answer does not.
+        # Undecided rows come last: they raise a repository to the most it may still be.
+        holdable = (*admissible, *reach.undecided)
+        # The retirement's own test, so a renewal makes due every token named here.
+        target = {repo.repo_id: PERMISSION_PROFILES[profile] for _, repo, profile in holdable}
+        differing_installations.update(
+            row.installation_id
+            for row in retained
+            if tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), target)
+        )
+        differing_installations.update(tokens_too_wide(current, holdable))
+        if reach.settled and snapshot is not None and snapshot.token_scopes:
+            recorded = {
+                (installation_id, chunk, tuple(sorted(repo_ids)))
+                for installation_id, chunk, repo_ids, _, _ in map(
+                    token_scope_parts, snapshot.token_scopes
+                )
+            }
+            live = {
+                (row.installation_id, row.chunk, tuple(sorted(row.repo_ids))) for row in current
+            }
+            differing_installations.update(
+                installation_id for installation_id, _, _ in recorded - live
+            )
+            if len(live) != len(current):
+                differing_installations.update(row.installation_id for row in current)
+    else:
+        differing_installations = _legacy_differing_installations(
+            current, snapshot, admissible, excluded_urls
+        )
+    stale_ids = {
+        row.token_id for row in await select_stale_tokens(session, include_live_version_bumps=True)
+    }
+    named = differing_installations | {
+        row.installation_id
+        for row in current
+        if row.status != "delivered" or row.link_generation is not None or row.token_id in stale_ids
+    }
+    if named - recorded_installations:
+        # Turn preparation can only rotate the installations it recorded.
+        named |= recorded_installations
+    return tuple(sorted(named))
+
+
+def _legacy_differing_installations(
+    current: list[IssuedToken],
+    snapshot: SessionSnapshot | None,
+    admissible: AdmissibleGrantRows,
+    excluded_urls: set[str],
+) -> set[int]:
     multi_installation = len({repo.installation_id for _, repo, _ in admissible}) > 1
     desired_groups = group_repository_access(
         [
@@ -524,21 +650,7 @@ async def session_installations_needing_rotation(
             if snapshot
             else set()
         )
-    stale_ids = {
-        row.token_id for row in await select_stale_tokens(session, include_live_version_bumps=True)
-    }
-    return tuple(
-        sorted(
-            differing_installations
-            | {
-                row.installation_id
-                for row in current
-                if row.status != "delivered"
-                or row.link_generation is not None
-                or row.token_id in stale_ids
-            }
-        )
-    )
+    return differing_installations
 
 
 async def set_session_id(
@@ -616,15 +728,10 @@ async def mark_session_tokens_superseded(
         if row.token_id in except_ids
         for repo_id in row.repo_ids
     }
-    rank = {"none": 0, "read": 1, "write": 2}
     for row in rows:
         if row.token_id in except_ids:
             continue
-        narrowed = any(
-            rank.get(replacements.get(repo_id, {}).get(key, "none"), 0) < rank.get(value, 0)
-            for repo_id in row.repo_ids
-            for key, value in row.permissions.items()
-        )
+        narrowed = tokens_wider(dict.fromkeys(row.repo_ids, row.permissions), replacements)
         if row.superseded_at is not None:
             if narrowed and (row.revoke_after is None or row.revoke_after > now):
                 row.revoke_after = now

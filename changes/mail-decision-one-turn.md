@@ -1,0 +1,1 @@
+- **Undecided mail waits for the next run.** If the agent stops without deciding a message, the step ends immediately and the next run picks up the mail again.

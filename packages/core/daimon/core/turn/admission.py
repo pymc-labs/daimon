@@ -91,6 +91,7 @@ from daimon.core.channel_skills import (
 )
 from daimon.core.config import env_admits
 from daimon.core.contained_run import ContainedRun
+from daimon.core.db import read_only_snapshot, take_snapshot
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.dm_access import dm_agent_subject, private_turn_hold_refusal
@@ -261,11 +262,12 @@ __all__ = [
     "carries_platform_skills",
     "StandingRequest",
     "reauthorize",
+    "reauthorize_in_room",
 ]
 
 
 if TYPE_CHECKING:
-    pass
+    from daimon.core.call_place import CallPlace
 
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
@@ -383,6 +385,7 @@ class AdmitRequest:
     thread_id: str | None
     role: Role | None
     role_ids: tuple[str, ...]
+    event_role_ids: tuple[str, ...] | None
     verified_membership: bool | None
     is_dm: bool
     dm_source_channel_id: str | None
@@ -882,6 +885,7 @@ async def admit(
     category_unresolved: bool = False,
     observer: AdmissionObserver | None = None,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -950,6 +954,7 @@ async def admit(
                 category_id=category_id,
                 category_unresolved=category_unresolved,
                 requester_org=requester_org,
+                event_role_ids=event_role_ids,
                 standing=standing,
                 requester_home_id=requester_home_id,
                 channel_shared=channel_shared,
@@ -1004,6 +1009,7 @@ async def admit(
         thread_id=thread_id,
         role=role,
         role_ids=role_ids,
+        event_role_ids=event_role_ids,
         verified_membership=verified_membership,
         is_dm=is_dm,
         dm_source_channel_id=dm_source_channel_id,
@@ -1050,6 +1056,7 @@ async def admit_helper(
         thread_id=request.thread_id,
         role=request.role,
         role_ids=request.role_ids,
+        event_role_ids=request.event_role_ids,
         verified_membership=request.verified_membership,
         is_dm=request.is_dm,
         dm_source_channel_id=request.dm_source_channel_id,
@@ -1109,6 +1116,7 @@ async def admit_impl(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1156,6 +1164,7 @@ async def admit_impl(
         category_id=category_id,
         category_unresolved=category_unresolved,
         requester_org=requester_org,
+        event_role_ids=event_role_ids,
         standing=standing,
         requester_home_id=requester_home_id,
         channel_shared=channel_shared,
@@ -1205,6 +1214,7 @@ async def _admit_gates(
     category_id: str | None = None,
     category_unresolved: bool = False,
     requester_org: RequesterOrg,
+    event_role_ids: tuple[str, ...] | None,
     standing: StandingRequest | None = None,
     requester_home_id: str | None = None,
     channel_shared: bool | None = None,
@@ -1256,7 +1266,7 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
-        github_mode, person = await _turn_person(
+        github_mode, person, standing_roles = await _turn_person(
             session,
             deps,
             tenant_id=tenant_id,
@@ -1270,6 +1280,7 @@ async def _admit_gates(
             helper_person=None if helper is None else helper.person,
         )
         if standing is not None and platform == "discord":
+            requester_roles: list[tuple[str, ...]] = []
             requester_org = await requester_standing(
                 session,
                 tenant_id=tenant_id,
@@ -1281,7 +1292,10 @@ async def _admit_gates(
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
                 known=person if helper is None and not foreign else None,
+                roles_read=requester_roles,
             )
+            if standing_roles is None and requester_roles:
+                standing_roles = requester_roles[0]
         client = requester_org is not RequesterOrg.HOST or foreign
         # Web combines the account role with workspace grants and chat membership.
         # Writing that result back would make a grant survive revocation.
@@ -1345,10 +1359,13 @@ async def _admit_gates(
         )
         if deps.backend_selection_enabled and slot_thread_id is not None and not is_dm:
             released = await release_due(deps.sessionmaker, state_store, own_slot)
-        if is_dm and client:
-            # A client has no private conversation with Daimon.
-            raise AdmissionDenied(reason="client_requester")
-        hold = TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+        hold = turn_start_hold(
+            platform=platform,
+            channel_id=channel_id,
+            client=client,
+            shared=shared,
+            is_dm=is_dm,
+        )
         # Read after the role commit, so a refused turn still records the role.
         policy = await load_access_policy(session, tenant_id=tenant_id)
         providers = await configured_providers(session, tenant_id=tenant_id)
@@ -1426,6 +1443,19 @@ async def _admit_gates(
         if (observation := current_outcome.get()) is not None:
             observation.account_id = account_id
 
+        from daimon.core.stores.answering import requester_fields, resolve_asking_person
+
+        asking_evidence = await resolve_asking_person(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=external_user_id,
+            event_role_ids=event_role_ids if event_role_ids is not None else standing_roles,
+            mode=mode,
+            internal_role_ids=policy.internal_role_ids,
+        )
+        asking = asking_evidence.person
         scope = ScopeContext(
             account_id=account_id,
             tenant_id=tenant_id,
@@ -1433,20 +1463,31 @@ async def _admit_gates(
             platform=platform,
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
+            **requester_fields(asking),
         )
         config = await resolve_config(session, context=scope, default=deps.deployment_default)
         if dm_agent_name is not None:
             if not is_dm or thread_id is not None:
                 raise ValueError("A cold DM agent override requires a fresh private scope")
             config = config.model_copy(
-                update={"agent_name": dm_agent_name, "responder_ma_agent_id": None}
+                update={
+                    "agent_name": dm_agent_name,
+                    "responder_ma_agent_id": None,
+                    "answer_reason": None,
+                    "answer_source": "explicit",
+                }
             )
         if own_agent_name is not None:
             # A routine or an agent chat runs its own agent, not the channel's, in a fresh scope.
             if thread_id is not None:
                 raise ValueError("An own-agent override requires a fresh scope")
             config = config.model_copy(
-                update={"agent_name": own_agent_name, "responder_ma_agent_id": own_agent_id}
+                update={
+                    "agent_name": own_agent_name,
+                    "responder_ma_agent_id": own_agent_id,
+                    "answer_reason": None,
+                    "answer_source": "explicit",
+                }
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
@@ -1597,6 +1638,7 @@ async def _admit_gates(
     mark("config")
 
     # --- Missing config check (before any MA call) ---
+    require_known_answer(config.answer_reason)
     if config.agent_name is None or config.environment_name is None:
         missing: tuple[Literal["agent", "environment"], ...]
         if config.agent_name is None and config.environment_name is None:
@@ -2628,7 +2670,7 @@ async def _turn_person(
     mode: AudienceMode,
     event_role_ids: tuple[str, ...] | None,
     helper_person: Standing | None = None,
-) -> tuple[AudienceMode, Standing | None]:
+) -> tuple[AudienceMode, Standing | None, tuple[str, ...] | None]:
     """The mode the room rule reads a turn under, and the standing of the person it is for.
 
     A Discord turn reads its server's mode; a web chat of a Discord server reads that
@@ -2642,30 +2684,30 @@ async def _turn_person(
 
         tenant = await get_tenant(session, tenant_id)
         if tenant is None or tenant.platform != "discord":
-            return "off", None
+            return "off", None, None
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
     elif platform != "discord":
-        return "off", None
+        return "off", None, None
     if mode == "off":
-        return "off", None
+        return "off", None, None
     if foreign:
-        return mode, "not_internal"
+        return mode, "not_internal", None
     if platform == "web" and (
         requester_org is RequesterOrg.OTHER or (principal_platform or platform) != "discord"
     ):
-        # A visitor, or a person with no linked Discord account: no member of the server.
-        return mode, "not_internal"
+        return mode, "not_internal", None
     if helper_person is not None:
-        return mode, helper_person
-    # Read from the person's own role sources, never from the organisation the caller
-    # passed in, so nobody the sources cannot place counts as "not internal".
-    return mode, await person_standing(
+        return mode, helper_person, None
+    roles_read: list[tuple[str, ...]] = []
+    person = await person_standing(
         session,
         tenant_id=tenant_id,
         user_id=external_user_id,
         event_role_ids=event_role_ids,
         resolver=deps.membership_resolver,
+        roles_read=roles_read,
     )
+    return mode, person, roles_read[0] if roles_read else None
 
 
 def _room_rule(
@@ -2735,10 +2777,41 @@ def _log_shadow_hold(
     )
 
 
+def requester_is_client(requester_org: RequesterOrg, *, foreign: bool = False) -> bool:
+    """The requester needs a channel hold when outside this workspace."""
+    return requester_org is not RequesterOrg.HOST or foreign
+
+
+def require_known_answer(reason: str | None) -> None:
+    """Turn every non-configuration no-answer into its own refusal."""
+    refusals: dict[str, AdmissionDenialReason | None] = {
+        "not_known": "membership_unavailable",
+        "several_agents": "several_agents",
+        "not_their_space": "not_their_space",
+        "no_private_agent": "no_private_agent",
+        "outside_private_place": "outside_private_place",
+        "no_agent": None,
+    }
+    if reason is not None and (refusal := refusals[reason]) is not None:
+        raise AdmissionDenied(reason=refusal)
+
+
+def turn_start_hold(
+    *, platform: str, channel_id: str, client: bool, shared: bool, is_dm: bool
+) -> TurnHold | None:
+    """The turn's hold, or the private-chat refusal before any agent is picked."""
+    if is_dm and client:
+        raise AdmissionDenied(reason="client_requester")
+    return TurnHold(platform, channel_id, client) if (client or shared) and not is_dm else None
+
+
 def require_turn_start(
-    policy: TenantAccessPolicy, subject: Subject, place: Place, hold: TurnHold | None
+    policy: TenantAccessPolicy,
+    subject: Subject,
+    place: Place,
+    hold: TurnHold | None,
 ) -> None:
-    """Protection, then the invoker allowlist; any denial refuses the turn."""
+    """Membership, protection, then invoker allowlist; any denial refuses the turn."""
     decision = authorize(policy, subject=subject, action=Action.START_TURN, place=place, hold=hold)
     if not decision:
         raise AdmissionDenied(
@@ -2947,6 +3020,8 @@ async def _tightened_hold(
     admission: Admission,
     grant: AdmissionGrant,
     resolver: MembershipResolver | None = None,
+    *,
+    now: datetime | None = None,
 ) -> tuple[AdmissionGrant, bool, ChannelAudience | None]:
     """The grant, shared flag and the room's audience, with what was learned since admission;
     never relaxed.
@@ -2978,6 +3053,7 @@ async def _tightened_hold(
             platform=grant.platform,
             user_id=external_id,
             source_channel_id=source,
+            now=now,
         )
         if refusal == "client_requester":
             raise AdmissionDenied(reason=refusal)
@@ -2996,6 +3072,7 @@ async def _tightened_hold(
         platform=grant.platform,
         channel_id=grant.channel_id,
         thread_id=grant.thread_id,
+        now=now,
         public_thread=grant.public_thread,
     )
     shared = shared or audience.contained
@@ -3044,28 +3121,122 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     A hand-built admission with no recorded grant (tests only) is returned
     unchanged.
     """
+    return (await _decide_again(deps, admission))[0]
+
+
+async def reauthorize_in_room(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    now: Callable[[], datetime],
+) -> tuple[Admission, str | None]:
+    """`reauthorize`, and the Space of the turn's room (`room_space_for_turn`; None when it is
+    unknown or Spaces is not On). The turn's hold and seals, the Spaces switch and the room's
+    Space are decided from one snapshot at one evaluation time, `now` called once after the
+    snapshot is taken.
+
+    A membership lookup can still run inside or after the snapshot, on its resolver's own
+    time. A change committed after the snapshot is not seen here."""
+    from daimon.core.place_decision import room_space_in
+
+    asked = room_call(admission, tenant_id=tenant_id, platform=platform)
+    if asked is None or not asked.known:
+        return await _decide_again(deps, admission, now=now)
+
+    async def space(
+        session: AsyncSession, current: Admission, policy: TenantAccessPolicy, at: datetime
+    ) -> str | None:
+        caller = room_call(current, tenant_id=tenant_id, platform=platform)
+        if caller is None:
+            return None
+        return await room_space_in(session, caller, clock=lambda: at, policy=policy)
+
+    return await _decide_again(deps, admission, space=space, now=now)
+
+
+def room_call(admission: Admission, *, tenant_id: uuid.UUID, platform: str) -> CallPlace | None:
+    """The place whose Space the turn's data access belongs to; None when Spaces do not
+    decide it."""
+    from daimon.core.access_policy import place_thread_id
+    from daimon.core.call_place import CallPlace
+
+    grant = admission.grant
+    if (
+        platform != "discord"
+        or grant is None
+        or grant.platform != platform
+        or grant.tenant_id != tenant_id
+        or grant.surface != Surface.CHANNEL
+        or grant.is_dm
+        or not grant.channel_id
+    ):
+        return None
+    return CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "channel",
+        admission.account_id,
+        grant.subject.platform_user_id,
+        grant.channel_id,
+        place_thread_id(grant.thread_id),
+        public_thread=grant.public_thread,
+        held=admission.hold.channel_id if admission.hold else None,
+        attended=True,
+    )
+
+
+async def _wait_for_room_facts(deps: TurnDeps, admission: Admission, grant: AdmissionGrant) -> None:
+    """Wait for a fresh publish of the room's facts, in sessions that end before the snapshot
+    is taken: inside it a publish would never be seen."""
+    if (
+        grant.platform != "discord"
+        # Held and narrow already: both only tighten, so no fact can change this turn.
+        or (grant.hold is not None and grant.narrow_room)
+        or (grant.is_dm and grant.dm_source is None)
+    ):
+        return
+    async with deps.sessionmaker() as session:
+        place = FeaturePlace(grant.tenant_id, "discord", grant.channel_id)
+        if await audience_mode(session, place) != "on":
+            return
+        budget = admission.facts_wait
+        budget.waited_s += (
+            await wait_for_usable_facts(
+                session, tenant_id=grant.tenant_id, budget_s=FACTS_WAIT_S - budget.waited_s
+            )
+            or 0.0
+        )
+
+
+async def _decide_again(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    space: Callable[[AsyncSession, Admission, TenantAccessPolicy, datetime], Awaitable[str | None]]
+    | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[Admission, str | None]:
+    """The one body of `reauthorize` and `reauthorize_in_room`. The policy, the hold and what
+    `space` answers are decided from one snapshot, taken after the wait for room facts, at one
+    evaluation time, `now` called once after the snapshot is taken. `space` is given the
+    snapshot's session, the held turn, the policy and that time. A membership lookup keeps its
+    resolver's own time."""
     grant = admission.grant
     if grant is None:
-        return admission
-    async with deps.sessionmaker() as session:
-        if (
-            grant.platform == "discord"
-            # Held and narrow already: both only tighten, so no fact can change this turn.
-            and not (grant.hold is not None and grant.narrow_room)
-            and (not grant.is_dm or grant.dm_source is not None)
-            and await audience_mode(
-                session, FeaturePlace(grant.tenant_id, "discord", grant.channel_id)
-            )
-            == "on"
-        ):
-            budget = admission.facts_wait
-            budget.waited_s += (
-                await wait_for_usable_facts(
-                    session, tenant_id=grant.tenant_id, budget_s=FACTS_WAIT_S - budget.waited_s
-                )
-                or 0.0
-            )
-        policy = await load_access_policy(session, tenant_id=grant.tenant_id)
+        return admission, None
+    # Lazy: place_decision is loaded only where a place is decided.
+    from daimon.core.place_decision import own_factory
+
+    room_space: str | None = None
+    await _wait_for_room_facts(deps, admission, grant)
+    async with read_only_snapshot(own_factory(deps.sessionmaker)) as session:
+        await take_snapshot(session)
+        at = now()
+        # The transaction's first policy load: a later one in it reuses these room rules.
+        policy = stored = await load_access_policy(session, tenant_id=grant.tenant_id, now=at)
         providers = await configured_providers(session, tenant_id=grant.tenant_id)
         if grant.public_thread:
             policy = with_public_thread_room(
@@ -3086,8 +3257,11 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
             ):
                 raise AdmissionDenied(reason="invoker_not_allowed")
         grant, shared_channel, audience = await _tightened_hold(
-            session, admission, grant, deps.membership_resolver
+            session, admission, grant, deps.membership_resolver, now=at
         )
+        if space is not None:
+            current = replace(admission, grant=grant, hold=grant.hold)
+            room_space = await space(session, current, stored, at)
     # The room rule again, on the room as it is now (`daimon.core.outside_access`), in the
     # mode admission read: no second read while preparation holds its lock. The person's
     # standing is admission's: a role lost since applies from their next turn.
@@ -3190,8 +3364,8 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         and approval_gate == admission.approval_gate
         and rule_tools == admission.daimon_rule_tools
     ):
-        return admission
-    return replace(
+        return admission, room_space
+    decided = replace(
         admission,
         agent=agent,
         grant=grant,
@@ -3207,6 +3381,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         room=room,
         room_readers=room_readers,
     )
+    return decided, room_space
 
 
 def inherited_memory_read_only(

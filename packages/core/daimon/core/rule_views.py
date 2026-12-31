@@ -43,8 +43,10 @@ from daimon.core.permissions import (
 from daimon.core.routine_delivery import delivery_target, teams_channel_of
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
+from daimon.core.who_answers import Person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 BindingRefusal = Literal["agent_has_home", "agent_runs_elsewhere", "not_own_agent", "keeps_own"]
@@ -356,6 +358,7 @@ async def load_rule_viewer(
     thread_id: str | None = None,
     default: DeploymentDefault | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    person: Person | None = None,
 ) -> RuleViewer | None:
     """What a reader at `channel_id` (a thread's parent) sees; None sees everything.
 
@@ -386,6 +389,7 @@ async def load_rule_viewer(
             platform=platform,
             thread_id=thread_id,
             default=default or DeploymentDefault(),
+            person=person,
         ),
     )
 
@@ -398,6 +402,7 @@ async def load_location_responders(
     platform: str | None,
     thread_id: str | None,
     default: DeploymentDefault,
+    person: Person | None = None,
 ) -> frozenset[str]:
     """Effective channel and current thread responders, never the tenant roster.
 
@@ -416,6 +421,7 @@ async def load_location_responders(
                     channel_id=channel_id,
                     platform=platform,
                     thread_id=current_thread,
+                    **requester_fields(person),
                 ),
                 default=default,
             )
@@ -439,6 +445,8 @@ async def is_thread_turn_refused(
     channel_id: str,
     thread_id: str,
     default: DeploymentDefault,
+    caller_id: str | None = None,
+    event_role_ids: tuple[str, ...] | None = None,
 ) -> bool:
     """Whether admission would refuse a turn in `thread_id` for a rule.
 
@@ -448,18 +456,40 @@ async def is_thread_turn_refused(
     None reads Daimon's own agent records only, as for a self-hosted thread.
     """
     async with sessionmaker() as session:
+        from daimon.core.stores.answering import resolve_asking_person
+
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        if not (any_agent_rules(policy) or any_own_readers(policy)):
-            return False
+        person = (
+            (
+                await resolve_asking_person(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    user_id=caller_id,
+                    event_role_ids=event_role_ids,
+                )
+            ).person
+            if caller_id is not None
+            else None
+        )
         context = ScopeContext(
-            tenant_id=tenant_id, channel_id=channel_id, platform=platform, thread_id=thread_id
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            platform=platform,
+            thread_id=thread_id,
+            **requester_fields(person),
         )
         try:
             config = await resolve(session, context=context, default=default)
         except DaimonError:  # a deleted binding: admission words that refusal
             return False
-    if config.agent_name is None:
-        return False
+        if config.answer_reason == "not_known":
+            return True
+        if config.agent_name is None:
+            return caller_id is not None
+        if not (any_agent_rules(policy) or any_own_readers(policy)):
+            return False
     names: tuple[str | None, ...] = (config.agent_name,)
     if home_of(policy, thread_id, channel_id) is not None:
         agent = await find_agent_by_daimon_tag(

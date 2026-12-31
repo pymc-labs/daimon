@@ -366,6 +366,49 @@ async def test_mint_agent_mcp_token_claim_set_is_exactly_sub_agent_id_jti_exp(
     assert "tenant_id" not in decoded, "tenant_id must not appear in the minted agent token (A1)"
 
 
+async def test_mint_agent_mcp_token_marks_only_an_issued_workflow_execution(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.lead_intake_execution import WorkflowExecution
+
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"a" * 32
+    agent_id = uuid.uuid4()
+    execution = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+
+    async def mint(
+        *, workflow_execution: WorkflowExecution | None = None, content_free: bool = False
+    ) -> str:
+        return await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            label="test-agent",
+            secret=secret,
+            now=dt.datetime(2026, 6, 23, 12, 0, 0, tzinfo=dt.UTC),
+            chat_execution=True,
+            surface="provider_turn",
+            ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+            workflow_execution=workflow_execution,
+            content_free=content_free,
+        )
+
+    with pytest.raises(ValueError, match="a content-free token needs its workflow step"):
+        await mint(content_free=True)
+    marked = await mint(workflow_execution=execution, content_free=True)
+    ordinary = await mint(workflow_execution=execution)
+    assert (
+        pyjwt.decode(marked, secret, algorithms=["HS256"], options={"verify_exp": False})[
+            "content_free"
+        ]
+        is True
+    )
+    assert "content_free" not in pyjwt.decode(
+        ordinary, secret, algorithms=["HS256"], options={"verify_exp": False}
+    )
+
+
 async def test_mint_agent_mcp_token_sub_and_agent_id_claims_match_inputs(
     db_session: AsyncSession,
 ) -> None:

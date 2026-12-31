@@ -583,7 +583,7 @@ async def test_seeing_an_environment_tells_a_held_one_from_one_this_key_cannot_r
     assert missing.value.category == "not_found"
 
 
-@pytest.mark.parametrize("identity", ["", ".", ".."])
+@pytest.mark.parametrize("identity", ["", ".", "..", "\ud800"])
 async def test_an_id_that_is_not_one_path_segment_never_reaches_the_provider(identity: str) -> None:
     asked: list[str] = []
 
@@ -619,30 +619,38 @@ async def test_an_id_that_is_not_one_path_segment_never_reaches_the_provider(ide
     assert (fake.uploads, fake.opened, fake.cancelled, fake.read_requests) == ([], [], [], [])
 
 
-async def test_a_run_id_is_one_path_segment_of_every_request_that_names_it() -> None:
+@pytest.mark.parametrize(
+    ("id_", "segment"),
+    # No checked reply may give us the second, but one we already hold is sent as it is.
+    [("a/b", "a%2Fb"), ("i" * 32_769, "i" * 32_769)],
+    ids=["slash", "32769"],
+)
+async def test_a_run_id_is_one_path_segment_of_every_request_that_names_it(
+    id_: str, segment: str
+) -> None:
     asked: list[tuple[str, str]] = []
 
     def reply(request: httpx.Request) -> httpx.Response:
         asked.append((request.method, request.url.raw_path.decode().split("?")[0]))
         if request.headers.get("accept") == "text/event-stream":
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="")
-        return httpx.Response(200, json={"id": "a/b", "status": "cancelled"})
+        return httpx.Response(200, json={"id": id_, "status": "cancelled"})
 
     with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
         async with client.aio:
             transport = SDKTransport(client)
-            await transport.cancel("a/b")
-            await transport.get("a/b")
-            await close_iterator(await transport.open_stream("a/b"))
-            await transport.delete_interaction("a/b")
-            await SDKAgentCatalogTransport(client).get_agent("a/b")
-            for identity in ("", ".", ".."):
+            await transport.cancel(id_)
+            await transport.get(id_)
+            await close_iterator(await transport.open_stream(id_))
+            await transport.delete_interaction(id_)
+            await SDKAgentCatalogTransport(client).get_agent(id_)
+            for identity in ("", ".", "..", "\ud800"):
                 with pytest.raises(ValueError, match="^an agent id is required$"):
                     await SDKAgentCatalogTransport(client).get_agent(identity)
     assert asked == [
-        ("POST", "/v1beta/interactions/a%2Fb/cancel"),
-        ("GET", "/v1beta/interactions/a%2Fb"),
-        ("GET", "/v1beta/interactions/a%2Fb"),
-        ("DELETE", "/v1beta/interactions/a%2Fb"),
-        ("GET", "/v1beta/agents/a%2Fb"),
+        ("POST", f"/v1beta/interactions/{segment}/cancel"),
+        ("GET", f"/v1beta/interactions/{segment}"),
+        ("GET", f"/v1beta/interactions/{segment}"),
+        ("DELETE", f"/v1beta/interactions/{segment}"),
+        ("GET", f"/v1beta/agents/{segment}"),
     ]

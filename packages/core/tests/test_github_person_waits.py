@@ -34,9 +34,15 @@ def test_waits_for_production_uses_do_not_grow() -> None:
         if "tests" not in path.parts and re.search(r"\bwaits_for\b", path.read_text())
     }
     assert counts == {
+        # Prefetch and render personal waits after sign-in.
+        "adapters/mcp/daimon/adapters/mcp/oauth_github_personal.py": 2,
+        "adapters/mcp/daimon/adapters/mcp/tools/github_requests.py": 1,
         "core/alembic/versions/0311_github_person_request.py": 2,
         "core/daimon/core/_models.py": 1,
-        "core/daimon/core/stores/github_access_requests.py": 12,
+        # The scheduler also finds direct-message admin waits to continue after a grant.
+        "core/daimon/core/stores/github_access_requests.py": 13,
+        # Classify the committed outcome of a sign-in under the request's lock.
+        "core/daimon/core/stores/github_linked_request_outcomes.py": 1,
     }
 
 

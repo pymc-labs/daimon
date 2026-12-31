@@ -45,10 +45,12 @@ from daimon.core.scope import (
 )
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores import agent_files, scoped_config_read
+from daimon.core.stores.answering import requester_fields
 from daimon.core.stores.domain import AgentFileRow, Platform
 from daimon.core.stores.github_access import Asker, request_repositories
 from daimon.core.thread_models import model_label
 from daimon.core.web_links import TenantLinks
+from daimon.core.who_answers import Person
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -239,6 +241,7 @@ async def load_agent_details(
     preloaded_agent: BetaManagedAgentsAgent | None = None,
     web: TenantLinks | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    person: Person | None = None,
 ) -> AgentDetails:
     """Read everything `build_agent_details` needs, then fold it.
 
@@ -267,6 +270,7 @@ async def load_agent_details(
         thread_id=thread_id,
         default=deployment_default,
         records=records,
+        person=person,
     )
     if viewer is not None and not viewer.sees_agent(agent):
         raise UserFacingError("That agent is no longer available here. Choose another agent.")
@@ -282,6 +286,7 @@ async def load_agent_details(
                 channel_id=channel_id,
                 platform=platform,
                 thread_id=thread_id,
+                **requester_fields(person),
             ),
             default=deployment_default,
         )

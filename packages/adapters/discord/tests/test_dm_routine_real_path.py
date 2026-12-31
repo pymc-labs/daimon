@@ -61,6 +61,10 @@ from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts, discord_raw_facts, workspace_members
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_memory_stores import (
+    insert_memory_store,
+    insert_personal_memory_store,
+)
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
     get_conversation,
@@ -493,6 +497,7 @@ class Harness:
                 channel_id=ROUTE,
                 role=Role.USER,
                 role_ids=(),
+                event_role_ids=(),
                 verified_membership=True,
             )
             await start_cold_dm(
@@ -594,6 +599,22 @@ class Harness:
             "agent": session.agent.id,
             "environment": session.environment_id,
         }
+
+    async def seed_memory_pointers(self, *owners: str) -> None:
+        """The agent already has a shared store and each owner a personal one."""
+        agent_id = derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id="ag_daimon")
+        async with self.factory.begin() as db:
+            await insert_memory_store(
+                db, tenant_id=self.tenant.id, agent_id=agent_id, memory_store_id="memstore_shared"
+            )
+            for owner in owners:
+                await insert_personal_memory_store(
+                    db,
+                    tenant_id=self.tenant.id,
+                    agent_id=agent_id,
+                    account_id=self.accounts[owner],
+                    memory_store_id=f"memstore_{owner}",
+                )
 
     def memory_stores(self, sid: str) -> dict[str, str]:
         return {
@@ -722,6 +743,7 @@ async def harness(
 
 @pytest.mark.parametrize("read_only", [False, True], ids=["writable", "dm_memory_read_only"])
 async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, read_only: bool):
+    await harness.seed_memory_pointers(OWNER_A, OWNER_B)
     if read_only:
         async with harness.factory.begin() as session:
             await set_workspace_feature(
@@ -743,14 +765,8 @@ async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, r
     assert await harness.manifest(routine_a.session_id) == await harness.manifest(live), (
         "same memory, permitted MCP tools, servers and owner credentials as the live DM"
     )
-    stores_a = harness.memory_stores(routine_a.session_id)
-    stores_b = harness.memory_stores(routine_b.session_id)
-    (shared_id,) = stores_a.keys() & stores_b.keys()
-    for stores in (stores_a, stores_b):
-        assert len(stores) == 2, "shared and personal memory are both mounted"
-        (personal_id,) = stores.keys() - {shared_id}
-        assert stores[shared_id] == "read_only"
-        assert stores[personal_id] == ("read_only" if read_only else "read_write")
+    for sid in (live, routine_a.session_id, routine_b.session_id):
+        assert harness.memory_stores(sid) == {}, "existing stores are not mounted"
 
 
 RELAY = "https://mcp.example/mcp-identity/old-records"
@@ -1849,6 +1865,7 @@ async def test_cached_agent_hints_cannot_authorize_actual_session_endpoint(
 
 
 async def test_channel_routine_stays_headless_without_personal_memory(harness: Harness):
+    await harness.seed_memory_pointers(OWNER_A)
     async with harness.factory.begin() as db:
         row = await new_routine(
             db,
@@ -1865,8 +1882,7 @@ async def test_channel_routine_stays_headless_without_personal_memory(harness: H
         )
     await harness.fire(row)
     (sid,) = harness.upstream.state.sessions
-    assert len(harness.memory_stores(sid)) == 1
-    assert set(harness.memory_stores(sid).values()) == {"read_only"}
+    assert harness.memory_stores(sid) == {}
     assert harness.upstream.state.sessions[sid].metadata["daimon_private_dm"] == f"routine:{row.id}"
 
 
@@ -2148,12 +2164,12 @@ async def test_stale_public_edit_cannot_reclassify_concurrent_private_fire(
 @pytest.mark.parametrize("origin", ["cleared_dm", "legacy"])
 @pytest.mark.parametrize("change", ["agent", "retarget", "aba"])
 @pytest.mark.parametrize("stage", ["running", "pending", "error"])
-async def test_destination_free_fire_reads_owner_memory_read_only_and_drops_reclassified_result(
+async def test_destination_free_fire_drops_reclassified_result(
     harness: Harness, origin: str, change: str, stage: str
 ):
     from daimon.core.stores import routines
-    from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
 
+    await harness.seed_memory_pointers(OWNER_A)
     sentinel = "OWNER_PERSONAL_MEMORY_SENTINEL"
     async with harness.factory.begin() as db:
         row = await new_routine(
@@ -2168,18 +2184,11 @@ async def test_destination_free_fire_reads_owner_memory_read_only_and_drops_recl
             source_provenance_known=True,
             next_fire_at=datetime.now(UTC) - timedelta(seconds=1),
         )
-    # Seed a real owner's memory-bearing session and a persisted private result.
+    # Seed a real owner's session and a persisted private result.
     harness.upstream.scripts = [answer(sentinel)]
     await harness.fire(row)
     dm_sid = next(reversed(harness.upstream.state.sessions))
-    async with harness.factory() as db:
-        personal = await get_personal_memory_store_id(
-            db,
-            tenant_id=row.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=row.tenant_id, ma_agent_id=row.agent_id),
-            account_id=harness.accounts[OWNER_A],
-        )
-    assert personal is not None and personal in harness.memory_stores(dm_sid)
+    assert harness.memory_stores(dm_sid) == {}
     async with harness.factory.begin() as db:
         if origin == "cleared_dm":
             row = await routines.update_routine(
@@ -2208,9 +2217,7 @@ async def test_destination_free_fire_reads_owner_memory_read_only_and_drops_recl
 
     async def headless(upstream: Upstream, sid: str) -> AsyncIterator[bytes]:
         await upstream.wait(lambda: bool(upstream.events(sid, "user.message")))
-        mounts = harness.memory_stores(sid)
-        assert mounts.get(personal) == "read_only", "the owner's memory, read-only"
-        assert len(mounts) == 2 and set(mounts.values()) == {"read_only"}
+        assert harness.memory_stores(sid) == {}, "the owner's existing store is not mounted"
         entered.set()
         await release.wait()
         if stage == "error":

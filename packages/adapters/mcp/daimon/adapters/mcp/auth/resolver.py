@@ -81,6 +81,7 @@ class AuthIdentity:
     is_platform_admin: bool = False
     # Live membership evidence, never copied from token claims or account role ids.
     verified_role_ids: tuple[str, ...] = ()
+    # An empty tuple is the verifier's default and does not prove a role check ran.
     # against the token row; None for every unheld credential.
     hold: TurnHold | None = None
     # The `audience_hold` mode when the caller already knows it; None means the write guard
@@ -133,6 +134,16 @@ class AuthIdentity:
     contained_grant: ContainedGrant | None = None
     # What the gate decided for this one call; everything the call runs reads it here.
     contained_decision: ContainedDecision | None = field(default=None, compare=False, repr=False)
+    # A mail-deciding step's credential (`mcp_auth.CONTENT_FREE_CLAIM`): it is listed what its
+    # step's terms name and calls only the two mail tools (`capability_gate.step_refusal`).
+    content_free: bool = False
+
+    @property
+    def answer_role_ids(self) -> tuple[str, ...] | None:
+        """Live roles for an answer read, excluding Discord's everyone pseudo-role."""
+        if not self.verified_role_ids:
+            return None
+        return tuple(role for role in self.verified_role_ids if role != self.external_id)
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (

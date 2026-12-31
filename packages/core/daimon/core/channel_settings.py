@@ -649,7 +649,8 @@ async def list_thread_overrides(
     for binding in await bindings.list_handoff_bindings(
         session, tenant_id=tenant_id, platform=platform, parent_channel_id=channel_id
     ):
-        found.append(ThreadOverride(binding.thread_id, "handoff", binding.responder_name))
+        if bindings.answers_here(binding, binding.thread_id):
+            found.append(ThreadOverride(binding.thread_id, "handoff", binding.responder_name))
     return found
 
 
