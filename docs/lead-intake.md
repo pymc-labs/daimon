@@ -135,11 +135,10 @@ daimon leads policy TENANT_UUID --held-owner legal=USER_ID[,USER_ID]
 ```
 
 Naming a kind replaces that kind's whole list. Clear with `--held-owner legal=`. An empty list uses the usual owners.
-Routine submissions use the ordinary hold path.
 
-Switch this on in this order. 1. Every worker and server runs a release with this option: an older one ignores the list. 2. Name the recipients. 3. Republish the lead intake workflow when convenient.
+Switch this on in order. 1. Every worker and server runs a release with this option that also signs the deciding step's credential as content-free: an older one ignores the list. 2. Name the recipients. 3. Republish the lead intake workflow when convenient.
 
-Name recipients for a held kind only on a release that builds the deciding step's session from its terms and signs its credential as content-free. Until then leave the recipients empty: the kind is stored as an ordinary held record and no private link is sent.
+Until step 1 holds, leave the recipients empty: the kind is stored as an ordinary held record and no private link is sent.
 
 The decide tool tells each deciding step when a hold is legal, so every run, redriven ones included, reads that rule from the server. The deciding agent chooses the kind: a legal review recorded without it is an ordinary hold visible to the configured channel's readers.
 
