@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import structlog
 from daimon.adapters.discord.button_message import ButtonMessage
+from daimon.adapters.discord.checks import newest_message
 from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.vision import is_oversized_image, is_vision_image_attachment
 from daimon.core.chat_history import (
@@ -145,13 +146,16 @@ def _may_read_history(channel: object, member: object, *, posted_here: bool = Fa
 
 
 async def _resolve_reply_target(
-    home: discord.abc.Messageable, msg: discord.Message
+    home: discord.abc.Messageable,
+    msg: discord.Message,
+    asker: discord.User | discord.Member | None = None,
 ) -> discord.Message | discord.DeletedReferencedMessage | None:
     """Find the message ``msg`` replies to: Discord's own copy, else one fetch.
 
     ``None`` means it could not be found (not cached and the fetch failed), or
     the person who replied may not read that channel's earlier messages; the
-    agent then keeps only the ``reply_to`` id.
+    agent then keeps only the ``reply_to`` id. ``asker`` is that person as the newest
+    message of their batch shows them (default: as ``msg`` does).
     """
     reference = msg.reference
     if not isinstance(reference, discord.MessageReference):
@@ -162,7 +166,8 @@ async def _resolve_reply_target(
         channel = None if guild is None else guild.get_channel_or_thread(reference.channel_id)
     # Discord's copy or a fetch with the bot's permissions: an earlier message
     # either way, so only for a person who may read that channel's history.
-    if channel is None or not _may_read_history(channel, msg.author, posted_here=channel is home):
+    asker = msg.author if asker is None else asker
+    if channel is None or not _may_read_history(channel, asker, posted_here=channel is home):
         return None
     resolved = reference.resolved
     if isinstance(resolved, discord.Message | discord.DeletedReferencedMessage):
@@ -206,6 +211,7 @@ async def _reply_target_lines(
     body: list[str] = []
     for replying in query_messages:
         try:
+            asker = newest_message(query_messages).author
             target_id = _reply_target_id(replying)
             if target_id is None:
                 continue
@@ -214,7 +220,7 @@ async def _reply_target_lines(
                 excerpt = _strip_bot_mention(
                     replying.content, bot_user_id, bot_display_name=bot_display_name
                 )[:REPLY_EXCERPT_MAX_CHARS]
-                origin["reply_from_author"] = replying.author.display_name
+                origin["reply_from_author"] = asker.display_name
                 origin["reply_from_excerpt"] = excerpt
             origin_text = "".join(f" {k}={quoteattr(v)}" for k, v in origin.items())
             # A merged query has no single `reply_to`, so every reply in it keeps
@@ -228,7 +234,7 @@ async def _reply_target_lines(
             target = (
                 resolved_targets.get(replying.id)
                 if resolved_targets is not None
-                else await _resolve_reply_target(home, replying)
+                else await _resolve_reply_target(home, replying, asker)
             )
             if target is None:
                 if composite:
@@ -446,6 +452,7 @@ def _history_message(
 
 def _request(
     trigger: discord.Message,
+    author: discord.User | discord.Member,
     bot_user_id: int | None,
     *,
     bot_display_name: str,
@@ -453,6 +460,7 @@ def _request(
 ) -> HistoryMessage:
     """The request message as the ``<user_query>`` reads it: author, time, and ids naming the
     person's actual message (a button press has none), independent of the response thread.
+    ``author`` is the person as the newest message of their batch shows them.
 
     All three builders use it so initial, delta and reseeded context carry the same author,
     timestamp and permission attributes.
@@ -460,9 +468,9 @@ def _request(
     reply_to = _reply_target_id(trigger)
     text = trigger.content if query_text is None else query_text
     return HistoryMessage(
-        user_id=str(trigger.author.id),
-        username=trigger.author.display_name,
-        is_bot=trigger.author.bot,
+        user_id=str(author.id),
+        username=author.display_name,
+        is_bot=author.bot,
         timestamp=trigger.created_at.isoformat(),
         text=_strip_bot_mention(text, bot_user_id, bot_display_name=bot_display_name),
         message_id=None if isinstance(trigger, ButtonMessage) else str(trigger.id),
@@ -497,6 +505,7 @@ async def _context_xml(
     single ``reply_to``: ``query_sources`` maps each request to its target, and
     ``<reply_targets>`` supplies the targets' content.
     """
+    asker = newest_message(queries).author
     resolved_targets: (
         dict[int, discord.Message | discord.DeletedReferencedMessage | None] | None
     ) = None
@@ -510,7 +519,7 @@ async def _context_xml(
                 continue
             try:
                 resolved_targets[replying.id] = await _resolve_reply_target(
-                    thread_or_channel, replying
+                    thread_or_channel, replying, asker
                 )
             except Exception:
                 log.warning(
@@ -553,7 +562,9 @@ async def _context_xml(
     return render_context(
         "discord",
         history,
-        _request(trigger, bot_user_id, bot_display_name=bot_display_name, query_text=query_text),
+        _request(
+            trigger, asker, bot_user_id, bot_display_name=bot_display_name, query_text=query_text
+        ),
         ContextOptions(
             channel_id="",
             block=block,
@@ -564,7 +575,7 @@ async def _context_xml(
             tail=[*tail, *extra_tail],
             unprompted=unprompted,
             query_sources=[
-                _request(q, bot_user_id, bot_display_name=bot_display_name) for q in queries
+                _request(q, asker, bot_user_id, bot_display_name=bot_display_name) for q in queries
             ],
             wrapped=wrapped,
         ),
@@ -615,7 +626,8 @@ async def build_context_xml(
     """
     # Earlier messages only for a person who may read them in Discord; a chat history
     # limit of 0 reads none, the thread's starter included.
-    may_read_history = limit > 0 and _may_read_history(thread, trigger.author, posted_here=True)
+    asker = newest_message(query_messages or (trigger,)).author
+    may_read_history = limit > 0 and _may_read_history(thread, asker, posted_here=True)
     messages = [m async for m in thread.history(limit=limit)] if may_read_history else []
     messages.sort(key=lambda m: m.created_at)
     excluded_ids = {
@@ -732,10 +744,11 @@ async def build_delta_xml(
             post_agent=post_agent,
         )
 
+    asker = newest_message(query_messages or (trigger,)).author
     after_obj = discord.Object(id=after_message_id)
     messages = (
         [m async for m in thread.history(after=after_obj, oldest_first=True)]
-        if _may_read_history(thread, trigger.author, posted_here=True)
+        if _may_read_history(thread, asker, posted_here=True)
         else []
     )
     # Intentionally minimal filter: only post-watermark, non-trigger messages.
@@ -812,10 +825,11 @@ async def build_channel_context_xml(
     `daimon.core.turn_keys`); empty renders no ``<keys>`` element at all.
     """
     # Earlier messages only for a person who may read them in Discord.
+    asker = newest_message(query_messages or (trigger,)).author
     try:
         recent = (
             [m async for m in channel.history(limit=limit)]
-            if limit > 0 and _may_read_history(channel, trigger.author, posted_here=True)
+            if limit > 0 and _may_read_history(channel, asker, posted_here=True)
             else []
         )
     except discord.HTTPException:

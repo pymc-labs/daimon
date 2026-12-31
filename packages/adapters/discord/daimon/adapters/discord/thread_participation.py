@@ -94,7 +94,7 @@ class ThreadParticipant:
             event_role_ids=event_roles(trigger.author),
             candidates=[
                 ClassifierMessage(
-                    author_name=m.author.display_name, content=m.content, is_bot=False
+                    author_name=trigger.author.display_name, content=m.content, is_bot=False
                 )
                 for m in candidates
             ],

@@ -40,6 +40,7 @@ from daimon.adapters.discord.checks import (
     event_roles,
     is_member_guild_admin,
     member_role_ids,
+    newest_message,
 )
 from daimon.adapters.discord.context import (
     build_channel_context_xml,
@@ -3369,6 +3370,8 @@ class DaimonBot(commands.Bot):
             thread_id, _ParticipationBatch(messages=[], first_at=now)
         )
         batch.messages.append(message)
+        # The reads above can finish out of order, so arrival is not the order they were sent.
+        batch.messages.sort(key=lambda queued: queued.id)
         del batch.messages[:-_PARTICIPATION_BATCH_MAX_MESSAGES]
         if batch.timer is not None:
             if now - batch.first_at >= quiet_seconds * _PARTICIPATION_BATCH_MAX_QUIET_PERIODS:
@@ -3417,7 +3420,7 @@ class DaimonBot(commands.Bot):
         # message's author is the caller, and only their messages are judged.
         # Coalescing other authors' text onto this caller's session would
         # reopen the confused-deputy hole the mention path closed.
-        trigger = batch.messages[-1]
+        trigger = newest_message(batch.messages)
         candidates = [m for m in batch.messages if m.author.id == trigger.author.id]
         try:
             # Re-resolved rather than carried from the batch: the quiet window
@@ -4545,9 +4548,10 @@ class DaimonBot(commands.Bot):
         """Orchestrate thread creation/lookup, session lifecycle, and turn execution.
 
         When ``content_override`` is provided (drain path for queued mentions),
-        it replaces ``message.content`` as the active user query. Everything
-        else (author, channel, attachments, thread history) still comes from
-        ``message``.
+        it replaces ``message.content`` as the active user query. Facts about the
+        person (roles, admin, display name, history permission) come from the newest
+        of ``query_messages``; the place, the message id and the reply target still
+        come from ``message``.
 
         ``created_thread_ids``, when provided, receives the id of a bot-created
         thread even if the turn subsequently fails — the return value dies with
@@ -6453,6 +6457,7 @@ class DaimonBot(commands.Bot):
         live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
     ) -> None:
+        author = newest_message(query_messages or (message,)).author
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
@@ -6465,8 +6470,8 @@ class DaimonBot(commands.Bot):
             thread_id=str(message.channel.id)
             if isinstance(message.channel, discord.Thread)
             else None,
-            caller_id=str(message.author.id),
-            event_role_ids=event_roles(message.author),
+            caller_id=str(author.id),
+            event_role_ids=event_roles(author),
             default=self.runtime.deployment_default,
             force=False,
         ):
@@ -6604,7 +6609,10 @@ class DaimonBot(commands.Bot):
             parent_channel_id = str(message.channel.id)
             thread = None
 
-        author = message.author
+        # Queued messages are one turn, admitted as the newest one alone would be: every fact
+        # about the person comes from it. The place and the reply target stay `message`'s.
+        newest = newest_message(query_messages or (message,))
+        author = newest.author
         is_admin = isinstance(author, discord.Member) and is_member_guild_admin(
             author, guild_owner_id=message.guild.owner_id if message.guild else None
         )
@@ -6634,7 +6642,7 @@ class DaimonBot(commands.Bot):
                 # Admission works out the standing in its own transaction.
                 standing=StandingRequest(request_roles),
                 platform="discord",
-                external_user_id=str(message.author.id),
+                external_user_id=str(author.id),
                 channel_id=parent_channel_id,
                 thread_id=str(thread.id) if thread else None,
                 role=role,
@@ -6768,7 +6776,7 @@ class DaimonBot(commands.Bot):
 
         agent = admission.agent
         surface.private_offer = _private_offer_for(
-            message,
+            newest,
             admission,
             tenant_id=tenant_id,
             channel_id=parent_channel_id,

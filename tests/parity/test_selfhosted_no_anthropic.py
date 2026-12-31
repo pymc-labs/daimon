@@ -492,7 +492,7 @@ async def test_selfhosted_classifier_runs_on_the_tenants_harness_only(
         anthropic=cast(AsyncAnthropic, NoAnthropic()),
         bot_display_name="Daimon",
         markup=Decimal(2),
-        deployment_default=DeploymentDefault(),
+        deployment_default=DeploymentDefault(agent_name="daimon"),
     )
     message = ClassifierMessage("user-2", "what do you think?", is_bot=False)
 

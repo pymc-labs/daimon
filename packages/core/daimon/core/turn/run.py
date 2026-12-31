@@ -1321,7 +1321,7 @@ async def _replace_dead_session_locked(
                 )
             )
             label = resolve_space_label(
-                dead_origin.space if dead_origin is not None else None, current_space
+                dead_origin.space if dead_origin is not None else recorded_space, current_space
             )
             # This turn already sent to the dead session as prepared.admission.agent.
             # Older rows did not record that responder; the in-flight turn is evidence

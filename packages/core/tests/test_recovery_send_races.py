@@ -200,11 +200,17 @@ async def test_recovery_uses_the_turns_responder_only_when_its_old_row_is_unstam
 
 
 @pytest.mark.parametrize(
-    ("current", "carries", "binding"),
-    [("north", True, "north"), (None, True, "north"), ("south", False, "south")],
+    ("current", "carries", "binding", "recorded_agent_id"),
+    [
+        ("north", True, "north", "ag_1"),
+        (None, True, "north", "ag_1"),
+        ("south", False, "south", "ag_1"),
+        # A row from before the responder was recorded keeps its Space too.
+        (None, True, "north", None),
+    ],
 )
 async def test_recovery_checks_the_room_before_replaying_its_predecessor(
-    db_session, db_committing_engine, current, carries, binding
+    db_session, db_committing_engine, current, carries, binding, recorded_agent_id
 ):
     tenant, factory, deps, prepared, _bodies, _batches = await _dead_session_turn(
         db_session,
@@ -212,6 +218,7 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
         thread_id="thread-recovery-space",
         vault=False,
         replay=True,
+        recorded_agent_id=recorded_agent_id,
     )
     old = make_snapshot(space_binding="north")
     async with factory.begin() as db:

@@ -486,10 +486,10 @@ async def is_thread_turn_refused(
             return False
         if config.answer_reason == "not_known":
             return True
+        if config.agent_name is None:
+            return caller_id is not None
         if not (any_agent_rules(policy) or any_own_readers(policy)):
             return False
-    if config.agent_name is None:
-        return caller_id is not None
     names: tuple[str | None, ...] = (config.agent_name,)
     if home_of(policy, thread_id, channel_id) is not None:
         agent = await find_agent_by_daimon_tag(

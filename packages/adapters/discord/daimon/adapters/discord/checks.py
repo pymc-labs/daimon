@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import functools
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Any, Concatenate, ParamSpec, cast
 
@@ -69,6 +69,16 @@ def member_role_ids(member: discord.Member) -> list[str]:
 def event_roles(user: discord.User | discord.Member) -> tuple[str, ...] | None:
     """The roles carried by this event, including an explicit empty member list."""
     return tuple(member_role_ids(user)) if isinstance(user, discord.Member) else None
+
+
+def newest_message(messages: Sequence[discord.Message]) -> discord.Message:
+    """The message one person's queued `messages` are admitted as.
+
+    A batch is one turn for who the person is now, so every fact about them (roles,
+    standing, admin) is read from this message's author. Newest by id: a replayed message
+    can queue out of order.
+    """
+    return max(messages, key=lambda message: message.id)
 
 
 def admin_caller(user: discord.User | discord.Member) -> AdminCaller:

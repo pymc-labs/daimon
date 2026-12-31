@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import discord
 from daimon.adapters.discord.channel_agent import channel_agent_selection
-from daimon.adapters.discord.checks import event_roles
+from daimon.adapters.discord.checks import event_roles, newest_message
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.scope import DeploymentDefault
@@ -31,6 +31,18 @@ def test_event_roles_preserves_an_empty_member_list_and_excludes_everyone() -> N
     member.roles.append(role)
     assert event_roles(member) == ("42",)
     assert event_roles(MagicMock(spec=discord.User)) is None
+
+
+def test_a_batch_is_judged_on_its_newest_message_in_whatever_order_they_queued() -> None:
+    def sent(message_id: int) -> MagicMock:
+        message = MagicMock(spec=discord.Message)
+        message.id = message_id
+        return message
+
+    older, newest = sent(1001), sent(1002)
+    assert newest_message([older]) is older
+    assert newest_message([older, newest]) is newest
+    assert newest_message([newest, older]) is newest, "a replayed older message can queue later"
 
 
 async def test_secret_share_lookup_keeps_unknown_membership_reason(

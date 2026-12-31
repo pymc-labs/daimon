@@ -307,6 +307,55 @@ async def test_two_agents_in_one_thread_share_the_hourly_automatic_reply_cap(
     assert classifier.calls == [], "the shared thread cap skips before classification"
 
 
+async def test_two_spaces_naming_two_agents_skip_without_a_classifier_call(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    classifier: _FakeClassifier,
+) -> None:
+    """Admission refuses this person as `several_agents`, so nothing pays to ask first."""
+    tenant = await _funded_tenant(db_session)
+    first, second = 710000000000000003, 710000000000000004
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy.model_validate(
+            from_yaml_spaces(
+                {
+                    "north": {"guest_roles": [str(first)], "agent": "north-agent"},
+                    "south": {"guest_roles": [str(second)], "agent": "south-agent"},
+                }
+            )
+        ).model_copy(update={"internal_role_ids": ("710000000000000001",)}),
+    )
+    for key in ("spaces", "audience_hold"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            locked=False,
+            set_by=None,
+            surface="web",
+        )
+    await db_session.commit()
+
+    async def judged(*role_ids: int) -> bool:
+        author = MagicMock(spec=discord.Member, display_name="Alice", bot=False)
+        author.id = ALICE_ID
+        author.roles = [SimpleNamespace(id=role, is_default=lambda: False) for role in role_ids]
+        burst = _candidates("and again?")
+        burst[0].author = author
+        return await _responder(db_session_factory, mode="on").should_respond(
+            _thread([]), burst, trigger=burst[0], tenant_id=tenant.id, resolved=ON_THREAD
+        )
+
+    assert await judged(first, second) is False
+    assert classifier.calls == []
+    assert await judged(first) is True, "one Space's agent still gets the question"
+    assert len(classifier.calls) == 1
+
+
 async def test_a_burst_is_one_classifier_call_over_the_window_around_it(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
