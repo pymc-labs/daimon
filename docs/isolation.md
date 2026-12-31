@@ -94,7 +94,6 @@ earlier messages by any author, within bounds:
 ## Agent memory
 
 Agents do not keep notes between conversations when agent memory is switched off.
-This release locks it off by default.
 
 An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connection or MCP server,
