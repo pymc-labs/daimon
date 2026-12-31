@@ -902,6 +902,20 @@ async def test_contained_claim_is_provider_only_and_rejects_host_builtins(
             db_session,
             **{**arguments, "contained_grant": replace(grant, kind="private_job")},
         )
+    # Today's kinds are never a workflow's step, whatever else the credential carries.
+    step = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+    for kind, fire in (
+        ("watch_report", None),
+        ("private_job", None),
+        ("private_job", (uuid.uuid4(), contained.id)),
+    ):
+        with pytest.raises(ValueError, match="carries no workflow step"):
+            await mint_agent_mcp_token(
+                db_session,
+                **{**arguments, "contained_grant": replace(grant, kind=kind)},
+                routine_fire=fire,
+                workflow_execution=step,
+            )
     with pytest.raises(ValueError, match="provider turn"):
         await mint_agent_mcp_token(db_session, **{**arguments, "chat_execution": False})
     empty = ContainedGrant(

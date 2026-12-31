@@ -10,9 +10,15 @@ from typing import cast
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.contained_access import decide_contained
+from daimon.adapters.mcp.contained_access import (
+    Offer,
+    _route,  # pyright: ignore[reportPrivateUsage]
+    decide_contained,
+)
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core.mcp_hold import HELD_TOOL_ALLOWLIST
 from daimon.core.stores.domain import Role
+from daimon.core.tool_safety import APPROVAL_TOOLS, ToolCall
 
 _CORE = Path(__file__).parents[1] / "daimon/core"
 _CONTAINED = (
@@ -243,3 +249,517 @@ def test_dial_scan_rejects_unlisted_destinations(
     assert _dials(source) == Counter({expected: 1})
     for listed in _DIALS.values():
         assert _dials(source) - Counter(listed) == Counter({expected: 1})
+
+
+# Each live fact a contained decision reads | the one function that reads it | an ordinary
+# route that asks the same function, or None for one of `_INSIDE`. The decision only cuts what
+# the function says.
+_LIVE_FACTS = {
+    "the credential's row": ("get_mcp_token", "mcp/auth/verifier.py"),
+    "whether the row ended": ("ended_row", "mcp/auth/verifier.py"),
+    "the turn and its place": ("live_asker", "mcp/tools/connection_use.py"),
+    "an agent Daimon keeps": ("definition_now", None),
+    "an agent its provider keeps": ("read_agent_source", "mcp/connector_relay.py"),
+    "the agent's servers and tool levels": ("connectors_of", "mcp/connector_relay.py"),
+    "servers moved since the turn began": ("still_served", "mcp/connector_relay.py"),
+    "servers a run may dial": ("dials_server", "core/turn/runtime_manifest.py"),
+    "connections, shares and yeses": ("agent_use", "mcp/tools/connection_use.py"),
+    "a private job's connections": ("private_use", "mcp/tools/connection_use.py"),
+    "a private job's reads": ("attached_reads", "mcp/tools/connection_use.py"),
+    "a connection's registered server": ("server_of", "core/connections/upstream.py"),
+    "who uses a connection, under which rules": ("caller_of", "mcp/tools/connection_use.py"),
+    "what a connection's call would be told": ("reads_let_through", None),
+    "what the relay tells a call": ("turn_verdict", "mcp/connector_relay.py"),
+    "skills the conversation loads": ("session_skills_with_origin", "mcp/tools/skill_loading.py"),
+    "a channel's skills": ("list_channel_skills", "core/channel_skills.py"),
+    "which of them the agent gets": ("applicable_skills", "core/channel_skills.py"),
+    "the agent's names": ("build_agent_ref", "core/turn/admission.py"),
+    "Daimon's tools the agent has": ("get_enabled_daimon_tools", "mcp/middleware/mcp_identity.py"),
+    "Daimon's tools the place leaves": ("place_toolset", "mcp/tools/_session_gate.py"),
+    "whether the agent is isolated": ("is_isolated", "mcp/middleware/isolated_tools.py"),
+    "Daimon's tools a run adds": ("run_tools", "mcp/search_transform.py"),
+    "Daimon's tools a private job keeps": ("private_names_for", "mcp/search_transform.py"),
+    "rules on Daimon's tools": ("unattended_agent_decider", "core/turn/unattended.py"),
+    "rules on a watch's reads": ("watch_posture", "core/turn/run.py"),
+    "the rules of a watch's turn": ("origin_rule_lookup", "mcp/middleware/host_call_gate.py"),
+    "the channel whose rules count": ("channel_for_tool_rules", "core/turn/run.py"),
+    "whether the run still stands": ("authority", None),
+    "whether a turn has memory": ("memory_turn", "mcp/tools/agent_memory.py"),
+    "whether Discord is connected": ("_require_bot_token", "mcp/tools/discord/_read.py"),
+    "whether a Discord server is served": ("unserved", "core/discord_admission.py"),
+    "the Discord server": ("_require_guild_id", "mcp/tools/discord/_read.py"),
+    "what the run may read": ("load_read_policy", "mcp/tools/channels.py"),
+    "the room it is kept to": ("load_isolation_view", "mcp/tools/here.py"),
+    "whether the docs are here": ("docs_installed", "core/self_knowledge.py"),
+    "whether the provider's skills can be read": ("anthropic_configured", "core/roster.py"),
+}
+# Only a contained run asks these: what each reads with | an ordinary route that reads with it.
+_INSIDE = {
+    ("definition_now", "core/contained_run.py"): {"resolve": "mcp/connector_relay.py"},
+    ("reads_let_through", "core/connections/calls.py"): {
+        "let_in": "core/connections/calls.py",
+        "_listed": "core/connections/calls.py",
+        "_planned": "core/connections/calls.py",
+        "_ready": "core/connections/calls.py",
+    },
+    ("_private_authority", "core/contained_run.py"): {
+        "get_routine": "core/routine_place.py",
+        "private_run_authority": None,  # the run's own proof, as `private_run` reads it
+    },
+    ("_watch_authority", "core/contained_run.py"): {
+        "get_session_origin": "mcp/connector_relay.py",
+        "live_conversation": "core/continuity/watch_turn.py",
+        "watch_delivery_place": "core/continuity/watch_turn.py",
+        "watch_runs": "core/caller.py",
+    },
+}
+# Calls that read nothing live: they shape what was read, or check the signed grant.
+_PURE = frozenset(
+    {
+        "AgentIdentity", "ConnectionTarget", "ContainedDecision", "DeclaredTarget", "FeaturePlace.of",
+        "ToolCall", "ToolError", "admits", "agent_facts", "dataclass", "contained_identity_from_claims", "datetime.now",
+        "declares_servers", "derive_agent_uuid", "has_new_own_tools", "is_record",
+        "parse_contained_claim",
+        "replace", "uuid.UUID", "verified_grant",
+    }
+)  # fmt: skip
+_LOCAL = frozenset(
+    {
+        "_Own", "_connection_runs", "_declared_runs", "_let_through", "_live_connections",
+        "_live_own", "_live_skills", "_own_opens", "_reaches", "_route", "decide", "decide_contained",
+        "lets", "opens", "runs",
+    }
+)  # fmt: skip
+_BUILTINS = frozenset(
+    {
+        "any",
+        "bool",
+        "dict",
+        "frozenset",
+        "isinstance",
+        "iter",
+        "len",
+        "next",
+        "set",
+        "str",
+        "tuple",
+    }
+)
+# What the decision takes from the objects themselves: settings by name, the database and
+# provider only to hand on, and of the agent only what goes to a function above.
+_TAKEN = {
+    "runtime": {
+        "client", "connections", "session_factory", "settings.mcp.public_url",
+        "settings.mcp_identity", "settings.self_knowledge.docs_root", "settings.tool_safety",
+        "settings",
+    },
+    "agent": {"metadata", "name", "skills"},
+    "definition": {"model.provider"},
+    "deps": {"upstream.clock", "upstream.sessions"},
+    "session": set[str](),
+    "read": set[str](),
+    "record": set[str](),
+}  # fmt: skip
+
+
+def _live_reads(source: str) -> tuple[set[str], dict[str, set[str]]]:
+    """Every function the module calls that is not a method of a value it holds, and every
+    attribute it takes from the objects that could be read live."""
+    tree = ast.parse(source)
+    names: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom | ast.Import):
+            for alias in node.names:
+                names[alias.asname or alias.name] = alias.name
+    inner = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    called: set[str] = set()
+    taken: dict[str, set[str]] = {name: set() for name in _TAKEN}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            # `set[str]()` builds a `set`.
+            func = node.func.value if isinstance(node.func, ast.Subscript) else node.func
+            callee = ast.unparse(func)
+            root, _, rest = callee.partition(".")
+            if not rest or root in names:
+                called.add(names.get(root, root) + ("." + rest if rest else ""))
+        if isinstance(node, ast.Attribute) and id(node) not in inner:
+            root, _, rest = ast.unparse(node).partition(".")
+            if root in taken:
+                taken[root].add(rest)
+    return called, taken
+
+
+def _calls_in(path: str, *, inside: str | None = None, but: str | None = None) -> set[str]:
+    """What the file calls: only `inside` one function, or anywhere `but` in one."""
+    root, _, rest = path.partition("/")
+    tree = ast.parse(({"core": _CORE, "mcp": _ADAPTER}[root] / rest).read_text())
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    skipped = set(ast.walk(functions[but])) if but else set[ast.AST]()
+    return {
+        ast.unparse(node.func).split(".")[-1]
+        for node in ast.walk(functions[inside] if inside else tree)
+        if isinstance(node, ast.Call) and node not in skipped
+    }
+
+
+def test_a_contained_decision_reads_each_live_fact_as_an_ordinary_route_does() -> None:
+    called, taken = _live_reads(_CONTAINED[-1].read_text())
+    readers = {reader for reader, _ in _LIVE_FACTS.values()}
+    assert called - _PURE - _LOCAL - _BUILTINS == readers
+    assert taken == _TAKEN
+    for reader, route in _LIVE_FACTS.values():
+        assert route is None or reader in _calls_in(route), (reader, route)
+    assert {reader for reader, route in _LIVE_FACTS.values() if route is None} == {
+        "authority", "definition_now", "reads_let_through",
+    }  # fmt: skip
+    for (function, path), readers_inside in _INSIDE.items():
+        assert readers_inside.keys() <= _calls_in(path, inside=function), function
+        for reader, route in readers_inside.items():
+            if route is not None:
+                others = _calls_in(route, but=function if route == path else None)
+                assert reader in others, (reader, route)
+
+
+@pytest.mark.parametrize(
+    ("line", "fresh"),
+    [
+        ("from daimon.core.stores.skills import list_pins\nlist_pins(session)", "list_pins"),
+        ("from daimon.core import authz\nauthz.agent_names(name, {})", "authz.agent_names"),
+        ("from daimon.core.authz import agent_names as named\nnamed(name, {})", "agent_names"),
+    ],
+)
+def test_the_live_fact_scan_sees_a_new_reader(line: str, fresh: str) -> None:
+    called, _ = _live_reads(line)
+    assert called == {fresh}
+
+
+def test_the_live_fact_scan_sees_a_read_from_an_object() -> None:
+    _, taken = _live_reads(
+        "session.scalar(query)\nruntime.settings.watches.enabled\ndefinition.name"
+    )
+    assert (taken["session"], taken["runtime"], taken["definition"]) == (
+        {"scalar"}, {"settings.watches.enabled"}, {"name"},
+    )  # fmt: skip
+
+
+# Each kind of thing a contained run is offered | the function that puts it in the decision |
+# Daimon's tools a use goes through first | what decides the thing itself.
+_OFFERS = {
+    "own": (
+        "decide_contained", (),
+        {
+            "unattended_agent_decider": "_live_own", "memory_turn": "_own_opens",
+            "docs_installed": "_own_opens", "_require_bot_token": "_own_opens", "unserved": "_own_opens",
+            "load_read_policy": "_own_opens", "load_isolation_view": "_own_opens",
+        },
+    ),
+    "declared": (
+        "_live_connections", (),
+        {"watch_posture": "_declared_runs", "turn_verdict": "_declared_runs"},
+    ),
+    "connection": ("_live_connections", ("use_tool",), {"reads_let_through": "_connection_runs"}),
+    "skill": (
+        "_live_skills", ("load_skill",),
+        {"session_skills_with_origin": "_live_skills", "anthropic_configured": "_live_skills"},
+    ),
+}  # fmt: skip
+_ACCESS = "mcp/contained_access.py"
+_GATE = "mcp/middleware/capability_gate.py"
+_IDENTITY = "mcp/middleware/mcp_identity.py"
+_NEVER = "no contained run comes here"
+_LATE = "only the call can tell, so the list may show more"
+# Every step of a real call that can refuse it, by the function that takes it | what the
+# listing asks in its place, or why it asks nothing. A new step is given its place here.
+_CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
+    # Around every tool of Daimon's: the listing asks `_live_own`.
+    (_IDENTITY, "_resolve_request"): {
+        "operator_denied_key": "unattended_agent_decider",
+        "tool_rule_refusal": "unattended_agent_decider",
+        "own_tool_set_refusal": "get_enabled_daimon_tools",
+    },
+    (_IDENTITY, "_resolve_isolated"): {
+        "isolated_tools": "place_toolset", "_dispatch_for_backend": "a function of this table",
+    },
+    (_IDENTITY, "_resolve_held"): {
+        "held_tool_refusal": "it keeps every tool a use goes through",
+        "_dispatch_for_backend": "a function of this table",
+    },
+    (_IDENTITY, "_dispatch_for_backend"): {
+        "_run_backend": _LATE, "_require_host_call_gate": _NEVER, "ask": _NEVER,
+        "confirmation_gated_tools": _NEVER, "needs_host_gate": _NEVER, "run_confirmed": _NEVER,
+    },
+    (_GATE, "on_call_tool"): {
+        "admitted_identity": "unattended_agent_decider",
+        "step_refusal": _NEVER,
+        "routine_privacy": "private_names_for",
+        "_after_company_data": _NEVER,
+        "_off_here": "place_toolset",
+    },
+    # Inside `use_tool`: `_live_connections`, then `_connection_runs`.
+    ("mcp/tools/connection_use.py", "look"): {
+        "decide_contained": "a function of this table",
+        "_asks": "live_asker", "_use": "agent_use", "private_use": "private_use",
+        "attached_reads": "attached_reads", "caller_of": "caller_of",
+        "connection_for": "a function of this table", "find_here": _NEVER,
+    },
+    ("mcp/tools/connection_use.py", "call"): {
+        "routine_privacy": "private_names_for", "attached_reads": "attached_reads",
+        "fit": "attached_reads", "require_card_in": _NEVER, "require_older_than_card": _NEVER,
+        "_call_at": "a function of this table",
+        "call": _NEVER,
+    },
+    ("core/connections/calls.py", "call"): {
+        "_listed": "reads_let_through", "_ready": "reads_let_through",
+        "_same_target": "reads_let_through",
+        "open_upstream": _LATE, "sending": _LATE, "call_tool_result": _LATE,
+    },
+    # Inside a memory tool: `_own_opens`. `test_contained_own_tools.py` calls every tool.
+    ("mcp/tools/agent_memory.py", "open_host_memory"): {
+        "memory_turn": "memory_turn",
+        **dict.fromkeys(
+            (
+                "HostMemory", "HostMemoryPlace", "audience_memory_read_only",
+                "choose_store", "derive_agent_uuid", "get_routine", "mounts_personal_memory",
+                "of", "on", "origin_place", "private_chat_shared_memory_read_only",
+                "require_turn_origin", "resolve_features", "routine_of_scope", "session_factory",
+            ),
+            _NEVER,
+        ),
+    },
+    # Inside `load_skill`: `_live_skills`.
+    ("mcp/tools/skill_loading.py", "load_skill"): {
+        "visible_skills_identity": "session_skills_with_origin",
+        "session_skills": "session_skills_with_origin",
+        "_find": _LATE, "fetch_skill_files": _LATE,
+    },
+    # At the relay: `_declared_runs`.
+    ("mcp/connector_relay.py", "_call"): {
+        "turn_verdict": "turn_verdict",
+        "running_step_decider": _NEVER, "_ask": _NEVER, "_run_confirmed": _NEVER,
+        "_find": _LATE, "schema_problem": _LATE, "open": _LATE, "call_tool_result": _LATE,
+    },
+}  # fmt: skip
+# Calls on those paths that decide nothing.
+_NO_STEP = frozenset(
+    {
+        "AsyncExitStack", "Found", "NotFoundError", "Refused", "_Approved", "filter", "find",
+        "frozenset", "named", "using", "ToolCall", "ToolError", "ValueError", "_access", "_auth",
+        "_call_arguments", "_called_tool", "_failure", "_maybe_done", "_scope", "_tool_text", "_turn",
+        "call_next", "cast", "disable_components", "enable_components", "files_download", "get",
+        "get_state", "getattr", "info", "isinstance", "items", "join", "len", "narrow_to_held_tools",
+        "narrow_to_own_tool_set", "operator_refusal", "record_denial", "replace",
+        "report_held_refusal", "reset", "servable_text", "set", "set_state", "sorted", "str",
+        "timeout", "tuple", "unreached", "used", "uuid4",
+    }
+)  # fmt: skip
+_NOTHING = {"return ContainedDecision({}, frozenset())", "names = frozenset[str]()"}
+
+
+def _steps(source: str, function: str) -> set[str]:
+    """Every call a function makes that could refuse. Of the middleware's one long function,
+    only what it does with a tool call."""
+    (body,) = (
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function
+    )
+    parts: list[ast.AST] = [body]
+    if function == "_resolve_request":
+        parts = [
+            node
+            for node in ast.walk(body)
+            if isinstance(node, ast.If)
+            and ast.unparse(node.test) == "context.method == 'tools/call'"
+        ]
+        assert len(parts) == 1
+    return {
+        node.func.attr if isinstance(node.func, ast.Attribute) else ast.unparse(node.func)
+        for part in parts
+        for node in ast.walk(part)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute | ast.Name)
+    } - _NO_STEP
+
+
+def _source(path: str) -> str:
+    root, _, rest = path.partition("/")
+    return ({"core": _CORE, "mcp": _ADAPTER}[root] / rest).read_text()
+
+
+def _tools_that_call(source: str, reaching: str) -> set[str]:
+    """The registered tools whose own body calls `reaching`."""
+    return {
+        node.name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.AsyncFunctionDef)
+        and any(ast.unparse(item).startswith("mcp.tool") for item in node.decorator_list)
+        and any(
+            isinstance(part, ast.Call) and ast.unparse(part.func) == reaching
+            for part in ast.walk(node)
+        )
+    }
+
+
+async def _yes(_: ToolCall) -> bool:
+    return True
+
+
+async def _no(_: ToolCall) -> bool:
+    return False
+
+
+def test_a_route_holds_every_step_of_the_call_it_stands_for() -> None:
+    for offer, (_, through, _) in _OFFERS.items():
+        route = _route(cast(Offer, offer), _yes, _no)
+        # One of Daimon's own is called by its name, and then checks for itself.
+        ways = (None,) if offer == "own" else through
+        assert route == (*((tool, _yes) for tool in ways), (None, _no)), offer
+    # The tools of Daimon's that reach a connection or a skill, from the code that does it.
+    # Nobody is there to press a card, so `make_change` is never a way.
+    reaches = _tools_that_call(_source("mcp/connection_tools.py"), "run") - APPROVAL_TOOLS
+    assert reaches == {*_OFFERS["connection"][1]} == {"use_tool"}
+    loads = _tools_that_call(_source("mcp/tools/skill_loading.py"), "fetch_skill_files")
+    assert loads == {*_OFFERS["skill"][1]} == {"load_skill"}
+    # A held run keeps both.
+    assert reaches | loads <= HELD_TOOL_ALLOWLIST.keys()
+
+
+def test_every_step_of_a_contained_call_is_asked_at_the_listing_or_says_why_not() -> None:
+    asked = {reader for reader, _ in _LIVE_FACTS.values()}
+    reasons = {_NEVER, _LATE, "a function of this table", "it keeps every tool a use goes through"}
+    for (path, function), steps in _CALL_STEPS.items():
+        assert _steps(_source(path), function) == set(steps), (path, function)
+        assert set(steps.values()) <= asked | reasons, (path, function)
+        if path in {_GATE, _IDENTITY}:
+            own = _calls_in(_ACCESS, inside="_live_own")
+            assert set(steps.values()) - reasons <= own, (path, function)
+    for _, _, deciders in _OFFERS.values():
+        for decider, function in deciders.items():
+            assert decider in _calls_in(_ACCESS, inside=function), decider
+
+
+@pytest.mark.parametrize(("path", "function"), _CALL_STEPS)
+def test_the_step_scan_sees_a_new_step(path: str, function: str) -> None:
+    tree = ast.parse(_source(path))
+    (body,) = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == function
+    )
+    new = ast.parse("if paused_tool(tool): raise ToolError(tool)").body
+    if function == "_resolve_request":
+        for node in ast.walk(body):
+            if isinstance(node, ast.If) and ast.unparse(node.test) == (
+                "context.method == 'tools/call'"
+            ):
+                node.body += new
+    else:
+        body.body += new
+    assert _steps(ast.unparse(tree), function) - set(_CALL_STEPS[path, function]) == {"paused_tool"}
+
+
+def _offered_unasked(source: str) -> list[str]:
+    """Each place that puts something in a contained decision without asking its whole route,
+    or that treats a kind of run in any way but to offer it nothing."""
+    tree, found = ast.parse(source), list[str]()
+
+    def asked(node: ast.expr) -> bool:
+        return ast.unparse(node).startswith("await _let_through(route, ")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            names = {ast.unparse(target) for target in node.targets}
+            if "route" in names and not ast.unparse(node.value).startswith("_route("):
+                found.append(ast.unparse(node))
+            if names & {"own_tools", "let"} and not asked(node.value):
+                found.append(ast.unparse(node))
+        if isinstance(node, ast.Call):
+            callee = ast.unparse(node.func).split(".")[-1]
+            if callee in {"DeclaredTarget", "ConnectionTarget"} and not (
+                len(node.args) == 2 and asked(node.args[1])
+            ):
+                found.append(ast.unparse(node))
+            if callee == "replace" and any(word.arg == "tools" for word in node.keywords):
+                found.append(ast.unparse(node))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_live_skills":
+            found += [
+                ast.unparse(part)
+                for part in ast.walk(node)
+                if isinstance(part, ast.Return)
+                and ast.unparse(part)
+                not in {
+                    "return frozenset()",
+                    "return frozenset((pin for pin in live if pin[0] in let))",
+                    "return any((skill_id == asked.tool_name for skill_id, _ in live))",
+                }
+            ]
+        if isinstance(node, ast.If | ast.IfExp) and "grant.kind ==" in ast.unparse(node.test):
+            body = node.body if isinstance(node.body, list) else [node.body]
+            if node.orelse or {ast.unparse(part) for part in body} - _NOTHING:
+                found.append(ast.unparse(node.test))
+    return found
+
+
+def test_a_contained_run_is_offered_only_what_its_call_would_run() -> None:
+    source = _source(_ACCESS)
+    assert _offered_unasked(source) == []
+    functions = {
+        node.name: node for node in ast.parse(source).body if isinstance(node, ast.AsyncFunctionDef)
+    }
+    # Each kind asks its own route, in the one place that offers it.
+    routes = Counter(
+        (name, ast.literal_eval(node.args[0]))
+        for name, function in functions.items()
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_route"
+    )
+    assert routes == Counter((function, offer) for offer, (function, _, _) in _OFFERS.items())
+    # What reaches the decision is what those places made, or nothing.
+    offered = {"own_tools", "skills", "declared", "connections"}
+    made = {
+        ast.unparse(target): ast.unparse(node.value).split("(")[0]
+        for node in ast.walk(functions["decide_contained"])
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if offered & {ast.unparse(part) for part in ast.walk(target)}
+        and ast.unparse(node.value) != "([], [])"
+    }
+    assert made == {
+        "(declared, connections)": "await _live_connections",
+        "skills": "await _live_skills",
+        "own_tools": "await _let_through",
+    }
+    (decision,) = (
+        [ast.unparse(arg) for arg in node.args]
+        for node in ast.walk(functions["decide_contained"])
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "ContainedDecision"
+        and len(node.args) > 2
+    )
+    assert decision[:5] == [
+        "{DAIMON_SERVER_NAME: own_tools}",
+        "skills",
+        "grant",
+        "tuple((target for target in declared if target.tools))",
+        "tuple((target for target in connections if target.tools))",
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "targets.append(ConnectionTarget(reach, live))",
+        "targets.append(DeclaredTarget(connector, await saved_levels(live)))",
+        "targets.append(ConnectionTarget(reach, await reads_let_through(deps, caller, reach, live)))",
+        "route = ((None, runs),)",
+        "own_tools = names",
+        "connections = [replace(target, tools=live) for target in connections]",
+        "if grant.kind == 'watch_report':\n    declared = cut(declared)",
+        "async def _live_skills():\n    return live",
+    ],
+)
+def test_the_offer_scan_sees_what_no_route_was_asked_about(line: str) -> None:
+    assert len(_offered_unasked(line)) == 1

@@ -908,6 +908,12 @@ async def mint_agent_mcp_token(
         raise ValueError("an empty contained grant has no credential")
     if (
         contained_grant is not None
+        and contained_grant.kind in {"private_job", "watch_report"}
+        and workflow_execution is not None
+    ):
+        raise ValueError("a contained private job or watch carries no workflow step")
+    if (
+        contained_grant is not None
         and contained_grant.kind == "private_job"
         and (
             routine_fire is None

@@ -153,6 +153,15 @@ def _hold_refusal(
     return None
 
 
+def ended_row(row: McpTokenRow, now: datetime) -> str | None:
+    """Why a registry row admits nothing any more, or None while it is live."""
+    if row.revoked_at is not None:
+        return "revoked"
+    if row.expires_at is not None and row.expires_at <= now:
+        return "expired"
+    return None
+
+
 def token_row_refusal(
     row: McpTokenRow,
     *,
@@ -182,10 +191,8 @@ def token_row_refusal(
         return "personal_read_credential"
     if row.label == door_token_label(row.jti) or DOOR_CLAIM in claims:
         return "receiver_credential"
-    if row.revoked_at is not None:
-        return "revoked"
-    if row.expires_at is not None and row.expires_at <= now:
-        return "expired"
+    if (ended := ended_row(row, now)) is not None:
+        return ended
     raw_contained = claims.get(CONTAINED_CLAIM)
     if row.contained is not None or raw_contained is not None:
         parsed = parse_contained_claim(raw_contained)

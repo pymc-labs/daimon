@@ -537,6 +537,7 @@ def relayed_connectors(
     contained: ContainedRun | None = None,
     settings: Settings | None = None,
     agent_id: UUID | None = None,
+    agent_name: str | None = None,
     thread_id: str = "",
 ) -> tuple[MCPConnection, ...]:
     """The target's source connectors, in mount order.
@@ -581,6 +582,7 @@ def relayed_connectors(
                     source,
                     connector.url,
                     agent_id=agent_id,
+                    agent_name=agent_name,
                     thread_id=thread_id,
                     public_url=public_url,
                 )
@@ -1281,6 +1283,7 @@ async def _capture_source_capabilities(
                 contained=request.admission.contained,
                 settings=settings,
                 agent_id=source.agent_id,
+                agent_name=request.admission.config.agent_name,
                 thread_id=request.thread_id,
             )
             if over_limit and not capability_preview:

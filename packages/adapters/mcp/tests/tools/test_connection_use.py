@@ -29,7 +29,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools import _conversation_calls, connection_use
 from daimon.adapters.mcp.tools._card import CHANGED_SINCE, NEEDS_CARD
-from daimon.adapters.mcp.tools._live_asker import live_asker
+from daimon.adapters.mcp.tools._live_asker import caller_of, live_asker
 from daimon.adapters.mcp.tools.connection_forms import (
     register_connection_form_tools,
     sign_in_to_connection_impl,
@@ -38,6 +38,7 @@ from daimon.adapters.mcp.tools.connection_messages import register_connection_me
 from daimon.adapters.mcp.tools.connection_use import register_connection_use_tools
 from daimon.adapters.mcp.tools.connections import register_connection_chat_tools
 from daimon.core import host_calls
+from daimon.core.authz import Subject
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -46,9 +47,9 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.connections import agent_use as rule
-from daimon.core.connections import approval, chat_cards, manage, views
+from daimon.core.connections import approval, calls, chat_cards, manage, views
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.model import Deps, Done, Person
+from daimon.core.connections.model import Deps, Done, Person, Refused
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -69,6 +70,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import AccountRow, Role, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
@@ -83,6 +85,7 @@ from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
     CONNECTION_MANAGE_TOOLS,
+    ToolCall,
     ToolSafetyPolicy,
 )
 from daimon.core.turn.invocation import human_invocation
@@ -91,6 +94,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_routine, revision_of, set_routine_private
 from daimon.testing.connection_server import run_asks
 from daimon.testing.factories import make_account, make_dm_conversation
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import door_settings
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -131,6 +135,11 @@ async def _public(_host: str, _port: int) -> str:
 
 async def _none(_: MiddlewareContext) -> str | None:
     return None
+
+
+async def _use_tool(_: ToolCall) -> bool:
+    """A run that may call `use_tool`: what decides that has its own tests."""
+    return True
 
 
 def _settings(policy: ToolSafetyPolicy | None = None, **features: str) -> Settings:
@@ -463,7 +472,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         assert asking.turn.common
         async with scene.sessions.begin() as session:
             await connection_consents.allow(session, asking.turn.channel, connection.id)
-    declared, connections = await _live_connections(runtime, asking, grant, definition)
+    declared, connections = await _live_connections(runtime, asking, grant, definition, _use_tool)
     if state in {"extension_only_with_override", "extension_overlap_with_override"}:
         assert len(declared) == 1
         assert declared[0].connector.key == "tracker"
@@ -494,7 +503,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
     if state == "thread_parent_consent":
         async with scene.sessions.begin() as session:
             await connection_consents.end_for_connection(session, connection_id=connection.id)
-        assert await _live_connections(runtime, asking, grant, definition) == ([], [])
+        assert await _live_connections(runtime, asking, grant, definition, _use_tool) == ([], [])
     if state in {"change_default_ask", "change_without_row"}:
         # Stage one admits the connection name. Stage two keeps the live default permission.
         refusal = await _refusal(scene, "use_tool", CHANGE)
@@ -544,8 +553,76 @@ async def test_a_contained_watch_never_reaches_github_through_the_app(
         mcp_servers=(MCPConnection(name="github", url=url),),
         tools=(ToolSpec(name="github", kind="mcp_toolset", permission="auto"),),
     )
-    found, _ = await _live_connections(scene.turns.runtime, asking, grant, definition)
+    found, _ = await _live_connections(scene.turns.runtime, asking, grant, definition, _use_tool)
     assert [target.connector.key for target in found] == declared
+
+
+@pytest.mark.parametrize("kind", ["watch_report", "future_step"])
+@pytest.mark.parametrize(
+    "change,held,shown",
+    [
+        ("nothing", ["create_issue", "list_issues"], ["list_issues"]),
+        ("deny", ["create_issue"], []),
+        ("deny_every_tool", [], []),
+        ("server_calls_it_a_change", ["create_issue", "list_issues"], []),
+    ],
+)
+async def test_a_connections_tool_is_offered_only_where_its_call_runs(
+    scene: Scene, kind: str, change: str, held: list[str], shown: list[str]
+) -> None:
+    """What a decision for any kind of run holds of a connection, what its list then shows, and
+    what `calls.call` runs. The grant took both for reads: that one is a change is known only
+    once the server is asked, which a list does and a decision does not."""
+    await scene.turns.turn()
+    await scene.allow()
+    connection = await scene.connection()
+    async with scene.sessions.begin() as session:
+        await store.note_tools(
+            session,
+            tenant_id=connection.tenant_id,
+            connection_id=connection.id,
+            listed=[
+                store.ToolNote("list_issues", "read", {}),
+                store.ToolNote("create_issue", "change", {}),
+            ],
+        )
+        if change.startswith("deny"):
+            await set_rule(
+                session,
+                tenant_id=connection.tenant_id,
+                agent_id=AGENT,
+                agent_name="Analyst",
+                tool_key="tracker/*" if change == "deny_every_tool" else "tracker/list_issues",
+                server_url=connection.url,
+                rule="deny",
+                set_by="admin",
+                actor=Subject(is_admin=True),
+            )
+    if change == "server_calls_it_a_change":
+        scene.server.hints["list_issues"] = {"readOnlyHint": False}
+    runtime = scene.turns.runtime
+    deps, asking = runtime.connections, await live_asker(runtime, scene.identity())
+    assert deps is not None and asking is not None
+    reads = frozenset({"list_issues", "create_issue"})
+    grant = ContainedGrant(
+        kind, frozenset(), frozenset(), (), (), (("tracker", reads),), AGENT,
+        definition_urls=(("tracker", connection.url),), connection_servers=("tracker",),
+        binding=RunIdentity(kind, uuid.uuid4(), connection.tenant_id, scene.turns.ana.id, AGENT),
+    )  # fmt: skip
+    definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
+    _, (target,) = await _live_connections(runtime, asking, grant, definition, _use_tool)
+    caller = caller_of(deps, runtime.settings.tool_safety, asking)
+    runs = [
+        name
+        for name in sorted(reads)
+        if not isinstance(
+            await calls.call(deps, caller, target.reach, name, {}, via="use_tool"), Refused
+        )
+    ]
+    assert runs == shown
+    assert sorted(target.tools) == held
+    let = await calls.reads_let_through(deps, caller, target.reach, target.tools)
+    assert sorted(let) == shown
 
 
 async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene) -> None:
@@ -559,11 +636,9 @@ async def test_a_run_nobody_attends_is_left_no_tool_that_asks_first(scene: Scene
         "future_step", frozenset({"make_change", "now"}), frozenset(), (), (), (), AGENT,
         binding=RunIdentity("future_step", uuid.uuid4(), tenant, ana, AGENT, "discord", DM),
     )  # fmt: skip
-    definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
-    assert await _live_own(runtime, identity, asking, grant, definition) == (
-        frozenset({"now"}),
-        True,
-    )
+    agent = ma_agent(id=AGENT, name="Analyst", tenant_id=tenant)
+    own = await _live_own(runtime, identity, asking, grant, agent, "selfhosted")
+    assert (own.names, own.connections_open) == (frozenset({"now"}), True)
 
 
 @pytest.mark.parametrize("said_yes", [False, True])

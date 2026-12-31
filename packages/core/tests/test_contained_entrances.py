@@ -20,6 +20,7 @@ from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import INTERACTIVE_LIMITS
 from daimon.adapters.mcp.contained_access import (
+    _live_skills,  # pyright: ignore[reportPrivateUsage]
     decide_contained,
     decision_claims,
 )
@@ -44,7 +45,10 @@ from daimon.core._models import (
     Watch,
     WatchFiring,
 )
+from daimon.core.agent_record_facts import agent_facts
+from daimon.core.authz import build_agent_ref
 from daimon.core.billing import BillingConfig
+from daimon.core.channel_skills import turn_channel_skills
 from daimon.core.config import (
     CryptoSettings,
     GithubAppSettings,
@@ -55,8 +59,11 @@ from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.connector_relay import relay_url
 from daimon.core.contained_run import (
     _KINDS,  # pyright: ignore[reportPrivateUsage]
+    AgentIdentity,
     ContainedGrant,
     ContainedRun,
+    KeptElsewhere,
+    definition_now,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
 from daimon.core.lead_intake_execution import (
@@ -86,7 +93,7 @@ from daimon.core.stores.routines import get_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.stores.watches import set_watch_control
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn_origin import execution_origin
 from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
@@ -101,7 +108,7 @@ from mux.contracts.ids import ModelRef, Scope, SkillRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import delete, event
+from sqlalchemy import delete, event, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
@@ -870,8 +877,11 @@ async def test_real_contained_credential_at_each_bearer_route(
             ("list_loadable_skills", {}),
             ("load_skill", {"name": "ungranted"}),
         )
-        if kind != "private_job":
-            excluded += (("what_can_i_use", {}),)
+        if kind != "private_job":  # Offered none of Daimon's tools, it can call none.
+            from .test_contained_own_tools import CALLS
+
+            assert len(CALLS) == 22
+            excluded += tuple((name, arguments) for name, (arguments, _) in CALLS.items())
         for name, arguments in excluded:
             refused = await mcp_session(
                 app, token=token, method="tools/call", params={"name": name, "arguments": arguments}
@@ -1320,12 +1330,32 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
     runtime = McpRuntime(
         db_session_factory, no_agents() if record else live.client, settings, DeploymentDefault()
     )
+
+    async def pins() -> frozenset[tuple[str, str]]:
+        """The pins still held, for a run that may call `load_skill`. A watch may not, so its
+        own decision offers none."""
+        decision = await decide_contained(runtime, identity)
+        assert decision is not None and decision.skills == frozenset()
+        agent = decision.agent
+        if agent is None:
+            kept = await definition_now(db_session_factory, AgentIdentity(tenant.id, agent_id))
+            assert not isinstance(kept, KeptElsewhere) and kept is not None
+            agent = agent_facts(kept, tenant_id=str(tenant.id))
+        asking = await live_asker(runtime, identity)
+        assert asking is not None
+
+        async def load_skill(call: ToolCall) -> bool:
+            return call.tool_name == "load_skill"
+
+        return await _live_skills(runtime, identity, asking, verified, agent, load_skill)
+
     before = await decide_contained(runtime, identity)
-    assert before is not None and before.skills == frozenset({("guide", "v1")})
+    assert before is not None
     assert tuple(target.tools for target in before.declared) == (frozenset({"get_summary"}),)
+    # Each decision reads the agent from its provider once, and never from a cache.
+    assert live.reads == ([] if record else ["list"])
+    assert await pins() == frozenset({("guide", "v1")})
     if not record:
-        # Each decision reads the agent from its provider once, and never from a cache.
-        assert live.reads == ["list"]
         kept = live.agent
         for broken in (None, provider_agent(agent_id, tenant.id, archived=True)):
             live.agent = broken
@@ -1333,6 +1363,31 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
             assert closed is not None and closed.grant is None
             assert (closed.declared, closed.skills) == ((), frozenset())
         live.agent = kept
+        if not agent_pin:
+            # A channel keeps a skill under any name of its agent: the one it is found by, here
+            # "bound", or its definition's. A new turn is prepared with it under the same names.
+            live.agent = named = provider_agent(agent_id, tenant.id).model_copy(
+                update={"name": "analyst"}
+            )
+            pin = {"tenant_id": tenant.id, "platform": tenant.platform, "channel_id": channel}
+            for owner, held in (("bound", ["guide"]), ("analyst", ["guide"]), ("another", [])):
+                async with db_session_factory.begin() as session:
+                    await session.execute(
+                        update(ChannelSkill).filter_by(**pin).values(owner_agent_name=owner)
+                    )
+                prepared = await turn_channel_skills(
+                    db_session_factory,
+                    no_agents(),
+                    agent=named,
+                    agent_names=build_agent_ref(named.name, named.metadata, "bound").names,
+                    **pin,
+                )
+                assert [skill.skill_id for skill in prepared.kept] == held, owner
+                assert [skill for skill, _ in await pins()] == held, owner
+            async with db_session_factory.begin() as session:
+                await session.execute(
+                    update(ChannelSkill).filter_by(**pin).values(owner_agent_name="bound")
+                )
     if agent_pin:
         async with db_session_factory.begin() as session:
             if record:
@@ -1413,12 +1468,10 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
                 owner_agent_name="bound",
                 actor_account_id=account.id,
             )
-    after = await decide_contained(runtime, identity)
-    assert after is not None
-    assert after.skills == frozenset()
+    assert await pins() == frozenset()
 
 
-async def test_local_private_isolation_keeps_memory_with_connections_off(
+async def test_local_private_isolation_follows_the_connections_switch_and_offers_no_memory(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     settings = door_settings("records").model_copy(
@@ -1466,7 +1519,7 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
         )
         grant = ContainedRun(
             "private_job",
-            frozenset({"memory_view", "use_tool"}),
+            frozenset({"memory_view", "what_can_i_use"}),
             frozenset(),
             (),
             (),
@@ -1479,7 +1532,7 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
                         MCPConnection(
                             name=DAIMON_SERVER_NAME,
                             url=own_url,
-                            tool_policy={"allowed_tools": ["memory_view", "use_tool"]},
+                            tool_policy={"allowed_tools": ["memory_view", "what_can_i_use"]},
                         ),
                     )
                 }
@@ -1520,7 +1573,8 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
     runtime = McpRuntime(db_session_factory, no_agents(), settings, DeploymentDefault())
     initial = await decide_contained(runtime, identity)
     assert initial is not None
-    assert initial.own_tools[DAIMON_SERVER_NAME] == frozenset({"memory_view", "use_tool"})
+    # Memory is off when nobody is in the conversation, so it is never in the list.
+    assert initial.own_tools[DAIMON_SERVER_NAME] == frozenset({"what_can_i_use"})
     async with db_session_factory.begin() as session:
         local = await session.get(SelfHostedAgentRecord, agent_id)
         assert local is not None
@@ -1535,7 +1589,7 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
             surface="cli",
         )
     closed = await decide_contained(runtime, identity)
-    assert closed is not None and closed.own_tools[DAIMON_SERVER_NAME] == frozenset({"memory_view"})
+    assert closed is not None and closed.own_tools[DAIMON_SERVER_NAME] == frozenset()
     async with db_session_factory.begin() as session:
         for target, key in (
             (FeatureTarget("workspace"), "connections"),
@@ -1552,7 +1606,7 @@ async def test_local_private_isolation_keeps_memory_with_connections_off(
             )
     open_again = await decide_contained(runtime, identity)
     assert open_again is not None
-    assert open_again.own_tools[DAIMON_SERVER_NAME] == frozenset({"memory_view", "use_tool"})
+    assert open_again.own_tools[DAIMON_SERVER_NAME] == frozenset({"what_can_i_use"})
 
 
 async def test_eval_world_listing_uses_real_contained_grant(

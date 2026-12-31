@@ -15,11 +15,11 @@ from daimon.core.agent_record_ids import is_record
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.contained_run import (
     private_fire_routine_id,
-    record_definition,
     watch_row,
 )
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from mux.contracts.resources import AgentSpec
+from mux.contracts.errors import ProviderError
+from mux.contracts.resources import Agent, AgentSpec
 from sqlalchemy.exc import SQLAlchemyError
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -28,7 +28,7 @@ MAX_GRANT_BYTES = 65536
 if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.stores.domain import McpTokenRow
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @dataclass(frozen=True)
@@ -57,14 +57,22 @@ KEPT_ELSEWHERE = KeptElsewhere()
 
 
 async def definition_now(
-    session: AsyncSession, agent: AgentIdentity
-) -> AgentSpec | KeptElsewhere | None:
-    """Read an exact live local definition; never turn a missing record into a provider agent."""
+    sessions: async_sessionmaker[AsyncSession], agent: AgentIdentity
+) -> Agent | KeptElsewhere | None:
+    """The agent's live record where Daimon keeps it, as an ordinary turn's relay reads it;
+    never turn a missing record into a provider agent."""
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
     if agent.id.startswith("agent_"):
         return KEPT_ELSEWHERE
     if not is_record(agent.id):
         return None
-    return await record_definition(session, tenant_id=agent.tenant_id, agent_id=agent.id)
+    scope = resource_scope(tenant_id=str(agent.tenant_id))
+    try:
+        return await SelfHostedAgents(sessions).resolve(scope, agent.id)
+    except ProviderError:
+        return None
 
 
 def declares_servers(kind: str) -> bool:
@@ -81,16 +89,18 @@ def dials_server(
     agent_id: uuid.UUID,
     thread_id: str,
     public_url: str,
+    agent_name: str | None = None,
 ) -> bool:
     """Whether a contained run in `thread_id` may use its agent's own server at `url`.
 
     At an address where Daimon signs: only a server that this deployment serves to this agent,
     and not in a direct message, where no provider's turn is signed for a watch
-    (`provider_caller`). The relay then decides and signs as for any other run. Never the
+    (`provider_caller`). It may list any name an agent rule may be keyed by, `agent_name`, what
+    the turn calls it, included. The relay then decides and signs as for any other run. Never the
     App's GitHub router, which calls under a key of its own, whether the agent has its address
     or GitHub's, which the relay then takes there.
     """
-    from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
+    from daimon.core.authz import build_agent_ref
     from daimon.core.mcp_identity import identity_relay_urls, relay_server_name
     from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
     from daimon.core.signed_server_access import names_builtin
@@ -100,17 +110,35 @@ def dials_server(
         if thread_id.startswith(DM_SCOPE_PREFIX):
             return False
         named = relay_server_name(url, public_url)
-        name = (spec.metadata or {}).get(MA_METADATA_KEY_NAME) or spec.name
+        names = build_agent_ref(spec.name, spec.metadata or {}, agent_name).names
         return any(
             server.name == named
             and (server.lists_agent(name=name, agent_id=agent_id) or names_builtin(name, server))
             for server in settings.mcp_identity.ordinary_servers
+            for name in names
+            if name
         )
     if same_mcp_url(url, github_router_url(public_url)):
         return False
     app = settings.github_app
     routed = app.app_id is not None and app.private_key is not None
     return not (routed and same_mcp_url(url, GITHUB_COPILOT_MCP_URL))
+
+
+def _check_servers(policy: ContainedRun | ContainedGrant) -> None:
+    """The one rule for both: each server that is named has its address and its reads, and
+    nothing else has either. A server without one is refused here, never left out later."""
+    servers, connections = [name for name, _ in policy.servers], policy.connection_servers
+    reads = [name for name, _ in policy.connector_reads]
+    urls = [name for name, _ in policy.definition_urls]
+    named = {*servers, *connections}
+    if (
+        not policy.kind
+        or DAIMON_SERVER_NAME in named
+        or any(len(each) != len(set(each)) for each in (servers, connections, reads, urls))
+        or not named == set(reads) == set(urls)
+    ):
+        raise ValueError(f"invalid {type(policy).__name__}")
 
 
 @dataclass(frozen=True)
@@ -128,18 +156,7 @@ class ContainedRun:
     agent_name: str | None = None
 
     def __post_init__(self) -> None:
-        names = [name for name, _ in self.servers]
-        if (
-            not self.kind
-            or DAIMON_SERVER_NAME in (*names, *self.connection_servers)
-            or len(names) != len(set(names))
-            or len(self.connector_reads) != len({name for name, _ in self.connector_reads})
-            or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
-            or {name for name, _ in self.definition_urls} != {*names, *self.connection_servers}
-            or any(name not in dict(self.definition_urls) for name, _ in self.connector_reads)
-            or len(self.connection_servers) != len(set(self.connection_servers))
-        ):
-            raise ValueError("invalid contained run policy")
+        _check_servers(self)
 
     def granted(self, target: AgentSpec) -> ContainedGrant:
         """Freeze only what the prepared target offers with no pending approval."""
@@ -213,19 +230,7 @@ class ContainedGrant:
     binding: RunIdentity | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        names = [name for name, _ in self.servers]
-        read_names = [name for name, _ in self.connector_reads]
-        if (
-            not self.kind
-            or DAIMON_SERVER_NAME in (*names, *self.connection_servers)
-            or len(names) != len(set(names))
-            or len(read_names) != len(set(read_names))
-            or set(read_names) != {*names, *self.connection_servers}
-            or len(self.definition_urls) != len({name for name, _ in self.definition_urls})
-            or {name for name, _ in self.definition_urls} != set(read_names)
-            or len(self.connection_servers) != len(set(self.connection_servers))
-        ):
-            raise ValueError("invalid contained grant")
+        _check_servers(self)
 
     def to_record(self) -> dict[str, object]:
         return {

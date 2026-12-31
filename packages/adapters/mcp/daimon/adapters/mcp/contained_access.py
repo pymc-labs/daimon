@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Literal
 
+from anthropic import AnthropicError
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.auth.verifier import ended_row
+from daimon.core.agent_record_facts import agent_facts
+from daimon.core.agent_record_ids import is_record
 from daimon.core.connections.model import Reach
 from daimon.core.connector_relay import Connector, connectors_of
 from daimon.core.contained_run import (
@@ -28,14 +32,39 @@ from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mux_compat import read_agent_source
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall
-from fastmcp.exceptions import AuthorizationError
+from fastmcp.exceptions import AuthorizationError, ToolError
 from mux.contracts.resources import AgentSpec
+from mux.errors import ProviderError
 from sqlalchemy.exc import SQLAlchemyError
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._live_asker import Asking
+    from daimon.core.connections.calls import ByAgent, CallDeps
+    from daimon.core.connections.review import Listed
+    from daimon.core.stores.domain import TurnOriginRow
+
+type Runs = Callable[[ToolCall], Awaitable[bool]]
+"""Whether one call runs: what the call itself is decided by."""
+type Offer = Literal["own", "declared", "connection", "skill"]
+type Step = tuple[str | None, Runs]
+"""One decider a use passes, asked about the tool of Daimon's it goes through (None: about the
+thing itself)."""
+
+
+def _route(offer: Offer, own: Runs, decides: Runs) -> tuple[Step, ...]:
+    """Every step that can refuse a use of what is offered, in the order the call takes them.
+    `own` decides a call of Daimon's tools (`_Own.runs`), `decides` the thing itself."""
+    match offer:
+        case "own":  # `decides` is whether the tool has anything to reach (`_reaches`).
+            return ((None, own), (None, decides))
+        case "declared":  # Called by its own name at the relay.
+            return ((None, decides),)
+        case "connection":
+            return (("use_tool", own), (None, decides))
+        case "skill":
+            return (("load_skill", own), (None, decides))
 
 
 @dataclass(frozen=True)
@@ -83,10 +112,13 @@ async def _live_connections(
     asking: Asking,
     grant: ContainedGrant,
     definition: AgentSpec,
+    own: Runs,
+    *,
+    call: ToolCall | None = None,
 ) -> tuple[list[DeclaredTarget], list[ConnectionTarget]]:
     """Use the turn's own connection lookup before a listed server is dialled."""
+    from daimon.adapters.mcp.tools._live_asker import caller_of
     from daimon.core.connections.agent_use import AgentUse, agent_use
-    from daimon.core.connections.calls import unattended_read_levels
     from daimon.core.connections.declared import server_of
     from daimon.core.connections.moved import still_served
     from daimon.core.private_job import attached_reads, private_use
@@ -125,17 +157,20 @@ async def _live_connections(
                 agent_id=agent_id,
                 thread_id=grant.binding.channel_id or "",
                 public_url=str(public_url),
+                agent_name=asking.origin.responder_name,
             )
         }
     else:
         declared = {}
     # The declared route is open only where the run was given the server's own relay address.
     for server, _ in grant.servers:
-        connector = declared.get(server)
-        if connector is not None and connector.url == prepared[server]:
-            live = frozenset(tool for tool in reads[server] if connector.permission(tool) == "auto")
-            if live:
-                declared_targets.append(DeclaredTarget(connector, live))
+        connector, origin = declared.get(server), asking.origin
+        if connector is None or origin is None or connector.url != prepared[server]:
+            continue
+        route = _route("declared", own, _declared_runs(runtime, origin, grant, connector))
+        declared_targets.append(
+            DeclaredTarget(connector, await _let_through(route, server, reads[server], call))
+        )
     deps = runtime.connections
     if deps is not None:
         use = await agent_use(
@@ -160,8 +195,11 @@ async def _live_connections(
                     row = reach.connection
                     signed = server_of(runtime.settings.mcp_identity, row)
                     if row.signed_server is None or (signed is not None and signed.url == row.url):
-                        live = await unattended_read_levels(deps, reach, live)
-                        connection_targets.append(ConnectionTarget(reach, live))
+                        caller = caller_of(deps, runtime.settings.tool_safety, asking)
+                        route = _route("connection", own, _connection_runs(deps, caller, reach))
+                        connection_targets.append(
+                            ConnectionTarget(reach, await _let_through(route, server, live, call))
+                        )
     return declared_targets, connection_targets
 
 
@@ -170,39 +208,62 @@ async def _live_skills(
     identity: AuthIdentity,
     asking: Asking,
     grant: ContainedGrant,
-    definition: AgentSpec,
+    agent: BetaManagedAgentsAgent,
+    own: Runs,
+    *,
+    call: ToolCall | None = None,
 ) -> frozenset[tuple[str, str]]:
     """Use the caller's live loadable list, then keep only pins still held here."""
     from daimon.adapters.mcp.tools.skill_loading import session_skills_with_origin
-    from daimon.core.channel_skills import channel_pin_applies
+    from daimon.core.anthropic_guard import anthropic_configured
+    from daimon.core.authz import build_agent_ref
+    from daimon.core.channel_skills import applicable_skills
     from daimon.core.stores.channel_skills import list_channel_skills
 
     binding = grant.binding
-    if binding is None or not grant.skills:
+    if binding is None or not grant.skills or not anthropic_configured(runtime.client):
         return frozenset()
     caller, origin = await session_skills_with_origin(runtime, identity)
     if origin is None or (asking.origin is not None and origin.id != asking.origin.id):
         return frozenset()
     async with runtime.session_factory() as session:
-        agent_name = definition.name
-        # An unpinned skill was granted at the version it had when the run was prepared.
-        agent_pins = {
-            pin
-            for pin in grant.skills
-            for skill in definition.skills or ()
-            if skill.id == pin[0] and skill.version in (pin[1], None, "latest")
-        }
-        channel_pins = {
-            (pin.skill_id, pin.version)
-            for pin in await list_channel_skills(
-                session,
-                tenant_id=binding.tenant_id,
-                platform=origin.platform,
-                channel_id=origin.parent_channel_id,
-            )
-            if channel_pin_applies(pin, agent_names=(agent_name,))
-        }
-    return frozenset(grant.skills) & frozenset(caller.skills) & frozenset(agent_pins | channel_pins)
+        rows = await list_channel_skills(
+            session,
+            tenant_id=binding.tenant_id,
+            platform=origin.platform,
+            channel_id=origin.parent_channel_id,
+        )
+    here = applicable_skills(
+        rows,
+        agent=agent,
+        agent_names=build_agent_ref(agent.name, agent.metadata, origin.responder_name).names,
+        bodies=None,
+    )
+    # An unpinned skill was granted at the version it had when the run was prepared.
+    held = {
+        pin
+        for pin in grant.skills
+        for skill in agent.skills
+        if skill.skill_id == pin[0] and skill.version in (pin[1], "latest")
+    } | {(skill.skill_id, skill.version) for skill in here}
+    live = frozenset(grant.skills) & frozenset(caller.skills) & held
+
+    async def loads(asked: ToolCall) -> bool:
+        return any(skill_id == asked.tool_name for skill_id, _ in live)
+
+    route = _route("skill", own, loads)
+    let = await _let_through(route, "skills", {skill_id for skill_id, _ in live}, call)
+    return frozenset(pin for pin in live if pin[0] in let)
+
+
+@dataclass(frozen=True)
+class _Own:
+    """Daimon's tools a run has now, and `runs`, which decides a call of one. Every way in to a
+    connection or a skill asks the same `runs`."""
+
+    names: frozenset[str]
+    runs: Runs
+    connections_open: bool
 
 
 async def _live_own(
@@ -210,51 +271,22 @@ async def _live_own(
     identity: AuthIdentity,
     asking: Asking,
     grant: ContainedGrant,
-    definition: AgentSpec,
-) -> tuple[frozenset[str], bool]:
+    agent: BetaManagedAgentsAgent,
+    provider: str,
+) -> _Own:
     """The saved allowlist cuts the live place toolset, as it does for a session."""
-    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.mcp.search_transform import private_names_for, run_tools
-    from daimon.core.agent_record_facts import project_tools
-    from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+    from daimon.core.features.model_input import is_isolated
     from daimon.core.features.snapshot import FeaturePlace
     from daimon.core.features.toolset import place_toolset
     from daimon.core.own_tools import has_new_own_tools
     from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
-    from mux.drivers.anthropic import agent_payload
-    from mux.profiles import MANAGED_AGENTS, backend_profile
-    from pydantic import TypeAdapter
+    from daimon.core.turn.approvals import channel_for_tool_rules
+    from daimon.core.turn.unattended import unattended_agent_decider
 
     binding = grant.binding
     if binding is None:
-        return frozenset(), False
-    raw = (
-        agent_payload(definition).get("tools")
-        if backend_profile(definition.model.provider) == MANAGED_AGENTS.profile_id
-        else project_tools(
-            definition.tools,
-            {},
-        )
-    )
-    # place_toolset reads built-in settings and isolation; connector policy is read by
-    # connectors_of above. The provider payload may omit optional connector fields.
-    if raw is not None and not isinstance(raw, list):
-        raise ValueError("unreadable prepared toolset")
-    builtin_raw: list[Mapping[str, object]] = []
-    for item in cast(list[object], raw or []):
-        if isinstance(item, Mapping):
-            tool = cast(Mapping[str, object], item)
-            if str(tool.get("type", "")).startswith("agent_toolset"):
-                builtin_raw.append(tool)
-    tools = cast(
-        list[Any],
-        TypeAdapter(BetaManagedAgentsAgent.model_fields["tools"].annotation).validate_python(
-            builtin_raw
-        ),
-    )
-    agent = BetaManagedAgentsAgent.model_construct(
-        tools=tools, metadata=dict(definition.metadata or {})
-    )
+        return _Own(frozenset(), _never, False)
     place = asking.turn.place
     features = FeaturePlace.of(
         binding.tenant_id,
@@ -262,7 +294,7 @@ async def _live_own(
         place.room_id,
         place.thread_id,
         agent_id=grant.agent_id,
-        backend=definition.model.provider,
+        backend=provider,
         routine_id=place.routine_id,
     )
     toolset = await place_toolset(runtime.session_factory, runtime.settings, features, agent)
@@ -284,10 +316,163 @@ async def _live_own(
     names -= APPROVAL_TOOLS  # Nobody is there to press a card.
     if toolset.hidden_daimon_tools:
         names -= toolset.hidden_daimon_tools
-    isolated = (agent.metadata or {}).get(MA_METADATA_KEY_ISOLATED) == "true"
+    isolated = is_isolated(agent)
     if isolated or not toolset.daimon_tools:
         names &= toolset.isolated_tools
-    return names, not isolated or toolset.connections
+    public_url = runtime.settings.mcp.public_url
+    decide = unattended_agent_decider(
+        runtime.settings.tool_safety,
+        runtime.session_factory,
+        tenant_id=binding.tenant_id,
+        agent_id=grant.agent_id,
+        server_urls={} if grant.own_url is None else {DAIMON_SERVER_NAME: grant.own_url},
+        public_url=None if public_url is None else str(public_url),
+        channel_id=channel_for_tool_rules(
+            platform=place.platform, channel_id=place.room_id, private_dm_id=None
+        ),
+    )
+
+    opens = _own_opens(runtime, identity, asking)
+
+    async def runs(asked: ToolCall) -> bool:
+        return asked.tool_name in names and (await decide(asked)).allow and await opens(asked)
+
+    return _Own(names, runs, not isolated or toolset.connections)
+
+
+def _own_opens(runtime: McpRuntime, identity: AuthIdentity, asking: Asking) -> Runs:
+    """Whether a tool of Daimon's gets past the checks in its own body that stop it whatever its
+    arguments. Best effort: a check this misses refuses at the call, as in an ordinary run."""
+    from daimon.adapters.mcp.tools._channel_policy import load_read_policy
+    from daimon.adapters.mcp.tools._rule_view import load_isolation_view
+    from daimon.adapters.mcp.tools.agent_memory import memory_turn
+    from daimon.adapters.mcp.tools.discord._client import (
+        _require_bot_token,  # pyright: ignore[reportPrivateUsage]
+        _require_guild_id,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.discord_admission import unserved
+    from daimon.core.routine_place import RUN_UNAVAILABLE
+    from daimon.core.self_knowledge import docs_installed
+
+    async def origin_now() -> TurnOriginRow:
+        if asking.origin is None:
+            raise ToolError(RUN_UNAVAILABLE)
+        return asking.origin
+
+    async def opens(asked: ToolCall) -> bool:
+        try:
+            match asked.tool_name:
+                case "memory_view":
+                    await memory_turn(runtime, identity, origin_now)
+                case "where_am_i":
+                    _require_bot_token(runtime)
+                    await load_isolation_view(runtime, identity)
+                case (
+                    "list_channels" | "list_threads" | "read_channel" | "read_thread"
+                    | "read_window" | "get_message" | "search_messages"
+                ):  # fmt: skip
+                    _require_bot_token(runtime)
+                    await load_read_policy(runtime, identity, origin_context_id=None)
+                case "list_sessions" | "get_session" | "list_session_events":
+                    # They show this agent's sessions at Anthropic, where Daimon's has none.
+                    if is_record(asking.turn.agent_id):
+                        return False
+                    await load_read_policy(runtime, identity, origin_context_id=None)
+                case "read_daimon_docs" | "search_daimon_docs":
+                    return docs_installed(runtime.settings.self_knowledge.docs_root)
+                case "use_tool":
+                    # Each call of a private job's server is signed for what its owner may read
+                    # in Discord now.
+                    if unserved(runtime.settings, _require_guild_id(identity)) is not None:
+                        return False
+                    await load_read_policy(runtime, identity, origin_context_id=None)
+                case _:
+                    pass
+        except (ToolError, AnthropicError, ProviderError):
+            return False
+        return True
+
+    return opens
+
+
+def _reaches(
+    connections: Collection[ConnectionTarget], skills: Collection[tuple[str, str]]
+) -> Runs:
+    """Whether a tool of Daimon's that reaches a connection or a skill has one to reach."""
+
+    async def reaches(asked: ToolCall) -> bool:
+        match asked.tool_name:
+            case "use_tool":
+                return any(target.tools for target in connections)
+            case "load_skill" | "list_loadable_skills":
+                return bool(skills)
+            case _:
+                return True
+
+    return reaches
+
+
+async def _never(_: ToolCall) -> bool:
+    return False
+
+
+def _connection_runs(deps: CallDeps, caller: ByAgent, reach: Reach) -> Runs:
+    """Whether a read of a workspace connection runs, decided as its call is. The server is not
+    asked what it lists: a list asks it (`connection_use._Approved`)."""
+    from daimon.core.connections.calls import reads_let_through
+
+    async def runs(asked: ToolCall) -> bool:
+        name = asked.tool_name
+        listed: list[Listed] = [{"name": name, "annotations": {"readOnlyHint": True}}]
+        return bool(await reads_let_through(deps, caller, reach, [name], listed=listed))
+
+    return runs
+
+
+def _declared_runs(
+    runtime: McpRuntime, origin: TurnOriginRow, grant: ContainedGrant, connector: Connector
+) -> Runs:
+    """Whether a call to the agent's own server runs in `origin`'s turn: what the run's session
+    decides before it calls, then what the relay decides when the call arrives."""
+    from daimon.core.connector_relay import turn_verdict
+    from daimon.core.continuity.watch_turn import watch_posture
+    from daimon.core.turn.approvals import origin_rule_lookup
+
+    policy, sessions = runtime.settings.tool_safety, runtime.session_factory
+    urls, also = dict(grant.definition_urls), dict(grant.servers)
+    posture = watch_posture(
+        policy, rules_for=origin_rule_lookup(sessions, origin, urls, also_urls=also)
+    )
+
+    async def runs(asked: ToolCall) -> bool:
+        return (await posture.decide(asked)).allow and (
+            await turn_verdict(policy, sessions, origin, connector, asked)
+        ).verdict == "run"
+
+    return runs
+
+
+async def _let_through(
+    route: tuple[Step, ...], server: str, tools: Collection[str], call: ToolCall | None
+) -> frozenset[str]:
+    """The tools of `server` that every step of `route` lets run, for a listing and for the one
+    `call` alike. What decides the run is asked in full; how this deployment is set up only as far
+    as `_own_opens` and `_connection_runs` see it, and the call refuses the rest."""
+
+    async def lets(runs: Runs, server: str, tool: str) -> bool:
+        if call is not None and (call.server_name, call.tool_name) == (server, tool):
+            return await runs(call)
+        return await runs(
+            ToolCall(tool_use_id="contained-list", server_name=server, tool_name=tool, input={})
+        )
+
+    kept = frozenset(tools)
+    for through, runs in route:
+        if through is None:
+            kept = frozenset([tool for tool in kept if await lets(runs, server, tool)])
+        elif kept and not await lets(runs, DAIMON_SERVER_NAME, through):
+            return frozenset()
+    return kept
 
 
 async def decide_contained(
@@ -304,7 +489,6 @@ async def decide_contained(
         return ContainedDecision({}, frozenset())
     from daimon.adapters.mcp.tools._live_asker import live_asker
 
-    agent = None
     try:
         if grant.kind == "private_job" and (
             identity.routine_id is None
@@ -325,10 +509,10 @@ async def decide_contained(
                 session_id=identity.chat_session_id,
             ):
                 return ContainedDecision({}, frozenset())
-            definition = await definition_now(
-                session, AgentIdentity(grant.binding.tenant_id, grant.agent_id)
-            )
-        if isinstance(definition, KeptElsewhere):
+        record = await definition_now(
+            runtime.session_factory, AgentIdentity(grant.binding.tenant_id, grant.agent_id)
+        )
+        if isinstance(record, KeptElsewhere):
             read = await read_agent_source(
                 runtime.client,
                 grant.agent_id,
@@ -339,96 +523,34 @@ async def decide_contained(
                 if asking.origin is not None and declares_servers(grant.kind)
                 else None,
             )
-            definition = None
-            if read is not None and read[1].archived_at is None:
-                definition, agent = read[0].spec, read[1]
-        if definition is None:
+        else:
+            read = None
+            if record is not None:
+                read = record, agent_facts(record, tenant_id=str(grant.binding.tenant_id))
+        if read is None or read[1].archived_at is not None:
             return ContainedDecision({}, frozenset())
-        declared, connections = await _live_connections(runtime, asking, grant, definition)
-        skills = await _live_skills(runtime, identity, asking, grant, definition)
-        own, connections_open = await _live_own(runtime, identity, asking, grant, definition)
-        if not connections_open:
+        definition, agent = read[0].spec, read[1]
+        own = await _live_own(runtime, identity, asking, grant, agent, definition.model.provider)
+        declared, connections = await _live_connections(
+            runtime, asking, grant, definition, own.runs, call=call
+        )
+        if not own.connections_open:
             declared, connections = [], []
-        if grant.kind == "watch_report":
-            from daimon.core.continuity.watch_turn import watch_posture
-            from daimon.core.turn.approvals import origin_rule_lookup
-
-            assert asking.origin is not None
-            posture = watch_posture(
-                runtime.settings.tool_safety,
-                rules_for=origin_rule_lookup(
-                    runtime.session_factory,
-                    asking.origin,
-                    dict(grant.definition_urls),
-                    also_urls=dict(grant.servers),
-                ),
-            )
-
-            async def retained_tools(server: str, tools: frozenset[str]) -> frozenset[str]:
-                retained = set[str]()
-                for tool in tools:
-                    candidate = ToolCall(
-                        tool_use_id="contained-list",
-                        server_name=server,
-                        tool_name=tool,
-                        input={},
-                    )
-                    if call is not None and (call.server_name, call.tool_name) == (server, tool):
-                        candidate = call
-                    if (await posture.decide(candidate)).allow:
-                        retained.add(tool)
-                return frozenset(retained)
-
-            declared = [
-                replace(target, tools=await retained_tools(target.connector.key, target.tools))
-                for target in declared
-            ]
-            connections = [
-                replace(
-                    target,
-                    tools=await retained_tools(
-                        target.reach.connection.signed_server or target.reach.connection.key,
-                        target.tools,
-                    ),
-                )
-                for target in connections
-            ]
-        if call is not None and call.server_name == DAIMON_SERVER_NAME and call.tool_name in own:
-            from daimon.core.turn.approvals import (
-                agent_rule_lookup,
-                origin_rule_lookup,
-                unattended_decider,
-            )
-
-            urls = {DAIMON_SERVER_NAME: grant.own_url} if grant.own_url is not None else {}
-            rules = (
-                origin_rule_lookup(runtime.session_factory, asking.origin, urls)
-                if asking.origin is not None
-                else agent_rule_lookup(
-                    runtime.session_factory,
-                    tenant_id=grant.binding.tenant_id,
-                    agent_id=grant.agent_id,
-                    server_urls=urls,
-                    channel_id=asking.turn.place.room_id,
-                )
-            )
-            verdict = await unattended_decider(
-                runtime.settings.tool_safety,
-                trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-                rules_for=rules,
-                daimon_rules=True,
-            )(call)
-            if not verdict.allow:
-                own = own - {call.tool_name}
+        skills = await _live_skills(runtime, identity, asking, grant, agent, own.runs, call=call)
+        names = own.names
+        if call is not None:  # A decision for one call holds no other tool of Daimon's.
+            names &= {call.tool_name} if call.server_name == DAIMON_SERVER_NAME else frozenset()
+        route = _route("own", own.runs, _reaches(connections, skills))
+        own_tools = await _let_through(route, DAIMON_SERVER_NAME, names, call)
     except (SQLAlchemyError, ValueError, AuthorizationError):
         return ContainedDecision({}, frozenset())
     return ContainedDecision(
-        {DAIMON_SERVER_NAME: own},
+        {DAIMON_SERVER_NAME: own_tools},
         skills,
         grant,
         tuple(target for target in declared if target.tools),
         tuple(target for target in connections if target.tools),
-        agent,
+        agent if isinstance(record, KeptElsewhere) else None,
     )
 
 
@@ -488,11 +610,7 @@ async def decision_claims(
         token_id = uuid.UUID(jti)
         async with runtime.session_factory() as session:
             row = await get_mcp_token(session, jti=token_id)
-            if (
-                row is None
-                or row.revoked_at is not None
-                or (row.expires_at is not None and row.expires_at <= datetime.now(UTC))
-            ):
+            if row is None or ended_row(row, datetime.now(UTC)) is not None:
                 return ContainedDecision({}, frozenset())
             grant = verified_grant(claim, row)
         if grant is None:

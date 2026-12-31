@@ -12,6 +12,7 @@ from daimon.core._models import (
     WatchFiring,
 )
 from daimon.core.agent_record_ids import is_record
+from daimon.core.config import McpIdentitySettings
 from daimon.core.contained_run import (
     KEPT_ELSEWHERE,
     AgentIdentity,
@@ -22,8 +23,11 @@ from daimon.core.contained_run import (
     authority,
     contained_tool_policy,
     definition_now,
+    dials_server,
     parse_contained_claim,
 )
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.mcp_identity import relay_url
 from daimon.core.routine_approval import revision_now
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import Role
@@ -37,8 +41,143 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.shared_helpers import door_settings
 from daimon.testing.watch_fixtures import install_poll_ports
 from mux.contracts.ids import ModelRef
-from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
-from sqlalchemy.ext.asyncio import AsyncSession
+from mux.contracts.resources import Agent, AgentSpec, MCPConnection, ToolSpec
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_READS = ("records", frozenset({"read"}))
+_URL = ("records", "https://records.example.test/mcp")
+_RELAYED = ("records", "https://example.test/relay/records")
+
+
+@pytest.mark.parametrize("policy", [ContainedRun, ContainedGrant])
+@pytest.mark.parametrize(
+    "servers,connections,reads,urls,accepted",
+    [
+        ((), (), (), (), True),
+        ((_RELAYED,), (), (_READS,), (_URL,), True),
+        ((), ("records",), (_READS,), (_URL,), True),
+        ((_RELAYED,), ("records",), (_READS,), (_URL,), True),
+        ((_RELAYED,), (), (), (_URL,), False),
+        ((), ("records",), (), (_URL,), False),
+        ((), (), (_READS,), (_URL,), False),
+        ((), (), (_READS,), (), False),
+        ((_RELAYED,), (), (_READS,), (), False),
+        ((), (), (), (_URL,), False),
+        ((_RELAYED, _RELAYED), (), (_READS,), (_URL,), False),
+        ((_RELAYED,), (), (_READS, _READS), (_URL,), False),
+        ((), ((DAIMON_SERVER_NAME),), ((DAIMON_SERVER_NAME, _READS[1]),),
+         ((DAIMON_SERVER_NAME, _URL[1]),), False),
+    ],
+    ids=[
+        "nothing", "server", "connection", "both", "server_without_reads",
+        "connection_without_reads", "reads_without_server", "reads_alone", "server_without_url",
+        "url_alone", "server_twice", "reads_twice", "daimons_own",
+    ],
+)  # fmt: skip
+def test_the_servers_named_are_the_servers_read(
+    policy: type[ContainedRun] | type[ContainedGrant],
+    servers: tuple[tuple[str, str], ...],
+    connections: tuple[str, ...],
+    reads: tuple[tuple[str, frozenset[str]], ...],
+    urls: tuple[tuple[str, str], ...],
+    accepted: bool,
+) -> None:
+    def build() -> ContainedRun | ContainedGrant:
+        return policy(
+            "watch_report", frozenset(), frozenset(), (), servers, reads,
+            definition_urls=urls, connection_servers=connections,
+        )  # fmt: skip
+
+    if accepted:
+        assert build().connector_reads == reads
+    else:
+        with pytest.raises(ValueError, match=f"invalid {policy.__name__}"):
+            build()
+
+
+# Where production builds either type. Each goes through the class, so through its check.
+_BUILDS = {
+    ("core/contained_run.py", "granted", "ContainedGrant"),
+    ("core/contained_run.py", "from_record", "cls"),
+    ("core/contained_run.py", "verified_grant", "replace(grant)"),
+}
+
+
+def _builds(name: str, tree: ast.Module) -> set[tuple[str, str, str]]:
+    types = {"ContainedRun", "ContainedGrant"}
+    found: set[tuple[str, str, str]] = set()
+    for owner in ast.walk(tree):
+        if isinstance(owner, ast.ClassDef):
+            assert not types & {ast.unparse(base).split(".")[-1] for base in owner.bases}, name
+        if not isinstance(owner, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for node in ast.walk(owner):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = ast.unparse(node.func).split(".")[-1]
+            # Each of these would make or change one without its check.
+            assert callee not in {"__new__", "__setattr__"}, (name, owner.name)
+            if callee in types or callee == "cls" and owner.name == "from_record":
+                found.add((name, owner.name, callee))
+            elif callee == "replace" and name == "core/contained_run.py":
+                found.add((name, owner.name, f"replace({ast.unparse(node.args[0])})"))
+    return found
+
+
+def test_every_policy_is_built_through_the_one_check() -> None:
+    packages = Path(__file__).parents[2]
+    found: set[tuple[str, str, str]] = set()
+    for path in packages.rglob("*.py"):
+        if "tests" in path.parts:
+            continue
+        source = path.read_text()
+        if "ContainedRun" in source or "ContainedGrant" in source:
+            found |= _builds("/".join(path.parts[-2:]), ast.parse(source))
+    assert found == _BUILDS
+    own = ast.parse((packages / "core/daimon/core/contained_run.py").read_text())
+    checks = {
+        node.name: ast.unparse(part.body[-1])
+        for node in own.body
+        if isinstance(node, ast.ClassDef)
+        for part in node.body
+        if isinstance(part, ast.FunctionDef) and part.name == "__post_init__"
+    }
+    assert checks == {
+        "ContainedRun": "_check_servers(self)",
+        "ContainedGrant": "_check_servers(self)",
+    }
+
+
+@pytest.mark.parametrize(
+    "listed,served",
+    [("analyst", True), ("reader", True), ("asked", True), ("another", False)],
+)
+def test_a_signed_server_may_list_any_name_of_the_agent(listed: str, served: bool) -> None:
+    """By its definition's name, its configured one, or the one its turn calls it by."""
+    server = {
+        "name": "records", "url": "https://records.example.test/mcp",
+        "issuer": "example", "audience": "records", "agents": [listed],
+    }  # fmt: skip
+    settings = door_settings("records").model_copy(
+        update={"mcp_identity": McpIdentitySettings.model_validate({"servers": [server]})}
+    )
+    spec = AgentSpec(
+        name="analyst",
+        model=ModelRef(provider="anthropic", id="model"),
+        metadata={MA_METADATA_KEY_NAME: "reader"},
+    )
+    assert (
+        dials_server(
+            settings,
+            spec,
+            relay_url("https://x/mcp", "records"),
+            agent_id=uuid.uuid4(),
+            thread_id="4242",
+            public_url="https://x/mcp",
+            agent_name="asked",
+        )
+        is served
+    )
 
 
 def test_grant_digest_covers_every_capability() -> None:
@@ -130,39 +269,44 @@ def test_a_record_of_daimons_own_is_known_by_its_id() -> None:
 
 
 async def test_definition_now_uses_the_exact_record_id_and_never_falls_back(
-    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    tenant = await make_tenant(db_session)
-    other = await make_tenant(db_session)
-    first_provider = AgentIdentity(tenant.id, "agent_abc")
-    assert await definition_now(db_session, first_provider) is KEPT_ELSEWHERE
-    assert await definition_now(db_session, AgentIdentity(tenant.id, "unknown")) is None
+    async with db_session_factory.begin() as session:
+        tenant, other = await make_tenant(session), await make_tenant(session)
     agent = AgentIdentity(tenant.id, "dm_agent_exact")
-    assert await definition_now(db_session, agent) is None
     spec = AgentSpec(name="analyst", model=ModelRef(provider="selfhosted", id="model"))
-    row = SelfHostedAgentRecord(
-        id=agent.id,
-        tenant_id=tenant.id,
-        name=spec.name,
-        spec=spec.model_dump(mode="json"),
-        skill_attachments=[],
-        revision=1,
-        created_at=datetime.now(UTC),
-        updated_at=datetime.now(UTC),
-        archived_at=None,
-    )
-    db_session.add(row)
-    await db_session.flush()
-    assert await definition_now(db_session, agent) == spec
-    assert await definition_now(db_session, AgentIdentity(other.id, agent.id)) is None
-    row.name = "another agent"
-    assert await definition_now(db_session, agent) is None
-    row.name = spec.name
-    row.spec = {"unreadable": True}
-    assert await definition_now(db_session, agent) is None
-    row.spec = spec.model_dump(mode="json")
-    row.archived_at = datetime.now(UTC)
-    assert await definition_now(db_session, agent) is None
+
+    async def read(one: AgentIdentity) -> object:
+        found = await definition_now(db_session_factory, one)
+        return found.spec if isinstance(found, Agent) else found
+
+    async def save(**fields: object) -> None:
+        now = datetime.now(UTC)
+        row: dict[str, object] = {
+            "id": agent.id,
+            "tenant_id": tenant.id,
+            "name": spec.name,
+            "spec": spec.model_dump(mode="json"),
+            "skill_attachments": [],
+            "revision": 1,
+            "created_at": now,
+            "updated_at": now,
+            "archived_at": None,
+        }
+        async with db_session_factory.begin() as session:
+            await session.merge(SelfHostedAgentRecord(**(row | fields)))
+
+    assert await read(AgentIdentity(tenant.id, "agent_abc")) is KEPT_ELSEWHERE
+    assert await read(AgentIdentity(tenant.id, "unknown")) is None
+    assert await read(agent) is None
+    await save()
+    assert await read(agent) == spec
+    assert await read(AgentIdentity(tenant.id, spec.name)) is None
+    assert await read(AgentIdentity(other.id, agent.id)) is None
+    await save(spec={"unreadable": True})
+    assert await read(agent) is None
+    await save(archived_at=datetime.now(UTC))
+    assert await read(agent) is None
 
 
 async def test_unknown_run_kind_has_no_authority(db_session: AsyncSession) -> None:

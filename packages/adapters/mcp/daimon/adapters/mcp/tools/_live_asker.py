@@ -12,6 +12,7 @@ there to answer a card.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -26,7 +27,9 @@ from daimon.core.agent_chat_turns import conversation_of_scope
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import AgentTurn, owner_turn, turn_of
-from daimon.core.connections.calls import ByAgent, CallDeps
+from daimon.core.connections.calls import ByAgent, CallDeps, Verdict
+from daimon.core.connections.decide import Rule
+from daimon.core.connections.model import Offered, Reach
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_routine import dm_routine, prove_dm_routine
 from daimon.core.features.snapshot import deployment_on
@@ -38,9 +41,11 @@ from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.turn_origins import read_execution_origin
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.workflows.agent_step import StepLimits, running_action_limits, running_step_limits
 from daimon.core.workflows.connected import turn_of_run
 from fastmcp.server.dependencies import get_access_token
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -247,4 +252,27 @@ def reader_of(deps: CallDeps, asking: Asking | None) -> ByAgent | None:
     return ByAgent(asking.turn, inner_verdict(deps.upstream.sessions, policy, asking.turn))
 
 
-__all__ = ["Asking", "live_asker", "reader_of"]
+def caller_of(deps: CallDeps, policy: ToolSafetyPolicy, asking: Asking) -> ByAgent:
+    """Who uses a connection in the agent's running turn, under the rules of its step, if it runs
+    one: the same for a list and for the call."""
+    step = asking.step
+    verdict = inner_verdict(
+        deps.upstream.sessions, policy if step is None else step.policy, asking.turn
+    )
+    if step is not None and step.approved:
+        verdict = _said_yes(verdict, step.approved)
+    return ByAgent(asking.turn, verdict, private=asking.turn.place.private_job)
+
+
+def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
+    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
+
+    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
+        rule = await verdict(reach, tool, arguments)
+        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
+        return "alone" if yes else rule
+
+    return said
+
+
+__all__ = ["Asking", "caller_of", "live_asker", "reader_of"]

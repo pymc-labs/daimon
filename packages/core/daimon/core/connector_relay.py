@@ -24,10 +24,12 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
+    from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.tool_safety import ToolSafetyPolicy, ToolVerdict
     from daimon.core.turn.approvals import RuleLookup
     from daimon.core.turn.posture import PolicyApproval
     from mux.contracts.resources import AgentSpec
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     #: A workflow step's tool policy and decider (`workflows.agent_step.work_decider`).
     StepDecider = tuple[ToolSafetyPolicy, Callable[[PolicyApproval], PolicyApproval]]
@@ -226,6 +228,28 @@ async def relay_verdict(
 
     result = await decider(PolicyApproval(decide=base)).decide(call)
     return RelayDecision("run") if result.allow else RelayDecision("refuse", result.deny_message)
+
+
+async def turn_verdict(
+    policy: ToolSafetyPolicy,
+    sessions: async_sessionmaker[AsyncSession],
+    origin: TurnOriginRow,
+    connector: Connector,
+    call: ToolCall,
+    *,
+    step: StepDecider | None = None,
+) -> RelayDecision:
+    """`relay_verdict` of a call in `origin`'s turn, by the rules that turn reads."""
+    from daimon.core.turn.approvals import origin_rule_lookup
+
+    return await relay_verdict(
+        policy,
+        connector,
+        call,
+        attended=origin.attended,
+        step=step,
+        rules_for=origin_rule_lookup(sessions, origin, {connector.key: connector.url}),
+    )
 
 
 async def _verdict(

@@ -25,7 +25,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.adapters.mcp.tools._live_asker import Asking, caller_of, live_asker
 from daimon.core.connections import approval, calls
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
@@ -36,8 +36,8 @@ from daimon.core.connections.agent_use import (
     for_yes,
     named_for_yes,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
-from daimon.core.connections.decide import Rule, Via
+from daimon.core.connections.calls import ByAgent, CallDeps, Result
+from daimon.core.connections.decide import Via
 from daimon.core.connections.declared import fit
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
@@ -80,6 +80,13 @@ class _Approved(Connection):
         listed = await Connection._listed(self)
         if not isinstance(listed, list):
             return listed
+        if self.contained:
+            # Of what the server lists now, only what a call would run.
+            assert isinstance(self.caller, ByAgent), "a contained run is an agent's"
+            runs = await calls.reads_let_through(
+                self.deps, self.caller, self.reach, [tool.name for tool in listed]
+            )
+            listed = [tool for tool in listed if tool.name in runs]
         if not self.proof_missing:
             return listed
         return [
@@ -144,17 +151,6 @@ async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
     return use
 
 
-def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
-    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
-
-    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
-        rule = await verdict(reach, tool, arguments)
-        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
-        return "alone" if yes else rule
-
-    return said
-
-
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
     decision: ContainedDecision | None = await decide_contained(runtime, auth)
@@ -173,10 +169,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    verdict = inner_verdict(deps.upstream.sessions, policy, asking.turn)
-    if asking.step is not None and asking.step.approved:
-        verdict = _said_yes(verdict, asking.step.approved)
-    caller = ByAgent(asking.turn, verdict, private=private)
+    caller = caller_of(deps, runtime.settings.tool_safety, asking)
 
     def using(reach: Reach) -> _Approved | None:
         visible = None

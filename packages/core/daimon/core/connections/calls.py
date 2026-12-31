@@ -687,6 +687,14 @@ async def used[T](
 # --- tools ------------------------------------------------------------------------
 
 
+async def _planned(deps: CallDeps, caller: Caller, conn: ConnectionRow) -> Plan:
+    """How this process reaches the server for the caller; `Stop` where it can't."""
+    plan = await plan_upstream(deps.upstream, _access(caller), conn, turn=_turn(caller))
+    if isinstance(plan, NeedsSignIn | Refused):
+        raise unreached(plan)
+    return plan
+
+
 async def _listed(
     deps: CallDeps, caller: Caller, reach: Reach, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
@@ -695,9 +703,7 @@ async def _listed(
     `Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
     conn, user = reach.connection, _access(caller)
-    plan = await plan_upstream(deps.upstream, user, conn, turn=_turn(caller))
-    if isinstance(plan, NeedsSignIn | Refused):
-        raise unreached(plan)
+    plan = await _planned(deps, caller, conn)
     requester: uuid.UUID | None = None
     if user is not None and reach.own_account:
         requester = user.account_id
@@ -740,24 +746,6 @@ async def _tool_rows(
     async with deps.upstream.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     return within(deps.upstream.identity, conn, review.as_listed(conn, rows, listed))
-
-
-async def unattended_read_levels(
-    deps: CallDeps, reach: Reach, reads: frozenset[str]
-) -> frozenset[str]:
-    """Apply the saved connection levels to known reads without discovering any tools."""
-    listed: list[review.Listed] = [
-        {"name": tool, "annotations": {"readOnlyHint": True}} for tool in reads
-    ]
-    rows = await _tool_rows(deps, reach.connection, listed)
-    return frozenset(
-        tool
-        for tool in reads
-        if decide_call(
-            reach, review.tool_standing(listed, rows, tool), "read", app=False, attended=False
-        ).verdict
-        == "run"
-    )
 
 
 async def own_listing(
@@ -864,6 +852,35 @@ async def _ready(
         raise Stop(decision.code, decision.text)
     assert offered is not None, "a missing tool was refused above"
     return offered
+
+
+async def reads_let_through(
+    deps: CallDeps,
+    caller: ByAgent,
+    reach: Reach,
+    tools: Collection[str],
+    *,
+    listed: Sequence[review.Listed] | None = None,
+) -> frozenset[str]:
+    """Those of `tools` that a call which only reads would run now: `_ready` decides each, as it
+    does for the call itself. A call's arguments change no rule of a connection's tool. `listed`
+    is `_ready`'s; without it the server is asked, as for a list. Nothing is recorded."""
+    try:
+        let_in(reach)
+        if listed is None:
+            listed = await _listed(deps, caller, reach)
+        else:
+            await _planned(deps, caller, reach.connection)
+    except Stop:
+        return frozenset()
+    let = set[str]()
+    for tool in tools:
+        try:
+            await _ready(deps, caller, reach, tool, "read", arguments={}, listed=listed)
+        except Stop:
+            continue
+        let.add(tool)
+    return frozenset(let)
 
 
 async def readable(
@@ -1007,6 +1024,7 @@ __all__ = [
     "own_listing",
     "own_tools",
     "readable",
+    "reads_let_through",
     "recent",
     "record",
     "tool_names",

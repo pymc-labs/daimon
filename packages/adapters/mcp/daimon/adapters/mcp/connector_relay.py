@@ -77,7 +77,7 @@ from daimon.core.connector_relay import (
     Connector,
     ToolsCache,
     record_connector_access,
-    relay_verdict,
+    turn_verdict,
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
@@ -128,7 +128,6 @@ from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refusal
-from daimon.core.turn.approvals import origin_rule_lookup
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon_door import is_write, may_run_under_sitting, needs_exact_card
 from fastmcp.server.auth.auth import TokenVerifier
@@ -1658,15 +1657,8 @@ class ConnectorRelay:
         if turn.workflow_run_id is not None and step is None:
             # A step's credential outside its one running step decides nothing: refused.
             return _tool_text(REFUSED_TEXT)
-        decision = await relay_verdict(
-            self._settings.tool_safety,
-            connector,
-            call,
-            attended=origin.attended,
-            step=step,
-            rules_for=origin_rule_lookup(
-                self._sessionmaker, origin, {connector.key: connector.url}
-            ),
+        decision = await turn_verdict(
+            self._settings.tool_safety, self._sessionmaker, origin, connector, call, step=step
         )
         verdict = decision.verdict
         if verdict == "refuse":

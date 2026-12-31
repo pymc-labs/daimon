@@ -6,27 +6,11 @@ import uuid
 
 from daimon.core._models import (
     LeadIntakeExecution,
-    SelfHostedAgentRecord,
     TaskContinuation,
 )
 from daimon.core.stores.domain import TaskContinuationRow
-from mux.contracts.resources import AgentSpec
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-
-async def record_definition(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
-) -> AgentSpec | None:
-    row = await session.get(SelfHostedAgentRecord, agent_id)
-    if row is None or row.tenant_id != tenant_id or row.archived_at is not None:
-        return None
-    try:
-        definition = AgentSpec.model_validate(row.spec)
-        names = [server.name for server in definition.mcp_servers or ()]
-        return definition if definition.name == row.name and len(names) == len(set(names)) else None
-    except ValueError:
-        return None
 
 
 async def private_fire_routine_id(

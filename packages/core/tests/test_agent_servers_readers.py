@@ -117,7 +117,6 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     ),
     "bounds a contained grant by the prepared target and current local definition": (
         CORE + "contained_run.py",
-        CORE + "stores/contained_run.py",
     ),
 }
 
