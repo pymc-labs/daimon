@@ -17,9 +17,9 @@ import tarfile
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import Field, dataclass, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
 
 import anthropic
 import jwt
@@ -46,9 +46,10 @@ if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import McpSettings
     from daimon.core.features.model_input import SessionToolset
+    from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.session_snapshot import MaSkill
     from daimon.core.stores.domain import TurnOriginRow
-    from daimon.core.turn.admission import Admission
+    from mux.contracts.config import ConfigRevision
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -123,8 +124,39 @@ def place_reaches_loader(
     )
 
 
+class SkillTurn(Protocol):
+    """What a session's skills are selected and split on. An `Admission` is one."""
+
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+
+    @property
+    def account_id(self) -> uuid.UUID: ...
+    @property
+    def agent(self) -> BetaManagedAgentsAgent: ...
+    @property
+    def features(self) -> FeatureSnapshot | None: ...
+    @property
+    def backend_revision(self) -> ConfigRevision | None: ...
+    @property
+    def shared_owner(self) -> uuid.UUID | None: ...
+    @property
+    def daimon_rule_tools(self) -> frozenset[str]: ...
+    @property
+    def channel_skills(self) -> tuple[MaSkill, ...]: ...
+    @property
+    def platform_skill_ids(self) -> frozenset[str]: ...
+    @property
+    def dynamic_skill_ids(self) -> frozenset[str]: ...
+    @property
+    def skills_left_out(self) -> tuple[MaSkill, ...]: ...
+    @property
+    def toolset(self) -> SessionToolset: ...
+    @property
+    def identity(self) -> SessionIdentity: ...
+
+
 def session_identity(
-    admission: Admission, mcp: McpSettings | None, recorded: SessionIdentity | None = None
+    admission: SkillTurn, mcp: McpSettings | None, recorded: SessionIdentity | None = None
 ) -> SessionIdentity:
     """What a chat session for `admission` is built with, the loader included: created now,
     or live with what it `recorded` (`identity_features`, `recorded_identity`). With nothing
@@ -139,7 +171,7 @@ def session_identity(
     return replace(identity, loads_skills=admission_reaches_loader(admission, mcp))
 
 
-def admission_reaches_loader(admission: Admission, mcp: McpSettings | None) -> bool:
+def admission_reaches_loader(admission: SkillTurn, mcp: McpSettings | None) -> bool:
     """`loader_reaches` for a chat session of `admission`: a shared thread has no account. A
     workflow step's calls are its step's to decide (`capability_gate.step_refusal`)."""
     return not isinstance(current_intake_execution.get(), WorkflowExecution) and loader_reaches(

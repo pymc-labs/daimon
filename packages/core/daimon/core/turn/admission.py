@@ -22,15 +22,15 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import structlog
-from anthropic import APIError, APIStatusError
+from anthropic import APIError, APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.core import channel_backend
 from daimon.core.access_policy import (
@@ -174,6 +174,7 @@ from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.setup_conversations import get_setup_agent, get_setup_responder
 from daimon.core.skill_loading import (
+    SkillTurn,
     admission_reaches_loader,
     session_identity,
 )
@@ -268,6 +269,13 @@ __all__ = [
 
 if TYPE_CHECKING:
     from daimon.core.call_place import CallPlace
+    from daimon.core.channel_skills import PlatformSkillMemory
+    from daimon.core.config import McpSettings, Settings
+    from daimon.core.ma_resolver import ResolverCache
+    from daimon.core.specs import SkillRef
+    from daimon.core.stores.domain import ChannelSkillRow
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 
 _log = structlog.get_logger(__name__)
 type Gathered = tuple[
@@ -2380,59 +2388,22 @@ async def _admit_gates(
             )
         )
 
-    async def gather_skills(holder: BetaManagedAgentsAgent, leaves: SkillLeaves | None) -> Gathered:
-        """The platform's, then the channel's, skills under the caps (`fit_skills`), and
-        those of each left out past the attached one."""
-        platform_fit = await turn_platform_skills(
-            deps.anthropic,
-            tenant_id=tenant_id,
-            platform=platform,
-            agent=holder,
-            platform_skills=deps.platform_skills,
-            now=now,
-            memory=deps.platform_skill_memory,
-            cache=deps.resolver_cache,
-            leaves=leaves,
-        )
-        found = platform_fit.kept
-        if is_dm:
-            return found, (), platform_fit.over, ()
-        fit = await turn_channel_skills(
-            deps.sessionmaker,
-            deps.anthropic,
-            tenant_id=tenant_id,
-            platform=platform,
-            channel_id=channel_id,
-            agent=holder,
-            agent_names=grant.agent.names,
-            rows=channel_skill_rows,
-            cache=deps.resolver_cache,
-            platform_skills=found,
-            leaves=leaves,
-        )
-        return found, fit.kept, platform_fit.over, fit.over
+    skill_place = SkillPlace(
+        tenant_id, platform, None if is_dm else channel_id, grant.agent.names, channel_skill_rows
+    )
 
     # Daimon record skills are record references, resolved by the harness's mount
     # pipeline. Anthropic's platform/channel catalog is never queried.
-    gathered: Gathered = ((), (), (), ()) if daimon_record else await gather_skills(agent, None)
+    gathered: Gathered = (
+        ((), (), (), ())
+        if daimon_record
+        else await gather_skills(deps, agent, skill_place, now=now)
+    )
 
     async def with_skills(admitted: Admission) -> Admission:
-        """`admitted`, its features resolved, with the turn's skill lists: gathered again where
-        a skill feature is Dynamic and the session loads, so a skill left to the loader takes no
-        attached slot, then with the guides' and capabilities' skills."""
-        admitted = _with_gathered(admitted, gathered)
         if daimon_record:
-            return admitted
-        admitted = await _with_guide_skills(deps, admitted, tenant_id=tenant_id)
-        preview = session_identity(admitted, deps.mcp)
-        if preview.loads_skills and any(
-            preview.values.get(key) == DYNAMIC for key in SKILL_FEATURES
-        ):
-            again = await gather_skills(admitted.agent, preview.leaves)
-            admitted = _with_gathered(admitted, again)
-        return await _with_feature_skills(
-            deps, admitted, tenant_id=tenant_id, platform=platform, now=now
-        )
+            return _with_gathered(admitted, gathered)
+        return await select_skills(deps, admitted, skill_place, now=now, gathered=gathered)
 
     mark("channel_skills")
 
@@ -3949,9 +3920,98 @@ _TURN_FEATURE_KEYS: Final = tuple(
 )
 
 
-async def _with_feature_skills(
-    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, now: datetime
-) -> Admission:
+class SkillReads(Protocol):
+    """What the selection reads a seeded skill's id and a channel's skills from. `TurnDeps` is
+    one; one with no `anthropic` asks no provider, and its memory holds every id it has."""
+
+    @property
+    def anthropic(self) -> AsyncAnthropic | None: ...
+    @property
+    def sessionmaker(self) -> async_sessionmaker[AsyncSession]: ...
+    @property
+    def settings(self) -> Settings | None: ...
+    @property
+    def mcp(self) -> McpSettings | None: ...
+    @property
+    def platform_skills(self) -> Mapping[str, Sequence[SkillRef]]: ...
+    @property
+    def platform_skill_memory(self) -> PlatformSkillMemory: ...
+    @property
+    def resolver_cache(self) -> ResolverCache | None: ...
+
+
+@dataclass(frozen=True)
+class SkillPlace:
+    """Where a turn's skills are selected for; no `channel_id` in a DM."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    channel_id: str | None
+    agent_names: tuple[str | None, ...]
+    rows: Sequence[ChannelSkillRow] | None = None
+    """The channel's skills when they are read already."""
+
+
+async def gather_skills(
+    deps: SkillReads,
+    agent: BetaManagedAgentsAgent,
+    place: SkillPlace,
+    *,
+    now: datetime,
+    leaves: SkillLeaves | None = None,
+) -> Gathered:
+    """The platform's, then the channel's, skills under the caps (`fit_skills`), and
+    those of each left out past the attached one."""
+    platform_fit = await turn_platform_skills(
+        deps.anthropic,
+        tenant_id=place.tenant_id,
+        platform=place.platform,
+        agent=agent,
+        platform_skills=deps.platform_skills,
+        now=now,
+        memory=deps.platform_skill_memory,
+        cache=deps.resolver_cache,
+        leaves=leaves,
+    )
+    found = platform_fit.kept
+    if place.channel_id is None:
+        return found, (), platform_fit.over, ()
+    fit = await turn_channel_skills(
+        deps.sessionmaker,
+        deps.anthropic,
+        tenant_id=place.tenant_id,
+        platform=place.platform,
+        channel_id=place.channel_id,
+        agent=agent,
+        agent_names=place.agent_names,
+        rows=place.rows,
+        cache=deps.resolver_cache,
+        platform_skills=found,
+        leaves=leaves,
+    )
+    return found, fit.kept, platform_fit.over, fit.over
+
+
+async def select_skills[T: SkillTurn](
+    deps: SkillReads, turn: T, place: SkillPlace, *, now: datetime, gathered: Gathered
+) -> T:
+    """`turn`, its features resolved, with the skills a session of it made now takes:
+    `gathered` without its features, and again where a skill feature is Dynamic and the
+    session loads, so a skill left to the loader takes no attached slot; then the guides' and
+    capabilities' skills. `new_session_skills` splits them."""
+    turn = await _with_guide_skills(deps, _with_gathered(turn, gathered), tenant_id=place.tenant_id)
+    preview = session_identity(turn, deps.mcp)
+    if preview.loads_skills and any(preview.values.get(key) == DYNAMIC for key in SKILL_FEATURES):
+        again = await gather_skills(deps, turn.agent, place, now=now, leaves=preview.leaves)
+        turn = _with_gathered(turn, again)
+    return await _with_feature_skills(
+        deps, turn, tenant_id=place.tenant_id, platform=place.platform, now=now
+    )
+
+
+async def _with_feature_skills[T: SkillTurn](
+    deps: SkillReads, admission: T, *, tenant_id: uuid.UUID, platform: str, now: datetime
+) -> T:
     """`admission` with the skill of each capability On or Dynamic where its turn runs, as
     a platform skill (`feature_skill_refs`): read from the turn's own features, under the
     caps (`fit_skills`), a skill the session leaves to the loader in no attached slot."""
@@ -4009,9 +4069,9 @@ async def _with_feature_skills(
     )
 
 
-async def _with_guide_skills(
-    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID
-) -> Admission:
+async def _with_guide_skills[T: SkillTurn](
+    deps: SkillReads, admission: T, *, tenant_id: uuid.UUID
+) -> T:
     """`admission` with the ids of the guide skills (`GUIDE_SKILLS`) whose capability is
     Dynamic here, which a session leaves to the loader from whichever list brings them. The
     skills list is read only when one is Dynamic and the session reaches the loader."""
@@ -4027,7 +4087,7 @@ async def _with_guide_skills(
     return replace(admission, dynamic_skill_ids=admission.dynamic_skill_ids | ids)
 
 
-def _with_gathered(admission: Admission, gathered: Gathered) -> Admission:
+def _with_gathered[T: SkillTurn](admission: T, gathered: Gathered) -> T:
     """`admission` with the gathered platform's and channel's skills: the platform's only where
     its backend takes them, and their ids, left out or not (`fit_attached` reads them)."""
     found, kept, platform_over, channel_over = gathered
@@ -4041,12 +4101,12 @@ def _with_gathered(admission: Admission, gathered: Gathered) -> Admission:
     )
 
 
-def _carries(admission: Admission) -> bool:
+def _carries(admission: SkillTurn) -> bool:
     revision = admission.backend_revision
     return carries_platform_skills(None if revision is None else revision.profile)
 
 
-def _dynamic_here(admission: Admission, skills: Mapping[str, str]) -> list[str]:
+def _dynamic_here(admission: SkillTurn, skills: Mapping[str, str]) -> list[str]:
     """The seeded skills in `skills` whose capability is Dynamic where `admission` runs."""
     features = admission.features
     if features is None:
@@ -4059,7 +4119,7 @@ def _dynamic_here(admission: Admission, skills: Mapping[str, str]) -> list[str]:
 
 
 async def place_features(
-    deps: TurnDeps,
+    deps: SkillReads,
     place: FeaturePlace,
     agent: BetaManagedAgentsAgent,
     keys: tuple[str, ...] = _TURN_FEATURE_KEYS,

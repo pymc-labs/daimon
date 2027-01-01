@@ -70,7 +70,7 @@ from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill, session_skills
-from daimon.core.skill_loading import agent_reaches_loader, place_reaches_loader
+from daimon.core.skill_loading import SkillTurn, agent_reaches_loader, place_reaches_loader
 from daimon.core.skills.ingest import SkillIngestError
 from daimon.core.skills.selfhosted import is_selfhosted_agent, refuse_oversize
 from daimon.core.specs import SkillRef
@@ -99,7 +99,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.config import Settings
     from daimon.core.features.snapshot import FeatureSnapshot, Sessions
-    from daimon.core.turn.admission import Admission
 
 _log = structlog.get_logger(__name__)
 
@@ -728,7 +727,7 @@ def skill_refusal(
     return "too_many_loadable" if fit.over_loadable else None
 
 
-def fit_attached(identity: SessionIdentity, admission: Admission) -> FitSkills:
+def fit_attached(identity: SessionIdentity, admission: SkillTurn) -> FitSkills:
     """`admission.channel_skills` with what `identity` attaches beside the agent's own under
     `AGENT_SKILL_CAP`, and in `over` all a new conversation goes without past it: admission's
     (`Admission.skills_left_out`), then these. Admission fit them so already, unless it left
@@ -748,6 +747,31 @@ def fit_attached(identity: SessionIdentity, admission: Admission) -> FitSkills:
         if identity.carries_platform or s.skill_id not in admission.platform_skill_ids
     )
     return FitSkills(tuple(s for s in skills if s.skill_id not in dropped), (*left, *fit.over))
+
+
+@dataclass(frozen=True)
+class SessionSkills:
+    """A turn's skills as one session has them."""
+
+    attached: list[MaSkill]
+    """The agent's own that attach, then `extra`."""
+    extra: tuple[MaSkill, ...]
+    loadable: tuple[MaSkill, ...]
+    """Left to the loader, under its own limit."""
+    left_out: tuple[MaSkill, ...]
+    """Past the attached limit (`fit_attached`)."""
+
+
+def new_session_skills(identity: SessionIdentity, admission: SkillTurn) -> SessionSkills:
+    """What a session of `admission` built with `identity` attaches, loads and goes without."""
+    fit, ids = fit_attached(identity, admission), admission.platform_skill_ids
+    extra = identity.extra_skills(fit.kept, ids)
+    return SessionSkills(
+        session_skills(admission.agent, extra, identity=identity),
+        extra,
+        identity.loadable_skills(admission.agent.skills, fit.kept, ids),
+        fit.over,
+    )
 
 
 def _log_over_cap(event: str, key: tuple[str, ...], fit: FitSkills, **fields: object) -> None:
@@ -857,8 +881,30 @@ def _built_in_names(skills: Iterable[MaSkill]) -> set[str]:
     }
 
 
+def picked_platform_skills(
+    refs: Iterable[SkillRef], agent: SkillHolder, id_of: Callable[[str], str | None]
+) -> tuple[list[MaSkill], list[str]]:
+    """`refs` as the skills they are at latest, those `agent` holds itself and repeats left
+    out, and the names of the custom ones `id_of` has no id for. Pure."""
+    held = {skill.skill_id for skill in agent.skills}
+    picked: list[MaSkill] = []
+    missing: list[str] = []
+    for ref in refs:
+        skill: MaSkill | None = _built_in(ref)
+        if skill is None:
+            if (skill_id := id_of(ref.skill_id)) is None:
+                missing.append(ref.skill_id)
+                continue
+            skill = BetaManagedAgentsCustomSkill(type="custom", skill_id=skill_id, version="latest")
+        if skill.skill_id in held:
+            continue
+        held.add(skill.skill_id)
+        picked.append(skill)
+    return picked, missing
+
+
 async def remember_seeded_skills(
-    client: AsyncAnthropic,
+    client: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     names: Sequence[str],
@@ -867,8 +913,8 @@ async def remember_seeded_skills(
 ) -> None:
     """Find each seeded skill in `names` by its seeded title in the skills list (shared
     through `cache`) and keep its id in `memory`. A failed or incomplete read keeps the id
-    `memory` last saw; no names, no read."""
-    if not names:
+    `memory` last saw; no names, no read. Without a `client` the ids are those `memory` has."""
+    if client is None or not names:
         return
     listed: list[SkillListResponse] = []
     complete = False
@@ -893,7 +939,7 @@ async def remember_seeded_skills(
 
 
 async def turn_platform_skills(
-    client: AsyncAnthropic,
+    client: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -926,21 +972,10 @@ async def turn_platform_skills(
     await remember_seeded_skills(
         client, tenant_id=tenant_id, names=custom, memory=memory, cache=cache
     )
-    held = {skill.skill_id for skill in agent.skills}
-    picked: list[MaSkill] = []
-    missing: list[str] = []
-    for ref in refs:
-        skill: MaSkill | None = _built_in(ref)
-        if skill is None:
-            skill_id = memory.found.get((tenant_id, ref.skill_id))
-            if skill_id is None:
-                missing.append(ref.skill_id)
-                continue
-            skill = BetaManagedAgentsCustomSkill(type="custom", skill_id=skill_id, version="latest")
-        if skill.skill_id in held or memory.is_refused(tenant_id, skill.skill_id, now=now):
-            continue
-        held.add(skill.skill_id)
-        picked.append(skill)
+    known, missing = picked_platform_skills(
+        refs, agent, lambda name: memory.found.get((tenant_id, name))
+    )
+    picked = [s for s in known if not memory.is_refused(tenant_id, s.skill_id, now=now)]
     if missing:
         _log_once(
             "channel_skills.platform_skills_unavailable",
@@ -1000,9 +1035,36 @@ def channel_pin_applies(row: ChannelSkillRow, *, agent_names: tuple[str | None, 
     return row.owner_agent_name is None or row.owner_agent_name in agent_names
 
 
+async def _mount_names(
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    cache: ResolverCache | None,
+) -> dict[str, str] | None:
+    """Each listed skill's name by its id, None when the list can't be read whole."""
+    try:
+        listed, truncated = await (
+            list_skills_lenient(client)
+            if cache is None
+            else list_skills_lenient_cached(client, cache)
+        )
+        if cache is not None and not truncated and not _lists_held_skills(listed, agent):
+            # The shared listing predates a skill the agent now holds, whose
+            # mount would escape the clash check: read it fresh.
+            listed, truncated = await list_skills_lenient(client)
+        return None if truncated else _tenant_bodies(listed, tenant_id)
+    except (anthropic.APIError, SkillsListTruncatedError) as error:
+        _log.warning(
+            "channel_skills.list_failed",
+            tenant_id=str(tenant_id),
+            causes=backend_refusal_causes(error),
+        )
+        return None
+
+
 async def turn_channel_skills(
     sessionmaker: async_sessionmaker[AsyncSession],
-    client: AsyncAnthropic,
+    client: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -1017,8 +1079,8 @@ async def turn_channel_skills(
     """The extra skills a turn in `channel_id` runs with, after `platform_skills`.
 
     One DB read; the skills list is read only when the channel adds something,
-    to keep a clashing mount (which would fail the session) out. With `cache`
-    that list is shared across turns for a few seconds. Skills past the cap
+    to keep a clashing mount (which would fail the session) out, and not without
+    a `client`. With `cache` that list is shared across turns for a few seconds. Skills past the cap
     (`fit_skills`, with `leaves`) are left out into `over`, the most recently added ones
     (rows come oldest first), with a warning naming them, logged once per channel and
     process until the dropped set changes.
@@ -1030,25 +1092,7 @@ async def turn_channel_skills(
             )
     if not rows:
         return FitSkills(())
-    bodies: dict[str, str] | None
-    try:
-        listed, truncated = await (
-            list_skills_lenient(client)
-            if cache is None
-            else list_skills_lenient_cached(client, cache)
-        )
-        if cache is not None and not truncated and not _lists_held_skills(listed, agent):
-            # The shared listing predates a skill the agent now holds, whose
-            # mount would escape the clash check: read it fresh.
-            listed, truncated = await list_skills_lenient(client)
-        bodies = None if truncated else _tenant_bodies(listed, tenant_id)
-    except (anthropic.APIError, SkillsListTruncatedError) as error:
-        _log.warning(
-            "channel_skills.list_failed",
-            tenant_id=str(tenant_id),
-            causes=backend_refusal_causes(error),
-        )
-        bodies = None
+    bodies = None if client is None else await _mount_names(client, tenant_id, agent, cache)
     wanted = applicable_skills(
         rows, agent=agent, agent_names=agent_names, bodies=bodies, platform_skills=platform_skills
     )
@@ -1074,6 +1118,7 @@ __all__ = [
     "ChannelSkillRefusal",
     "FitSkills",
     "PlatformSkillMemory",
+    "SessionSkills",
     "add_skill_to_channel",
     "applicable_skills",
     "choose_channel_skill",
@@ -1081,6 +1126,7 @@ __all__ = [
     "fit_attached",
     "fit_skills",
     "may_set_channel_skills",
+    "new_session_skills",
     "platform_skill_refs",
     "remove_label",
     "skill_room",
