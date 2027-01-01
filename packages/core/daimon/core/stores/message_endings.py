@@ -122,6 +122,8 @@ class Now:
     decided_at: datetime | None
     #: When its notice window started; None when it has not.
     seen_at: datetime | None
+    #: How long ago that was at this read, on the database's clock.
+    age: timedelta | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -741,7 +743,10 @@ async def _look_again(
         return None
     c = rows.table.c
     here = tuple_(*(c[name] for name in rows.key)).in_(_among(rows, locked))
-    found = await session.execute(select(c.ending, c.decided_at, c.pass_seen_at).where(here, where))
+    age = _now() - c.pass_seen_at
+    found = await session.execute(
+        select(c.ending, c.decided_at, c.pass_seen_at, age).where(here, where)
+    )
     row = found.one_or_none()
     return None if row is None else Now(*row)
 

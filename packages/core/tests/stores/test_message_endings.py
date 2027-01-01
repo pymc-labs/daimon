@@ -1465,7 +1465,15 @@ async def test_whether_a_notice_is_still_owed_here(
 ) -> None:
     await _put(db, A, row)
     await _put(db, B, OWED)
-    assert await still_owed(db, ROWS, A, me=ME) == expected
+    before = await _clock(db)
+    found = await still_owed(db, ROWS, A, me=ME)
+    after = await _clock(db)
+    assert found == expected
+    if found is None or found.seen_at is None:
+        assert found is None or found.age is None
+    else:
+        assert found.age is not None
+        assert before <= found.seen_at + found.age <= after, "its age is the database's"
     assert await still_owed(db, ROWS, C, me=ME) is None, "a message with no row"
     await _me_is(db, alive=False)
     assert await still_owed(db, ROWS, B, me=ME) is None, "a process that counts as dead"

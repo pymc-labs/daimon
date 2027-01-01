@@ -29,7 +29,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
@@ -207,7 +207,8 @@ class Platform(Protocol):
     async def tell(self, row: Owed, notice: Notice) -> bool:
         """Send one notice. True only when the platform accepted it; a failed send is False.
 
-        Go by `notice`: a message the pass has just decided still reads as waiting in `row`.
+        Go by `notice`: a message the pass has just decided can still read as waiting in `row`,
+        and after a further look at it `ending` and `decided_at` are those of that look.
         """
         ...
 
@@ -223,7 +224,8 @@ class Platform(Protocol):
     def forget(self, row: Owed) -> None:
         """Drop the reply behind `row.marked`: the row no longer waits for its answer.
 
-        Called for a dead owner's rows too, and for a mark that was already gone.
+        Called for a dead owner's rows too, and for a mark that was already gone. It must not
+        block: the notice is sent right after it.
         """
         ...
 
@@ -605,6 +607,13 @@ class CloseAborted(RuntimeError):
 
 class _NotSent(Exception):
     """A step of a row failed before anything was sent or handed on; the cause says how."""
+
+
+class _LostMidway(Exception):
+    """A statement that had to follow another found nothing, so the transaction is rolled back.
+
+    Each statement asks anew whether this process counts as alive, and that can end between two.
+    """
 
 
 class _InOtherHands(Exception):
@@ -1121,14 +1130,13 @@ class MessagePass:
         or looks at the row again under its lock.
         """
         platform = self._platform
-        rows, me, keys, owner = platform.rows, platform.me, [row.key], row.owner_key
         if not row.stamped and not await self._step(
             row.key,
             lambda session: stamp(
                 session,
-                rows,
+                platform.rows,
                 row.key,
-                owner=owner,
+                owner=row.owner_key,
                 handled=not row.waiting,
                 ending=row.ending,
                 offered_intent_id=row.marked,
@@ -1145,14 +1153,9 @@ class MessagePass:
         if row.window_closed:
             return await self._window_closed(row)
         if not row.waiting:
-            if not row.mine:
-                owed = await self._step(
-                    row.key, lambda session: adopt(session, rows, keys, me=me, owner=owner)
-                )
-                if not owed:
-                    return "nothing"
-            elif row.stamped:  # A stamp written just now named this very state.
-                now = await self._still_owed(row)
+            # One of mine that was stamped just now was read in that very state.
+            if row.stamped or not row.mine:
+                now = await self._still_owed(row, adopting=not row.mine)
                 if not isinstance(now, Now):
                     return now
             return await self._notify(row)
@@ -1167,19 +1170,15 @@ class MessagePass:
         """Close an owed notice. A message nobody handled gets one, with a window of its own."""
         platform = self._platform
         rows, me, keys, owner = platform.rows, platform.me, [row.key], row.owner_key
-        if row.waiting and row.marked is not None:
-            if not await self._step(
-                row.key, lambda session: uncertain(session, rows, keys, me=me, owner=owner)
-            ):
-                return "nothing"
-            await self._forget(row)
-            return await self._notify(row)
         if row.waiting:
-            notice: Notice = "not_held" if platform.replays else "failed"
+            offered = row.marked is not None
+            notice: Notice = "unknown" if offered else "not_held" if platform.replays else "failed"
             if not await self._step(
                 row.key, lambda session: self._decide(session, row, notice, silent=False)
             ):
                 return "nothing"
+            if offered:
+                await self._forget(row)
             return await self._notify(row, notice)
         if not await self._step(
             row.key,
@@ -1188,7 +1187,7 @@ class MessagePass:
             ),
         ):
             return "nothing"
-        _report("message_endings.expired", key=_named(row.key), ending=row.ending)
+        self._expired(row.key, row.ending)
         return "over"
 
     async def _transact[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
@@ -1198,11 +1197,11 @@ class MessagePass:
         if self._platform.held.held_by_others(key):
             raise _InOtherHands
 
-    async def _step[T](self, key: Key, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
-        """A transaction of a row before its send: when that fails for now, the visit goes on.
+    async def _alone[T](self, key: Key, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        """A transaction of a row that commits only while nobody else here has the message.
 
-        It goes on with a new look at the row, so it does not matter whether this one committed.
-        Nothing is committed for a message that anybody else here has taken by the end of it.
+        Every one that a visit opens goes through this, but for two that record what already
+        happened: that a reply took the message, and that its notice was sent.
         """
 
         async def alone(session: AsyncSession) -> T:
@@ -1212,8 +1211,20 @@ class MessagePass:
             return done
 
         self._check_alone(key)
+        return await self._transact(alone)
+
+    async def _step[T](
+        self, key: Key, work: Callable[[AsyncSession], Awaitable[T]], *, happened: bool = False
+    ) -> T:
+        """A transaction of a row before its send: when it fails for now, the visit goes on.
+
+        It goes on with a new look at the row, so it does not matter whether this one committed.
+        `happened`: it records what already happened, whoever has the message by now.
+        """
         try:
-            return await self._transact(alone)
+            return await (self._transact(work) if happened else self._alone(key, work))
+        except _LostMidway as error:
+            raise _NotSent from error
         except Exception as error:
             if database_failure_passes(error, during_database_io=True):
                 raise _NotSent from error
@@ -1256,26 +1267,40 @@ class MessagePass:
         except Exception as error:
             raise _NotSent from error
 
-    async def _still_owed(self, row: Owed) -> Now | _Went:
+    async def _still_owed(self, row: Owed, *, adopting: bool = False) -> Now | _Went:
         """My notice under its lock. One that has been owed for two windows is closed instead.
 
         The window itself was judged at the scan, so that slow rows before this one do not
-        silence it. This is the limit to how late that can make it, on the database's clock.
+        silence it. This is the limit to how late that can make it: the locked read says how old
+        the notice is, on the database's clock. `adopting` makes a dead process's notice mine
+        first, and only when it is not too late for it.
         """
-        rows, me = self._platform.rows, self._platform.me
+        rows, me, keys = self._platform.rows, self._platform.me, [row.key]
 
-        async def look(session: AsyncSession) -> Now | _Went:
-            too_late = await expire(
-                session, rows, [row.key], me=me, owner=me, window_s=2 * self._window_s
-            )
-            if too_late:
-                return "over"
-            return await still_owed(session, rows, row.key, me=me) or "nothing"
+        async def look(session: AsyncSession) -> tuple[Now | None, bool]:
+            if adopting and not await adopt(session, rows, keys, me=me, owner=row.owner_key):
+                return None, False
+            now = await still_owed(session, rows, row.key, me=me)
+            if adopting and now is None:
+                raise _LostMidway
+            limit = timedelta(seconds=2 * self._window_s)
+            too_late = now is not None and now.age is not None and now.age > limit
+            if too_late and not await expire(
+                session, rows, keys, me=me, owner=me, window_s=2 * self._window_s
+            ):
+                raise _LostMidway
+            return now, too_late
 
-        now = await self._step(row.key, look)
-        if now == "over":
-            _report("message_endings.expired", key=_named(row.key), ending=row.ending)
+        now, too_late = await self._step(row.key, look)
+        if now is None or now.seen_at is None:  # Without a clock it gets one before it is sent.
+            return "nothing"
+        if too_late:
+            self._expired(row.key, now.ending)
+            return "over"
         return now
+
+    def _expired(self, key: Key, ending: str | None) -> None:
+        _report("message_endings.expired", key=_named(key), ending=ending)
 
     async def _ask(self, row: Owed, offer: UUID) -> _Went | None:
         """Ask the reply my message was offered to; None when it cannot say."""
@@ -1292,7 +1317,9 @@ class MessagePass:
         rows, me = platform.rows, platform.me
         if answer == "taken":
             wrote = await self._step(
-                row.key, lambda session: record_taken(session, rows, row.key, intent_id=offer)
+                row.key,
+                lambda session: record_taken(session, rows, row.key, intent_id=offer),
+                happened=True,
             )
         else:
             wrote = await self._step(
@@ -1342,10 +1369,12 @@ class MessagePass:
 
     async def _put_back(self, row: Owed, seen_at: datetime | None) -> None:
         rows, me = self._platform.rows, self._platform.me
-        if seen_at is not None and not self._platform.held.held_by_others(row.key):
-            await self._transact(
-                lambda session: restore_stamp(session, rows, row.key, me=me, seen_at=seen_at)
-            )
+        if seen_at is not None:
+            with suppress(_InOtherHands):  # Then it is not stranded, and needs no clock.
+                await self._alone(
+                    row.key,
+                    lambda session: restore_stamp(session, rows, row.key, me=me, seen_at=seen_at),
+                )
 
     async def _notify(self, row: Owed, notice: Notice | None = None) -> _Went:
         """Send what a decided message of mine owes, or close it where posting is forbidden.
@@ -1386,17 +1415,45 @@ class MessagePass:
 
     async def _decide(
         self, session: AsyncSession, row: Owed, notice: Notice, *, silent: bool
-    ) -> list[Key]:
+    ) -> bool:
+        """Decide a waiting message and, unless `silent`, start its notice's clock with that.
+
+        A handler's notice has none until a pass first sees it. One that I send right away must
+        not get its first clock from a later round, which could then send it again at any time.
+        """
         rows, me, keys, owner = self._platform.rows, self._platform.me, [row.key], row.owner_key
+        ending = "refused" if silent else "failed"
         if notice == "unknown":
-            ending = "refused" if silent else "unknown"
-            return await uncertain(
+            decided = await uncertain(
+                session,
+                rows,
+                keys,
+                me=me,
+                owner=owner,
+                ending="refused" if silent else "unknown",
+                shown=silent,
+            )
+        elif row.mine:
+            decided = await decide(session, rows, keys, me=me, ending=ending, shown=silent)
+        else:
+            decided = await fail_dead(
                 session, rows, keys, me=me, owner=owner, ending=ending, shown=silent
             )
-        ending = "refused" if silent else "failed"
-        if row.mine:
-            return await decide(session, rows, keys, me=me, ending=ending, shown=silent)
-        return await fail_dead(session, rows, keys, me=me, owner=owner, ending=ending, shown=silent)
+        if silent or not decided:
+            return bool(decided)
+        now = await still_owed(session, rows, row.key, me=me)
+        if now is None or not await stamp(
+            session,
+            rows,
+            row.key,
+            owner=me,
+            handled=True,
+            ending=now.ending,
+            offered_intent_id=row.marked,
+            decided_at=now.decided_at,
+        ):
+            raise _LostMidway  # Undecided again, rather than decided without a clock.
+        return True
 
     async def _tell(self, row: Owed, notice: Notice) -> _Went:
         """Send a notice and record its delivery; one that was not delivered stays owed."""

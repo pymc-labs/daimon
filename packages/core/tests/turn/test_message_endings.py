@@ -45,8 +45,10 @@ from daimon.core.turn.message_endings import (
 )
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import StoppedClock, stopped_clock
-from sqlalchemy import Column, ColumnElement, DateTime, func, select, text, update
+from sqlalchemy import Column, ColumnElement, DateTime, event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import configure_mappers
+from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
 from ..stores.row_lock_race import backend
@@ -283,6 +285,9 @@ async def sessions(
 
 @pytest.fixture
 async def platform(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[StandIn]:
+    # SQLAlchemy does this once, at the first query of a model. That can take seconds on a busy
+    # machine, and inside a transaction of the pass they would count against its real limit.
+    configure_mappers()
     stand_in = StandIn(sessions)
     yield stand_in
     stand_in.socket_closes.set()
@@ -615,7 +620,8 @@ async def test_a_message_that_could_never_be_run_again_gets_a_notice(
     assert await _read(platform) == first, "the second try does not restart the window"
     await _assert_row(platform, since, {**WAITING, "pass_seen_at": JUST_NOW})
     platform.recent = False
-    await MessagePass(platform, window_s=0).run_once()
+    await _time_passes_for(platform, A)
+    await MessagePass(platform).run_once()
     assert platform.calls == ["replay", "replay", "may_post", "tell not_held"]
     await _assert_row(platform, since, {**WAITING, **FAILED})
 
@@ -628,9 +634,10 @@ async def test_the_notice_of_a_message_never_run_again_has_a_window_of_its_own(
     platform.replays, platform.delivers = True, False
     owed = {**STAMPED_WAITING, "handled": True, "ending": "failed", "decided_at": JUST_NOW}
     await MessagePass(platform).run_once()
-    await _assert_row(platform, since, {**owed, "pass_seen_at": None})
-    await MessagePass(platform).run_once()
+    first = await _read(platform)
     await _assert_row(platform, since, {**owed, "pass_seen_at": JUST_NOW})
+    await MessagePass(platform).run_once()
+    assert await _read(platform) == first, "the second try does not restart the window"
     assert platform.calls == ["may_post", "tell not_held", "may_post", "tell failed"]
     await MessagePass(platform, window_s=0).run_once()
     await _assert_row(platform, since, {**owed, **EXPIRED})
@@ -690,7 +697,7 @@ async def test_unknown_permission_decides_nothing_until_the_window_closes(
     await _assert_row(platform, since, {**WAITING, "pass_seen_at": JUST_NOW})
     await MessagePass(platform, window_s=0).run_once()
     owed = {**WAITING, "handled": True, "ending": "failed", "decided_at": JUST_NOW}
-    await _assert_row(platform, since, owed)
+    await _assert_row(platform, since, {**owed, "pass_seen_at": JUST_NOW})
     await MessagePass(platform).run_once()
     await MessagePass(platform, window_s=0).run_once()
     await _assert_row(platform, since, {**WAITING, **EXPIRED})
@@ -737,7 +744,7 @@ async def test_an_offer_nobody_may_be_told_about_still_ends(platform: StandIn) -
     await _assert_row(platform, since, {**offered, "pass_seen_at": JUST_NOW})
     await MessagePass(platform, window_s=0).run_once()
     decided = {**offered, "owner_key": ME, "handled": True, "decided_at": JUST_NOW}
-    await _assert_row(platform, since, {**decided, "ending": "unknown"})
+    await _assert_row(platform, since, {**decided, "ending": "unknown", "pass_seen_at": JUST_NOW})
     await MessagePass(platform).run_once()
     await MessagePass(platform, window_s=0).run_once()
     await _assert_row(platform, since, {**decided, "ending": "expired", "body": None})
@@ -797,14 +804,14 @@ async def test_a_message_closed_with_nothing_sent_is_logged_once_that_is_written
 @asynccontextmanager
 async def _round_waiting_at_a(
     platform: StandIn, messages: MessagePass | None = None
-) -> AsyncIterator[None]:
+) -> AsyncIterator[StoppedClock]:
     """A round that has scanned and is busy with A; the body acts, then the round goes on."""
     platform.may_answer.clear()
     with stopped_clock() as clock:
         working = asyncio.create_task((messages or MessagePass(platform)).run_once())
         try:
             await clock.finish(platform.asked_to_post.wait())
-            yield
+            yield clock
         finally:
             platform.may_answer.set()
             await clock.finish(working)
@@ -921,10 +928,10 @@ async def test_a_notice_two_rounds_have_seen_is_sent_once(platform: StandIn) -> 
     assert platform.calls == ["may_post", "tell failed"]
 
 
-async def _time_passes_for(platform: StandIn, key: Key) -> None:
-    """A stamp of this row is eleven minutes old from now on."""
+async def _time_passes_for(platform: StandIn, key: Key, *, minutes: float = 11) -> None:
+    """A clock that this row has is so much older from now on; one without stays without."""
     async with platform.sessions.begin() as session:
-        ago = TABLE.c.pass_seen_at - timedelta(minutes=11)
+        ago = TABLE.c.pass_seen_at - timedelta(minutes=minutes)
         await session.execute(update(TABLE).where(TABLE.c.id == key[1]).values(pass_seen_at=ago))
 
 
@@ -1152,10 +1159,10 @@ async def test_a_notice_its_handler_is_about_to_send_is_not_sent_by_the_pass(
         await may_say.wait()
         return await platform.say()("failed")
 
-    async with _round_waiting_at_a(platform, messages):
+    async with _round_waiting_at_a(platform, messages) as clock:
         await _claim(platform, handlers)
         ending = asyncio.create_task(end(platform, [A], "failed", say=say, joined_by=messages))
-        await saying.wait()
+        await clock.finish(saying.wait())
     assert platform.calls == ["may_post"]
     may_say.set()
     assert await ending == [A]
@@ -1189,7 +1196,13 @@ async def test_a_decision_is_taken_back_when_a_handler_came_while_it_waited(
 @pytest.mark.parametrize(
     ("start", "replays", "commit", "calls", "left"),
     [
-        (WAITING, False, 4, ["may_post"], {"handled": True, "ending": "failed"}),
+        (
+            WAITING,
+            False,
+            4,
+            ["may_post"],
+            {"handled": True, "ending": "failed", "pass_seen_at": JUST_NOW},
+        ),
         (WAITING, True, 4, [], {"pass_seen_at": None}),
         (THEIRS, True, 4, [], {"owner_key": ME, "flag": False}),
     ],
@@ -1233,6 +1246,89 @@ async def test_a_replay_that_did_not_start_leaves_no_stamp_on_a_message_somebody
     handlers.clear()
 
 
+@asynccontextmanager
+async def _locked_by_another(platform: StandIn) -> AsyncIterator[tuple[Gate, Callable[[], int]]]:
+    """A gate that has another transaction lock A's row, and the backend that then holds it."""
+    found: list[int] = []
+    async with platform.sessions() as holder:
+
+        async def lock() -> None:
+            await holder.execute(select(TABLE.c.id).where(TABLE.c.id == "a").with_for_update())
+            found.append(await backend(holder))
+
+        yield lock, lambda: found[0]
+
+
+@pytest.mark.parametrize("fails", [*FAILS, "says no"])
+async def test_a_stamp_is_not_put_back_for_a_handler_that_came_while_it_waited(
+    platform: StandIn, fails: str
+) -> None:
+    """The replay did not start; its clean-up waits for the row's lock as the handler comes."""
+    await _start(platform, {A: WAITING})
+    handlers: Bag[None] = platform.held.bag()
+    replay = platform.replay
+
+    async def failing_replay(row: Owed) -> bool:
+        await replay(row)
+        await FAILS.get(fails, _says_no)()
+        return False
+
+    platform.replays, platform.replay = True, failing_replay
+    with stopped_clock() as clock, capture_logs() as logs:
+        async with _locked_by_another(platform) as (lock, holder):
+            platform.database = [*[_nothing] * 4, lock]
+            round_ = asyncio.create_task(MessagePass(platform).run_once())
+            await clock.finish(_until(lambda: platform.open == 1 and len(platform.order) == 6))
+            await clock.finish(_blocked(platform, holder()))
+            handlers.put(A, None)
+        await clock.finish(round_)
+    assert platform.order == ["transaction"] * 4 + ["replay", "transaction"]
+    assert await _read(platform) == WAITING, "no stamp"
+    error = {"raises": ["Refused"], "says no": []}.get(fails, ["ConnectionAbortedError"])
+    assert [line["error_type"] for line in logs] == error, "the replay's own failure is logged"
+    handlers.clear()
+
+
+async def test_that_a_reply_took_a_message_is_recorded_whoever_has_it_by_then(
+    platform: StandIn,
+) -> None:
+    await _start(platform, {A: OFFERED})
+    since = await _now(platform)
+    platform.answer = "taken"
+    handlers: Bag[None] = platform.held.bag()
+    with stopped_clock() as clock:
+        async with _locked_by_another(platform) as (lock, holder):
+            platform.database = [*[_nothing] * 3, lock]
+            round_ = asyncio.create_task(MessagePass(platform).run_once())
+            await clock.finish(_until(lambda: platform.open == 1 and len(platform.order) == 5))
+            await clock.finish(_blocked(platform, holder()))
+            handlers.put(A, None)
+        await clock.finish(round_)
+    assert platform.calls == ["ask", "forget"]
+    taken = {"handled": True, "ending": "taken", "decided_at": JUST_NOW, "body": None}
+    await _assert_row(platform, since, {**OFFERED, **taken})
+    handlers.clear()
+
+
+async def test_that_a_notice_was_sent_is_recorded_whoever_has_the_message_by_then(
+    platform: StandIn,
+) -> None:
+    await _start(platform, {A: WAITING})
+    since = await _now(platform)
+    handlers: Bag[None] = platform.held.bag()
+    with stopped_clock() as clock:
+        async with _locked_by_another(platform) as (lock, holder):
+            platform.database = [*[_nothing] * 4, lock]
+            round_ = asyncio.create_task(MessagePass(platform).run_once())
+            await clock.finish(_until(lambda: platform.open == 1 and len(platform.order) == 7))
+            await clock.finish(_blocked(platform, holder()))
+            handlers.put(A, None)
+        await clock.finish(round_)
+    assert platform.calls == ["may_post", "tell failed"]
+    await _assert_row(platform, since, {**WAITING, **FAILED})
+    handlers.clear()
+
+
 # How late a notice can be.
 
 
@@ -1273,6 +1369,368 @@ async def test_a_notice_whose_window_closes_behind(
     assert [(line["event"], line["key"], line["ending"]) for line in logs] == [
         ("message_endings.expired", ["s", "b"], "failed")
     ]
+
+
+#: How the pass comes to decide a notice itself: the row, the ending, what it asks or drops first.
+DECIDED_BY_THE_PASS: dict[str, tuple[Mapping[str, Any], str, list[str]]] = {
+    "waiting": (WAITING, "failed", ["may_post"]),
+    "a dead writer's": (THEIRS, "failed", ["may_post"]),
+    "a dead writer's, offered": (
+        {**OFFERED, "owner_key": DEAD_WRITER},
+        "unknown",
+        ["may_post", "forget"],
+    ),
+    "waiting, window closed": (STAMPED_WAITING, "failed", ["may_post"]),
+    "a dead writer's, window closed": (
+        {**STAMPED_WAITING, "owner_key": DEAD_WRITER},
+        "failed",
+        ["may_post"],
+    ),
+    "offered, window closed": (MARKED, "unknown", ["ask", "forget", "may_post"]),
+    "a dead writer's, offered, window closed": (
+        {**MARKED, "owner_key": DEAD_WRITER},
+        "unknown",
+        ["forget", "may_post"],
+    ),
+}
+
+
+@pytest.mark.parametrize("minutes", [5, 30])
+@pytest.mark.parametrize("name", DECIDED_BY_THE_PASS)
+async def test_a_notice_that_was_sent_but_not_confirmed_is_repeated_only_inside_its_window(
+    platform: StandIn, name: str, minutes: float
+) -> None:
+    """The pass decided it, so its clock has run since then: the next round starts none."""
+    start, ending, before = DECIDED_BY_THE_PASS[name]
+    await _start(platform, {A: start})
+    since = await _now(platform)
+    told = [*before, f"tell {ending}"]
+    unconfirmed = platform.tell
+
+    async def tell(row: Owed, notice: Notice) -> bool:
+        platform.database = ["raises"]  # The confirmation.
+        return await unconfirmed(row, notice)
+
+    platform.tell = tell
+    await MessagePass(platform).run_once()
+    assert platform.calls == told
+    decided = {"owner_key": ME, "handled": True, "ending": ending, "decided_at": JUST_NOW}
+    await _assert_row(platform, since, {**start, **decided, "pass_seen_at": JUST_NOW})
+    platform.tell = unconfirmed
+    await _time_passes_for(platform, A, minutes=minutes)
+    await MessagePass(platform).run_once()
+    again = ["may_post", f"tell {ending}"] if minutes == 5 else []
+    assert platform.calls == told + again
+    end_ = {**SHOWN, **decided} if minutes == 5 else EXPIRED
+    await _assert_row(platform, since, {**start, **end_})
+
+
+@pytest.mark.parametrize(
+    ("minutes", "permission_takes", "calls", "after"),
+    [
+        (5, 0, ["may_post", "tell failed"], SHOWN),
+        (30, 0, ["may_post", "tell failed"], SHOWN),
+        (30, 21, ["may_post"], EXPIRED),
+    ],
+)
+@pytest.mark.parametrize("live", [False, True], ids=["ended by its handler", "a live failure"])
+async def test_a_handlers_notice_has_its_clock_from_when_a_pass_first_sees_it(
+    platform: StandIn,
+    live: bool,
+    minutes: float,
+    permission_takes: float,
+    calls: list[str],
+    after: Mapping[str, Any],
+) -> None:
+    """However long no pass came, it is sent; from then on it has the limit of any other."""
+    start = {**(AT_CARD if live else WAITING), "pass_seen_at": None}
+    await _start(platform, {A: start})
+    since = await _now(platform)
+    messages = MessagePass(platform)
+    if live:
+        say = platform.say(False)
+        await start_live_failure(
+            platform, messages, [A], say=say, commit_raised=False, bodies={A: BODY}
+        )
+    else:
+        say = platform.say()
+        platform.database = ["answers", "raises"]  # The confirmation.
+        with platform.held.hold(A):
+            assert await end(
+                platform, [A], "failed", say=lambda: say("failed"), joined_by=messages
+            ) == [A]
+    decided = {"handled": True, "ending": "failed", "decided_at": JUST_NOW, "body": BODY}
+    await _assert_row(platform, since, {**start, **decided})
+    long_ago = (await _read(platform))["decided_at"] - timedelta(minutes=minutes)
+    async with platform.sessions.begin() as session:
+        await session.execute(update(TABLE).values(decided_at=long_ago))
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        seen = {**start, **decided, "decided_at": long_ago, "pass_seen_at": JUST_NOW}
+        await _assert_row(platform, since, seen)
+        await _time_passes_for(platform, A, minutes=permission_takes)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    await messages.run_once()
+    await messages.run_once()
+    assert platform.calls == ["say failed", *calls]
+    shown = {**start, "ending": "failed", "decided_at": long_ago}
+    await _assert_row(platform, since, {**shown, **after})
+
+
+@pytest.mark.parametrize(
+    ("start", "ending", "before"),
+    [(STAMPED_WAITING, "failed", []), (MARKED, "unknown", ["ask", "forget"])],
+    ids=["waiting", "offered"],
+)
+async def test_a_notice_just_decided_is_not_sent_after_a_permission_that_took_two_windows(
+    platform: StandIn, start: Mapping[str, Any], ending: str, before: list[str]
+) -> None:
+    await _start(platform, {A: start})
+    since = await _now(platform)
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        await _time_passes_for(platform, A, minutes=21)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    with capture_logs() as logs:
+        await MessagePass(platform).run_once()
+    assert platform.calls == [*before, "may_post"]
+    await _assert_row(platform, since, {**start, **EXPIRED})
+    assert [(line["event"], line["key"], line["ending"]) for line in logs] == [
+        ("message_endings.expired", ["s", "a"], ending)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("minutes", "permission", "calls", "after"),
+    [
+        (21, "no", [], EXPIRED),
+        (21, "yes", [], EXPIRED),
+        (19, "yes", ["may_post", "tell failed"], SHOWN),
+        (5, "no", ["may_post"], {**SHOWN, "ending": "refused", "decided_at": JUST_NOW}),
+    ],
+)
+async def test_a_dead_processs_notice_keeps_its_clock_when_it_is_taken_over(
+    platform: StandIn,
+    minutes: float,
+    permission: Literal["yes", "no"],
+    calls: list[str],
+    after: Mapping[str, Any],
+) -> None:
+    """The row before it takes that long; the scan had found the notice's window open."""
+    theirs = {**NOTICE, "owner_key": DEAD_READER, "pass_seen_at": JUST_NOW}
+    await _start(platform, {A: NOTICE, B: theirs})
+    since = await _now(platform)
+    tell = platform.tell
+
+    async def slow_tell(row: Owed, notice: Notice) -> bool:
+        if row.key == A:
+            platform.permission = permission
+            await _time_passes_for(platform, B, minutes=minutes)
+        return await tell(row, notice)
+
+    platform.tell = slow_tell
+    with capture_logs() as logs:
+        await MessagePass(platform).run_once()
+    assert platform.calls == ["may_post", "tell failed", *calls]
+    await _assert_row(platform, since, {**theirs, **after}, key=B)
+    assert [(line["event"], line["key"], line["ending"]) for line in logs] == (
+        [("message_endings.expired", ["s", "b"], "failed")] if after is EXPIRED else []
+    )
+
+
+async def test_a_notice_without_a_clock_gets_one_before_it_is_sent(platform: StandIn) -> None:
+    """No write here leaves one without; if it happens all the same, no limit would hold."""
+    await _start(platform, {A: {**NOTICE, "pass_seen_at": JUST_NOW}})
+    may_post, seen = platform.may_post, list[datetime | None]()
+    tell = platform.tell
+
+    async def may_post_once_without(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if not platform.calls:
+            async with platform.sessions.begin() as session:
+                await session.execute(update(TABLE).values(pass_seen_at=None))
+        return await may_post(row)
+
+    async def reading_tell(row: Owed, notice: Notice) -> bool:
+        seen.append((await _read(platform))["pass_seen_at"])
+        return await tell(row, notice)
+
+    platform.may_post, platform.tell = may_post_once_without, reading_tell
+    await MessagePass(platform).run_once()
+    assert platform.calls == ["may_post", "may_post", "tell failed"]
+    assert len(seen) == 1 and seen[0] is not None
+
+
+# What changes between two statements of one transaction.
+
+
+@contextmanager
+def _at_the_write_of(
+    platform: StandIn,
+    column: str,
+    act: Callable[[], Awaitable[object]],
+    *,
+    after: bool,
+    since: Callable[[], bool] = lambda: True,
+) -> Iterator[None]:
+    """Run `act` right before or after the first UPDATE of a message that sets `column`.
+
+    The first one for which `since` is true.
+    """
+    done: list[str] = []
+
+    def reached(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        sets = statement.partition(" WHERE ")[0]
+        if (
+            not done
+            and since()
+            and sets.startswith(f"UPDATE {TABLE.name} ")
+            and f"{column}=" in sets
+        ):
+            done.append(statement)
+            await_only(act())
+
+    engine, name = platform.sessions.kw["bind"].sync_engine, "before_cursor_execute"
+    if after:
+        name = "after_cursor_execute"
+    event.listen(engine, name, reached)
+    try:
+        yield
+    finally:
+        event.remove(engine, name, reached)
+    assert done, f"nothing set {column}"
+
+
+@asynccontextmanager
+async def _a_visit_cut_short(platform: StandIn) -> AsyncIterator[None]:
+    """A round whose visit has failed; the body acts, then the visit's pause is over."""
+    with stopped_clock() as clock:
+        round_ = asyncio.create_task(MessagePass(platform).run_once())
+        with capture_logs() as logs:
+            await clock.finish(_until(lambda: logs != [] or round_.done()))
+            failed = [(line["event"], line["error_type"]) for line in logs]
+            assert failed == [("message_endings.row_failed", "_LostMidway")], platform.calls
+            yield
+            await clock.advance(1.0)
+            await clock.finish(round_)
+
+
+@pytest.mark.parametrize("comes_back", [False, True])
+async def test_a_notice_that_is_too_late_is_not_sent_when_it_cannot_be_closed(
+    platform: StandIn, comes_back: bool
+) -> None:
+    """The process stops counting as alive between the locked read and the write."""
+    await _start(platform, {A: {**NOTICE, "pass_seen_at": JUST_NOW}})
+    since = await _now(platform)
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        await _time_passes_for(platform, A, minutes=21)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    with _at_the_write_of(
+        platform,
+        "decided_at",
+        lambda: _me(platform, alive=False),
+        after=False,
+        since=lambda: platform.calls == ["may_post"],
+    ):
+        async with _a_visit_cut_short(platform):
+            left = await _read(platform)
+            assert (left["ending"], left["shown_at"]) == ("failed", None)
+            assert left["pass_seen_at"] < since, "its clock runs on"
+            if comes_back:
+                await _me(platform)
+    assert platform.calls == ["may_post"]
+    if comes_back:
+        await _assert_row(platform, since, {**NOTICE, **EXPIRED})
+    else:
+        assert await _read(platform) == left
+
+
+#: What the pass has asked by the time it decides each of `DECIDED_BY_THE_PASS`.
+ASKED_BEFORE = {
+    "waiting": ["may_post"],
+    "a dead writer's": ["may_post"],
+    "a dead writer's, offered": ["may_post"],
+    "waiting, window closed": [],
+    "a dead writer's, window closed": [],
+    "offered, window closed": ["ask"],
+    "a dead writer's, offered, window closed": [],
+}
+
+
+@pytest.mark.parametrize("name", DECIDED_BY_THE_PASS)
+async def test_the_pass_decides_nothing_when_it_cannot_start_the_clock(
+    platform: StandIn, name: str
+) -> None:
+    """The process stops counting as alive right after the write that decides."""
+    start, ending, before = DECIDED_BY_THE_PASS[name]
+    await _start(platform, {A: start})
+    since = await _now(platform)
+    with _at_the_write_of(platform, "decided_at", lambda: _me(platform, alive=False), after=True):
+        async with _a_visit_cut_short(platform):
+            assert platform.calls == ASKED_BEFORE[name]
+            seen = start["pass_seen_at"] or JUST_NOW
+            await _assert_row(platform, since, {**start, "pass_seen_at": seen})
+            await _me(platform)
+    assert platform.calls == [*ASKED_BEFORE[name], *before, f"tell {ending}"]
+    await _assert_row(platform, since, {**start, **SHOWN, "ending": ending, "decided_at": JUST_NOW})
+
+
+THEIR_NOTICE = {**NOTICE, "owner_key": DEAD_READER, "pass_seen_at": JUST_NOW}
+
+
+async def test_a_dead_processs_late_notice_is_closed_however_its_take_over_goes(
+    platform: StandIn,
+) -> None:
+    """The process counts as dead at its first write for the row, and as alive at the next."""
+    await _start(platform, {A: THEIR_NOTICE})
+    since = await _now(platform)
+    platform.permission = "no"
+
+    async def late_and_dead() -> None:
+        await _time_passes_for(platform, A, minutes=21)
+        await _me(platform, alive=False)
+
+    platform.database = [_nothing, _nothing, late_and_dead]
+    with (
+        _at_the_write_of(platform, "owner_key", lambda: _me(platform), after=True),
+        capture_logs() as logs,
+    ):
+        await MessagePass(platform).run_once()
+    assert platform.calls == []
+    await _assert_row(platform, since, {**THEIR_NOTICE, **EXPIRED})
+    assert [(line["event"], line["ending"]) for line in logs] == [
+        ("message_endings.expired", "failed")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column", "after"),
+    [("owner_key", True), ("decided_at", False)],
+    ids=["before its age is read", "before it is closed"],
+)
+async def test_a_notice_is_not_taken_over_when_its_lateness_cannot_be_dealt_with(
+    platform: StandIn, column: str, after: bool
+) -> None:
+    await _start(platform, {A: THEIR_NOTICE})
+    platform.database = [
+        _nothing,
+        _nothing,
+        lambda: _time_passes_for(platform, A, minutes=21),
+    ]
+    with _at_the_write_of(platform, column, lambda: _me(platform, alive=False), after=after):
+        async with _a_visit_cut_short(platform):
+            left = await _read(platform)
+    assert (left["owner_key"], left["ending"]) == (DEAD_READER, "failed")
+    assert (platform.calls, await _read(platform)) == ([], left)
 
 
 async def test_a_window_that_closes_during_a_visit_does_not_end_it(platform: StandIn) -> None:
@@ -1512,7 +1970,8 @@ async def test_an_offer_whose_reply_cannot_be_asked_still_ends(
     platform.ask = failing_ask
     with capture_logs() as logs:
         await MessagePass(platform).run_once()
-        await MessagePass(platform, window_s=0).run_once()
+        await _time_passes_for(platform, A)
+        await MessagePass(platform).run_once()
     failed = {
         "event": "message_endings.ask_failed",
         "log_level": "warning",
@@ -1547,7 +2006,7 @@ async def test_a_notice_that_was_not_delivered_is_sent_again(platform: StandIn) 
     platform.delivers = False
     await messages.run_once()
     owed = {**WAITING, "handled": True, "ending": "failed", "decided_at": JUST_NOW}
-    await _assert_row(platform, since, owed)
+    await _assert_row(platform, since, {**owed, "pass_seen_at": JUST_NOW})
     platform.delivers = True
     await messages.run_once()
     await messages.run_once()
@@ -1561,7 +2020,8 @@ async def test_an_offer_nobody_can_account_for_ends_as_unknown(platform: StandIn
     await MessagePass(platform).run_once()
     await MessagePass(platform).run_once()
     assert platform.calls == ["ask", "ask"]
-    await MessagePass(platform, window_s=0).run_once()
+    await _time_passes_for(platform, A)
+    await MessagePass(platform).run_once()
     assert platform.calls == ["ask", "ask", "ask", "forget", "may_post", "tell unknown"]
     await _assert_row(platform, since, {**OFFERED, **UNKNOWN})
 
