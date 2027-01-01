@@ -43,6 +43,7 @@ from daimon.core.turn.message_endings import (
     start_live_failure,
     within,
 )
+from daimon.testing.db import statements
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.stopped_clock import StoppedClock, stopped_clock
 from sqlalchemy import Column, ColumnElement, DateTime, event, func, select, text, update
@@ -68,6 +69,7 @@ from ..stores.test_message_endings import (
     B,
     C,
     _clock,
+    _day,
     _me_is,
     _put,
     _register_processes,
@@ -93,6 +95,7 @@ ROWS = MessageRows(
 WAITING = {**STAMPED_WAITING, "pass_seen_at": None}
 OFFERED = {**MARKED, "pass_seen_at": None}
 NOTICE = {**STAMPED_NOTICE, "pass_seen_at": None}
+OWED_SINCE_NOW = {**STAMPED_NOTICE, "pass_seen_at": JUST_NOW}
 
 Database = Literal[
     "answers", "raises", "hangs", "commits, then raises", "commits, then hangs", "ends late"
@@ -113,6 +116,10 @@ async def _nothing() -> None:
     pass
 
 
+async def _yes() -> bool:
+    return True
+
+
 class StandIn:
     """A platform with settable answers that writes down what it was asked, in order."""
 
@@ -130,6 +137,9 @@ class StandIn:
         self.judged_dead = False
         #: Whether this process may still take work.
         self.acts = True
+        #: How often it was asked whether a page may be read, and how it answers.
+        self.asked_to_scan = 0
+        self.scanning: Callable[[], Awaitable[bool]] = _yes
         #: What the next transactions do; after these the database answers.
         self.database: list[Database | Gate] = []
         #: Called when the transaction of this number, counted from 1, has committed.
@@ -212,6 +222,10 @@ class StandIn:
 
     def in_scope(self) -> ColumnElement[bool]:
         return TABLE.c.scope == "s"
+
+    async def may_scan(self) -> bool:
+        self.asked_to_scan += 1
+        return await self.scanning()
 
     async def may_post(self, row: Owed) -> Literal["yes", "no", "unknown"]:
         self._called("may_post", row)
@@ -339,6 +353,12 @@ async def _assert_row(
 async def _me(platform: StandIn, *, mode: str = "writer", alive: bool = True) -> None:
     async with platform.sessions.begin() as session:
         await _me_is(session, mode=mode, alive=alive)
+
+
+async def _the_other_dies(platform: StandIn) -> None:
+    async with platform.sessions.begin() as session:
+        dead = "UPDATE message_workers SET last_seen_at = NULL WHERE owner_key = :owner"
+        await session.execute(text(dead), {"owner": LIVE_WRITER})
 
 
 #: What a row looks like once its notice was delivered.
@@ -1342,6 +1362,68 @@ async def test_a_process_that_may_take_nothing_finishes_only_its_own(platform: S
     assert await _read(platform) == theirs, "not even its clock was started"
 
 
+async def test_a_process_that_may_take_nothing_does_not_close_a_dead_ones_late_notice(
+    platform: StandIn,
+) -> None:
+    """Its clock runs already and its window is over, so to close it is the first write."""
+    late = {**NOTICE, "owner_key": DEAD_WRITER, "pass_seen_at": LONG_AGO}
+    await _start(platform, {A: late})
+    since = await _now(platform)
+    platform.acts = False
+    messages = MessagePass(platform)
+    await messages.run_once()
+    assert (platform.calls, await _read(platform)) == ([], late)
+    platform.acts = True
+    await messages.run_once()
+    assert platform.calls == []
+    await _assert_row(platform, since, {**late, **EXPIRED})
+
+
+@pytest.mark.parametrize("seen", [None, JUST_NOW], ids=["new to the pass", "seen before"])
+@pytest.mark.parametrize(
+    "learns", ["before the visit", "at its first write", "after it", "as it is called"]
+)
+async def test_a_process_that_may_take_nothing_does_not_run_its_own_message_again_either(
+    platform: StandIn, learns: str, seen: str | None
+) -> None:
+    """It stays as it was for a later round, here one that may take work again. A clock that was
+    taken off for the replay is put back."""
+    await _start(platform, {A: {**WAITING, "pass_seen_at": seen}})
+    before = await _read(platform)
+    platform.replays = True
+    messages = MessagePass(platform)
+
+    def stop() -> None:
+        platform.acts = False
+
+    with stopped_clock() as clock, statements(platform.sessions.kw["bind"]) as sent:
+        async with _locked_by_another(platform) as (lock, holder):
+            if learns == "at its first write":
+                platform.database = [_nothing, _nothing, lock]
+            elif learns == "as it is called":
+                _as_it_is_scheduled(messages, 1, stop)
+            else:
+                platform.committed[2 if learns == "before the visit" else 3] = stop
+            round_ = asyncio.create_task(messages.run_once())
+            if learns == "at its first write":
+                await clock.finish(
+                    _until(lambda: platform.open == 1 and platform.order.count("transaction") == 3)
+                )
+                await clock.finish(_blocked(platform, holder()))
+                stop()
+        await clock.finish(round_)
+        after = await _read(platform)
+        if learns in ("before the visit", "at its first write"):
+            assert not [statement for statement in sent if statement.startswith("UPDATE")]
+        if seen is None and learns in ("after it", "as it is called"):
+            assert after.pop("pass_seen_at") is not None, "its first stamp was written before"
+            before.pop("pass_seen_at")
+        assert (platform.calls, after) == ([], before)
+        platform.acts = True
+        await clock.finish(messages.run_once())
+    assert platform.calls == ["replay"]
+
+
 async def test_that_a_reply_took_a_message_is_recorded_whoever_has_it_by_then(
     platform: StandIn,
 ) -> None:
@@ -1786,19 +1868,84 @@ async def test_a_notice_is_not_taken_over_when_its_lateness_cannot_be_dealt_with
     assert (platform.calls, await _read(platform)) == ([], left)
 
 
-async def test_a_window_that_closes_during_a_visit_does_not_end_it(platform: StandIn) -> None:
-    await _start(platform, {A: {**NOTICE, "pass_seen_at": JUST_NOW}})
-    since = await _now(platform)
-    platform.database = [_nothing, _nothing, "raises"]
-    with stopped_clock() as clock:
-        round_ = asyncio.create_task(MessagePass(platform).run_once())
-        await clock.finish(_until(lambda: len(platform.order) == 3))
-        await clock.settle()
-        await clock.finish(_seen(platform, A, 11))
+async def test_a_window_that_was_open_when_its_page_was_read_stays_open_for_the_visit(
+    platform: StandIn,
+) -> None:
+    """It is over on its own clock by then, and the visit has to look at the row again."""
+    await _start(
+        platform,
+        {
+            A: {**OWED_SINCE_NOW, "created_at": _day(1)},
+            B: {**OWED_SINCE_NOW, "created_at": _day(2)},
+        },
+    )
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == A:
+            await _seen(platform, B, 10)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    platform.database = [*[_nothing] * 7, "raises"]
+    with stopped_clock() as clock, capture_logs() as logs:
+        round_ = asyncio.create_task(MessagePass(platform, page_rows=1).run_once())
+        await clock.finish(_until(lambda: logs != [] or round_.done()))
+        assert [(line["event"], line["key"]) for line in logs] == [
+            ("message_endings.row_failed", ["s", "b"])
+        ]
         await clock.advance(1.0)
         await clock.finish(round_)
-    assert platform.calls == ["may_post", "tell failed"]
-    await _assert_row(platform, since, {**NOTICE, **SHOWN})
+    assert platform.told_keys == [A, B]
+
+
+@pytest.mark.parametrize("owner", [ME, DEAD_WRITER], ids=["mine", "a dead writer's"])
+@pytest.mark.parametrize(
+    "failure",
+    [[_nothing, "commits, then raises"], [_nothing, _nothing, "raises"]],
+    ids=["the answer to its commit is lost", "the next step fails"],
+)
+async def test_a_window_that_a_visit_started_itself_stays_open_for_that_visit(
+    platform: StandIn, owner: int, failure: list[Any]
+) -> None:
+    """With a window of no length it is over at once on its own clock."""
+    await _start(platform, {A: {**WAITING, "owner_key": owner}})
+    platform.replays = True
+    platform.database = [_nothing, *failure]
+    with stopped_clock() as clock, capture_logs() as logs:
+        round_ = asyncio.create_task(MessagePass(platform, window_s=0).run_once())
+        await clock.finish(_until(lambda: logs != [] or round_.done()))
+        assert [line["event"] for line in logs] == ["message_endings.row_failed"]
+        await clock.advance(1.0)
+        await clock.finish(round_)
+    assert platform.calls == ["replay"]
+
+
+async def test_a_window_that_another_process_started_after_the_read_has_its_own_clock(
+    platform: StandIn,
+) -> None:
+    """The other one sends the notice and dies before it has recorded that, all while this one
+    is busy with the row in front."""
+    await _start(platform, {A: NOTICE, B: {**NOTICE, "owner_key": DEAD_WRITER}})
+    other = StandIn(platform.sessions)
+    other.me = LIVE_WRITER
+    may_post = platform.may_post
+
+    async def while_the_other_sends(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == A:
+            other.database = [*[_nothing] * 5, "raises"]
+            await MessagePass(other).run_once()
+            sent = await _read(platform, B)
+            assert (sent["owner_key"], sent["shown_at"]) == (LIVE_WRITER, None)
+            assert sent["pass_seen_at"] is not None
+            await _time_passes_for(platform, B, minutes=12)
+            await _the_other_dies(platform)
+        return await may_post(row)
+
+    platform.may_post = while_the_other_sends
+    await MessagePass(platform).run_once()
+    assert (other.told_keys, platform.told_keys) == ([B], [A])
+    assert (await _read(platform, B))["ending"] == "expired"
 
 
 async def test_a_notice_made_in_a_visit_has_a_window_of_its_own(platform: StandIn) -> None:
@@ -2221,6 +2368,338 @@ async def test_a_cancelled_round_leaves_the_next_one_its_work(
     assert platform.calls == ["may_post", "tell failed"]
 
 
+# A backlog, read page by page.
+
+
+def _keys(names: str) -> list[Key]:
+    return [("s", name) for name in names]
+
+
+async def _start_backlog(
+    platform: StandIn, names: str, row: Mapping[str, Any] = NOTICE, *, apart: bool = True
+) -> None:
+    """These messages in this order of arrival, or all from one moment."""
+    days = {key: _day(n if apart else 1) for n, key in enumerate(_keys(names), start=1)}
+    await _start(platform, {key: {**row, "created_at": day} for key, day in days.items()})
+
+
+@contextmanager
+def _rows_read(platform: StandIn) -> Iterator[list[int]]:
+    """How many messages each statement that reads their words returned, in order."""
+    sizes: list[int] = []
+
+    def reached(_connection: object, cursor: Any, statement: str, *_: object) -> None:
+        if f"{TABLE.name}.body" in statement.partition(" FROM ")[0]:
+            sizes.append(cursor.rowcount)
+
+    engine, name = platform.sessions.kw["bind"].sync_engine, "after_cursor_execute"
+    event.listen(engine, name, reached)
+    try:
+        yield sizes
+    finally:
+        event.remove(engine, name, reached)
+
+
+@pytest.mark.parametrize(
+    ("names", "apart"),
+    [("ebdacgf", True), ("abcdefg", False)],
+    ids=["one after another", "in one moment"],
+)
+async def test_a_backlog_is_visited_page_by_page_oldest_first(
+    platform: StandIn, names: str, apart: bool
+) -> None:
+    """Each message takes two steps, so its visit also reads it anew, whatever its page."""
+    await _start_backlog(platform, names, OFFERED, apart=apart)
+    platform.answer = "not_taken"
+    with _rows_read(platform) as sizes:
+        await MessagePass(platform, page_rows=3).run_once()
+    assert platform.told_keys == _keys(names)
+    assert platform.calls == ["ask", "forget", "may_post", "tell failed"] * 7
+    assert sizes == [3, 1, 1, 1, 3, 1, 1, 1, 1, 1], "a page, then each of its messages"
+    assert platform.swept == [set(_keys(names[:3]))], "once in a round"
+
+
+@pytest.mark.parametrize(("names", "pages"), [("", [0]), ("a", [1]), ("ab", [2, 0])])
+async def test_only_a_full_page_is_followed_by_another(
+    platform: StandIn, names: str, pages: list[int]
+) -> None:
+    await _start_backlog(platform, names)
+    with _rows_read(platform) as sizes:
+        await MessagePass(platform, page_rows=2).run_once()
+    assert (sizes, platform.asked_to_scan) == (pages, len(pages))
+    assert (platform.told_keys, platform.swept) == (_keys(names), [set()])
+
+
+async def test_held_messages_that_fill_a_page_stop_nobody_behind_them(platform: StandIn) -> None:
+    await _start_backlog(platform, "abcde")
+    messages = MessagePass(platform, page_rows=2)
+    holding: Bag[None] = platform.held.bag()
+    for key in _keys("abc"):
+        holding.put(key, None)
+    await messages.run_once()
+    assert platform.told_keys == _keys("de")
+    holding.clear()
+    await messages.run_once()
+    assert platform.told_keys == _keys("deabc")
+
+
+@pytest.mark.parametrize(
+    "arrived", [{}, {"created_at": _day(1)}], ids=["since the round began", "behind its place"]
+)
+async def test_what_arrives_during_a_round_waits_for_the_next(
+    platform: StandIn, arrived: Mapping[str, Any]
+) -> None:
+    """One more with every notice, so a round that took them in would never end."""
+    await _start_backlog(platform, "abc")
+    tell, new = platform.tell, iter(_keys("uvwxyz"))
+
+    async def another_arrives(row: Owed, notice: Notice) -> bool:
+        await _start(platform, {next(new): {**NOTICE, **arrived}})
+        return await tell(row, notice)
+
+    platform.tell = another_arrives
+    messages = MessagePass(platform, page_rows=2)
+    await messages.run_once()
+    assert platform.told_keys == _keys("abc")
+    platform.tell = tell
+    await messages.run_once()
+    assert platform.told_keys == _keys("abcuvw")
+
+
+async def test_a_message_from_before_the_round_that_is_committed_late_joins_it(
+    platform: StandIn,
+) -> None:
+    """Its `created_at` is before the round and ahead of the cursor: here of B, the last row of
+    the first page."""
+    await _start_backlog(platform, "abc")
+    tell = platform.tell
+
+    async def another_is_committed(row: Owed, notice: Notice) -> bool:
+        if row.key == A:
+            await _start(platform, {("s", "late"): {**NOTICE, "created_at": _day(3)}})
+        return await tell(row, notice)
+
+    platform.tell = another_is_committed
+    await MessagePass(platform, page_rows=2).run_once()
+    assert platform.told_keys == [A, B, C, ("s", "late")]
+
+
+@pytest.mark.parametrize("rows", [0, -1])
+async def test_a_page_has_at_least_one_row(platform: StandIn, rows: int) -> None:
+    with pytest.raises(ValueError, match="page_rows"):
+        MessagePass(platform, page_rows=rows)
+
+
+#: Two notices take two reads and three transactions each, so the second page comes after these.
+_ONE_PAGE = 2 + 2 * 3
+
+
+@pytest.mark.parametrize("when", ["the last row", "standing", "asking the platform", "the read"])
+async def test_a_round_frozen_between_two_pages_visits_no_more(
+    platform: StandIn, when: str
+) -> None:
+    await _start_backlog(platform, "abc", OWED_SINCE_NOW)
+    messages = MessagePass(platform, page_rows=2)
+    tell = platform.tell
+
+    async def then_freeze(row: Owed, notice: Notice) -> bool:
+        if row.key == B:
+            messages.freeze()
+        return await tell(row, notice)
+
+    async def freeze_the_second_time() -> bool:
+        if platform.asked_to_scan == 2:
+            messages.freeze()
+        return True
+
+    if when == "the last row":
+        platform.tell = then_freeze
+    elif when == "asking the platform":
+        platform.scanning = freeze_the_second_time
+    else:
+        platform.committed[_ONE_PAGE + (1 if when == "standing" else 2)] = messages.freeze
+    with _rows_read(platform) as sizes:
+        await messages.run_once()
+    assert platform.told_keys == [A, B]
+    assert sizes == ([2, 1] if when == "the read" else [2])
+    more = {"the last row": 0, "standing": 1, "asking the platform": 1, "the read": 2}
+    assert platform.order.count("transaction") == _ONE_PAGE + more[when]
+    assert platform.asked_to_scan == (2 if when in ("asking the platform", "the read") else 1)
+    platform.order.clear()
+    await messages.run_once()
+    assert platform.order == ["transaction"], "standing alone"
+
+
+@pytest.mark.parametrize("what", ["standing", "asking the platform", "the read"])
+async def test_a_second_page_that_fails_ends_the_round_and_the_next_starts_at_the_beginning(
+    platform: StandIn, what: str
+) -> None:
+    await _start_backlog(platform, "abc", OWED_SINCE_NOW)
+    platform.delivers = False  # What was visited stays owed, and takes a transaction less.
+    messages = MessagePass(platform, page_rows=2)
+
+    async def fail_the_second_time() -> bool:
+        if platform.asked_to_scan == 2:
+            raise DatabaseDown
+        return True
+
+    if what == "asking the platform":
+        platform.scanning = fail_the_second_time
+    else:
+        before = _ONE_PAGE - 2 + (0 if what == "standing" else 1)
+        platform.database = [*["answers"] * before, "raises"]
+    with capture_logs() as logs, pytest.raises(DatabaseDown):
+        await messages.run_once()
+    assert logs == [
+        {
+            "event": "message_endings.round_failed",
+            "page": 2,
+            "error_type": "DatabaseDown",
+            "log_level": "warning",
+        }
+    ]
+    assert platform.told_keys == [A, B]
+    await messages.run_once()
+    assert platform.told_keys == [A, B, A, B, C]
+
+
+@pytest.mark.parametrize("ends", ["cancelled", "out of time"])
+@pytest.mark.parametrize("what", ["standing", "asking the platform", "the read"])
+async def test_a_round_that_hangs_between_two_pages_leaves_the_next_one_everything(
+    platform: StandIn, what: str, ends: str
+) -> None:
+    await _start_backlog(platform, "abc", OWED_SINCE_NOW)
+    platform.delivers = False  # What was visited stays owed, and takes a transaction less.
+    messages = MessagePass(platform, page_rows=2)
+
+    async def hang_the_second_time() -> bool:
+        if platform.asked_to_scan == 2:
+            await platform._hang()
+        return True
+
+    if what == "asking the platform":
+        platform.scanning = hang_the_second_time
+    else:
+        before = _ONE_PAGE - 2 + (0 if what == "standing" else 1)
+        platform.database = [*["answers"] * before, "hangs"]
+    with capture_logs() as logs:
+        if ends == "out of time":
+            await _through_a_hang(platform, messages.run_once())
+        else:
+            round_ = asyncio.create_task(messages.run_once())
+            async with hang_limit("the second page to hang"):
+                await platform.hanging.wait()
+            round_.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await round_
+    assert platform.hung_cancelled.is_set()
+    timed_out = {"event": "message_endings.round_timed_out", "page": 2, "log_level": "warning"}
+    assert logs == ([timed_out] if ends == "out of time" else [])
+    assert platform.told_keys == [A, B]
+    await messages.run_once()
+    assert platform.told_keys == [A, B, A, B, C]
+
+
+@pytest.mark.parametrize("page", [1, 2])
+async def test_a_platform_is_asked_before_each_page_whether_to_go_on(
+    platform: StandIn, page: int
+) -> None:
+    await _start_backlog(platform, "abc")
+    await _start(platform, {("s", "failed here"): AT_CARD})
+
+    async def until_then() -> bool:
+        return platform.asked_to_scan < page
+
+    platform.scanning = until_then
+    messages = MessagePass(platform, page_rows=2)
+    messages.keep_unresolved([("s", "failed here")], told=True, bodies=None)
+    with _rows_read(platform) as sizes:
+        await messages.run_once()
+    assert (platform.told_keys, sizes) == (([], []) if page == 1 else ([A, B], [2]))
+    assert len(platform.swept) == page - 1
+    assert (await _read(platform, ("s", "failed here")))["ending"] == "failed", "what happened"
+
+
+async def test_a_process_that_comes_to_count_as_dead_reads_no_further_page(
+    platform: StandIn,
+) -> None:
+    await _start_backlog(platform, "abc")
+    tell = platform.tell
+
+    async def then_die(row: Owed, notice: Notice) -> bool:
+        if row.key == B:
+            await _me(platform, alive=False)
+        return await tell(row, notice)
+
+    platform.tell = then_die
+    with _rows_read(platform) as sizes:
+        await MessagePass(platform, page_rows=2).run_once()
+    assert (platform.told_keys, sizes, platform.asked_to_scan) == ([A, B], [2], 1)
+
+
+async def test_a_notice_whose_window_closes_behind_a_page_is_still_sent(platform: StandIn) -> None:
+    """Its window is open when the round begins and over when its own page is read."""
+    await _start_backlog(platform, "ab", OWED_SINCE_NOW)
+    may_post = platform.may_post
+
+    async def slow_may_post(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == A:
+            await _seen(platform, B, 10)
+        return await may_post(row)
+
+    platform.may_post = slow_may_post
+    with capture_logs() as logs:
+        await MessagePass(platform, page_rows=1).run_once()
+    assert (platform.told_keys, logs) == ([A, B], [])
+
+
+async def test_a_notice_another_process_stamped_during_the_round_gets_no_time_of_this_one(
+    platform: StandIn,
+) -> None:
+    """It may have sent the notice, and died before it could say so: its window counts from its
+    own stamp, and is over when this round comes to the message."""
+    await _start(
+        platform,
+        {
+            A: {**NOTICE, "created_at": _day(1)},
+            B: {**NOTICE, "created_at": _day(2), "owner_key": LIVE_WRITER},
+        },
+    )
+    may_post = platform.may_post
+
+    async def while_the_other_sends(row: Owed) -> Literal["yes", "no", "unknown"]:
+        if row.key == A:
+            await _seen(platform, B, 0)
+            over = (await _read(platform, B))["pass_seen_at"] + timedelta(seconds=0.3)
+            while await _now(platform) <= over:
+                pass
+            await _the_other_dies(platform)
+        return await may_post(row)
+
+    platform.may_post = while_the_other_sends
+    with statements(platform.sessions.kw["bind"]) as sent:
+        await MessagePass(platform, window_s=0.3, page_rows=1).run_once()
+    assert B not in platform.told_keys
+    writes = [statement.split(" FROM ")[0] for statement in sent if "SET owner_key" in statement]
+    assert writes and all("ending=" in write for write in writes), (
+        "closed without having been adopted, so not for being two windows late"
+    )
+    assert (await _read(platform, B))["ending"] == "expired"
+
+
+async def test_a_failure_is_recorded_once_in_a_round_of_several_pages(platform: StandIn) -> None:
+    await _start_backlog(platform, "abc")
+    await _start(platform, {("s", "failed here"): AT_CARD})
+    messages = MessagePass(platform, page_rows=1)
+    messages.keep_unresolved([("s", "failed here")], told=True, bodies=None)
+    platform.database = ["answers", "raises"]
+    await messages.run_once()
+    assert platform.told_keys == _keys("abc")
+    assert platform.held.held(("s", "failed here")), "the next round tries it again"
+    await messages.run_once()
+    assert not platform.held.held(("s", "failed here"))
+
+
 # The retry list.
 
 
@@ -2456,7 +2935,7 @@ async def test_a_read_that_hangs_ends_its_round_and_not_the_next(
     messages = MessagePass(platform)
     with capture_logs() as logs:
         await _through_a_hang(platform, messages.run_once())
-    assert logs == [{"event": "message_endings.round_timed_out", "log_level": "warning"}]
+    assert logs == [{"event": "message_endings.round_timed_out", "page": 1, "log_level": "warning"}]
     assert (platform.calls, platform.swept) == ([], [])
     assert not platform.hung_ended.is_set(), "its connection is still closing"
     await messages.run_once()

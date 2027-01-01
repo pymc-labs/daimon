@@ -27,6 +27,7 @@ from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
 from daimon.core.stores.pending_skill_adds import is_affirmative
+from daimon.core.turn.message_endings import cancel_once
 from mux.errors import ProviderError, UnsupportedCapability
 
 log = structlog.get_logger(__name__)
@@ -326,8 +327,7 @@ class Reply:
         try:
             await asyncio.wait({settling}, timeout=seconds)
         finally:
-            if not settling.cancelling():  # A second cancel would only break its clean-up off.
-                settling.cancel()
+            cancel_once(settling)
 
     async def settling_ended(self) -> None:
         """Wait for a settling that was given up (`settle_within`), and do not cancel it."""

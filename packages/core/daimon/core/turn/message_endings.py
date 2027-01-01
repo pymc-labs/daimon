@@ -44,6 +44,7 @@ from daimon.core.stores.message_endings import (
     clear_offer,
     clear_stamp,
     confirm,
+    database_time,
     decide,
     expire,
     fail_dead,
@@ -59,7 +60,7 @@ from daimon.core.stores.message_endings import (
     take_over,
     uncertain,
 )
-from sqlalchemy import ColumnElement
+from sqlalchemy import ColumnElement, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
@@ -72,6 +73,7 @@ __all__ = [
     "Owed",
     "Platform",
     "Say",
+    "cancel_once",
     "end",
     "start_live_failure",
     "within",
@@ -177,7 +179,8 @@ def _give_back(tokens: Counter[Key], key: Key) -> None:
 class Platform(Protocol):
     """What one platform supplies. `Owed` is the row as the pass read it, before its writes.
 
-    A round never cancels a row, so every async method here except `sweep` must end by itself.
+    A round never cancels a row, so every async method here except `sweep` and `may_scan` must
+    end by itself.
     `MessagePass.close` does cancel what is still under way when its time is up, so each must
     also tolerate that, and let the cancellation through. After any wait of its own a method
     that sends or starts something must look again at whether it still may: the pass looks
@@ -199,6 +202,14 @@ class Platform(Protocol):
         """The rows this process's pass may look at.
 
         Called inside a transaction: no I/O, and always the same number of bind parameters.
+        """
+        ...
+
+    async def may_scan(self) -> bool:
+        """Whether the round may go on, asked before it reads each page of messages.
+
+        On a no, an error or no answer in time it ends; the next one starts at the beginning.
+        May be cancelled.
         """
         ...
 
@@ -232,13 +243,15 @@ class Platform(Protocol):
     async def sweep(self, marked: Collection[Key]) -> None:
         """Drop replies kept for offers that ended some other way. May be cancelled.
 
-        `marked` are my messages that the scan saw still offered. Missing from it is a hint
-        only: the row itself, read under its lock, says whether its offer is over.
+        Called once in a round. `marked` are my messages that its first page saw still offered.
+        Missing from it is a hint only: the row itself, read under its lock, says whether its
+        offer is over.
         """
         ...
 
     def replayable(self, row: Owed) -> bool:
-        """Whether the message is still recent enough to run again."""
+        """Whether the message is still recent enough to run again: a plain check of the row's
+        values, without I/O. For content it cannot read it returns no, and does not raise."""
         ...
 
     async def replay(self, row: Owed) -> bool:
@@ -253,7 +266,8 @@ class Platform(Protocol):
         """Whether this process may still take work: it is not stopping, and its messages were
         not lost to another one. Asked without I/O, and under the row's lock right before a
         write starts the clock of a dead process's message or makes it this one's; on a no the
-        row stays as it is.
+        row stays as it is. Also before a message of its own is run again, which is then left
+        to the next process; it may still end its own.
         """
         ...
 
@@ -484,14 +498,14 @@ def _settled(task: asyncio.Task[Any]) -> None:
         task.exception()  # Read, so that an abandoned task's error is not reported as lost.
 
 
-#: The calls that `_cancel_once` cancelled.
-_cancelled: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
+#: The calls that `cancel_once` cancelled.
+_cancelled: weakref.WeakSet[asyncio.Future[Any]] = weakref.WeakSet()
 
 #: The transactions whose work is over, and which now commit or roll back and let go.
-_leaving: set[asyncio.Task[Any]] = set()
+_leaving: set[asyncio.Future[Any]] = set()
 
 
-def _cancel_once(task: asyncio.Task[Any]) -> None:
+def cancel_once(task: asyncio.Future[Any]) -> None:
     """Cancel a call, unless that would only break off its clean-up.
 
     That is so when this cancelled it before, and once a transaction is on its way out:
@@ -520,7 +534,7 @@ async def within[T](deadline_s: float, work: Coroutine[Any, Any, T] | asyncio.Ta
         if not task.done():
             raise TimeoutError(f"no answer in {deadline_s:g} s")
     finally:
-        _cancel_once(task)
+        cancel_once(task)
     if task.cancelled():
         raise ConnectionAbortedError("the call was cancelled from inside")
     return task.result()
@@ -595,7 +609,7 @@ class Abandoned:
     #: Handlers' own work that was cut off is not counted.
     rows: int
     #: Calls of this pass that had been given up and had not ended when it closed:
-    #: transactions still ending, a sweep, a live failure's send. While there are any, a
+    #: transactions still ending, `may_scan`, a sweep, a live failure's send. While there are any, a
     #: database connection may still be in use. What a row or a handler awaits itself is not
     #: among them, so 0 does not prove that every connection is free.
     calls: int = 0
@@ -653,11 +667,20 @@ class MessagePass:
         window_s: float = 600.0,
         deadline_s: float = 5.0,
         row_s: float = 60.0,
+        page_rows: int = 200,
     ) -> None:
+        if page_rows < 1:
+            raise ValueError("page_rows must be at least 1")
         self._platform = platform
         self._window_s = window_s
         self._deadline_s = deadline_s
         self._row_s = row_s
+        self._page_rows = page_rows
+        #: For each row under a visit, the starts of its window for which that stays open: the
+        #: one its page found open, and those that the visit wrote.
+        self._open: dict[Key, set[datetime]] = {}
+        #: The page that the round reads, or what comes before it, for its log.
+        self._page = 1
         self._unresolved: list[_Unresolved] = []
         self._running = False
         self._freeze = asyncio.Event()
@@ -777,17 +800,21 @@ class MessagePass:
         self._running = True
         try:
             await self._round()
-        except TimeoutError:  # Only the two reads: a row or a sweep that hangs does not raise.
-            _report("message_endings.round_timed_out")
-        except (Exception, asyncio.CancelledError):
+        except TimeoutError:  # What comes before a page: a row or a sweep that hangs raises none.
+            _report("message_endings.round_timed_out", page=self._page)
+        except (Exception, asyncio.CancelledError) as error:
             caller = asyncio.current_task()
             if not self._cut_off or (caller is not None and caller.cancelling()):
+                if isinstance(error, Exception):
+                    name = type(error).__name__
+                    _report("message_endings.round_failed", page=self._page, error_type=name)
                 raise
         finally:
             self._running = False
 
     def freeze(self) -> None:
-        """Start no further scan, retry or replay; a running round stops after its present row.
+        """Start no further page, retry or replay; a running round stops after its present row.
+        A read under way ends, and its rows are not visited.
 
         A row that pauses before another try ends at once.
         """
@@ -891,7 +918,7 @@ class MessagePass:
         """Let nothing start any more, and cancel every outside call in this very step."""
         self._cut_off = True
         for call in list(self._calls):
-            _cancel_once(call)
+            cancel_once(call)
         self._look_again()
 
     def _cut_everything(self) -> set[asyncio.Future[Any]]:
@@ -943,26 +970,72 @@ class MessagePass:
         return {one for one in work if not one.done()}
 
     async def _round(self) -> None:
-        platform = self._platform
-        is_alive, is_writer = await self._transact(
-            lambda session: standing(session, me=platform.me)
-        )
+        """Visit every message that is owed by now, oldest first, one page at a time.
+
+        All pages have one bound on `created_at`, the moment of the first, or a steady stream
+        would keep the round going for ever. What is owed is judged when its page is read: a
+        message from before that moment that is committed late joins where it is ahead. A window
+        that had started by then is judged as of that moment: the rows of an earlier page can
+        take longer than a window, and must not silence the ones behind them.
+        Nothing is carried over: after a page that failed the next round starts afresh, and a
+        notice behind that page whose window has closed meanwhile is then closed unsent.
+        """
+        self._page = 1
+        is_alive, is_writer = await self._standing()
         await self._retry_records()
-        if not is_alive or self._frozen:
-            return
-        found = await self._transact(self._scan)
+        as_of: datetime | None = None
+        last: Owed | None = None
+        while is_alive and await self._may_scan():
+            as_of, page = await self._read_page(as_of, last)
+            if last is None and not self._frozen:
+                await self._sweep(page)
+            await self._visit_all(page, is_writer=is_writer)
+            if self._frozen or len(page) < self._page_rows:
+                return
+            last = page[-1]  # Read, not visited: a held row stops nobody behind it.
+            self._page += 1
+            is_alive, is_writer = await self._standing()
+
+    async def _standing(self) -> tuple[bool, bool]:
+        return await self._transact(lambda session: standing(session, me=self._platform.me))
+
+    async def _may_scan(self) -> bool:
         if self._frozen:
-            return
+            return False
+        answer = await within(self._deadline_s, self.start_call(self._platform.may_scan()))
+        return answer and not self._frozen
+
+    async def _read_page(
+        self, as_of: datetime | None, last: Owed | None
+    ) -> tuple[datetime, list[Owed]]:
+        async def read(session: AsyncSession) -> tuple[datetime, list[Owed]]:
+            moment = as_of or await database_time(session)
+            return moment, await scan(
+                session,
+                self._platform.rows,
+                me=self._platform.me,
+                scope=self._platform.in_scope(),
+                window_s=self._window_s,
+                as_of=moment,
+                after=last,
+                limit=self._page_rows,
+            )
+
+        return await self._transact(read)
+
+    async def _sweep(self, found: Collection[Owed]) -> None:
         marked = {row.key for row in found if row.waiting and row.marked is not None and row.mine}
         try:
-            await within(self._row_s, self.start_call(platform.sweep(marked)))
+            await within(self._row_s, self.start_call(self._platform.sweep(marked)))
         except Exception as error:
             if not self._cut_off:
                 _report("message_endings.sweep_failed", error_type=type(error).__name__)
+
+    async def _visit_all(self, found: Collection[Owed], *, is_writer: bool) -> None:
         for row in found:
             if self._frozen:
                 return
-            if platform.held.held(row.key):
+            if self._platform.held.held(row.key):
                 continue
             # A row that hangs keeps its task and its token; the others still get their turn.
             task = _supervise(self._work_on(row, is_writer=is_writer))
@@ -972,19 +1045,18 @@ class MessagePass:
             if not task.done():
                 _report("message_endings.row_stuck", key=_named(row.key))
 
-    async def _scan(self, session: AsyncSession) -> list[Owed]:
-        platform = self._platform
-        scope = platform.in_scope()
-        return await scan(
-            session, platform.rows, me=platform.me, scope=scope, window_s=self._window_s
-        )
-
     async def _work_on(self, row: Owed, *, is_writer: bool) -> None:
         held = self._platform.held
         if held.held(row.key):  # Taken since the round looked, before this task started.
             return
         with held.hold(row.key):
-            await self._visit(row, is_writer=is_writer)
+            self._open[row.key] = set()
+            if row.seen_at is not None and not row.window_closed:
+                self._open[row.key].add(row.seen_at)
+            try:
+                await self._visit(row, is_writer=is_writer)
+            finally:
+                del self._open[row.key]
 
     async def _visit(self, row: Owed, *, is_writer: bool) -> None:
         """Take a row's steps until it needs nothing more in this round, or `row_s` is over.
@@ -1032,15 +1104,21 @@ class MessagePass:
     async def _look(self, session: AsyncSession, before: Owed) -> Owed | None:
         """The row as it is now; None when it is not this pass's to finish, or I count as dead.
 
-        A window that was open `before`, at the round's scan, stays open for the whole visit.
-        One that had closed is judged anew: the row may have a new one by now.
+        A window that the row's page found open, or that this visit started, stays open for the
+        whole visit. It is known by its start. Any other one is judged now: another process can
+        have started it after the page was read, sent the notice and died.
         """
-        is_alive, _ = await standing(session, me=self._platform.me)
-        found = await self._scan(session) if is_alive else []
-        row = next((row for row in found if row.key == before.key), None)
-        if row is None or before.window_closed:
-            return row
-        return replace(row, window_closed=False)
+        rows, me = self._platform.rows, self._platform.me
+        is_alive, _ = await standing(session, me=me)
+        if not is_alive:
+            return None
+        this = (rows.table.c[name] == part for name, part in zip(rows.key, before.key, strict=True))
+        scope = and_(self._platform.in_scope(), *this)
+        found = await scan(session, rows, me=me, scope=scope, window_s=self._window_s)
+        row = found[0] if found else None
+        if row is not None and row.seen_at in self._open[row.key]:
+            return replace(row, window_closed=False)
+        return row
 
     async def _retry_records(self, *, final: bool = False) -> None:
         """Repeat each record call, oldest first; a batch that fails goes behind the others.
@@ -1114,7 +1192,7 @@ class MessagePass:
             try:
                 await self._until(give_up_at, {call})
             finally:
-                _cancel_once(call)
+                cancel_once(call)
         return call
 
     def _one_by_one(self, batch: _Unresolved) -> list[_Unresolved]:
@@ -1138,11 +1216,12 @@ class MessagePass:
         or looks at the row again under its lock.
         """
         platform = self._platform
-        if not row.mine and not platform.may_act():
+        takes_work = not row.mine or self._runs_again(row, is_writer=is_writer)
+        if takes_work and not platform.may_act():
             return "over"  # Not even its clock starts: another process will finish it.
-        if not row.stamped and not await self._step(
-            row.key,
-            lambda session: stamp(
+
+        async def start_clock(session: AsyncSession) -> bool:
+            seen_at = await stamp(
                 session,
                 platform.rows,
                 row.key,
@@ -1151,9 +1230,15 @@ class MessagePass:
                 ending=row.ending,
                 offered_intent_id=row.marked,
                 decided_at=row.decided_at,
-                proceed=None if row.mine else platform.may_act,
-            ),
-        ):
+                proceed=platform.may_act if takes_work else None,
+            )
+            if seen_at is None:
+                return False
+            # Before the commit, whose answer can be lost.
+            self._open[row.key].add(seen_at)
+            return True
+
+        if not row.stamped and not await self._step(row.key, start_clock):
             return "nothing"
         offer = row.marked if row.waiting else None
         # A definite answer counts for more than the clock, so mine is asked for first.
@@ -1172,10 +1257,21 @@ class MessagePass:
             return await self._notify(row)
         if offer is not None:  # Mine is asked again in the next round: its reply still runs.
             return "over" if row.mine else await self._decide_and_tell(row, "unknown")
-        too_old = platform.replays and not platform.replayable(row)
-        if is_writer and platform.replays and not too_old:
+        if self._runs_again(row, is_writer=is_writer):
             return await self._run_again(row)
+        too_old = platform.replays and not platform.replayable(row)
         return await self._decide_and_tell(row, "not_held" if too_old else "failed")
+
+    def _runs_again(self, row: Owed, *, is_writer: bool) -> bool:
+        """Whether the row's next step is a replay. Mine too is new work then, not an ending."""
+        return (
+            is_writer
+            and row.waiting
+            and row.marked is None
+            and not row.window_closed
+            and self._platform.replays
+            and self._platform.replayable(row)
+        )
 
     async def _window_closed(self, row: Owed) -> _Went:
         """Close an owed notice. A message nobody handled gets one, with a window of its own."""
@@ -1281,10 +1377,10 @@ class MessagePass:
     async def _still_owed(self, row: Owed, *, adopting: bool = False) -> Now | _Went:
         """My notice under its lock. One that has been owed for two windows is closed instead.
 
-        The window itself was judged at the scan, so that slow rows before this one do not
-        silence it. This is the limit to how late that can make it: the locked read says how old
-        the notice is, on the database's clock. `adopting` makes a dead process's notice mine
-        first, and only when it is not too late for it.
+        Its window was open when it was judged, which can be a while ago: slow rows before this one
+        do not silence it. This is the limit to how late that can make it: the locked read says how
+        old the notice is, on the database's clock, and nothing older is sent. `adopting` makes a
+        dead process's notice mine first, also one that is then closed for its age.
         """
         rows, me, keys = self._platform.rows, self._platform.me, [row.key]
 
@@ -1351,6 +1447,8 @@ class MessagePass:
 
         async def restart_clock(session: AsyncSession) -> Now | None:
             now = await still_waiting(session, rows, row.key, me=me)
+            if not platform.may_act():  # Asked under the row's lock.
+                return None
             # Before the hand-over: a crash after a long wait in a queue must not leave the stamp.
             return now if now and await clear_stamp(session, rows, row.key, me=me) else None
 
@@ -1372,7 +1470,7 @@ class MessagePass:
             if self._frozen:
                 return None
             self._check_alone(row.key)
-            return await platform.replay(row)
+            return platform.may_act() and await platform.replay(row)
 
         try:
             started = await self._platform_call(hand_over)
@@ -1466,7 +1564,7 @@ class MessagePass:
         if silent or not decided:
             return bool(decided)
         now = await still_owed(session, rows, row.key, me=me)
-        if now is None or not await stamp(
+        seen_at = now and await stamp(
             session,
             rows,
             row.key,
@@ -1475,8 +1573,10 @@ class MessagePass:
             ending=now.ending,
             offered_intent_id=row.marked,
             decided_at=now.decided_at,
-        ):
+        )
+        if seen_at is None:
             raise _LostMidway  # Undecided again, rather than decided without a clock.
+        self._open[row.key].add(seen_at)
         return True
 
     async def _tell(self, row: Owed, notice: Notice) -> _Went:

@@ -245,6 +245,9 @@ class World:
             self.owns = False
         return self.owns and self.checks != self.refused_check
 
+    async def may_scan(self) -> bool:
+        return True
+
     # Faults.
 
     async def wait(self, fault: Fault) -> None:
