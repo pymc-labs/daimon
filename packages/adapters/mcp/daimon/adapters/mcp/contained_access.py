@@ -14,7 +14,7 @@ from daimon.adapters.mcp.auth.verifier import ended_row
 from daimon.core.agent_record_facts import agent_facts
 from daimon.core.agent_record_ids import is_record
 from daimon.core.connections.model import Reach
-from daimon.core.connector_relay import Connector, connectors_of
+from daimon.core.connector_relay import Connector, connectors_of, finds_agent_by_id
 from daimon.core.contained_run import (
     AgentIdentity,
     ContainedGrant,
@@ -33,7 +33,7 @@ from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall
 from fastmcp.exceptions import AuthorizationError, ToolError
-from mux.contracts.resources import AgentSpec
+from mux.contracts.resources import Agent, AgentSpec
 from mux.errors import ProviderError
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -42,7 +42,6 @@ if TYPE_CHECKING:
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._live_asker import Asking
     from daimon.core.connections.calls import CallDeps
-    from daimon.core.connections.review import Listed
     from daimon.core.stores.domain import TurnOriginRow
 
 type Runs = Callable[[ToolCall], Awaitable[bool]]
@@ -116,9 +115,11 @@ async def _live_connections(
     agent: BetaManagedAgentsAgent,
     own: Runs,
     *,
+    found: Collection[str],
     call: ToolCall | None = None,
 ) -> tuple[list[DeclaredTarget], list[ConnectionTarget]]:
-    """Use the turn's own connection lookup before a listed server is dialled."""
+    """Use the turn's own connection lookup before a listed server is dialled. `found` are the
+    agent's own servers whose calls would find this agent (`_agent_kept_elsewhere`)."""
     from daimon.core.connections.agent_use import AgentUse, agent_use
     from daimon.core.connections.declared import server_of
     from daimon.core.connections.moved import still_served
@@ -161,7 +162,7 @@ async def _live_connections(
         declared = {
             key: connector
             for key, connector in declared.items()
-            if key in served and not served[key].moved_to and key in dialled
+            if key in found and key in served and not served[key].moved_to and key in dialled
         }
     else:
         declared = {}
@@ -431,7 +432,8 @@ def _connection_runs(
 ) -> Runs:
     """Whether a read of a workspace connection runs, decided as its call is, and where Daimon
     signs the call for a private job as its data server's route then decides it. The server is not
-    asked what it lists: a list asks it (`connection_use._Approved`)."""
+    asked what it lists: the call (`calls.call`) and a list of the connection's tools
+    (`connection_use._Approved`) check the ordinary listing, which may be cached."""
     from daimon.adapters.mcp.tools._live_asker import caller_of
     from daimon.core.connections.calls import reads_let_through
     from daimon.core.door_private_execution import hosted_run_reads
@@ -441,8 +443,7 @@ def _connection_runs(
 
     async def runs(asked: ToolCall) -> bool:
         name = asked.tool_name
-        listed: list[Listed] = [{"name": name, "annotations": {"readOnlyHint": True}}]
-        if not await reads_let_through(deps, caller, reach, [name], listed=listed):
+        if not await reads_let_through(deps, caller, reach, [name], ask=False):
             return False
         if signed is None or not caller.private:
             return True
@@ -509,6 +510,37 @@ async def _let_through(
     return kept
 
 
+async def _agent_kept_elsewhere(
+    runtime: McpRuntime, identity: AuthIdentity, asking: Asking, grant: ContainedGrant
+) -> tuple[Agent, BetaManagedAgentsAgent, Collection[str]] | None:
+    """The agent as its provider has it, and those of its own servers whose calls find it: all
+    while the turn's name for it still means it, else those the relay finds it for by its id."""
+    servers = dict(grant.servers) if declares_servers(grant.kind) else {}
+    by_id = {
+        key
+        for key in servers
+        if finds_agent_by_id(runtime.settings, key, provider_turn=identity.no_confirmation_surface)
+    }
+
+    async def read(named: str | None) -> tuple[Agent, BetaManagedAgentsAgent] | None:
+        return await read_agent_source(
+            runtime.client,
+            grant.agent_id,
+            tenant_id=identity.tenant_id,
+            records=runtime.session_factory,
+            named=named,
+        )
+
+    if asking.origin is not None and servers.keys() - by_id:
+        found = await read(asking.origin.responder_name)
+        if found is not None:
+            return *found, servers
+        if not by_id:
+            return None
+    found = await read(None)
+    return None if found is None else (*found, by_id)
+
+
 async def decide_contained(
     runtime: McpRuntime, identity: AuthIdentity, *, call: ToolCall | None = None
 ) -> ContainedDecision | None:
@@ -547,26 +579,18 @@ async def decide_contained(
             runtime.session_factory, AgentIdentity(grant.binding.tenant_id, grant.agent_id)
         )
         if isinstance(record, KeptElsewhere):
-            read = await read_agent_source(
-                runtime.client,
-                grant.agent_id,
-                tenant_id=grant.binding.tenant_id,
-                records=runtime.session_factory,
-                # The relay finds the agent whose own servers a turn may call by its name.
-                named=asking.origin.responder_name
-                if asking.origin is not None and declares_servers(grant.kind)
-                else None,
-            )
+            read = await _agent_kept_elsewhere(runtime, identity, asking, grant)
         else:
             read = None
             if record is not None:
-                read = record, agent_facts(record, tenant_id=str(grant.binding.tenant_id))
+                facts = agent_facts(record, tenant_id=str(grant.binding.tenant_id))
+                read = record, facts, dict(grant.servers)
         if read is None or read[1].archived_at is not None:
             return ContainedDecision({}, frozenset())
-        definition, agent = read[0].spec, read[1]
+        definition, agent, found = read[0].spec, read[1], read[2]
         own = await _live_own(runtime, identity, asking, grant, agent, definition.model.provider)
         declared, connections = await _live_connections(
-            runtime, identity, asking, grant, definition, agent, own.runs, call=call
+            runtime, identity, asking, grant, definition, agent, own.runs, found=found, call=call
         )
         if not own.connections_open:
             declared, connections = [], []

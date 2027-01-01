@@ -9,15 +9,19 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import product
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
 import jwt as pyjwt
 import pytest
-from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
+from daimon.adapters.mcp.auth.resolver import AuthIdentity, contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import CONTAINED_GRANT_KEY, DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, build_connector_relay
-from daimon.adapters.mcp.contained_access import decision_claims
+from daimon.adapters.mcp.contained_access import (
+    _agent_kept_elsewhere,  # pyright: ignore[reportPrivateUsage]
+    decision_claims,
+)
 from daimon.adapters.mcp.identity_relay import SignedServers
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
@@ -124,8 +128,8 @@ _CLOSES_BOTH = frozenset(
 _CLOSES_CONTAINED = {
     "isolated_connections_off": "a session is cut when prepared, so an ordinary turn keeps them",
     "tool_now_write": "a watch only reads; an ordinary call follows the deployment's tool policy",
-    "agent_archived": "only where an ordinary call reads the agent by its id (`signed`)",
-    "twin_newer": "the same: elsewhere both find the agent by its name",
+    "agent_archived": "archived after the run was prepared: a contained run follows it at once, and "
+    "no ordinary run can be prepared for an archived agent",
     "shared": "the live asker must be the person the run belongs to",
     "eval": "an eval turn has no live asker",
 }
@@ -605,8 +609,8 @@ async def test_live_watch_cut_by_real_grant(
     before = (before_ordinary, await called(contained_token))
     whole_app = False
     if (record, claim) == ("agent_", "plain"):
-        by_id = connector == "signed"
-        assert (ordinary_reads, live.reads) == (["retrieve" if by_id else "list"], ["list"])
+        by_id = connector == "signed"  # `finds_agent_by_id`
+        assert ordinary_reads == live.reads == ["retrieve" if by_id else "list"]
     if daimon_signs and claim == "plain" and not in_dm:
         assert told() == ordinary_told
         headers, signed_claims, body = ordinary_told[-1]
@@ -775,7 +779,7 @@ async def test_live_watch_cut_by_real_grant(
             McpRuntime(db_session_factory, client, settings, DeploymentDefault()), access.claims
         )
         assert decision is not None
-        assert (decision.grant is None) is state.endswith("newer")
+        assert (decision.grant is None) is (state.endswith("newer") and connector != "signed")
     read, refused = (True, 1), (False, 0)
     # A held turn reaches no server of the agent's own, and nothing is signed on a shared
     # one's or in a direct message.
@@ -785,11 +789,10 @@ async def test_live_watch_cut_by_real_grant(
     )
     closes_both = _CLOSES_BOTH | (by_name if connector != "signed" else set())
     cut = claim == "plain" and not in_dm
-    closes_contained = _CLOSES_CONTAINED.keys() - ({"twin_newer"} if record == "local" else set())
     assert before == (refused if closed else read, read if cut else refused)
     assert after == (
         refused if closed or state in closes_both else read,
-        read if cut and state not in closes_both | closes_contained else refused,
+        read if cut and state not in closes_both | _CLOSES_CONTAINED.keys() else refused,
     )
     async with db_session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(HostCallCard)) == 0
@@ -1103,6 +1106,66 @@ async def test_a_signed_server_knows_a_watchs_agent_by_its_turns_name(
     assert [target.connector.key for target in decision.declared] == (["records"] if served else [])
 
 
+# The run's kind, whether its turn is on a provider, and its agent's own servers ("records" is a
+# registered data server, "files" is not) | while the turn's name still means its agent, and once
+# a newer agent has that name: the servers whose calls find the run's agent, or None where it has
+# none at all, and what the provider was asked.
+_FOUND: dict[tuple[str, bool, tuple[str, ...]], tuple[tuple[object, list[str]], ...]] = {
+    ("watch_report", True, ("records",)): (
+        ({"records"}, ["retrieve"]), ({"records"}, ["retrieve"]),
+    ),
+    ("watch_report", True, ("files",)): (({"files"}, ["list"]), (None, ["list"])),
+    ("watch_report", True, ("files", "records")): (
+        ({"files", "records"}, ["list"]), ({"records"}, ["list", "retrieve"]),
+    ),
+    ("watch_report", False, ("records",)): (({"records"}, ["list"]), (None, ["list"])),
+    ("private_job", True, ()): ((set[str](), ["retrieve"]), (set[str](), ["retrieve"])),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", _FOUND, ids=str)
+async def test_a_newer_agent_of_the_name_takes_only_the_servers_found_by_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    case: tuple[str, bool, tuple[str, ...]],
+) -> None:
+    """The choice belongs to the server and the turn, and never gives another agent's servers."""
+    (kind, provider_turn, servers), tenant_id = case, uuid.uuid4()
+    live = LiveProvider(provider_agent("agent_bound", tenant_id))
+    bound = live.agent
+    assert bound is not None
+    runtime = McpRuntime(
+        db_session_factory, live.client, door_settings("records"), DeploymentDefault()
+    )
+    identity = AuthIdentity(
+        tenant_id=tenant_id,
+        account_id=uuid.uuid4(),
+        role=Role.USER,
+        platform="discord",
+        external_id="1",
+        no_confirmation_surface=provider_turn,
+    )
+    grant = ContainedGrant(
+        kind, frozenset(), frozenset(), (),
+        tuple((key, str(relay_url("https://x/mcp", key))) for key in servers),
+        tuple((key, frozenset({"get_summary"})) for key in servers), "agent_bound",
+        definition_urls=tuple((key, _SOURCE_URL) for key in servers),
+    )  # fmt: skip
+    asking = cast(Any, SimpleNamespace(origin=SimpleNamespace(responder_name="bound")))
+
+    async def found() -> tuple[object, list[str]]:
+        live.reads.clear()
+        read = await _agent_kept_elsewhere(runtime, identity, asking, grant)
+        assert read is None or read[1].id == read[0].ref.id == "agent_bound"
+        return None if read is None else set(read[2]), list(live.reads)
+
+    twin = provider_agent("agent_twin", tenant_id, url=_TWIN_URL)
+    before = await found()
+    live.others.append(
+        twin.model_copy(update={"created_at": bound.created_at + timedelta(minutes=1)})
+    )
+    assert (before, await found()) == _FOUND[case]
+
+
 _OWN = ("now", "where_am_i")
 # What an admin or the operator says of one of Daimon's own tools | whether an ordinary
 # credential's call of `now` runs, whether a contained one's does | what the contained one lists.
@@ -1215,8 +1278,8 @@ async def test_a_connections_tool_that_a_rule_refuses_is_not_shown(
             assert (ordinary[1], contained[1]) == (int(ordinary[0]), int(contained[0]))
             return ordinary[0], contained[0], re.findall(r"^  (\w+) on Tools", shown, re.M)
 
-        # The server's other read has no saved level before the server is first asked.
-        assert await seen() == (True, True, ["read"])
+        # The server was not yet asked about its other read, which the run holds too.
+        assert await seen() == (True, True, ["read", "summary"])
         if rule == "denied_by_the_operator":
             run.settings.tool_safety = ToolSafetyPolicy(
                 enabled=True, agent_rules=True, denied=("tools/read",)
@@ -1295,10 +1358,10 @@ async def test_nothing_is_shown_whose_way_in_a_rule_closed(
             shown = re.findall(r"^  (\w+) on Tools", tools, re.M)
             return reads[0][0], reads[1][0], shown, loads[0], loads[1], skill in skills
 
-        # The server's other read has no saved level before the server is first asked.
+        # The server was not yet asked about its other read, which the run holds too.
         first = await seen()
         if level != "operator":
-            assert first == (True, True, ["read"], True, True, True)
+            assert first == (True, True, ["read", "summary"], True, True, True)
         if level in {"allow", "ask", "deny"}:
             async with read_setup.sessions.begin() as session:
                 session.add(

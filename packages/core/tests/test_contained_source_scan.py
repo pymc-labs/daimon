@@ -263,6 +263,7 @@ _LIVE_FACTS = {
     "an agent its provider keeps": ("read_agent_source", "mcp/connector_relay.py"),
     "the agent's servers and tool levels": ("connectors_of", "mcp/connector_relay.py"),
     "servers moved since the turn began": ("still_served", "mcp/connector_relay.py"),
+    "how a server's agent is found": ("finds_agent_by_id", "mcp/connector_relay.py"),
     "servers a run may dial": ("dialled_servers", "core/turn/runtime_manifest.py"),
     "connections, shares and yeses": ("agent_use", "mcp/tools/connection_use.py"),
     "a private job's connections": ("private_use", "mcp/tools/connection_use.py"),
@@ -304,9 +305,10 @@ _INSIDE = {
         "_planned": "core/connections/calls.py",
         "_ready": "core/connections/calls.py",
     },
-    # Whom a signed server lists, by the name its relay asks with.
+    # Whom a signed server lists, by the name its relay asks with, and what goes to the router.
     ("dialled_servers", "core/signed_server_access.py"): {
-        "caller_refusal": "mcp/identity_relay.py"
+        "caller_refusal": "mcp/identity_relay.py",
+        "routed_through_app": "mcp/connector_relay.py",
     },
     # The credential and the proof a private job's call of a data server is decided by.
     ("_hosted_dm_fire", "mcp/tools/_live_asker.py"): {
@@ -342,9 +344,9 @@ _PURE = frozenset(
 )  # fmt: skip
 _LOCAL = frozenset(
     {
-        "_Own", "_connection_runs", "_declared_runs", "_let_through", "_live_connections",
+        "_Own", "_agent_kept_elsewhere", "_connection_runs", "_declared_runs", "_let_through", "_live_connections",
         "_live_own", "_live_skills", "_own_opens", "_reaches", "_route", "decide", "decide_contained",
-        "lets", "opens", "runs",
+        "lets", "opens", "read", "runs",
     }
 )  # fmt: skip
 _BUILTINS = frozenset(
@@ -497,6 +499,12 @@ _LATE = "only the call can tell, so the list may show more"
 _REFUSED = "the call refuses; the list may still show it"
 _CORRECTED = "the relay, which lists by the call's own way, leaves it out at listing time"
 _SHOWS_MORE: dict[str, tuple[tuple[str, str], tuple[str, str], str, str]] = {
+    "what the server lists now": (
+        ("core/connections/calls.py", "_listed"), (_ACCESS, "_connection_runs"),
+        "a granted read that the server has since dropped or calls a change, or that has no stored "
+        "row: the call checks the ordinary listing, which asks the server on a cache miss, and the "
+        "list takes the grant's word", _REFUSED,
+    ),
     "the address of a saved rule": (
         ("mcp/middleware/tool_rule_backstop.py", "tool_rule_refusal"), (_ACCESS, "_live_own"),
         "a deny saved with another spelling of Daimon's address: the call compares addresses, "
@@ -566,7 +574,7 @@ _CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
         "call": _NEVER,
     },
     ("core/connections/calls.py", "call"): {
-        "_listed": "reads_let_through", "_ready": "reads_let_through",
+        "_listed": "what the server lists now", "_ready": "reads_let_through",
         "_same_target": "reads_let_through",
         "open_upstream": _LATE, "sending": _LATE, "call_tool_result": _LATE,
     },

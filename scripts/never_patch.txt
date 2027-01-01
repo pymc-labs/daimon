@@ -25,6 +25,10 @@ daimon.core.contained_run.verified_grant
 daimon.core.contained_run.admits
 daimon.core.contained_run.definition_now
 daimon.core.signed_server_access.dialled_servers
+daimon.core.connector_relay.finds_agent_by_id
+daimon.core.connector_relay.github_app_set_up
+daimon.core.connector_relay.routed_through_app
+daimon.adapters.mcp.contained_access._agent_kept_elsewhere
 daimon.core.signed_server_access.caller_refusal
 daimon.core.signed_server_access.list_refusal
 daimon.adapters.mcp.connector_relay.run_credential

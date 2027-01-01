@@ -64,6 +64,7 @@ from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DiscordSettings,
+    GithubAppSettings,
     McpIdentitySettings,
     McpOAuthSettings,
     McpSettings,
@@ -79,6 +80,7 @@ from daimon.core.connector_relay import (
     relay_key,
     relay_url,
     relay_verdict,
+    routed_through_app,
 )
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
@@ -151,6 +153,8 @@ from .harness import auth_identity, exact_answer
 
 _SECRET = "s" * 32
 _PUBLIC = "https://daimon.example.com/mcp"
+# Set up, as far as the relay looks.
+_APP = GithubAppSettings().model_copy(update={"app_id": "1", "private_key": SecretStr("key")})
 _UP = "https://tools.example.com/mcp"
 _TOKEN_URL = "https://auth.example.com/token"
 _PUBLIC_IP = "93.184.216.34"
@@ -1284,11 +1288,34 @@ async def test_a_list_read_without_a_key_is_kept_per_agent(rig: Rig) -> None:
     assert rig.upstream.lists == 3, "a sign-in replaces the list read without one"
 
 
+@pytest.mark.parametrize(
+    "url,with_app,never_dialled",
+    [
+        (GITHUB_COPILOT_MCP_URL, "https://x/github/mcp", (True, False)),
+        ("https://x/github/mcp", "https://x/github/mcp", (True, True)),
+        ("https://X/github/mcp/", "https://x/github/mcp", (True, True)),
+        (_UP, _UP, (False, False)),
+    ],
+    ids=["github", "router", "router-other-spelling", "another-server"],
+)
+def test_only_githubs_calls_go_to_the_router(
+    url: str, with_app: str, never_dialled: tuple[bool, bool]
+) -> None:
+    """Once the App is set up. Without it each address stays as saved. `never_dialled`, with the
+    App and without, is what no contained run may dial (`dialled_servers`)."""
+    connectors = {"github": Connector("github", url, "auto")}
+    for app, routed, closed in zip(
+        (_APP, GithubAppSettings()), (with_app, url), never_dialled, strict=True
+    ):
+        assert route_github(connectors, app, "https://x/mcp")["github"].url == routed
+        assert routed_through_app(app, url, "https://x/mcp") is closed
+
+
 async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: Rig) -> None:
     """With the App, `github` calls the router with the turn's own bearer (`TurnRouters`);
     no repository access names GitHub, since a Reconnect cannot grant one."""
     github = Connector("github", GITHUB_COPILOT_MCP_URL, "auto")
-    rig.connectors = route_github({"github": github, _KEY: rig.connectors[_KEY]}, _PUBLIC)
+    rig.connectors = route_github({"github": github, _KEY: rig.connectors[_KEY]}, _APP, _PUBLIC)
     assert rig.connectors["github"].url == github_router_url(_PUBLIC)
     assert rig.connectors[_KEY].url == _UP, "other connectors keep their own server"
     rig.token[0] = None
