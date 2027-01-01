@@ -65,11 +65,6 @@ def is_person_wait(row: GitHubAccessRequest | AccessRequest) -> bool:
     return getattr(row, "waits_for", None) == "person"
 
 
-def require_admin_wait(row: GitHubAccessRequest) -> None:
-    if is_person_wait(row):
-        raise ValueError(PERSON_WAIT_ERROR)
-
-
 class AccessRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -523,24 +518,36 @@ async def has_queue_entry(session: AsyncSession, key: uuid.UUID) -> bool:
     return entry is not None and entry.status not in ("cancelled", "skipped")
 
 
-async def finished_by_release_before(
-    session: AsyncSession, row: GitHubAccessRequest, *, now: datetime
+async def left_open_by_release_before(
+    session: AsyncSession, row: GitHubAccessRequest | AccessRequest
 ) -> bool:
-    """Close a locked request that the release before this one finished; whether it was one.
+    """Whether the release before this one finished a request that is still active. Writes nothing.
 
     That release recorded the approver, queued the work and left the request open. This one never
     does: it records an approver only with `ready` or `waiting_github`. So an open request with an
     approver is finished, also when retention has deleted its queue entry. The entry tells it once
     the approver's account is erased.
 
+    An admin's answer asks this (`admin_choices`), and so do Approve, Connect, Decline and a GitHub
+    confirmation under the request's lock. Not every reader or writer does. These do not: the list
+    of waiting requests, a new request that replaces one past its deadline, and the removal of an
+    installation."""
+    if row.status not in _ACTIVE:
+        return False
+    if row.status == "open" and row.approved_by_account_id is not None:
+        return True
+    return await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is not None
+
+
+async def finished_by_release_before(
+    session: AsyncSession, row: GitHubAccessRequest, *, now: datetime
+) -> bool:
+    """Close a locked request that the release before this one finished; whether it was one.
+
     The entry stands, whatever became of it: work that waits runs on its own, and work that
     started, or that a newer message replaced, must not start again. So nothing more is queued for
     the request, and no later work is saved on it."""
-    if row.status not in _ACTIVE:
-        return False
-    if (row.status != "open" or row.approved_by_account_id is None) and (
-        await get_continuation(session, idempotency_key=grant_wake_key(row.id)) is None
-    ):
+    if not await left_open_by_release_before(session, row):
         return False
     row.status = "ready"
     row.updated_at = now
@@ -600,46 +607,6 @@ async def set_status(
     row.status = status
     row.updated_at = current
     return True
-
-
-async def decline_admin_request(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    request_id: uuid.UUID,
-    expected: RequestStatus,
-    now: datetime | None = None,
-) -> bool:
-    """Decline only an admin wait, after checking the locked row's kind.
-
-    A request that is over stays as it is, whatever the presser saw: one with a finished
-    status, one past its deadline, and one an admin approved that waits for the requester's
-    sign-in."""
-    locked = await acquire_github_locks(
-        session,
-        tenant_id=tenant_id,
-        request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
-    )
-    row = locked.requests[0] if locked.requests else None
-    current = now or datetime.now(UTC)
-    if (
-        row is None
-        or row.tenant_id != tenant_id
-        or row.status not in _ACTIVE
-        or row.expires_at <= current
-        or (row.status == "open" and row.approved_by_account_id is not None)
-        or await finished_by_release_before(session, row, now=current)
-    ):
-        return False
-    require_admin_wait(row)
-    return await set_status(
-        session,
-        tenant_id=tenant_id,
-        request_id=request_id,
-        expected=expected,
-        status="declined",
-        now=current,
-    )
 
 
 async def lock_open_request(

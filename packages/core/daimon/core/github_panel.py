@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime
 
 from daimon.core.agent_ownership import owns_agent
+from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.native_admins import AdminCaller, load_live_subject, read_stored_admin
@@ -22,6 +23,7 @@ from daimon.core.stores.github_access import (
 )
 from daimon.core.stores.github_access_requests import PERSON_WAIT_ERROR
 from daimon.core.stores.github_connect import (
+    CHANNEL_LIMITED_REPO_MESSAGE,
     PINNED_AGENT_MESSAGE,
     expire_pending_invitation,
     mint_invitation,
@@ -29,6 +31,7 @@ from daimon.core.stores.github_connect import (
     set_invitation_encrypted_token,
 )
 from daimon.core.stores.github_panel_grants import (
+    INVALID_CHANGE_MESSAGE,
     GrantsPanel,
     RepoChoice,
     activate_grants,
@@ -36,6 +39,7 @@ from daimon.core.stores.github_panel_grants import (
     remove_panel_grant,
     stage_panel_grant,
 )
+from daimon.core.stores.github_request_choices import CONNECT_FIRST_TEXT
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.security_audit import append_event
 from daimon.core.web_links import WebLinks
@@ -197,6 +201,8 @@ async def sync_connect_admin(
 _PUBLIC_ERRORS = frozenset(
     {
         "A repo is no longer connected here. Review your choices.",
+        INVALID_CHANGE_MESSAGE,
+        POLICY_UNREADABLE_REFUSAL,
         "Connect the working repo first.",
         "Give this agent read and write access to its working repo first.",
         "Connect the agent's skill repo first.",
@@ -205,9 +211,11 @@ _PUBLIC_ERRORS = frozenset(
         "Select at least one repo.",
         "Only an admin can manage connected repos.",
         "Only an admin can connect GitHub.",
+        CHANNEL_LIMITED_REPO_MESSAGE,
         PINNED_AGENT_MESSAGE,
         SERVER_WIDE_GRANT_MESSAGE,
         PERSON_WAIT_ERROR,
+        CONNECT_FIRST_TEXT,
         "This request couldn't be saved just now. Try the button again.",
     }
 )

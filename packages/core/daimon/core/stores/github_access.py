@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Literal, overload
@@ -262,6 +262,54 @@ def require_projected_grant_budget(
             f"{agent_name} can't take more GitHub repos: its session would need "
             "more than 15 credentials. Remove a repo or an account first."
         )
+
+
+@dataclass(frozen=True)
+class HeldRepo:
+    """What one granted repo counts for toward its agent's limits."""
+
+    installation_id: int
+    writes: bool
+    working: bool
+
+
+async def held_repos(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> dict[int, HeldRepo]:
+    """The repos an agent holds now, by repo id."""
+    held: dict[int, HeldRepo] = {}
+    for grant in await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id):
+        repo = await repo_for_agent(
+            session, tenant_id=tenant_id, repo_id=grant.repo_id, agent_id=agent_id
+        )
+        if repo is not None:
+            writes = grant.ceiling_access == "write" and repo.max_access == "write"
+            held[grant.repo_id] = HeldRepo(repo.installation_id, writes, grant.is_working_repo)
+    return held
+
+
+def with_held_repo(
+    held: Mapping[int, HeldRepo], repo_id: int, repo: HeldRepo
+) -> dict[int, HeldRepo]:
+    """What the agent holds once it is given this repo. It has one working repo: the last chosen."""
+    others = {
+        other_id: replace(other, working=other.working and not repo.working)
+        for other_id, other in held.items()
+    }
+    return {**others, repo_id: repo}
+
+
+def require_held_repos_fit(held: Mapping[int, HeldRepo], *, agent_name: str) -> None:
+    """Refuse a set of repos over an agent's limits, before it is saved or offered."""
+    by_installation: dict[int, set[int]] = {}
+    for repo_id, repo in held.items():
+        by_installation.setdefault(repo.installation_id, set()).add(repo_id)
+    require_projected_grant_budget(
+        by_installation,
+        any_read_only=not all(repo.writes for repo in held.values()),
+        has_working_repo=any(repo.working for repo in held.values()),
+        agent_name=agent_name,
+    )
 
 
 def admissible_grant_rows(
@@ -1091,25 +1139,16 @@ async def stage_grant(
     installation = await session.get(GitHubAppInstallation, authorized.installation_id)
     if not installation_covers_repo(installation, authorized.repo_full_name):
         raise ValueError("GitHub App installation is not active")
-    repo_ids_by_installation: dict[int, set[int]] = {authorized.installation_id: {repo_id}}
-    any_read_only = ceiling_access != "write" or authorized.max_access != "write"
-    has_working_repo = is_working_repo
-    for grant in await list_agent_grants(session, tenant_id=tenant_id, agent_id=agent_id):
-        if grant.repo_id == repo_id:
-            continue
-        other = await repo_for_agent(
-            session, tenant_id=tenant_id, repo_id=grant.repo_id, agent_id=agent_id
-        )
-        if other is not None:
-            repo_ids_by_installation.setdefault(other.installation_id, set()).add(other.repo_id)
-            any_read_only |= grant.ceiling_access != "write" or other.max_access != "write"
-            has_working_repo |= grant.is_working_repo
-    require_projected_grant_budget(
-        repo_ids_by_installation,
-        any_read_only=any_read_only,
-        has_working_repo=has_working_repo,
-        agent_name=agent_name or str(agent_id),
+    held = with_held_repo(
+        await held_repos(session, tenant_id=tenant_id, agent_id=agent_id),
+        repo_id,
+        HeldRepo(
+            authorized.installation_id,
+            writes=ceiling_access == "write" and authorized.max_access == "write",
+            working=is_working_repo,
+        ),
     )
+    require_held_repos_fit(held, agent_name=agent_name or str(agent_id))
     if is_working_repo:
         working = await session.scalars(
             select(AgentGitHubGrant)

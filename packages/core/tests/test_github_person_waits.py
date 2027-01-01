@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from daimon.core._models import Account
 from daimon.core.stores.github_access_requests import (
-    decline_admin_request,
     get_request,
     list_waiting,
     ready_and_continue,
@@ -19,6 +18,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    decline_admin_request,
 )
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.testing.factories import make_account, make_tenant
@@ -153,9 +153,7 @@ async def test_admin_decisions_refuse_person_wait_without_changes(db_session: As
                 db_session, tenant_id=tenant.id, request_id=request.id, account_id=admin_id
             )
     with pytest.raises(ValueError, match="This request isn't waiting for an admin"):
-        await decline_admin_request(
-            db_session, tenant_id=tenant.id, request_id=request.id, expected="open"
-        )
+        await decline_admin_request(db_session, tenant_id=tenant.id, request_id=request.id)
     saved = await get_request(db_session, tenant_id=tenant.id, request_id=request.id)
     assert saved is not None and saved.status == "open" and saved.approved_by_account_id is None
     assert await get_continuation(db_session, idempotency_key=request.id) is None

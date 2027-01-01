@@ -20,8 +20,9 @@ from daimon.adapters.slack.agent_setup import github_requests as slack_cards
 from daimon.core.discord_card import component_text
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
-from daimon.core.stores.github_access_requests import AccessRequest
+from daimon.core.stores.github_access_requests import AccessRequest, grant_wake_key
 from daimon.core.stores.github_links import save_verified_link
+from daimon.core.stores.task_continuations import record_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_account, make_platform_principal
 from sqlalchemy import text
@@ -31,6 +32,10 @@ from .test_card_gates import world as world
 
 CARD, OWN_CARD, SAM = "9050", "9001", "89"
 GONE = "This request is unavailable."
+UNREADABLE = (
+    "The access settings here could not be read, so nothing was changed. "
+    "Ask an admin to check them."
+)
 
 both = pytest.mark.parametrize("world", ["discord", "slack"], indirect=True)
 
@@ -188,6 +193,14 @@ async def _press_discord(w: World, button: Button, by: str) -> Screen:
     return Screen(words.removeprefix("### ").splitlines(), _buttons(components))
 
 
+def _only_the_presser_reads_it(w: World) -> None:
+    """After a refused press, nobody else's card changes: not Maya's, and not the shared one.
+
+    `shown` has each message sent or edited on Discord; `tried` has every call to Slack."""
+    assert w.shown == []
+    assert w.tried == (["views.update"] if w.platform == "slack" else [])
+
+
 def _cancel(w: World, request: AccessRequest) -> Button:
     """The Cancel request button of Maya's own card."""
     if w.platform == "discord":
@@ -242,6 +255,7 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
     assert (before["approved_by_account_id"] is not None) == first.startswith("approves")
 
     assert await press(world, request, sams.button("Decline"), by=SAM) == Screen([GONE])
+    _only_the_presser_reads_it(world)
     assert await _row(world) == before
     async with world.sessions() as session:
         counts = [
@@ -250,3 +264,112 @@ async def test_an_old_decline_changes_nothing_once_the_request_is_over(
         ]
     granted = [1, 1] if first.startswith("approves") else [0, 0]
     assert counts == granted, "the grant and its queued work"
+
+
+@both
+async def test_a_press_on_a_request_that_the_release_before_queued_is_refused(world: World) -> None:
+    """Its approver's account is erased since, so only the queued work tells that it is over.
+
+    The work is there before the review opens, and the review still offers the buttons. So this
+    proves what a press does, and not what a review offers."""
+    request = await _saved(world)
+    async with world.sessions.begin() as session:
+        await record_continuation(
+            session, tenant_id=world.tenant_id, platform=request.platform,
+            parent_channel_id=request.parent_channel_id, thread_id=request.thread_id,
+            requester_account_id=request.requester_account_id, requester_external_user_id=MAYA,
+            target_ma_agent_id=request.ma_agent_id, target_name=request.agent_name,
+            reason="github_access_ready", idempotency_key=grant_wake_key(request.id),
+            requested_work="Fix the footer",
+        )  # fmt: skip
+    shown = await review(world, request)
+    before = await _row(world)
+
+    assert await press(world, request, shown.button("Approve")) == Screen([GONE])
+    _only_the_presser_reads_it(world)
+    after = await _row(world)
+    assert after["status"] == "ready"
+    assert {name for name in after if after[name] != before[name]} == {"status", "updated_at"}
+    assert await review(world, request) == Screen([GONE])
+    for label in ("Decline", "Connect and add"):
+        assert await press(world, request, shown.button(label)) == Screen([GONE])
+        _only_the_presser_reads_it(world)
+    assert await _row(world) == after
+    async with world.sessions() as session:
+        counts = [
+            await session.scalar(text(f"SELECT count(*) FROM {table}"))
+            for table in ("agent_github_grants", "task_continuations")
+        ]
+    assert counts == [0, 1], "no repo is added, and the work is not queued again"
+
+
+@both
+async def test_another_admin_can_decline_while_github_confirmation_is_awaited(world: World) -> None:
+    """Ada opened GitHub, so she is the approver, but nothing is added before GitHub confirms."""
+    request = await _saved(world, repo="acme/new")
+    await _second_admin(world)
+    adas = await review(world, request)
+    await press(world, request, adas.button("Connect and add"))
+    waiting = await _row(world)
+    assert waiting["status"] == "waiting_github"
+    assert waiting["approved_by_account_id"] == world.accounts[ADMIN]
+
+    sams = await review(world, request, by=SAM)
+    assert await press(world, request, sams.button("Decline"), by=SAM) == Screen(["Declined."])
+    after = await _row(world)
+    assert after["status"] == "declined"
+    assert after["approved_by_account_id"] == world.accounts[ADMIN]
+    assert {name for name in after if after[name] != waiting[name]} == {"status", "updated_at"}
+
+
+@both
+@pytest.mark.parametrize(
+    ("label", "repo"), [("Approve", "acme/site"), ("Connect and add", "acme/new")]
+)
+async def test_another_approval_is_refused_while_github_confirmation_is_awaited(
+    world: World, label: str, repo: str
+) -> None:
+    request = await _saved(world, repo=repo)
+    await _second_admin(world)
+    sams = await review(world, request, by=SAM)
+    await _sql(
+        world,
+        "UPDATE github_access_requests SET status = 'waiting_github', "
+        f"approved_by_account_id = '{world.accounts[ADMIN]}'",
+    )
+    waiting = await _row(world)
+
+    assert await press(world, request, sams.button(label), by=SAM) == Screen([GONE])
+    _only_the_presser_reads_it(world)
+    assert await _row(world) == waiting
+
+
+# --- access settings that can't be read ----------------------------------------------------------
+
+BROKEN = """
+    INSERT INTO tenant_access_policies (tenant_id, policy)
+    SELECT tenant_id, '{"agent_rules": "broken"}' FROM github_access_requests
+"""
+
+
+@both
+@pytest.mark.parametrize(
+    ("label", "repo", "said", "status"),
+    [
+        ("Approve", "acme/site", UNREADABLE, "open"),
+        ("Connect and add", "acme/new", UNREADABLE, "open"),
+        ("Decline", "acme/site", "Declined.", "declined"),
+    ],
+)
+async def test_unreadable_access_settings_stop_only_what_would_add_a_repo(
+    world: World, label: str, repo: str, said: str, status: str
+) -> None:
+    request = await _saved(world, repo=repo)
+    shown = await review(world, request)
+    await _sql(world, BROKEN)
+    before = await _row(world)
+
+    assert await press(world, request, shown.button(label)) == Screen([said])
+    after = await _row(world)
+    assert after["status"] == status
+    assert (after == before) is (status == "open")

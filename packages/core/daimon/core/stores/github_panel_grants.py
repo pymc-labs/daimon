@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -22,6 +23,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Access = Literal["none", "read", "write"]
+
+INVALID_CHANGE_MESSAGE = "A change waiting to be saved can't be used. Review your choices."
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,80 @@ async def load_grants_panel(
     )
 
 
+@dataclass(frozen=True)
+class GrantChange:
+    """One step of saving an agent's waiting changes: give it a repo, or take one away."""
+
+    repo_id: int
+    remove: bool = False
+    working: bool = False
+
+
+async def planned_changes(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    agent_name: str,
+    adding: Sequence[RepoChoice] = (),
+) -> tuple[GrantChange, ...]:
+    """What saving the agent's waiting changes does, in order. Raises what would stop it.
+
+    `activate_grants` saves exactly these steps. An admin's review asks the same with the repos
+    the decision would stage first in `adding`, each read and write. Writes nothing.
+    """
+    await require_app_eligible_agent(
+        session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
+    )
+    drafts = {
+        draft.repo_id: draft
+        for draft in await session.scalars(
+            select(AgentGitHubGrantDraft).where(
+                AgentGitHubGrantDraft.tenant_id == tenant_id,
+                AgentGitHubGrantDraft.agent_id == agent_id,
+            )
+        )
+    }
+    added = {repo.repo_id: repo for repo in adding}
+    held = await github_access.held_repos(session, tenant_id=tenant_id, agent_id=agent_id)
+    changes: list[GrantChange] = []
+    for repo_id in sorted({*drafts, *added}):
+        if repo_id in added:
+            writes, working = True, added[repo_id].working
+        else:
+            draft = drafts[repo_id]
+            if draft.operation == "remove":
+                held.pop(repo_id, None)
+                changes.append(GrantChange(repo_id, remove=True))
+                continue
+            if draft.baseline_access not in (
+                "none",
+                "read",
+                "write",
+            ) or draft.ceiling_access not in ("read", "write"):
+                raise ValueError(INVALID_CHANGE_MESSAGE)
+            writes, working = False, draft.is_working_repo
+        repo = await github_access.repo_for_agent(
+            session, tenant_id=tenant_id, repo_id=repo_id, agent_id=agent_id
+        )
+        if (
+            repo is None
+            or repo.status != "active"
+            or not installation_covers_repo(
+                await session.get(GitHubAppInstallation, repo.installation_id),
+                repo.repo_full_name,
+            )
+        ):
+            raise ValueError("A repo is no longer connected here. Review your choices.")
+        given = github_access.HeldRepo(
+            repo.installation_id, writes=writes or repo.max_access == "write", working=working
+        )
+        held = github_access.with_held_repo(held, repo_id, given)
+        github_access.require_held_repos_fit(held, agent_name=agent_name)
+        changes.append(GrantChange(repo_id, working=working))
+    return tuple(changes)
+
+
 async def stage_panel_grant(
     session: AsyncSession,
     *,
@@ -240,61 +317,43 @@ async def activate_grants(
 ) -> bool:
     """Apply the panel's draft changes to live App grants."""
     await acquire_github_locks(session, tenant_id=tenant_id, workspace="share", grants=True)
-    await require_app_eligible_agent(
+    waiting = select(AgentGitHubGrantDraft).where(
+        AgentGitHubGrantDraft.tenant_id == tenant_id,
+        AgentGitHubGrantDraft.agent_id == agent_id,
+    )
+    draft_ids = frozenset(draft.repo_id for draft in await session.scalars(waiting))
+    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=draft_ids)
+    await session.scalars(waiting.with_for_update().execution_options(populate_existing=True))
+    changes = await planned_changes(
         session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent_name
     )
-    draft_ids = set(
-        await session.scalars(
-            select(AgentGitHubGrantDraft.repo_id).where(
-                AgentGitHubGrantDraft.tenant_id == tenant_id,
-                AgentGitHubGrantDraft.agent_id == agent_id,
-            )
-        )
-    )
-    await acquire_github_locks(session, tenant_id=tenant_id, repository_ids=frozenset(draft_ids))
-    drafts = list(
-        await session.scalars(
-            select(AgentGitHubGrantDraft)
-            .where(
-                AgentGitHubGrantDraft.tenant_id == tenant_id,
-                AgentGitHubGrantDraft.agent_id == agent_id,
-            )
-            .with_for_update()
-        )
-    )
-    for draft in sorted(drafts, key=lambda item: item.repo_id):
-        if draft.operation == "remove":
+    for change in changes:
+        if change.remove:
             await github_access.remove_grant(
                 session,
                 tenant_id=tenant_id,
                 agent_id=agent_id,
-                repo_id=draft.repo_id,
+                repo_id=change.repo_id,
                 changed_by_account_id=account_id,
             )
         else:
-            if draft.baseline_access not in (
-                "none",
-                "read",
-                "write",
-            ) or draft.ceiling_access not in ("read", "write"):
-                raise ValueError("Staged access is invalid.")
             await github_access.stage_grant(
                 session,
                 tenant_id=tenant_id,
                 agent_id=agent_id,
-                repo_id=draft.repo_id,
+                repo_id=change.repo_id,
                 baseline_access="write",
                 ceiling_access="write",
                 granted_by_account_id=account_id,
-                is_working_repo=draft.is_working_repo,
+                is_working_repo=change.working,
                 agent_name=agent_name,
                 repo_lock_held=True,
             )
-    if drafts:
+    if changes:
         await session.execute(
             delete(AgentGitHubGrantDraft).where(
                 AgentGitHubGrantDraft.tenant_id == tenant_id,
                 AgentGitHubGrantDraft.agent_id == agent_id,
             )
         )
-    return bool(drafts)
+    return bool(changes)

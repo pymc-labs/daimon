@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -165,7 +165,14 @@ class Scene:
     sessions: Sessions
     tenant_id: uuid.UUID
     admin_id: uuid.UUID
+    second_admin_id: uuid.UUID
     request: AccessRequest
+
+    def who(self, account_id: uuid.UUID | None) -> str | None:
+        """Names a saved approver. Any account but the two admins is an error."""
+        return {None: None, self.admin_id: "admin", self.second_admin_id: "second admin"}[
+            account_id
+        ]
 
     async def left(self) -> dict[str, object]:
         async with self.sessions() as session:
@@ -184,7 +191,7 @@ class Scene:
             "grants": len(grants),
             "drafts": len(drafts),
             "status": row.status,
-            "approver": "admin" if row.approved_by_account_id == self.admin_id else None,
+            "approver": self.who(row.approved_by_account_id),
             "continuations": len(work),
             "audit": sorted(audit),
         }
@@ -202,7 +209,8 @@ async def scene(
         tenant = await make_tenant(session, platform="discord")
         asker = await make_account(session, tenant=tenant)
         admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
-        session.add(admin)
+        second_admin = Account(id=uuid.uuid4(), tenant_id=tenant.id, role="admin")
+        session.add_all([admin, second_admin])
         await session.flush()
         if mode == "on":
             await set_feature_value(
@@ -267,7 +275,7 @@ async def scene(
             waits_for=waits_for,
         )
     clock.at = request.expires_at - timedelta(seconds=1)
-    return Scene(sessions, tenant.id, admin.id, request)
+    return Scene(sessions, tenant.id, admin.id, second_admin.id, request)
 
 
 def expire(clock: Clock, made: Scene) -> Callable[[], None]:
@@ -412,6 +420,100 @@ async def test_an_approval_decides_on_the_time_its_caller_gives(
     assert await made.left() == (UNTOUCHED if late else in_time)
 
 
+@pytest.mark.parametrize("approve", [approve_connected_request, approve_connection_request])
+@pytest.mark.parametrize(
+    ("change", "answers", "saved"),
+    [
+        (
+            "UPDATE github_access_requests SET status = 'cancelled'",
+            (False, False),
+            (("cancelled", None), ("cancelled", None)),
+        ),
+        (
+            "UPDATE github_access_requests SET approved_by_account_id = '{second_admin}'",
+            (False, False),
+            (("ready", "second admin"), ("ready", "second admin")),
+        ),
+        (
+            "UPDATE github_app_installations SET suspended_at = now()",
+            ("Connect the repo first.", True),
+            (("open", None), ("waiting_github", "admin")),
+        ),
+    ],
+    ids=["cancelled", "approved", "disconnected"],
+)
+async def test_an_approval_decides_on_what_changed_while_it_waited(
+    committing_sessionmaker: Sessions,
+    db_committing_engine: AsyncEngine,
+    clock: Clock,
+    approve: Callable[..., Awaitable[bool]],
+    change: str,
+    answers: tuple[bool | str, bool | str],
+    saved: tuple[tuple[str, str | None], tuple[str, str | None]],
+) -> None:
+    made = await scene(committing_sessionmaker, clock)
+
+    async def hold(session: AsyncSession) -> None:
+        await session.execute(text("SELECT id FROM github_access_requests FOR UPDATE"))
+        await session.execute(text(change.format(second_admin=made.second_admin_id)))
+
+    async def waiter() -> bool | str:
+        try:
+            return await approving(made, approve)()
+        except ValueError as error:
+            return str(error)
+
+    answer = await after_wait(
+        committing_sessionmaker,
+        db_committing_engine,
+        hold=hold,
+        waiter=waiter,
+        during=lambda: None,
+        expect="FROM github_access_requests",
+    )
+    connecting = approve is approve_connection_request
+    assert answer == answers[connecting]
+    left = await made.left()
+    assert (left["grants"], left["continuations"]) == (0, 0)
+    assert (left["status"], left["approver"]) == saved[connecting]
+    expected = answers[connecting]
+    assert left["audit"] == (
+        ["admin approved waiting GitHub connection"] if expected is True else []
+    )
+
+
+@pytest.mark.parametrize("approve", [approve_connected_request, approve_connection_request])
+async def test_of_two_admins_who_decide_at_once_the_first_is_the_approver(
+    committing_sessionmaker: Sessions,
+    db_committing_engine: AsyncEngine,
+    clock: Clock,
+    approve: Callable[..., Awaitable[bool]],
+) -> None:
+    made = await scene(committing_sessionmaker, clock)
+
+    async def second_admin_approves(session: AsyncSession) -> None:
+        assert await approve_connected_request(
+            session,
+            tenant_id=made.tenant_id,
+            request_id=made.request.id,
+            account_id=made.second_admin_id,
+        )
+
+    approved = await after_wait(
+        committing_sessionmaker,
+        db_committing_engine,
+        hold=second_admin_approves,
+        waiter=approving(made, approve),
+        during=lambda: None,
+        expect="pg_advisory_xact_lock",
+    )
+    assert approved is False
+    assert await made.left() == {**APPROVED, "approver": "second admin"}
+    async with made.sessions() as session:
+        saved = await session.scalar(select(GitHubAccessRequest.approved_by_account_id))
+    assert saved == made.second_admin_id != made.admin_id
+
+
 # ---- a direct message whose repo an admin added ---------------------------
 
 
@@ -543,7 +645,7 @@ async def test_a_request_that_cannot_move_on_rolls_its_grant_back(
     cancelling = async_sessionmaker(
         db_committing_engine, class_=_CancelsAfterStaging, expire_on_commit=False
     )
-    broken = Scene(cancelling, made.tenant_id, made.admin_id, made.request)
+    broken = replace(made, sessions=cancelling)
     with pytest.raises(RequestTransitionRefused):
         if entry == "finish":
             await finishing(broken)()
