@@ -84,6 +84,7 @@ from daimon.testing.factories import (
 )
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
+from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -1486,27 +1487,31 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
 
 async def next_turn(dm: Dm) -> None:
     """The turn that asked is over, and another one runs in the same conversation."""
-    now = datetime.now(UTC)
     async with dm.runtime.session_factory.begin() as session:
-        place = await session.execute(
-            text("SELECT tenant_id, account_id, platform FROM turn_origins WHERE id = :id"),
-            {"id": dm.origin.id},
-        )
-        tenant_id, account_id, platform = place.one()
-        over = await get_active_origin(
-            session, origin_id=dm.origin.id, tenant_id=tenant_id, account_id=account_id,
-            platform=platform, now=now,
-        )  # fmt: skip
-        assert over is not None
-        await delete_origin(session, origin_id=over.id)
-        dm.origin = await create_origin(
-            session, tenant_id=over.tenant_id, account_id=over.account_id,
-            platform=over.platform, parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
-            responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
-            configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
-            expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
-            shared_channel=False, chat_session_id=over.chat_session_id,
-        )  # fmt: skip
+        await end_turn_and_begin_next(dm, session)
+
+
+async def end_turn_and_begin_next(dm: Dm, session: AsyncSession) -> None:
+    now = datetime.now(UTC)
+    place = await session.execute(
+        text("SELECT tenant_id, account_id, platform FROM turn_origins WHERE id = :id"),
+        {"id": dm.origin.id},
+    )
+    tenant_id, account_id, platform = place.one()
+    over = await get_active_origin(
+        session, origin_id=dm.origin.id, tenant_id=tenant_id, account_id=account_id,
+        platform=platform, now=now,
+    )  # fmt: skip
+    assert over is not None
+    await delete_origin(session, origin_id=over.id)
+    dm.origin = await create_origin(
+        session, tenant_id=over.tenant_id, account_id=over.account_id,
+        platform=over.platform, parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
+        responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
+        configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
+        expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
+        shared_channel=False, chat_session_id=over.chat_session_id,
+    )  # fmt: skip
 
 
 WORK = "Fix the footer of the site"
@@ -1662,6 +1667,50 @@ async def saved_work(dm: Dm) -> dict[uuid.UUID | None, tuple[str | None, str]]:
         return {turn: (work, status) for turn, work, status in rows}
 
 
+@pytest.mark.parametrize(
+    ("mode", "granted"),
+    [("off", False), ("off", True), ("on", False), ("on", True)],
+    ids=["off, asks", "off, has access", "on, asks", "on, has access"],
+)
+async def test_a_call_that_outlives_its_turn_leaves_the_newer_turns_request_alone(
+    person_dm: Dm, mode: str, granted: bool
+) -> None:
+    """The footer's call waits for a lock. Its turn ends, and the next one asks for the header."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    await connect(dm, granted=granted)
+    await maya_reaches(dm, 701, "write")
+    async with dm.runtime.session_factory.begin() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"github-tenant-grants:{dm.auth.tenant_id}"},
+        )
+        late = asyncio.create_task(dm.ask())
+        try:
+            await until_waiting(dm, holder, late)
+            # The newer turn's call had the lock first.
+            await end_turn_and_begin_next(dm, holder)
+            await request_access(
+                holder, tenant_id=dm.auth.tenant_id, platform="discord",
+                requester_account_id=dm.auth.account_id, requester_platform_user_id="42",
+                parent_channel_id=dm.origin.parent_channel_id,
+                thread_id=dm.origin.thread_id, agent_id=_agent_id(dm),
+                ma_agent_id=dm.origin.responder_ma_agent_id, agent_name="Researcher",
+                repo_name=SITE, requested_work=HEADER, is_admin=False,
+                waits_for="person" if granted else None, turn_origin_id=dm.origin.id,
+            )  # fmt: skip
+        except BaseException:
+            late.cancel()
+            await asyncio.gather(late, return_exceptions=True)
+            raise
+    async with hang_limit("the call of the turn that ended"):
+        with pytest.raises(ToolError, match="^That reply has ended, so nothing was asked"):
+            await late
+    assert await saved_work(dm) == {dm.origin.id: (HEADER, "open")}
+    assert dm.cards == {} and await queued_work(dm) == {}
+
+
 @pytest.mark.parametrize("linked", [False, True], ids=["signed out", "signed in"])
 async def test_a_later_turns_other_work_in_the_repo_is_not_taken_for_a_repeat(
     person_dm: Dm, linked: bool
@@ -1732,6 +1781,46 @@ async def granted_in_the_server(dm: Dm) -> uuid.UUID:
 
 async def scheduled_pass(dm: Dm) -> None:
     await resume_github_requests(dm.runtime.session_factory, dm.runtime.settings, None)
+
+
+async def other_repo_too(dm: Dm) -> None:
+    """The agent and Maya get write in a second repo of the same GitHub account."""
+    async with dm.runtime.session_factory.begin() as session:
+        await github_app_installations.upsert(
+            session, installation_id=701, account_login="acme", repo_full_names=[SITE, "acme/other"]
+        )
+        await make_tenant_github_repo(
+            session, tenant_id=dm.auth.tenant_id, repo_id=702, full_name="acme/other",
+            installation_id=701,
+        )  # fmt: skip
+        await make_agent_github_grant(
+            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=702
+        )
+    await maya_reaches(dm, 702, "write")
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize("pass_first", [True, False], ids=["the pass first", "the call first"])
+async def test_two_repos_granted_during_a_turn_start_its_saved_work_once(
+    person_dm: Dm, mode: str, pass_first: bool
+) -> None:
+    """Maya's change needs two repos. An admin gives the agent both in the server."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    assert (await dm.ask(work=WORK)).status in ("waiting", "no_admin")
+    await granted_in_the_server(dm)
+    await maya_reaches(dm, 701, "write")
+    await other_repo_too(dm)
+    if pass_first:
+        await scheduled_pass(dm)
+
+    second = await dm.ask(repo="acme/other", work=HEADER)
+
+    assert second.status == "ready"
+    await scheduled_pass(dm)
+    assert await saved_work(dm) == {dm.origin.id: (WORK, "ready")}
+    assert await run_queue(dm) == [WORK] and await run_queue(dm) == []
 
 
 async def set_mode(dm: Dm, mode: str) -> None:

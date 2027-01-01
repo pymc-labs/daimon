@@ -118,8 +118,8 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     """Go on with each request in a direct message whose repo an admin has added since.
 
     No admin is asked there, so none answers its card: they add the repo in the server. This
-    grants nothing. Only a grant newer than the request counts, so an agent that asks again with
-    the repo already granted is not woken over and over.
+    grants nothing. Only access newer than the request counts (`access_start`), so an agent that
+    asks again with the repo already granted is not woken over and over.
     """
     eligible = (
         GitHubAccessRequest.thread_id.startswith(DM_SCOPE_PREFIX),
@@ -169,7 +169,7 @@ async def _new_grant_by(session: AsyncSession, request: GitHubAccessRequest) -> 
     added = [granted.get(name.casefold()) for name in request.repo_names]
     if None in added:
         return None
-    return next((grant.granted_by_account_id for grant in added if grant is not None), None)
+    return next((start.by_account_id for start in added if start is not None), None)
 
 
 @dataclass(frozen=True)
