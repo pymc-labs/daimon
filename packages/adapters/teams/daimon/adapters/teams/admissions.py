@@ -15,7 +15,7 @@ is said before its write succeeds: on a database error the chat hears nothing.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -23,12 +23,14 @@ import structlog
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.core.stores.domain import TeamsMessageAdmissionRow
 from daimon.core.stores.teams_message_admissions import (
+    TakeOverStopped,
     claim_teams_message,
     finish_teams_messages,
     list_unhandled_teams_messages,
     mark_restart_notice,
     prune_teams_messages,
     reclaim_teams_messages,
+    record_settled_teams_message,
 )
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -78,11 +80,17 @@ class Reclaimed:
 
 @dataclass(frozen=True)
 class TeamsAdmissions:
-    """The admission gate for one process: its tenant and its owner key."""
+    """The admission gate for one process: its tenant and its owner key.
+
+    `lost` says that it may be cut off before it answers, so it begins nothing; `stopping`,
+    that or an ordinary shutdown, so it takes no message over from a dead process.
+    """
 
     sessionmaker: async_sessionmaker[AsyncSession]
     tenant_id: uuid.UUID
     owner_key: int
+    lost: Callable[[], bool] = lambda: False
+    stopping: Callable[[], bool] = lambda: False
 
     async def claim(self, inbound: TeamsInbound, *, now: datetime) -> bool:
         """Admit `inbound` once; one that may start a turn keeps its content for a replay.
@@ -93,23 +101,45 @@ class TeamsAdmissions:
         message: dict[str, JsonValue] | None = (
             _INBOUND.dump_python(inbound, mode="json") if asks else None
         )
-        async with self.sessionmaker.begin() as session:
-            return await claim_teams_message(
-                session,
-                tenant_id=self.tenant_id,
-                channel_id=admission_channel(inbound.conversation_id),
-                message_id=inbound.activity_id,
-                conversation_id=inbound.conversation_id,
-                owner_key=self.owner_key,
-                sent_at=_sent_at(inbound, now),
-                user_id=inbound.user_id,
-                message=message,
-            )
+        try:
+            async with self.sessionmaker.begin() as session:
+                return await claim_teams_message(
+                    session,
+                    tenant_id=self.tenant_id,
+                    channel_id=admission_channel(inbound.conversation_id),
+                    message_id=inbound.activity_id,
+                    conversation_id=inbound.conversation_id,
+                    owner_key=self.owner_key,
+                    sent_at=_sent_at(inbound, now),
+                    user_id=inbound.user_id,
+                    message=message,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return False
 
     async def claim_receipt(self, conversation_id: str, message_id: str, *, now: datetime) -> bool:
-        """Admit a message answered at once (a refusal): handled from the start."""
+        """Permission to answer a message at once (a refusal), asked before the answer is
+        sent; handled from the start. After the answer it is `record_settled`."""
+        try:
+            async with self.sessionmaker.begin() as session:
+                return await claim_teams_message(
+                    session,
+                    tenant_id=self.tenant_id,
+                    channel_id=admission_channel(conversation_id),
+                    message_id=message_id,
+                    conversation_id=conversation_id,
+                    owner_key=self.owner_key,
+                    sent_at=now,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return False
+
+    async def record_settled(self, conversation_id: str, message_id: str, *, now: datetime) -> None:
+        """Keep a receipt for a message already answered, even once this process counts as dead."""
         async with self.sessionmaker.begin() as session:
-            return await claim_teams_message(
+            await record_settled_teams_message(
                 session,
                 tenant_id=self.tenant_id,
                 channel_id=admission_channel(conversation_id),
@@ -119,10 +149,14 @@ class TeamsAdmissions:
                 sent_at=now,
             )
 
-    async def finish(self, items: Sequence[TeamsInbound]) -> list[TeamsInbound]:
+    async def finish(
+        self, items: Sequence[TeamsInbound], *, answered: bool = False
+    ) -> list[TeamsInbound]:
         """The fence before a turn or an answer, one transaction for one chat's batch.
 
-        Returns the items this process may act on; one another process has is left out.
+        Returns the items this process may act on; one another process has is left out, and
+        so is one that waits for the next process because this one is lost. `answered` ones,
+        which a running reply took or a notice spoke for, are closed all the same.
         """
         async with self.sessionmaker.begin() as session:
             held = await finish_teams_messages(
@@ -131,6 +165,8 @@ class TeamsAdmissions:
                 channel_id=admission_channel(items[0].conversation_id),
                 message_ids=[i for item in items for i in item.message_ids],
                 owner_key=self.owner_key,
+                answered=answered,
+                lost=self.lost,
             )
         return [item for item in items if held.issuperset(item.message_ids)]
 
@@ -163,20 +199,25 @@ class TeamsAdmissions:
             )
 
     async def reclaim(self, *, now: datetime) -> Reclaimed:
-        """Take what dead processes left; stale rows are already handled when returned."""
-        async with self.sessionmaker.begin() as session:
-            rows = await reclaim_teams_messages(
-                session,
-                tenant_id=self.tenant_id,
-                owner_key=self.owner_key,
-                replay_after=now - REPLAY_MAX_AGE,
-                horizon=now - ADMISSION_HORIZON,
-            )
+        """Take what dead processes left, or nothing once this process counts as dead itself;
+        stale rows are already handled when returned."""
+        try:
+            async with self.sessionmaker.begin() as session:
+                rows = await reclaim_teams_messages(
+                    session,
+                    tenant_id=self.tenant_id,
+                    owner_key=self.owner_key,
+                    replay_after=now - REPLAY_MAX_AGE,
+                    horizon=now - ADMISSION_HORIZON,
+                    stopping=self.stopping,
+                )
+        except TakeOverStopped:
+            return Reclaimed()
         replay: list[TeamsInbound] = []
         for row in rows.replay:
             inbound = self._decode(row)
             if inbound is None:
-                await self._drop(row)  # unreadable: never retried
+                await self._drop(row)
             else:
                 replay.append(inbound)
         stale = [inbound for row in rows.stale if (inbound := self._decode(row)) is not None]
@@ -207,4 +248,5 @@ class TeamsAdmissions:
                 channel_id=row.channel_id,
                 message_ids=[row.message_id],
                 owner_key=self.owner_key,
+                lost=self.lost,
             )

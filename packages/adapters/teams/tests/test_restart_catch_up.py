@@ -29,6 +29,7 @@ from daimon.core.stores.teams_channel_subscriptions import insert_teams_channel_
 from daimon.core.stores.teams_message_admissions import forget_teams_messages_for_user
 from daimon.core.teams_graph import GraphClient, GraphMessage
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.teams_claims import end_process, start_process
 from microsoft_teams.api import MessageActivity
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -316,7 +317,8 @@ async def test_a_message_already_admitted_is_not_run_again(
     await predecessor.bot_framework(make_group_activity(activity_id="1700000000030"))
     assert len(predecessor.paths) == 3, "Bot Framework delivered all three before the restart"
 
-    # The predecessor exited with the three unhandled: its rows are the successor's to replay.
+    # It exits with the three unhandled: its rows are the successor's to replay.
+    await end_process(db_session_factory, predecessor.app.runtime.owner_key)
     boot = Boot(db_session_factory, graph)
     await boot.boot()
     assert sorted(i.activity_id for _, i in boot.paths) == sorted([root, "1700000000030"]), (
@@ -338,10 +340,14 @@ async def test_a_message_handled_before_the_restart_is_not_run_again(
     assert boot.paths == [] and graph.read(CHANNEL_ID), "read, found admitted, and run nothing"
 
 
+@pytest.mark.parametrize("counts_as_dead", [False, True])
 async def test_an_ask_answer_is_never_run_as_a_turn(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    counts_as_dead: bool,
 ) -> None:
-    """One answered live before the restart and one sent in the gap: neither is a turn."""
+    """One answered live before the restart and one sent in the gap: neither is a turn, even
+    when the process that settled the first no longer counts as alive to record it."""
     graph = FakeGraph()
     root, live_answer, gap_answer = "1700000000010", "1700000000011", "1700000000012"
     graph.channels[CHANNEL_ID] = [_graph(root, 3, "<p>Approve?</p>", sender=BOT)]
@@ -359,6 +365,10 @@ async def test_an_ask_answer_is_never_run_as_a_turn(
     monkeypatch.setattr(workflow_asks, "claim_inbound", claim_inbound)
     await _admitted_before(db_session_factory, CHANNEL_ID)
     live = Boot(db_session_factory, graph)
+    if counts_as_dead:
+        async with db_session_factory.begin() as session:
+            await start_process(session, live.app.runtime.owner_key)
+        await end_process(db_session_factory, live.app.runtime.owner_key)
     thread = f"{CHANNEL_ID};messageid={root}"
     await live.bot_framework(make_channel_activity(conversation_id=thread, activity_id=live_answer))
     open_answers.discard(live_answer)  # its ask is decided: no open ask knows it now

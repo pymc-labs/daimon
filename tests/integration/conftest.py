@@ -19,6 +19,9 @@ from daimon.testing.db import db_session as db_session
 from daimon.testing.db import db_session_factory as db_session_factory
 from daimon.testing.factories import make_tenant
 from daimon.testing.pytest_plugin import plain_cards as plain_cards
+from daimon.testing.teams_claims import (
+    teams_apps_register as teams_apps_register,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 

@@ -23,6 +23,7 @@ from daimon.core.stores.domain import FeatureTarget, TeamsChannelSubscriptionRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.teams_graph import GraphMessage
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.teams_claims import end_process
 from microsoft_teams.api import MessageActivity
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -317,6 +318,7 @@ async def test_while_draining_a_message_is_held_and_the_next_boot_runs_it_once(
     await draining.graph(chatter)
     assert draining.paths == [], "nothing runs while draining"
     assert [shown_text(a) for _, a, _ in sender.sent] == [HOLDING], "the asker is told it is held"
+    await end_process(db_session_factory, draining.teams.runtime.owner_key)
 
     successor = Routed(_app(db_session_factory))
     await successor.boot()
