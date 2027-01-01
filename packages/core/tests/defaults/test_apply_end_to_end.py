@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 import re
+import shutil
+import zipfile
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -15,15 +18,12 @@ from anthropic.types.beta import (
 )
 from daimon.core.config import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults import apply_defaults
-from daimon.core.defaults.metadata import (
-    tenant_scoped_display_title,
-)
 from daimon.core.defaults.report import Action
 from daimon.core.errors import DefaultsError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import door_settings
-from mux.testing.drivers.anthropic.ma import MARouter, json_body, list_response
+from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -274,8 +274,11 @@ async def test_apply_hard_fails_when_agent_references_unknown_skill(
     # Validation (step 3) fires before any network call; router can be empty.
     client = build_fake_anthropic_http(MARouter().dispatch)
 
-    with pytest.raises(DefaultsError, match="unknown skill"):
+    with pytest.raises(DefaultsError, match="unknown skill 'missing'") as refused:
         await _apply_defaults(db_session_factory, client, tmp_path)
+
+    assert "restore skills/missing/SKILL.md" in str(refused.value)
+    assert "drop the skill from the agent file" in str(refused.value)
 
 
 async def test_apply_dry_run_reports_actions_without_writes(
@@ -428,162 +431,128 @@ async def test_apply_reports_failed_with_scrubbed_error_when_reconcile_raises_ty
     assert matching[0].get("exc_info") is True, "unexpected exceptions must log with traceback"
 
 
-async def test_apply_sweeps_previously_seeded_brainstorming_skill(
-    tmp_path: Path, db_session_factory: async_sessionmaker[AsyncSession]
+@pytest.mark.parametrize("holder", ["published workflow", "self-hosted agent record"])
+async def test_a_skill_that_leaves_the_defaults_stays_in_the_library(
+    tmp_path: Path, db_session_factory: async_sessionmaker[AsyncSession], holder: str
 ) -> None:
-    """Migration path: a workspace that previously ran `defaults apply` with
-    the seeded brainstorming skill must, on the next apply against the new
-    skill-less tree, UPDATE the daimon agent with skills=[] and sweep the
-    orphaned brainstorming skill (MA delete)."""
-    _write_tree(tmp_path)  # skill-less tree
-
-    from daimon.core.defaults.provisioning import provision_tenant
+    """An upgrade never deletes a skill: these two hold one where no agent list shows it."""
+    from daimon.core import mux_compat
+    from daimon.core.defaults.owned import owned_scope
+    from daimon.core.defaults.provisioning import verify_tenant_defaults
+    from daimon.core.defaults.report import classify_verification
     from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.stores import workflows
+    from daimon.testing.factories import make_account, make_tenant
+    from mux.contracts.ids import ModelRef, SkillRef
+    from mux.contracts.resources import AgentSpec
 
-    await provision_tenant(db_session_factory, platform="cli", workspace_id="local")
-    tenant_id = derive_tenant_uuid(platform="cli", workspace_id="local")
+    skills: list[dict[str, Any]] = []
+    versions: list[str] = []
+    router = MARouter()
+    router.add("GET", r"/v1/skills", lambda _r, _m: list_response(list(skills)))
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
+    router.add("GET", r"/v1/environments", lambda _r, _m: list_response([]))
 
-    tenant_id_str = str(tenant_id)
-    brainstorming_title = tenant_scoped_display_title(tenant_id=tenant_id, name="brainstorming")
+    def create_skill(request: httpx.Request, _m: object) -> httpx.Response:
+        title = re.search(rb'name="display_title"\r\n\r\n([^\r]+)', request.content)
+        assert title is not None
+        skills.append(
+            skill_listed(id="sk_a", display_title=title[1].decode()).model_dump(mode="json")
+        )
+        versions.append("1")
+        return httpx.Response(200, json=skills[-1])
 
-    existing_skill = skill_listed(id="sk_old", display_title=brainstorming_title).model_dump(
-        mode="json"
-    )
-    existing_agent = ma_agent(
-        id="ag_old",
-        name="daimon",
-        model=_AGENT_MODEL,
-        tenant_id=tenant_id_str,
-        created_at=_CREATED_AT,
-    ).model_dump(mode="json")
+    def version_row(version: str) -> dict[str, str]:
+        texts = {"name": "a", "description": "t", "directory": "a", "skill_id": "sk_a"}
+        row = {"id": f"v{version}", "version": version, "type": "skill_version"}
+        return texts | row | {"created_at": _CREATED_AT.isoformat()}
 
-    router = _full_router(skills=[existing_skill], agents=[existing_agent])
+    def publish(_r: httpx.Request, _m: object) -> httpx.Response:
+        versions.append(str(len(versions) + 1))
+        return httpx.Response(200, json=version_row(versions[-1]))
 
-    router.add(
-        "POST",
-        r"/v1/environments",
-        lambda req, _m: httpx.Response(
-            200,
-            json=ma_environment(id="env_1", name="default").model_dump(mode="json"),
-        ),
-    )
+    def delete_version(_r: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        versions.remove(match[1])
+        return httpx.Response(200, json={"id": match[1], "type": "skill_version_deleted"})
 
+    def delete_skill(_r: httpx.Request, _m: object) -> httpx.Response:
+        skills.clear()
+        return httpx.Response(200, json={"id": "sk_a", "type": "skill_deleted"})
+
+    def download(_r: httpx.Request, _m: object) -> httpx.Response:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("a/SKILL.md", (folder / "SKILL.md").read_text())
+        return httpx.Response(200, content=archive.getvalue())
+
+    router.add("POST", r"/v1/skills", create_skill)
+    router.add("POST", r"/v1/skills/sk_a/versions", publish)
+    router.add("GET", r"/v1/skills/sk_a/versions/v1/content", download)
     router.add(
         "GET",
-        r"/v1/skills/sk_old/versions",
-        lambda req, _m: list_response([]),
+        r"/v1/skills/sk_a/versions",
+        lambda _r, _m: list_response([version_row(v) for v in versions]),
     )
-    router.add(
-        "DELETE",
-        r"/v1/skills/sk_old",
-        lambda req, _m: httpx.Response(200, json={"id": "sk_old", "deleted": True}),
-    )
-
-    update_requests: list[httpx.Request] = []
-
-    def on_agent_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        update_requests.append(req)
-        return httpx.Response(
-            200,
-            json=ma_agent(
-                id="ag_old",
-                name="daimon",
-                model=_AGENT_MODEL,
-                tenant_id=tenant_id_str,
-                version=2,
-                created_at=_CREATED_AT,
-            ).model_dump(mode="json"),
-        )
-
-    router.add("POST", r"/v1/agents/ag_old", on_agent_update)
-
+    router.add("DELETE", r"/v1/skills/sk_a/versions/([^/]+)", delete_version)
+    router.add("DELETE", r"/v1/skills/sk_a", delete_skill)
     client = build_fake_anthropic_http(router.dispatch)
 
-    report = await _apply_defaults(db_session_factory, client, tmp_path)
+    folder = tmp_path / "skills" / "a"
 
-    assert [o.action for o in report.agents] == [Action.UPDATED]
-    assert len(update_requests) == 1, "agent update must be called exactly once"
-    body = json_body(update_requests[0])
-    assert body["skills"] == [], "update payload must carry skills=[] so MA drops the old binding"
-    assert [o.action for o in report.skills] == [Action.DELETED], (
-        "brainstorming must be swept in this migration run"
-    )
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-async def test_sweep_spares_a_skill_only_a_channel_rule_adds(
-    tmp_path: Path, db_session_factory: async_sessionmaker[AsyncSession], dry_run: bool
-) -> None:
-    """Finding #6: the boot sweep reads `channel_skills` and keeps a channel's skill."""
-    from daimon.core.ma_identity import derive_tenant_uuid
-    from daimon.core.stores.channel_skills import add_channel_skill
-    from daimon.testing.factories import make_tenant
+    def add_folder() -> None:
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("---\nname: a\ndescription: t\n---\nb\n")
 
     tenant_id = derive_tenant_uuid(platform="cli", workspace_id="local")
-    async with db_session_factory() as s, s.begin():
-        await make_tenant(s, platform="cli", workspace_id="local", id=tenant_id)
-        await add_channel_skill(
-            s,
-            tenant_id=tenant_id,
-            platform="discord",
-            channel_id="555",
-            skill_id="sk_chan",
-            version="1791633132940669",
-            name="qa-haiku-canary",
-            owner_agent_name=None,
-            actor_account_id=None,
+    async with db_session_factory() as session, session.begin():
+        tenant = await make_tenant(session, platform="cli", workspace_id="local", id=tenant_id)
+        account = await make_account(session, tenant=tenant)
+    apply = partial(_apply_defaults, db_session_factory, client, tmp_path)
+    add_folder()
+    assert not (await apply()).is_failure()
+
+    if holder == "published workflow":
+        async with db_session_factory() as session, session.begin():
+            workflow = await workflows.create_workflow(
+                session,
+                tenant_id=tenant_id,
+                owner_account_id=account.id,
+                name="weekly",
+                spec={},
+            )
+            await workflows.publish_version(
+                session,
+                tenant_id=tenant_id,
+                workflow_id=workflow.id,
+                spec={},
+                spec_hash="h",
+                source="chat",
+                published_by=account.id,
+                skills={"step": {"sk_a": "1"}},
+            )
+    else:
+        await mux_compat.create_owned_agent(
+            client,
+            AgentSpec(
+                name="record",
+                model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+                skills=(SkillRef(id="sk_a", version="1", source="custom"),),
+            ),
+            scope=owned_scope(tenant_id, None),
+            records=db_session_factory,
         )
-    title = tenant_scoped_display_title(tenant_id=tenant_id, name="qa-haiku-canary")
-    skill = skill_listed(
-        id="sk_chan",
-        display_title=title,
-        type="skill",
-        created_at="2026-01-01T00:00:00Z",
-        updated_at="2026-01-01T00:00:00Z",
-        latest_version="1791633132940669",
-    ).model_dump(mode="json")
-    deleted: list[str] = []
-    router = _full_router(skills=[skill])
-    router.add(
-        "DELETE",
-        r"/v1/skills/([^/]+)",
-        lambda req, m: deleted.append(m.group(1)) or httpx.Response(500),
+
+    shutil.rmtree(folder)
+    verified = await verify_tenant_defaults(
+        client, db_session_factory, tmp_path, tenant_id=tenant_id, settings=None
     )
-    client = build_fake_anthropic_http(router.dispatch)
+    assert not (await apply()).is_failure()
 
-    report = await _apply_defaults(db_session_factory, client, tmp_path, dry_run=dry_run)
+    assert [row["id"] for row in skills] == ["sk_a"] and versions == ["1"]
+    assert classify_verification(verified).status == "in_sync"
 
-    assert not report.is_failure(), report
-    assert [o for o in report.skills if o.action is Action.DELETED] == []
-    assert deleted == []
+    add_folder()
+    again = await apply()
 
-
-@pytest.mark.parametrize("dry_run", [False, True])
-async def test_a_failed_channel_skills_read_reports_the_skill_sweep_failed(
-    tmp_path: Path,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    dry_run: bool,
-) -> None:
-    """PR #857 review: a real SQL error in the read is reported, not an aborted transaction.
-
-    The read runs in a savepoint on the lock transaction, so the rest of the
-    apply (`prune_seeded_skills`) still runs and the report says FAILED.
-    """
-    from daimon.core.defaults import _reconcile
-    from sqlalchemy import text
-
-    async def failed_read(session: AsyncSession) -> set[str]:
-        await session.execute(text("SELECT 1 / 0"))
-        raise AssertionError("division by zero should raise")
-
-    async def sweep_must_not_run(*args: object, **kwargs: object) -> list[object]:
-        raise AssertionError("the skill sweep must not run without the channel rules")
-
-    monkeypatch.setattr(_reconcile, "list_channel_skill_ids", failed_read)
-    monkeypatch.setattr(_reconcile, "sweep_removed_skills", sweep_must_not_run)
-    client = build_fake_anthropic_http(_full_router().dispatch)
-
-    report = await _apply_defaults(db_session_factory, client, tmp_path, dry_run=dry_run)
-
-    assert any(o.action is Action.FAILED and o.name == "<sweep>" for o in report.skills)
+    assert [(o.name, o.anthropic_id) for o in again.skills] == [("a", "sk_a")]
+    assert [row["id"] for row in skills] == ["sk_a"]

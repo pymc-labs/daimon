@@ -237,10 +237,9 @@ its isolation mark also matches and its built-in connection needs no repair.
 Skills use the fingerprint table below.
 
 **The sweep is asymmetric.** Daimon archives removed default agents and
-environments and deletes removed default skills. It leaves your own resources
-alone and keeps and reports agents while they answer for a saved Space. The
-skill sweep spares any skill that a live agent pins or a channel rule adds. If
-it cannot read the channel rules, it skips the sweep and reports a failure.
+environments, never skills ([Retiring a default skill](#retiring-a-default-skill)).
+It leaves your own resources alone, and keeps and reports agents while they
+answer for a saved Space.
 
 Apply also runs at container start and from the Compose `init` service. A
 per-tenant version runs lazily when a tag fails to resolve, when the bot joins a
@@ -260,6 +259,21 @@ failed). Installs not yet ready count as awaiting re-seed, not drift. A
 duplicate agent that apply would archive counts as diverged; one kept for a
 Space does not. It exits non-zero if anything diverged or could not be checked,
 so it works as a deploy gate.
+
+## Retiring a default skill
+
+Delete its folder, drop it from agent files, and add its name to
+`defaults/skills/retired.txt`, one per line (`#` starts a comment). First upgrade
+every process that applies defaults: an older one deletes the skill. Restore the
+folder before you run an older version again.
+
+Apply keeps the skill in the library, with its pins and versions. Before an admin
+deletes it, they check that no published workflow uses it: Daimon does not.
+Unless someone deleted it, a restored folder finds the same skill id.
+
+A self-hosted reply skips a listed name that has no folder, and the thread is
+told. Any other missing skill of the agent fails the reply. A tree of your own adds
+its own names.
 
 ## How seeded skills are fingerprinted
 

@@ -15,6 +15,7 @@ from typing import cast
 import jwt
 import pytest
 from daimon.core.config import McpCredentialBinding, SelfHostedSettings, Settings
+from daimon.core.defaults.loader import load_retired_skill_names
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.neutral_resources import skill_upload
@@ -37,6 +38,7 @@ from mux.drivers.openai.skills import bundle_digest
 from mux.drivers.selfhosted.wire import daimon_relayed
 from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 _turn_tools = partial(build_turn_tools, platform="discord", channel_id="channel")
 
@@ -66,6 +68,7 @@ def build(
     bindings: tuple[McpCredentialBinding, ...] = (),
     single_tenant: bool = False,
     allowed_http_hosts: tuple[str, ...] = (),
+    retired: frozenset[str] = frozenset(),
 ) -> TurnTools:
     return _turn_tools(
         daimon_mcp_url="https://mcp.example/mcp",
@@ -79,6 +82,7 @@ def build(
         agent_skills=refs,
         platform_skills=platform_refs,
         channel_skills=rows,
+        retired_skills=retired,
     )
 
 
@@ -325,6 +329,39 @@ def test_archive_decompression_is_bounded_before_full_read(monkeypatch: pytest.M
     with pytest.raises(SkillIngestError):
         retained_archive_files(source.zip_bytes, max_uncompressed_bytes=100)
     assert requested
+
+
+def test_only_a_retired_seed_with_no_folder_is_left_out_of_a_reply(tmp_path: Path) -> None:
+    (tmp_path / "retired.txt").write_text("# comment\ngone\nkept  # restored\nhalf\n")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "kept" / "SKILL.md").write_text(
+        "---\nname: kept\ndescription: A seed.\n---\nUse.\n"
+    )
+    (tmp_path / "half").mkdir()
+
+    def reply(*refs: SkillRef) -> TurnTools:
+        return build(
+            refs=refs,
+            bundles=load_seeded_turn_skill_bundles(tmp_path, refs),
+            retired=load_retired_skill_names(tmp_path),
+        )
+
+    tools = reply(SkillRef(id="gone"), SkillRef(id="kept"))
+
+    assert [skill.name for skill in tools.skills] == ["kept"]
+    assert [(s.name, s.reason) for s in tools.skipped] == [("gone", "no_longer_shipped")]
+    # A typo, a half-copied folder and a versioned pin are faults, listed or not.
+    for ref in (SkillRef(id="typo"), SkillRef(id="half"), SkillRef(id="gone", version="v1")):
+        with capture_logs() as logs, pytest.raises(SkillIngestError, match="no local bundle"):
+            reply(ref)
+        assert [(e["skill"], e["version"]) for e in logs] == [(ref.id, ref.version)]
+
+
+def test_a_retired_list_that_cannot_be_read_retires_nothing(tmp_path: Path) -> None:
+    (tmp_path / "retired.txt").write_bytes(b"gone\n\xff\n")
+    with capture_logs() as logs:
+        assert load_retired_skill_names(tmp_path) == frozenset()
+    assert [e["event"] for e in logs] == ["defaults.retired_skills_unreadable"]
 
 
 def test_selected_seeds_use_existing_bundle_pipeline(tmp_path: Path) -> None:

@@ -220,7 +220,7 @@ def test_with_tool_safety_off_no_agent_rule_asks_so_the_harness_asks_what_claude
 
 @pytest.mark.parametrize("kind", ["plain", "isolated agent", "bundle"])
 async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_credential(
-    monkeypatch, kind
+    monkeypatch, tmp_path, kind
 ):
     """Its target is already isolated (`prepare_source`); the runtime adds no platform,
     feature or place skill, no helper workers and no MCP credential. An isolated agent's
@@ -334,8 +334,11 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
         agent=agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}}),
         features=FeatureSnapshot(FeaturePlace(TENANT, "slack"), 1, {}),
     )
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "skills" / "retired.txt").write_text("gone\n")
     deps = replace(
         deps_for(None, None),
+        defaults_root=tmp_path,
         mcp=McpSettings(public_url="https://mcp.example/mcp", jwt_secret=SecretStr("s" * 32)),
         state_store=MemoryStateStore(),
     )
@@ -357,6 +360,7 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
     await runtime.session_plan(request)
 
     [tools] = built
+    assert tools["retired_skills"] == {"gone"}, "the defaults tree says what it retired"
     others = tools["platform_skills"], tools["channel_skills"]
     assert (others == ((), [])) is isolated, "no platform, feature or place skill"
     assert runtime.workers is None, "an agent's chat turn is no person's reply: no workers"

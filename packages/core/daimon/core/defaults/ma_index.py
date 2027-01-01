@@ -365,26 +365,6 @@ async def find_agent_by_derived_uuid(
     return None
 
 
-async def list_referenced_skill_ids(client: AsyncAnthropic) -> set[str]:
-    """Return the skill ids pinned by any non-archived agent (org-wide).
-
-    Skills are org-wide on MA and carry no metadata field, so the skill sweep
-    cannot distinguish a defaults-created skill from a user-synced one the way
-    the agent/env sweeps use the `daimon_managed` marker. Sparing any skill an
-    agent still references is the available proxy for "in use, don't delete"
-    and prevents the sweep from deleting a live agent's skill out from under it.
-    Not tenant-scoped: skills are org-wide, so a reference
-    from an agent in any tenant counts.
-    """
-    referenced: set[str] = set()
-    async for ag in list_agents(
-        client, include_archived=False, scope=platform_scope("defaults.ma_index")
-    ):
-        for skill in ag.skills:
-            referenced.add(skill.skill_id)
-    return referenced
-
-
 async def list_agents_referencing_skill(
     client: AsyncAnthropic, skill_id: str
 ) -> list[BetaManagedAgentsAgent]:

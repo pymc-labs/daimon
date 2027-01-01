@@ -1,5 +1,6 @@
 """Invocation checkpoints in the host's fenced journal, independent of any SDK."""
 
+import hashlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
@@ -185,12 +186,14 @@ async def skipped_skill_notice(session: ResourceRef, text: str) -> Event | None:
     """Journal one host-authored notice for this bound thread before display.
 
     The turn lease serializes the marker with sends. Reconnecting or starting
-    another turn on the binding cannot repeat it or send it to the model.
+    another turn on the binding cannot repeat the same words or send them to the
+    model. A skill left out later makes other words, which are told too.
     """
     if not text:
         return None
     active = persistence(session)
-    identity = "selfhosted:skipped-skills:" + active.binding.id
+    said = hashlib.sha256(text.encode()).hexdigest()[:16]
+    identity = f"selfhosted:skipped-skills:{active.binding.id}:{said}"
     after = -1
     for _ in range(100):
         rows = await active.store.read_events(session.id, after=after, limit=1000)

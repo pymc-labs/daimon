@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
+import structlog
 from anthropic.types.beta import BetaManagedAgentsCustomSkill
 from daimon.core.channel_skills import applicable_skills
 from daimon.core.config import McpCredentialBinding
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from daimon.core.execution_grant import WorkflowExecution
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.turn_hold import TurnHold
+
+_log = structlog.get_logger(__name__)
 
 DAIMON_MCP_SERVER = "daimon-mcp"
 DAIMON_MCP_AUTH_ENV = "DAIMON_MCP_AUTHORIZATION"
@@ -205,15 +208,16 @@ def build_turn_tools(
     channel_skills: Sequence[ChannelSkillRow] = (),
     daimon_tools: bool = True,
     relayed: Collection[str] = (),
+    retired_skills: Collection[str] = (),
 ) -> TurnTools:
     """Pure preparation from authorized records; exact pins never fall back to latest.
 
-    Missing agent custom bundles fail closed. Provider built-ins, unavailable
-    pinned channel bundles and skills over the decoded size caps (taken in the
-    order agent, platform, channel) are reported as skips. Platform/channel
-    additions use the shared ownership, mount and count rules. Archive
-    corruption and digest failures refuse the turn rather than quietly changing
-    requested content.
+    Missing agent custom bundles fail closed, except an unversioned pin named in
+    `retired_skills`. Provider built-ins, those retired skills, unavailable pinned
+    channel bundles and skills over the decoded size caps (taken in the order agent,
+    platform, channel) are reported as skips. Platform/channel additions use the
+    shared ownership, mount and count rules. Archive corruption and digest failures
+    refuse the turn rather than quietly changing requested content.
     With `daimon_tools` off the Daimon server is left out; its name stays reserved.
     A `relayed` server is mounted at its relay URL under the turn's own Daimon credential.
     """
@@ -285,6 +289,13 @@ def build_turn_tools(
             return
         bundle = skill_bundles.get((ref.id, ref.version))
         if bundle is None:
+            # An unversioned pin names a seeded folder; the reply runs without one the
+            # defaults list as retired. Anything else missing is a fault and refuses.
+            if ref.version is None and ref.id in retired_skills:
+                skipped.append(SkippedSkill(ref.id, "no_longer_shipped"))
+                return
+            # The name goes to the log only: a routine's record shows this error's text.
+            _log.warning("selfhosted.skill_bundle_missing", skill=ref.id, version=ref.version)
             raise SkillIngestError("An admitted skill version has no local bundle.")
         if bundle.preview.total_bytes > min(MAX_SKILL_BYTES, MAX_TURN_SKILL_BYTES - consumed):
             skipped.append(SkippedSkill(bundle.preview.name, "too_large"))

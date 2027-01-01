@@ -330,6 +330,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 host_policy.setdefault(key, "auto")
         host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
         from daimon.core.channel_skills import feature_skill_refs, platform_skill_refs
+        from daimon.core.defaults.loader import load_retired_skill_names
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
         from daimon.core.turn.selfhosted_tools import (
@@ -387,8 +388,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             if row.skill_id not in held
             and (row.owner_agent_name is None or row.owner_agent_name in names)
         )
+        skills_root = request.deps.defaults_root / "skills"
+        retired = await asyncio.to_thread(load_retired_skill_names, skills_root)
         bundles = await load_turn_skill_bundles(
-            request.deps.defaults_root / "skills",
+            skills_root,
             refs,
             scope=scope,
             catalog=PostgresNeutralCatalog(
@@ -430,6 +433,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             # An isolated agent keeps the server for its memory; an isolated chat has none.
             daimon_tools=toolset.daimon_tools or not isolated,
             relayed=relayed,
+            retired_skills=retired,
             # The driver compiles permissions from the original pinned spec;
             # this builder only resolves credential-free connection fields. A Claude
             # agent's Daimon connection is the turn's own, which the builder adds.

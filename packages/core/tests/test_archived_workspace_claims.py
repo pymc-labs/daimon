@@ -418,7 +418,6 @@ _EXEMPT: dict[tuple[str, str], str] = {
     ("stores/user_skills.py", "list_repo_skill_sources"): "reads skill sources",
     ("stores/accounts.py", "load_live_account_ids"): "a read",
     ("stores/agent_memory_stores.py", "list_erased_accounts_with_personal_memory"): "erasure",
-    ("stores/channel_skills.py", "list_channel_skill_ids"): "a read",
     ("stores/company_data_changes.py", "_changes"): "a read for the sweep that prunes",
     ("stores/company_data_changes.py", "sweep"): _NO_POST,
     (
