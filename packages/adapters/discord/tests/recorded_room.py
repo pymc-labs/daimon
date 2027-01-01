@@ -38,6 +38,7 @@ from daimon.core.turn_queue import TurnQueue
 from daimon.testing.builders import provision_workspace
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.eventually import eventually
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.message_processes import new_owner_key, register_process
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy import event, text
@@ -534,7 +535,8 @@ async def open_room(
         for task in left:
             task.cancel()
         if left:
-            await asyncio.wait(left, timeout=5)
+            async with hang_limit("the bot's tasks"):
+                await asyncio.wait(left)
         if messages.queue is not None:
             await messages.queue.close(within_s=1.0)
         await messages.message_pass.close(within_s=2.0)

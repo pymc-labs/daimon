@@ -49,6 +49,7 @@ from daimon.core.turn_queue import TurnTicket
 from daimon.testing.builders import new_thread_session
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_channel_budget
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.message_processes import register_process
 from daimon.testing.settings_mock import mock_settings
@@ -2827,7 +2828,8 @@ async def test_the_card_of_a_turn_that_did_not_run_is_not_ended_after_a_loss(
         if lost:
             wire.then = lambda: owns.__setitem__(0, False)
         ctx.stop()
-        await asyncio.wait_for(asyncio.shield(ctx.turn), 5)
+        async with hang_limit("the stopped turn"):
+            await ctx.turn
         assert wire.asked == ["PATCH"] * (1 if lost else 2)
 
 

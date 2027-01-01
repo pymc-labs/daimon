@@ -21,17 +21,19 @@ off by default and being tried out.
 It covers mentions, and replies to Daimon, from the moment Daimon has stored
 them until their progress card is up. That includes follow-ups that wait behind
 a reply in their thread. Direct messages are not covered. When a process stopped
-just as a card went up, and the next one cannot look for that card, the sender
-gets a notice as well.
+just as a card went up, and the next one cannot look for that card, Daimon tries
+to tell the sender as well.
 
 ### The notice
 
-The notice asks the person to send the message again and pings nobody.
+No notice pings anyone.
 
-- When a reply fails while Daimon runs, the notice is sent at once, into the
-  thread if one is open. If that fails, a check that runs every 30 seconds tries
-  again. The check always replies in public where the message was written. For a
-  mention that was to open a thread, that is the parent channel.
+- When a reply fails before its card is up, the person sees the error at once, in
+  the thread if one is open. If that cannot be sent, a check that runs every 30
+  seconds tries again.
+- A notice from that check usually asks the person to send the message again. It
+  is always a public reply where the message was written. For a mention that was
+  to open a thread, that is the parent channel.
 - After a clean stop the notice comes about 30 seconds after the next process is
   connected to Discord; after a crash, about three minutes. Startup replay can
   add up to five minutes, and a long backlog takes longer.
@@ -51,8 +53,8 @@ The notice asks the person to send the message again and pings nobody.
   turns. It leaves out those that a workflow may take, and stores nothing in the
   last seconds of a stop.
 - The waits of a stop add up to 88 seconds, and closing the connection to
-  Discord comes on top. Allow at least 95 seconds before the container is
-  killed.
+  Discord comes on top. Stop the container with the
+  [95-second timeout](operations.md#deploy-without-dropping-turns).
 
 ### Turn it on and off
 
@@ -71,9 +73,9 @@ To go back to a release without this setting:
       OR (shown_at IS NULL AND ending IN ('failed', 'unknown', 'refused'));
    ```
 
-   Messages that are being handled count too. At 0 nobody is owed anything. An
-   older release sends none of these notices, and no waiting time makes a higher
-   count safe.
+   Messages that are being handled count too. At 0 no notice is waiting; after a
+   crash, let the next process check its open cards first. An older release sends
+   none of these notices, and no waiting time makes a higher count safe.
 2. Remove the variable from every Daimon process that shares the environment.
 3. Start the older release.
 

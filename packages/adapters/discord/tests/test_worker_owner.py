@@ -954,7 +954,7 @@ async def test_nothing_waits_for_the_pause_between_two_reconnects(
     owner_engine.connect.side_effect = ConnectionRefusedError("database away")
     (await owner_probe()).set()
     await owner_probe(1)  # the guard now waits, and its pause never ends by itself
-    async with asyncio.timeout(4):  # under the five seconds each would otherwise give up after
+    async with asyncio.timeout(4):  # sleep-ok: below the five seconds each would give up after
         await lease.release()
         await owner.__aexit__(None, None, None)
     assert not lost.is_set()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,6 +36,7 @@ from daimon.core.stores.message_endings import (
 from daimon.core.stores.message_workers import beat_worker, prune_workers, stop_worker
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.message_processes import LONG_DEAD_S, new_owner_key, register_process
 from sqlalchemy import event, text, true
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -640,7 +640,7 @@ async def test_a_prune_leaves_a_row_another_transaction_holds(
             await _put(session, tenant_id, message_id, 1, age=HOUR)
     async with sessions() as holder, sessions() as pruner:
         await finish_messages(holder, tenant_id=tenant_id, message_ids=("1",), owner_key=1)
-        async with asyncio.timeout(5):
+        async with hang_limit("the prune"):
             assert await _prune(pruner, tenant_id) == Pruned(1, 0, 0)
         await pruner.commit()
         await holder.commit()

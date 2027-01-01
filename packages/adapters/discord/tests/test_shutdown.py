@@ -305,8 +305,16 @@ async def test_the_message_record_is_closed_before_the_owner_key_goes_back(
             real = message_pass.close
 
             async def close_pass(*, within_s: float) -> Any:
+                stop_intake, seen = bot.stop_intake, asyncio.Event()
+
+                def second() -> None:
+                    stop_intake()
+                    seen.set()
+
+                bot.stop_intake = second  # type: ignore[method-assign]
                 signalled()
-                await asyncio.sleep(0.05)
+                await seen.wait()
+                await asyncio.sleep(0)  # its drain has begun too
                 return await real(within_s=within_s)
 
             message_pass.close = close_pass  # type: ignore[method-assign]
