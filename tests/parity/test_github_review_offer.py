@@ -1,0 +1,252 @@
+"""What an admin's review of a GitHub request offers, and what each press of it does.
+
+Both platforms run their real press handlers against saved requests. Review and Cancel use
+constructed ids. Approve and Decline use buttons returned by the review. The test checks the
+refusal text, the absence of buttons in the answer and every saved request column.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, NamedTuple
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+from daimon.adapters.discord.agent_setup import github_requests as discord_cards
+from daimon.adapters.slack.agent_setup import github_requests as slack_cards
+from daimon.core.discord_card import component_text
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.domain import Role
+from daimon.core.stores.github_access_requests import AccessRequest
+from daimon.core.stores.github_links import save_verified_link
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_account, make_platform_principal
+from sqlalchemy import text
+
+from .test_card_gates import ADMIN, GUILD, MAYA, ROOM, TEAM, THREAD, World
+from .test_card_gates import world as world
+
+CARD, OWN_CARD, SAM = "9050", "9001", "89"
+GONE = "This request is unavailable."
+
+both = pytest.mark.parametrize("world", ["discord", "slack"], indirect=True)
+
+
+class Button(NamedTuple):
+    """One button as it was sent: Discord's custom id, or Slack's action id and value."""
+
+    label: str
+    id: str
+    value: str = ""
+
+
+@dataclass
+class Screen:
+    """What the presser reads in private, and the buttons under it in order."""
+
+    lines: list[str]
+    buttons: list[Button] = field(default_factory=list[Button])
+
+    def button(self, label: str) -> Button:
+        [found] = [button for button in self.buttons if button.label == label]
+        return found
+
+
+def _buttons(found: Any) -> list[Button]:
+    if isinstance(found, list):
+        return [button for item in found for button in _buttons(item)]  # pyright: ignore[reportUnknownVariableType]
+    if not isinstance(found, dict):
+        return []
+    if found.get("type") == 2:
+        return [Button(found["label"], found.get("custom_id") or found["url"])]
+    if found.get("type") == "button":
+        label = found["text"]["text"]
+        return [Button(label, found["action_id"], found.get("value") or found.get("url", ""))]
+    return [button for value in found.values() for button in _buttons(value)]  # pyright: ignore[reportUnknownVariableType]
+
+
+async def _sql(w: World, statement: str) -> None:
+    async with w.sessions.begin() as session:
+        await session.execute(text(statement))
+
+
+async def _saved(w: World, *, repo: str = "acme/site") -> AccessRequest:
+    """Maya's request in a room, with its one card for the admins."""
+    request = await w.ask(room=True, repo=repo)
+    await _sql(w, f"UPDATE github_access_requests SET admin_card_message_id = '{CARD}'")
+    if w.platform == "slack":
+        w.bad = {"ok": True, "message_ts": "9.1"}  # What Slack answers from here on.
+    return request
+
+
+async def _second_admin(w: World) -> None:
+    w.admins.add(SAM)
+    async with w.sessions.begin() as session:
+        tenant = await get_tenant(session, w.tenant_id)
+        assert tenant is not None
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform=w.platform, external_id=SAM, tenant=tenant, account=account
+        )
+        await set_role(session, account.id, Role.ADMIN)
+        w.accounts[SAM] = account.id
+
+
+async def _maya_signs_in(w: World) -> None:
+    async with w.sessions.begin() as session:
+        await save_verified_link(
+            session, intent_account_id=w.accounts[MAYA], platform=w.platform,
+            platform_user_id=MAYA, github_user_id=18, login="maya", access_token="a",
+            refresh_token="r", expires_in=3600, refresh_expires_in=7200, fernet=w.adapter.fernet,
+        )  # fmt: skip
+
+
+async def _row(w: World) -> dict[str, Any]:
+    """Every column of the one request."""
+    async with w.sessions() as session:
+        rows = await session.execute(text("SELECT * FROM github_access_requests"))
+        return dict(rows.mappings().one())
+
+
+async def review(w: World, request: AccessRequest, *, by: str = ADMIN) -> Screen:
+    """An admin presses Review on the shared card."""
+    shown = (
+        Button("Review", f"github_request:{request.id}:review")
+        if w.platform == "discord"
+        else Button("Review", "github_request__review", str(request.id))
+    )
+    return await press(w, request, shown, by=by)
+
+
+async def press(w: World, request: AccessRequest, pressed: Button, *, by: str = ADMIN) -> Screen:
+    """Press a button of the shared card, of the private screen it opened, or of Maya's own card."""
+    if w.platform == "discord":
+        return await _press_discord(w, pressed, by)
+    window = {"request_id": str(request.id), "channel_id": ROOM, "message_id": CARD}
+    where: dict[str, Any] = (
+        {"channel": {"id": ROOM}, "message": {"ts": CARD}, "trigger_id": "t"}
+        if pressed.label == "Review"
+        else {"channel": {"id": ROOM}, "container": {"message_ts": OWN_CARD}}
+        if by == MAYA
+        else {"view": {"id": "V1", "private_metadata": json.dumps(window)}}
+    )
+    w.sent.clear()
+    w.tried.clear()
+    await slack_cards.handle_action(w.adapter, {
+        "team": {"id": TEAM, "name": "Acme"}, "user": {"id": by, "name": "Ada"},
+        "actions": [{"action_id": pressed.id, "value": pressed.value}], **where,
+    })  # fmt: skip
+    sent = w.sent[0]
+    if "view" not in sent:
+        assert w.tried[0] == "chat.postEphemeral" and sent["user"] == by
+        # A refusal is a notice of its own, shown only to the presser.
+        blocks = sent["attachments"][0]["blocks"] if "attachments" in sent else sent["blocks"]
+    else:
+        assert w.tried[0] == ("views.open" if pressed.label == "Review" else "views.update")
+        blocks = sent["view"]["blocks"]
+    words = "\n".join(
+        part["text"]
+        for block in blocks
+        if block["type"] == "section"
+        for part in ([block["text"]] if "text" in block else block["fields"])
+    )
+    return Screen(words.replace("*", "").splitlines(), _buttons(blocks))
+
+
+async def _press_discord(w: World, button: Button, by: str) -> Screen:
+    admin = SimpleNamespace(
+        id=int(by), display_name="Ada",
+        guild_permissions=SimpleNamespace(
+            administrator=by in w.admins, manage_guild=by in w.admins
+        ),
+    )  # fmt: skip
+    guild = SimpleNamespace(
+        id=int(GUILD), name="Acme", owner_id=int(ADMIN), get_member=lambda _id: admin
+    )
+    pressed = MagicMock()
+    pressed.data = {"custom_id": button.id}
+    pressed.message.id = int(CARD if button.label == "Review" else OWN_CARD if by == MAYA else 1)
+    pressed.channel_id, pressed.user.id = int(THREAD), int(by)
+    pressed.client = discord.Client(intents=discord.Intents.none())
+    pressed.client.get_guild = lambda _id: guild
+    pressed.response.defer = AsyncMock()
+    pressed.edit_original_response = pressed.response.edit_message = AsyncMock()
+    pressed.response.send_message = AsyncMock()
+    pressed.followup.send = AsyncMock()
+    w.shown.clear()
+    assert await discord_cards.handle_request_card(pressed, w.adapter)
+    pressed.response.send_message.assert_not_awaited()
+    [screen, *_] = [
+        *pressed.followup.send.await_args_list,
+        *pressed.edit_original_response.await_args_list,
+    ]
+    components = screen.kwargs["view"].to_components()
+    words = "\n".join(component_text(components))
+    return Screen(words.removeprefix("### ").splitlines(), _buttons(components))
+
+
+def _cancel(w: World, request: AccessRequest) -> Button:
+    """The Cancel request button of Maya's own card."""
+    if w.platform == "discord":
+        return Button("Cancel request", f"github_request:{request.id}:cancel")
+    return Button("Cancel request", "github_request__decision", f"{request.id}:cancel")
+
+
+# --- a Decline that comes after the request is over ----------------------------------------------
+
+
+@both
+@pytest.mark.parametrize(
+    "first", ["approves", "approves unlinked", "declines", "cancels", "expires", "is late"]
+)
+async def test_an_old_decline_changes_nothing_once_the_request_is_over(
+    world: World, first: str
+) -> None:
+    request = await _saved(world)
+    await _second_admin(world)
+    if first != "approves unlinked":
+        await _maya_signs_in(world)
+    sams = await review(world, request, by=SAM)
+    adas = await review(world, request)
+    # An approval waits as `open` for a requester who has not signed in to GitHub, and a request
+    # past its deadline keeps its status until the expiry poller runs: both are over all the same.
+    over = {
+        "approves": "ready",
+        "approves unlinked": "open",
+        "declines": "declined",
+        "cancels": "cancelled",
+        "expires": "expired",
+        "is late": "open",
+    }[first]
+    if first.startswith("approves"):
+        done = await press(world, request, adas.button("Approve"))
+        assert done == Screen(["✓ Added. Researcher is continuing."])
+    elif first == "declines":
+        assert await press(world, request, adas.button("Decline")) == Screen(["Declined."])
+    elif first == "cancels":
+        done = await press(world, request, _cancel(world, request), by=MAYA)
+        assert done == Screen(["Request cancelled."])
+    else:
+        status = "'expired'" if first == "expires" else "status"
+        await _sql(
+            world,
+            f"UPDATE github_access_requests SET status = {status}, "
+            "created_at = created_at - interval '8 days', "
+            "expires_at = expires_at - interval '8 days'",
+        )
+    before = await _row(world)
+    assert before["status"] == over
+    assert (before["approved_by_account_id"] is not None) == first.startswith("approves")
+
+    assert await press(world, request, sams.button("Decline"), by=SAM) == Screen([GONE])
+    assert await _row(world) == before
+    async with world.sessions() as session:
+        counts = [
+            await session.scalar(text(f"SELECT count(*) FROM {table}"))
+            for table in ("agent_github_grants", "task_continuations")
+        ]
+    granted = [1, 1] if first.startswith("approves") else [0, 0]
+    assert counts == granted, "the grant and its queued work"
