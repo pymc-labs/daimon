@@ -1355,7 +1355,7 @@ async def test_live_skill_pin_still_limits_the_frozen_grant(
     assert before is not None
     assert tuple(target.tools for target in before.declared) == (frozenset({"get_summary"}),)
     # Each decision reads the agent from its provider once, and never from a cache.
-    assert live.reads == ([] if record else ["list"])
+    assert live.reads == ([] if record else ["retrieve"])  # `records` is a data server.
     assert await pins() == frozenset({("guide", "v1")})
     if not record:
         kept = live.agent

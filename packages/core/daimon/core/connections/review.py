@@ -134,6 +134,27 @@ def level_of(row: ConnectionToolRow) -> Level:
     return row.level or ("full" if row.kind == "read" else "ask")
 
 
+def first_listed(
+    conn: ConnectionRow, rows: Sequence[ConnectionToolRow], listed: Sequence[Listed]
+) -> list[ConnectionToolRow]:
+    """What is `listed` and not among the stored `rows`, as it is before an admin gives it a
+    level."""
+    stored = {row.name for row in rows}
+    return [
+        ConnectionToolRow(
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            name=note.name,
+            kind=note.kind,
+            level=None,
+            snapshot=note.snapshot,
+            noted_at=conn.created_at,
+        )
+        for note in tool_notes(listed)
+        if note.name not in stored
+    ]
+
+
 def as_listed(
     conn: ConnectionRow, rows: Sequence[ConnectionToolRow], listed: Sequence[Listed]
 ) -> list[ConnectionToolRow]:
@@ -143,16 +164,8 @@ def as_listed(
     if lists_per_person(conn):
         levels: dict[str, Level | None] = {row.name: row.level for row in rows}
         return [
-            ConnectionToolRow(
-                tenant_id=conn.tenant_id,
-                connection_id=conn.id,
-                name=note.name,
-                kind=note.kind,
-                level=levels.get(note.name),
-                snapshot=note.snapshot,
-                noted_at=conn.created_at,
-            )
-            for note in sorted(tool_notes(listed), key=lambda note: note.name)
+            row.model_copy(update={"level": levels.get(row.name)})
+            for row in sorted(first_listed(conn, (), listed), key=lambda row: row.name)
         ]
     kinds = {_name(tool): tool_kind(tool) for tool in listed}
     return [row.model_copy(update={"kind": kinds.get(row.name, row.kind)}) for row in rows]
@@ -291,6 +304,7 @@ __all__ = [
     "LEVELS",
     "Listed",
     "as_listed",
+    "first_listed",
     "instructions",
     "kept_notes",
     "level_of",

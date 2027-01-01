@@ -482,6 +482,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        found=dict(grant.servers),
     )
     if state in {"extension_only_with_override", "extension_overlap_with_override"}:
         assert len(declared) == 1
@@ -496,7 +497,9 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         assert len(connections) == 1
         assert connections[0].reach.connection.id == connection.id
         assert connections[0].reach.connection.url == connection.url
-        assert connections[0].tools == frozenset({"list_issues"})
+        # Nothing is stored of `create_issue`: a call asks the server, which calls it a change.
+        unasked = {"create_issue"} if state == "extension_overlap_with_override" else set[str]()
+        assert connections[0].tools == {"list_issues"} | unasked
     if state == "approved":
         (target,) = connections
         decision = ContainedDecision({}, frozenset(), grant, connections=(target,))
@@ -521,6 +524,7 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
             definition,
             provider_agent(AGENT, scene.turns.tenant.id),
             _use_tool,
+            found=dict(grant.servers),
         ) == ([], [])
     if state in {"change_default_ask", "change_without_row"}:
         # Stage one admits the connection name. Stage two keeps the live default permission.
@@ -579,6 +583,7 @@ async def test_a_contained_watch_never_reaches_github_through_the_app(
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        found=dict(grant.servers),
     )
     assert [target.connector.key for target in found] == declared
 
@@ -644,6 +649,7 @@ async def test_a_connections_tool_is_offered_only_where_its_call_runs(
         definition,
         provider_agent(AGENT, scene.turns.tenant.id),
         _use_tool,
+        found=dict(grant.servers),
     )
     caller = caller_of(deps, runtime.settings.tool_safety, asking)
     runs = [
@@ -655,7 +661,7 @@ async def test_a_connections_tool_is_offered_only_where_its_call_runs(
     ]
     assert runs == shown
     assert sorted(target.tools) == held
-    let = await calls.reads_let_through(deps, caller, target.reach, target.tools)
+    let = await calls.reads_let_through(deps, caller, target.reach, target.tools, ask=True)
     assert sorted(let) == shown
 
 
@@ -1343,6 +1349,50 @@ async def test_a_routine_changes_what_asks_first_only_where_the_operator_lets_ru
     assert "create_issue (changes things, ask first)" in await scene.call("what_can_i_use")
     with pytest.raises(ToolError, match="Call make_change"):
         await scene.call("use_tool", CHANGE)
+
+
+async def test_a_contained_read_refuses_a_tool_first_seen_as_a_change(scene: Scene) -> None:
+    """A grant names, as a read, a tool its server added since it was last listed. The decision
+    holds it, and the call asks the server, which lists it as a change. The operator lets runs
+    write here, so an ordinary call runs it: only its being a change refuses the contained one."""
+    routine, conn = await _owned_by_ben(scene)
+    scene.configure(_settings(ToolSafetyPolicy(unattended_writes=("tracker",))))
+    scene.server.names.append("close_issue")
+    scene.server.hints["close_issue"] = {"readOnlyHint": False}
+    async with scene.sessions() as session:
+        stored = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert "close_issue" not in {row.name for row in stored}
+    grant = ContainedGrant(
+        "watch_report", frozenset(), frozenset(), (), (),
+        (("tracker", frozenset({"close_issue"})),), AGENT,
+        definition_urls=(("tracker", conn.url),), connection_servers=("tracker",),
+        binding=RunIdentity(
+            "watch_report", uuid.uuid4(), conn.tenant_id, scene.turns.ben.id, AGENT
+        ),
+    )  # fmt: skip
+    runtime = scene.turns.runtime
+    async with _routine_run(scene, routine) as run:
+        deps, asking = runtime.connections, await live_asker(runtime, run)
+        assert deps is not None and asking is not None
+        _, (target,) = await _live_connections(
+            runtime,
+            run,
+            asking,
+            grant,
+            AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model")),
+            provider_agent(AGENT, scene.turns.tenant.id),
+            _use_tool,
+            found=dict(grant.servers),
+        )
+        assert target.tools == {"close_issue"}
+        caller = caller_of(deps, runtime.settings.tool_safety, asking)
+        listings, calls_before = scene.server.listed, list(scene.server.called)
+        done = await calls.call(deps, caller, target.reach, "close_issue", {}, via="use_tool")
+        assert isinstance(done, Refused) and done.text.startswith("This may change something.")
+        assert scene.server.listed == listings + 1
+        assert scene.server.called == calls_before
+        change: dict[str, Any] = CHANGE | {"tool": "close_issue", "arguments": {}}
+        assert await scene.call("use_tool", change, identity=run) == "ran close_issue"
 
 
 async def _told(scene: Scene) -> list[tuple[str, str]]:

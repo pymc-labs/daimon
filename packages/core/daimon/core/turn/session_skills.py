@@ -712,7 +712,7 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     Only an agent's own template copy reaches the loader (`template_reaches_loader`) and
     carries the agent's and the platform's skills per conversation; elsewhere the agent's
     are the provider agent's, On, and the platform's and capabilities' stay off."""
-    from daimon.core.channel_skills import fit_attached
+    from daimon.core.channel_skills import new_session_skills
     from daimon.core.skill_loading import session_identity
     from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
 
@@ -732,14 +732,8 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     )
     if not template:
         identity = replace(identity, values={**identity.values, "agent_skills": "on"})
-    ids = admission.platform_skill_ids
-    fit = fit_attached(identity, admission)
-    return ChannelSkills(
-        identity,
-        identity.extra_skills(fit.kept, ids),
-        identity.loadable_skills(admission.agent.skills, admission.channel_skills, ids),
-        fit.over,
-    )
+    split = new_session_skills(identity, admission)
+    return ChannelSkills(identity, split.extra, split.loadable, split.left_out)
 
 
 async def channel_session_skills(

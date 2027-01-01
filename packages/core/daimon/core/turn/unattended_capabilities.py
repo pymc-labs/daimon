@@ -799,51 +799,42 @@ def _allowlisted(
     return kept, [s for s in servers if s["name"] in named]
 
 
-async def constrain_capabilities(
-    snapshot: BetaManagedAgentsSession,
-    policy: ToolSafetyPolicy,
+@dataclass(frozen=True)
+class _KeptTools:
+    """What is left of a session's tools before its agent's rules are known (`_kept_tools`)."""
+
+    tools: list[dict[str, Any]]
+    mcp_servers: list[dict[str, Any]]
+    #: The arrays to restore afterwards (`ConstrainedSession.original`).
+    original: SessionToolConfig
+    builtins: frozenset[str]
+    allowlist: frozenset[ServerTool] | None
+    own_reads: frozenset[ServerTool]
+    has_skills: bool
+    bare: bool
+
+
+def _kept_tools(
+    config: SessionToolConfig,
     *,
     public_url: str | None,
-    session_factory: async_sessionmaker[AsyncSession] | None,
-    tenant_id: uuid.UUID | None,
-    allow_builtins: bool = False,
-    allow_skills: bool = False,
-    tool_allowlist: frozenset[ServerTool] | None = None,
-    step_tools: StepTools | None = None,
-    reads_windows: bool = False,
-) -> ConstrainedSession:
-    """The tools and servers `snapshot` may run with unattended. No provider call.
-
-    Refuses first (`require_allowed_capabilities`). Built-in tools are
-    disabled unless `allow_builtins`, and custom tools are always removed;
-    with a `tool_allowlist` of
-    `ServerTool` pairs only those MCP tools stay, and every server no kept
-    toolset names is dropped. Every MCP toolset left, Daimon's own included and
-    with tool safety on or off, asks on its default and on every per-tool
-    config, so each call reaches the unattended decider; Daimon's carded tools are
-    disabled (a card cannot be shown here, so they would only refuse); Daimon's
-    `protected_tools` and rule tools are listed as `session_tools_for_policy`
-    lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
-    workflow step further: only its reviewed built-ins, only its listed tools. A
-    `StepTools.bare` one turns on no built-in the session has off.
-    `reads_windows` switches `ROOM_WINDOW_TOOLS` on (`session_reads_windows`).
-    A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
-    restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
-    a read call does not pause; a read config set to ask still pauses, and
-    `capability_posture` refuses it like any built-in, so such a session's skills stay
-    unread unattended but its update is valid.
-    """
+    has_skills: bool,
+    allow_builtins: bool,
+    tool_allowlist: frozenset[ServerTool] | None,
+    step_tools: StepTools | None,
+    reads_windows: bool,
+) -> _KeptTools:
+    """The tools and servers of `config` inside the run's limits. Raises for a bad allowlist."""
+    original = config
     keep = frozenset[str]()
     if step_tools is not None:
         keep = step_tools.builtins & BUILTIN_TOOL_NAMES
         allow_builtins = False
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
-    require_allowed_capabilities(snapshot, allow_skills=allow_skills)
-    actual = original = SessionToolConfig.of(snapshot)
     if step_tools is not None and step_tools.bare:
-        had = cast("list[Tool]", actual.tools)
+        had = cast("list[Tool]", config.tools)
         keep = frozenset(name for name in keep if builtin_enabled(had, name))
-    if snapshot.agent.skills:
+    if has_skills:
         keep |= {SKILL_READER}
         # A session stripped before this rule is restored with read on, not as it was.
         original = replace(original, tools=with_read_kept(original.tools))
@@ -880,40 +871,153 @@ async def constrain_capabilities(
         tools, servers = _allowlisted(
             tools, servers, tool_allowlist, public_url=public_url, own_reads=own_reads
         )
-    rules = (
+    return _KeptTools(
+        tools=tools,
+        mcp_servers=servers,
+        original=original,
+        builtins=keep,
+        allowlist=tool_allowlist,
+        own_reads=own_reads,
+        has_skills=has_skills,
+        bare=step_tools is not None and step_tools.bare,
+    )
+
+
+def _asking_tools(
+    kept: _KeptTools,
+    policy: ToolSafetyPolicy,
+    *,
+    public_url: str | None,
+    rule_tools: frozenset[str],
+) -> SessionToolConfig:
+    """`kept` as the run has it: each call asks, as the policy and the agent's rules say."""
+    protected = protected_tools(policy)
+    gated = session_tools_for_policy(
+        policy,
+        kept.tools,
+        trusted_servers=trusted_servers_for(
+            public_url, {s["name"]: s["url"] for s in kept.mcp_servers}
+        ),
+        confirmed_tools=protected,
+        daimon_rule_tools=rule_tools,
+    )
+    healed = heal_reserved_server(
+        policy, kept.mcp_servers, public_url=public_url, confirmed_tools=protected
+    )
+    send = SessionToolConfig(
+        tools=[
+            _without_carded(_asking(tool)) for tool in (gated if gated is not None else kept.tools)
+        ],
+        mcp_servers=healed if healed is not None else kept.mcp_servers,
+    )
+    # Fixed confirmation gates may append their own enabled configurations.
+    # Reapply the explicit authority boundary after those rewrites.
+    if kept.allowlist is not None:
+        kept_tools, kept_servers = _allowlisted(
+            send.tools,
+            send.mcp_servers,
+            kept.allowlist,
+            public_url=public_url,
+            own_reads=kept.own_reads,
+        )
+        send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
+    if kept.bare:
+        toolsets = cast("list[Tool]", send.tools)
+        on = {name for name in BUILTIN_TOOL_NAMES if builtin_enabled(toolsets, name)}
+        if kept.has_skills or on - kept.builtins:
+            log.warning("unattended.step_session_refused", builtins=sorted(on))
+            raise StepSessionRefused
+    return send
+
+
+def unattended_tools(
+    config: SessionToolConfig,
+    policy: ToolSafetyPolicy,
+    *,
+    public_url: str | None,
+    rule_tools: frozenset[str] = frozenset(),
+    has_skills: bool = False,
+    allow_builtins: bool = False,
+    tool_allowlist: frozenset[ServerTool] | None = None,
+    step_tools: StepTools | None = None,
+    reads_windows: bool = False,
+) -> SessionToolConfig:
+    """The tools and servers of `config` that a run nobody attends has, and how each asks.
+
+    The calculation of `constrain_capabilities` after its refusals, from its arguments alone:
+    a run has no session yet where its provider makes none before the run. The caller first
+    settles that its entry point may have what `config` and `has_skills` hold (a watch with
+    skills is refused, `require_allowed_capabilities`). `constrain_capabilities` says what
+    each argument does; `rule_tools` are Daimon's tools that one of the agent's rules names,
+    and with `has_skills` the skill reader stays on. `step_tools` decides the allowlist and
+    the built-ins itself. Raises `StepSessionRefused` for a `StepTools.bare` step with more.
+    """
+    kept = _kept_tools(
+        config,
+        public_url=public_url,
+        has_skills=has_skills,
+        allow_builtins=allow_builtins,
+        tool_allowlist=tool_allowlist,
+        step_tools=step_tools,
+        reads_windows=reads_windows,
+    )
+    return _asking_tools(kept, policy, public_url=public_url, rule_tools=rule_tools)
+
+
+async def constrain_capabilities(
+    snapshot: BetaManagedAgentsSession,
+    policy: ToolSafetyPolicy,
+    *,
+    public_url: str | None,
+    session_factory: async_sessionmaker[AsyncSession] | None,
+    tenant_id: uuid.UUID | None,
+    allow_builtins: bool = False,
+    allow_skills: bool = False,
+    tool_allowlist: frozenset[ServerTool] | None = None,
+    step_tools: StepTools | None = None,
+    reads_windows: bool = False,
+) -> ConstrainedSession:
+    """The tools and servers `snapshot` may run with unattended. No provider call.
+
+    Refuses first (`require_allowed_capabilities`). Built-in tools are
+    disabled unless `allow_builtins`, and custom tools are always removed;
+    with a `tool_allowlist` of
+    `ServerTool` pairs only those MCP tools stay, and every server no kept
+    toolset names is dropped. Every MCP toolset left, Daimon's own included and
+    with tool safety on or off, asks on its default and on every per-tool
+    config, so each call reaches the unattended decider; Daimon's carded tools are
+    disabled (a card cannot be shown here, so they would only refuse); Daimon's
+    `protected_tools` and rule tools are listed as `session_tools_for_policy`
+    lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
+    workflow step further: only its reviewed built-ins, only its listed tools. A
+    `StepTools.bare` one turns on no built-in the session has off.
+    `reads_windows` switches `ROOM_WINDOW_TOOLS` on (`session_reads_windows`).
+    A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
+    restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
+    a read call does not pause; a read config set to ask still pauses, and
+    `capability_posture` refuses it like any built-in, so such a session's skills stay
+    unread unattended but its update is valid.
+    """
+    require_allowed_capabilities(snapshot, allow_skills=allow_skills)
+    actual = SessionToolConfig.of(snapshot)
+    kept = _kept_tools(
+        actual,
+        public_url=public_url,
+        has_skills=bool(snapshot.agent.skills),
+        allow_builtins=allow_builtins,
+        tool_allowlist=tool_allowlist,
+        step_tools=step_tools,
+        reads_windows=reads_windows,
+    )
+    rule_tools = (
         await daimon_rule_tools_for(
             session_factory, policy, tenant_id=tenant_id, agent_id=snapshot.agent.id
         )
         if session_factory is not None
         else frozenset[str]()
     )
-    protected = protected_tools(policy)
-    gated = session_tools_for_policy(
-        policy,
-        tools,
-        trusted_servers=trusted_servers_for(public_url, {s["name"]: s["url"] for s in servers}),
-        confirmed_tools=protected,
-        daimon_rule_tools=rules,
-    )
-    healed = heal_reserved_server(policy, servers, public_url=public_url, confirmed_tools=protected)
-    send = SessionToolConfig(
-        tools=[_without_carded(_asking(tool)) for tool in (gated if gated is not None else tools)],
-        mcp_servers=healed if healed is not None else servers,
-    )
-    # Fixed confirmation gates may append their own enabled configurations.
-    # Reapply the explicit authority boundary after those rewrites.
-    if tool_allowlist is not None:
-        kept_tools, kept_servers = _allowlisted(
-            send.tools, send.mcp_servers, tool_allowlist, public_url=public_url, own_reads=own_reads
-        )
-        send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
-    if step_tools is not None and step_tools.bare:
-        toolsets = cast("list[Tool]", send.tools)
-        on = {name for name in BUILTIN_TOOL_NAMES if builtin_enabled(toolsets, name)}
-        if snapshot.agent.skills or on - keep:
-            log.warning("unattended.step_session_refused", builtins=sorted(on))
-            raise StepSessionRefused
-    return ConstrainedSession(send=send, original=original, changed=send != actual)
+    send = _asking_tools(kept, policy, public_url=public_url, rule_tools=rule_tools)
+    return ConstrainedSession(send=send, original=kept.original, changed=send != actual)
 
 
 async def invalidate_cached_tools(

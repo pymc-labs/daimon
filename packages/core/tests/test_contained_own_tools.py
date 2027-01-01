@@ -2,15 +2,15 @@
 
 This is the matrix of what containment promises: every granted target that an ordinary credential
 of the same job can use with success stays reachable for the contained one. It has 22 tools
-(`CALLS`) in ten states (`_LACKS`), less two recorded exceptions: `_EMPTY`, and a connection
-whose server nobody has listed yet (the last test). The ordinary credential is a provider turn's,
-minted beside the contained one by `private_run`. A scan of the source cannot show this, since a
-tool also checks in its own body: here each is really called."""
+(`CALLS`) in ten states (`_LACKS`), less one recorded exception: `_EMPTY`. The ordinary credential
+is a provider turn's, minted beside the contained one by `private_run`. A scan of the source cannot
+show this, since a tool also checks in its own body: here each is really called."""
 
 from __future__ import annotations
 
 import json
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +19,7 @@ from typing import Any, cast
 import discord
 import httpx
 import pytest
+from aiohttp import web
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core._models import (
     AgentDaimonToolAllowlist,
@@ -30,7 +31,7 @@ from daimon.core.config import DiscordSettings, SlackSettings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
-from daimon.core.stores.connections import forget_listed
+from daimon.core.stores.connections import ToolNote, forget_listed, note_tools, set_level
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.asgi import mcp_session
@@ -406,19 +407,67 @@ async def test_a_private_job_keeps_its_own_tools_whatever_the_agents_saved_list_
         assert await seen(run.contained) == ({"get_long_job"}, True)
 
 
+# What is stored of the server's read, and how the server lists it when it is asked | whether its
+# first use answers, how often an ordinary credential's and a contained one's then ask the server
+# what it lists, and how many calls of the read it gets | whether `use_tool` was listed before.
+_FIRST_USES: dict[str, tuple[bool, tuple[int, int], int, bool]] = {
+    "nothing of any tool, a read": (True, (1, 1), 1, True),
+    "nothing of this tool, a read": (True, (1, 1), 1, True),
+    "nothing of this tool, a write": (False, (1, 1), 0, True),
+    "nothing of this tool, not at all": (False, (1, 1), 0, True),
+    # An admin's level is stored, so the contained run is refused before the server is asked.
+    "an admin's ask first, a read": (False, (1, 0), 0, False),
+    "an admin's off, a read": (False, (1, 0), 0, False),
+}
+
+
 @pytest.mark.parametrize("read_setup", ["private"], indirect=True)
-async def test_a_contained_job_is_offered_no_read_of_a_server_nobody_has_listed_yet(
-    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+@pytest.mark.parametrize("who", ["contained", "ordinary"])
+@pytest.mark.parametrize("case", _FIRST_USES)
+async def test_the_first_use_of_a_granted_read_asks_the_server_and_goes_by_its_answer(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    case: str,
+    who: str,
 ) -> None:
-    """The one known loss. Nobody knows yet which of the server's tools read; an ordinary call asks
-    it and runs, and a contained list asks no server. Any one use ends it."""
+    """Each credential alone, so that neither is helped by what the other made the server list.
+    The grant takes the tool for a read; that it is one is for the server to say."""
+    stored, _, listed = case.partition(", ")
+    done, lists, calls, shown = _FIRST_USES[case]
+    asked = lists[who == "contained"]
     async with private_run(read_setup, signed_call, wire, call_log) as run:
+        place = {"tenant_id": read_setup.room.tenant_id, "connection_id": run.connection_id}
         async with read_setup.sessions.begin() as session:
-            await forget_listed(
-                session, tenant_id=read_setup.room.tenant_id, connection_id=run.connection_id
-            )
-        assert "use_tool" not in await _listed(run.app, run.contained)
-        assert await run.read(run.contained) == (False, 0)
-        assert await run.read(run.ordinary) == (True, 1)
-        assert "use_tool" in await _listed(run.app, run.contained)
-        assert await run.read(run.contained) == (True, 1)
+            if stored == "nothing of any tool":
+                await forget_listed(session, **place)
+            elif stored.startswith("an admin's"):
+                await note_tools(session, **place, listed=[ToolNote("summary", "read", {})])
+                for name in ("read", "summary"):
+                    level = "ask" if stored == "an admin's ask first" else "none"
+                    assert await set_level(session, **place, name=name, level=level)
+        answer = run.wire.answers
+
+        async def answers(request: Any) -> Any:
+            if (await request.json())["method"] != "tools/list" or listed == "a read":
+                return await answer(request)
+            tools = [{"name": "read", "inputSchema": {"type": "object"}}]
+            if listed == "a write":
+                hints = {"readOnlyHint": False, "destructiveHint": True}
+                tools += [
+                    {"name": "summary", "inputSchema": {"type": "object"}, "annotations": hints}
+                ]
+            return web.json_response({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
+
+        run.wire.answers = answers
+        if who == "contained":
+            assert ("use_tool" in await _listed(run.app, run.contained)) is shown
+            assert run.wire.calls == []  # A list of Daimon's tools asks no server.
+        answered, _ = await run.text(
+            getattr(run, who),
+            "use_tool",
+            {"connection": "tools", "tool": "summary", "arguments": {}},
+        )
+        sent = Counter(call[0]["method"] for call in run.wire.calls)
+        assert (answered, sent["tools/list"], sent["tools/call"]) == (done, asked, calls)
