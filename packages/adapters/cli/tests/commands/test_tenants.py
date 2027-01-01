@@ -52,7 +52,7 @@ from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access
 from daimon.core.stores.tenants import get_tenant, get_turn_cap, set_provision_status
 from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import provision_workspace
-from daimon.testing.db import limit_retirement_phase_tables
+from daimon.testing.db import limit_retirement_phase_tables, statements
 from daimon.testing.factories import (
     make_account,
     make_erasure_receiver,
@@ -952,33 +952,30 @@ async def test_concurrent_policy_edits_preserve_both_fields(
         await make_tenant(session, platform="discord", workspace_id="untouched-policy")
     if existing:
         await _store(factory, "race-policy", _RULES)
-    sent: list[str] = []
-
-    def sending(_connection: object, _cursor: object, statement: str, *_rest: object) -> None:
-        sent.append(statement)
-
-    event.listen(db_nullpool_engine.sync_engine, "before_cursor_execute", sending)
     edit = functools.partial(
         tenants_access_policy_set, rt=rt, platform="discord", external_id="race-policy"
     )
-    async with factory() as gate:
-        # Stops the first edit after its read and its write, at the revision it numbers.
-        await gate.execute(text("LOCK TABLE access_policy_revisions IN SHARE MODE"))
-        first = asyncio.create_task(edit(console=_make_console(), invoker=["444444444444444444"]))
-        async with hang_limit("the first edit to reach its revision"):
-            while not await gate.scalar(BLOCKS_ANOTHER):
-                assert not first.done(), first.result()
-                await asyncio.sleep(0)
-        sent.clear()
-        second = asyncio.create_task(edit(console=_make_console(), invoker_admin_bypass=False))
-        async with hang_limit("the second edit to ask for the policy's lock twice"):
-            while sum("pg_try_advisory_xact_lock" in statement for statement in sent) < 2:
-                assert not second.done(), second.result()
-                await asyncio.sleep(0)
-        assert not [statement for statement in sent if "tenant_access_policies" in statement], (
-            "the second connection must not read stale policy"
-        )
-        await gate.rollback()
+    with statements(db_nullpool_engine) as sent:
+        async with factory() as gate:
+            # Stops the first edit after its read and its write, at the revision it numbers.
+            await gate.execute(text("LOCK TABLE access_policy_revisions IN SHARE MODE"))
+            first = asyncio.create_task(
+                edit(console=_make_console(), invoker=["444444444444444444"])
+            )
+            async with hang_limit("the first edit to reach its revision"):
+                while not await gate.scalar(BLOCKS_ANOTHER):
+                    assert not first.done(), first.result()
+                    await asyncio.sleep(0)
+            sent.clear()
+            second = asyncio.create_task(edit(console=_make_console(), invoker_admin_bypass=False))
+            async with hang_limit("the second edit to ask for the policy's lock twice"):
+                while sum("pg_try_advisory_xact_lock" in statement for statement in sent) < 2:
+                    assert not second.done(), second.result()
+                    await asyncio.sleep(0)
+            assert not [statement for statement in sent if "tenant_access_policies" in statement], (
+                "the second connection must not read stale policy"
+            )
+            await gate.rollback()
     async with hang_limit("both edits"):
         await asyncio.gather(first, second)
     policy = await _policy(factory, workspace_id="race-policy")

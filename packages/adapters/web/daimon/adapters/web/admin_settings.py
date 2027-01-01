@@ -165,9 +165,7 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             return
         actor = BackendActor(tenant_id=tenant_id, account_id=account_id, subject=subject)
         try:
-            await service.set_selfhosted_models(
-                tenant_id, patterns, current.revision, actor, base=base
-            )
+            await service.set_selfhosted_models(tenant_id, patterns, base, actor)
         except (PolicyBusyError, PolicyMovedOn) as exc:
             raise HTTPException(status_code=409, detail=_BUSY) from exc
         except AgentBackendRefused as exc:
