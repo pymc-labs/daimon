@@ -730,10 +730,13 @@ async def counterpart_pin(
     `thread_id` and `reuse_existing` are the turn's own, so both read what it continues."""
     from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
     from daimon.core.turn.ceiling import turn_deadline
+    from daimon.core.turn.contained_entrance import admitted_pair
     from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
     from daimon.core.turn.runtime_manifest import read_preparation_counterpart
     from daimon.core.turn.runtimes import scope_channel_runtimes
 
+    # Reading it can make the provider's environment: a contained run is refused before.
+    admitted_pair(admission, tenant_id)
     admission = replace(admission, backend_counterpart=None)
     request = ProviderPreparationRequest(
         deps=deps,
@@ -1601,7 +1604,7 @@ async def _admit_gates(
                     at=now,
                 )
                 if previous is not None:
-                    if previous.channel_id not in (None, channel_id):
+                    if previous.ran_in not in (None, channel_id):
                         raise ScopeViolation(
                             previous.ma_session_id,
                             "session history differs from authorized channel",

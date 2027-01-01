@@ -451,6 +451,37 @@ def _server_name(value: object, path: str) -> str | None:
     return None
 
 
+_SERVERS_SHAPE = _list(
+    _object(name=_server_name, type=_exactly("url"), url=_TEXT),
+    unique="name",
+    duplicate="duplicate connection names",
+)
+_TOOLS_SHAPE = _list(
+    _tagged(
+        agent_toolset_20260401=_object(
+            type=_TEXT,
+            default_config=_DEFAULT_SHAPE,
+            configs=_list(_builtin_config, unique="name", duplicate="duplicate tool configs"),
+        ),
+        mcp_toolset=_object(
+            type=_TEXT,
+            mcp_server_name=_server_name,
+            default_config=_DEFAULT_SHAPE,
+            configs=_list(_CONFIG_SHAPE, unique="name", duplicate="duplicate tool configs"),
+        ),
+        # The tool is removed before an unattended send. Its policy's value
+        # cannot cause a pause, but its shape and other fields stay reviewed.
+        custom=_object(
+            type=_TEXT,
+            name=_TEXT,
+            description=_TEXT,
+            input_schema=_opaque,
+            permission_policy=_nullable(_requiring("type", _policy_shape(custom=True))),
+        ),
+    )
+)
+
+
 _SESSION_SHAPE = _object(
     strict=False,
     id=_TEXT,
@@ -518,37 +549,8 @@ _SESSION_SHAPE = _object(
         skills=_list(
             _object(skill_id=_TEXT, type=_exactly(*_SKILL_TYPES), version=_scalar(str, int))
         ),
-        mcp_servers=_list(
-            _object(name=_server_name, type=_exactly("url"), url=_TEXT),
-            unique="name",
-            duplicate="duplicate connection names",
-        ),
-        tools=_list(
-            _tagged(
-                agent_toolset_20260401=_object(
-                    type=_TEXT,
-                    default_config=_DEFAULT_SHAPE,
-                    configs=_list(
-                        _builtin_config, unique="name", duplicate="duplicate tool configs"
-                    ),
-                ),
-                mcp_toolset=_object(
-                    type=_TEXT,
-                    mcp_server_name=_server_name,
-                    default_config=_DEFAULT_SHAPE,
-                    configs=_list(_CONFIG_SHAPE, unique="name", duplicate="duplicate tool configs"),
-                ),
-                # The tool is removed before an unattended send. Its policy's value
-                # cannot cause a pause, but its shape and other fields stay reviewed.
-                custom=_object(
-                    type=_TEXT,
-                    name=_TEXT,
-                    description=_TEXT,
-                    input_schema=_opaque,
-                    permission_policy=_nullable(_requiring("type", _policy_shape(custom=True))),
-                ),
-            )
-        ),
+        mcp_servers=_SERVERS_SHAPE,
+        tools=_TOOLS_SHAPE,
     ),
 )
 
@@ -600,6 +602,16 @@ class SessionToolConfig:
     def as_update(self) -> BetaManagedAgentsSessionAgentUpdateParam:
         agent: dict[str, Any] = {"tools": self.tools, "mcp_servers": self.mcp_servers}
         return cast(BetaManagedAgentsSessionAgentUpdateParam, agent)
+
+
+def require_reviewed_tools(config: SessionToolConfig) -> None:
+    """Refuse tools and servers that `require_allowed_capabilities` refuses on a session: a
+    name given twice, a server name holding `/`, an unknown field. For a run that has no
+    session to check. Raises `AdmissionDenied`."""
+    parts = {"mcp_servers": config.mcp_servers, "tools": config.tools}
+    shape = _object(mcp_servers=_SERVERS_SHAPE, tools=_TOOLS_SHAPE)
+    if (failed := shape(parts, "session.agent")) is not None:
+        _refuse(failed)
 
 
 @dataclass(frozen=True)

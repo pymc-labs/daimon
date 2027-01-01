@@ -28,7 +28,6 @@ from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import tenant_ledger, tenants, workflow_runs
 from daimon.core.stores import workflows as workflows_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.web_people import update_person
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.workflows import engine, preflight, run_views, runs, service
@@ -36,6 +35,7 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_web_person
 from daimon.testing.workflows import NOW, World, make_settings, make_world
 from mux.contracts.config import BackendConfig
@@ -648,7 +648,7 @@ async def test_private_reach_follows_who_can_read_the_limited_channel(
 ) -> None:
     deliver = {"f": {"kind": "finish", "deliver": {"to": "C_PRIVATE", "message": "hi"}}}
     world = await make_world(db_session, deliver, "f", home="C_OPEN")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=world.tenant_id,
         policy=TenantAccessPolicy(channel_rules={"C_PRIVATE": ChannelRule(readers="inside")}),

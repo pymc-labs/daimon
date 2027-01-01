@@ -76,6 +76,7 @@ from daimon.core.workflows.items import (
 from daimon.core.workflows.lanes import agent_of, lane_key
 from daimon.core.workflows.preflight import GATE_REASONS, Cleared, Place, Refusal, check
 from daimon.core.workflows.run_views import hides_output, secret_steps
+from daimon.core.workflows.signed_step import ITEM_REFUSED, item_id, signed_tools
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -876,6 +877,9 @@ async def _fan_out(
             value: JsonValue = render(node.items, context, now=now)
             problem = items_problem(value, loaded.facts.max_items)
             items = value if isinstance(value, list) else []
+            if problem is None and signed_tools(node.do) and not all(map(item_id, items)):
+                # Before a row or a label keeps one: it may be text.
+                problem = ITEM_REFUSED
         except ExpressionError as err:
             problem = str(err)
     await workflow_runs.save_steps(

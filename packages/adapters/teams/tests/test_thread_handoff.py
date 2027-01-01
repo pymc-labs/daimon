@@ -21,12 +21,12 @@ from daimon.core.continuity.messages import ACCESS_CHANGED_REASONS
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_notices import take_agent_notices
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.thread_handoff import handover_seed
 from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
@@ -98,7 +98,7 @@ async def _hand_over(
             agent_name="research-bot",
         )
         if policy is not None:
-            await set_access_policy(session, tenant_id=TENANT, policy=policy)
+            await seed_access_policy(session, tenant_id=TENANT, policy=policy)
     router = MARouter()
     router.add_agent(ma_agent(id="ag_research", name="research-bot", tenant_id=TENANT))
     runtime = build_teams_runtime(

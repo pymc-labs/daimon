@@ -27,9 +27,9 @@ from daimon.core.stores import (
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from sqlalchemy import event
@@ -570,7 +570,7 @@ async def test_an_agent_kept_to_a_channel_cannot_be_opened_on_the_web(
 ) -> None:
     async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
         async with db_session_factory.begin() as db:
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=admin.ws.tenant_id,
                 policy=TenantAccessPolicy(

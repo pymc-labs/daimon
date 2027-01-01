@@ -158,9 +158,9 @@ async def test_a_linked_member_with_no_internal_role_is_an_outsider_on_the_web_i
 
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import Action, Surface, authorize
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.workspace_members import upsert_member
     from daimon.core.web_identity import principal_of
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 
     async def fake_mode(*_a: object, **_k: object) -> str:
@@ -174,7 +174,7 @@ async def test_a_linked_member_with_no_internal_role_is_an_outsider_on_the_web_i
         db_session, platform="discord", external_id="8123", tenant=tenant, account=account
     )
     person = await make_web_person(db_session, tenant=tenant, account=account)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("9001",))
     )
     await upsert_member(

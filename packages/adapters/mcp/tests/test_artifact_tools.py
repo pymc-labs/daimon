@@ -52,7 +52,7 @@ from daimon.core.session_snapshot import hash_tools, session_tools, snapshot_fro
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
 from daimon.core.stores import web_roles as roles_store
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.domain import (
     AccountRow,
@@ -69,6 +69,7 @@ from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.tool_safety import ToolSafetyPolicy, page_publish_decision
 from daimon.core.turn_hold import TurnHold
 from daimon.core.web_identity import chat_identities, place_of
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import (
     make_account,
@@ -248,7 +249,7 @@ async def test_publish_from_an_upload_makes_a_version_at_the_page_address(world:
 async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World) -> None:
     await put_page(world, access="public")
     async with world.factory.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=world.tenant.id,
             policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("4241",)}),
@@ -296,7 +297,7 @@ async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World)
 async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World) -> None:
     await put_page(world, access="public")
     async with world.factory.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=world.tenant.id,
             policy=TenantAccessPolicy(agent_rules={"provider": AgentRule(runs_in=("4241",))}),
@@ -775,7 +776,7 @@ async def test_a_member_with_no_chat_account_publishes_only_a_team_page_without_
     async with world.factory.begin() as db:
         account = await make_account(db, tenant=world.tenant)
         person = await make_web_person(db, tenant=world.tenant, account=account)
-        await set_access_policy(
+        await seed_access_policy(
             db,
             tenant_id=world.tenant.id,
             policy=TenantAccessPolicy(agent_channel_pins={"agent": ("4241",)}),

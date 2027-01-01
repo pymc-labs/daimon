@@ -26,11 +26,11 @@ from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.defaults.loader import DeploymentDefault
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import add_share, drop_share
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing import AGENT_ID, build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, session_response
@@ -169,7 +169,7 @@ async def _member(
         db_session, platform="discord", external_id="u1", tenant=tenant
     )
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     if not connections:
         await set_feature_value(
             db_session,

@@ -6,6 +6,7 @@ import functools
 import inspect
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Literal, cast
 
 import discord
@@ -42,8 +43,9 @@ from daimon.core.github_request_cards import (
     dm_admin_step_card,
     requester_card,
 )
-from daimon.core.github_request_decisions import RETRY_TEXT
+from daimon.core.github_request_decisions import RETRY_TEXT, choices_now
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.accounts import key_share_lock_account
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.github_access import (
     AgentGrant,
@@ -69,6 +71,7 @@ from daimon.core.stores.github_links import account_link_is_broken, account_link
 from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_personal_links import mint_link
 from daimon.core.stores.github_request_actions import SettledWait, settle_wait_before_answer
+from daimon.core.stores.turn_origins import get_active_origin
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
@@ -252,6 +255,26 @@ async def _main_request_facts(
     return connected, grant, linked_login, mode
 
 
+async def _hold_live_turn(session: AsyncSession, origin: TurnOriginRow) -> None:
+    """Refuse a call whose turn has ended, and hold the turn open until this transaction ends.
+
+    A call can wait for GitHub and for locks longer than its turn runs. Its work must not replace
+    what a newer turn of the conversation asked for. Asked after the workspace's GitHub locks and
+    before the request's; the account goes first, as its deletion takes the account's turns."""
+    await key_share_lock_account(session, account_id=origin.account_id)
+    live = await get_active_origin(
+        session,
+        origin_id=origin.id,
+        tenant_id=origin.tenant_id,
+        account_id=origin.account_id,
+        platform=origin.platform,
+        now=datetime.now(UTC),
+        for_update=True,
+    )
+    if live is None or live.chat_session_id != origin.chat_session_id:
+        raise ToolError("That reply has ended, so nothing was asked. Ask again there.")
+
+
 async def _settle_wait(
     session: AsyncSession,
     *,
@@ -346,6 +369,7 @@ async def _request_as_main(
             await acquire_github_locks(
                 session, tenant_id=origin.tenant_id, grants=True, workspace="share"
             )
+            await _hold_live_turn(session, origin)
             fresh = await _main_request_facts(
                 session, origin=origin, agent_id=agent_id, repo_name=repo_name
             )
@@ -386,6 +410,7 @@ async def _request_as_main(
             await acquire_github_locks(
                 session, tenant_id=origin.tenant_id, grants=True, workspace="share"
             )
+            await _hold_live_turn(session, origin)
             fresh = await _main_request_facts(
                 session, origin=origin, agent_id=agent_id, repo_name=repo_name
             )
@@ -498,7 +523,6 @@ async def _request_as_main(
         auth,
         origin=origin,
         request=request,
-        connected=connected,
         grant=grant,
         own_access=own_access,
     )
@@ -510,7 +534,6 @@ async def _deliver_saved_admin_wait(
     *,
     origin: TurnOriginRow,
     request: AccessRequest,
-    connected: AuthorizedRepo | None,
     grant: AgentGrant | None,
     own_access: bool,
 ) -> GitHubRequestResult:
@@ -521,7 +544,7 @@ async def _deliver_saved_admin_wait(
     asker_is_admin = auth.admin_for()
     in_dm = origin.thread_id.startswith(DM_SCOPE_PREFIX)
 
-    async def show(card: Callable[[], RequestCard]) -> bool:
+    async def show(card: Callable[[], RequestCard | Awaitable[RequestCard]]) -> bool:
         return await _show_asker_card(runtime, auth, origin, card, on=request.id)
 
     if in_dm and request.status == "waiting_github":
@@ -530,19 +553,20 @@ async def _deliver_saved_admin_wait(
             message="The card here still waits for you to confirm on GitHub.",
             request_id=request.id,
         )
-    connected_names = (connected.repo_full_name,) if connected is not None else ()
-    ability: Literal["write"] = "write"
     if asker_is_admin:
-        shown = await show(
-            lambda: requester_card(
-                request,
-                connected_names=connected_names,
-                asker_is_admin=True,
-                needs_more_ability=grant is not None,
-                ability=ability,
-                in_dm=in_dm,
+
+        async def own_card() -> RequestCard:
+            # The agent of the request is the one whose turn this is.
+            choices = await choices_now(
+                runtime.session_factory, request_id=request.id, account_id=origin.account_id
             )
-        )
+            if choices is None:
+                raise ToolError("GitHub request disappeared.")
+            return requester_card(
+                request, choices=choices, needs_more_ability=grant is not None, in_dm=in_dm
+            )
+
+        shown = await show(own_card)
         command = "/github connect" if origin.platform == "discord" else "/github"
         return GitHubRequestResult(
             status="waiting",
@@ -603,9 +627,7 @@ async def _deliver_saved_admin_wait(
         nonlocal said
         card = requester_card(
             updated,
-            connected_names=(),
-            asker_is_admin=False,
-            ability=ability,
+            choices=None,
             admin_status=(
                 "unseen"
                 if not seen
@@ -787,6 +809,7 @@ async def _request_as_person(
             await acquire_github_locks(
                 session, tenant_id=origin.tenant_id, grants=True, workspace="share"
             )
+            await _hold_live_turn(session, origin)
             current_facts = await read_person_request_facts_in_session(
                 session,
                 tenant_id=origin.tenant_id,
@@ -949,7 +972,6 @@ async def _request_as_person(
         auth,
         origin=origin,
         request=request,
-        connected=connected,
         grant=grant,
         own_access=True,
     )

@@ -19,8 +19,9 @@ the held allowlist), the Slack turn context, and the origin's read-only stamp.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from datetime import timedelta
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from uuid import UUID
 
 from daimon.core.execution_grant import WorkflowExecution, current_execution, current_routine_fire
@@ -137,11 +138,13 @@ class TemplateMCPCredential:
         self._contained = contained
         self.catalogue: frozenset[str] | None = None
         self._minted: tuple[str, UUID] | None = None
-        # A contained run's alone: one caller mints at a time, and each credential that is
-        # signed and not in use (not checked yet, or withdrawn) is owed its revocation. Once
-        # the turn has ended, none is given any more.
+        # A contained run's alone: each mint is a task (`_act`) that holds the lock until its
+        # cleanup is done, and each credential that is signed and not in use (not checked yet,
+        # or withdrawn) is owed its revocation. Once the turn has ended, none is given any more.
         self._closed = False
         self._minting = asyncio.Lock()
+        self._acts: set[asyncio.Task[str]] = set()
+        self._cleaning: asyncio.Task[str] | None = None
         self._owed: set[UUID] = set()
         self._renewal: asyncio.Task[None] | None = None
         self._running = False
@@ -177,25 +180,85 @@ class TemplateMCPCredential:
     async def mint(self, destination: str, *, agent_id: UUID) -> str:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP.
 
-        A contained run's is private until every check has passed (`_give`): other callers wait
-        for it, and however a mint ends, a credential it did not give is revoked. One that was
-        given is compared first: it is good only for the verified grant it was signed from."""
+        A contained run's is made in a task of its own (`_act`), so that whoever is cancelled
+        here leaves at once, and what was begun is still ended before another mint begins."""
         if self._contained is None:
             return await self._mint(destination, agent_id=agent_id)
+        act = asyncio.create_task(
+            self._act(self._contained, destination, agent_id=agent_id),
+            name="provider_turn.credential_mint",
+        )
+        self._acts.add(act)
+        act.add_done_callback(self._acted)
+        try:
+            return await asyncio.shield(act)
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if act.cancelled() and self._closed and not (caller and caller.cancelling()):
+                # `finalize` stopped the act; nobody cancelled this caller.
+                raise ScopeViolation(
+                    "mcp-credential", "the turn of this MCP credential ended"
+                ) from None
+            self._stop(act)
+            raise
+
+    def _acted(self, act: asyncio.Task[str]) -> None:
+        self._acts.discard(act)
+        if not act.cancelled():
+            act.exception()  # read, also where its caller is gone
+
+    def _stop(self, act: asyncio.Task[str]) -> None:
+        """Cancel a mint once, unless it is ending what it made: that is never cut short."""
+        if act is not self._cleaning and not act.cancelling():
+            act.cancel()
+
+    async def _act(self, contained: ContainedHold, destination: str, *, agent_id: UUID) -> str:
+        """One mint of a contained run's credential, alone from its start to its cleanup's end.
+
+        The credential is private until every check has passed (`_give`), and however this ends,
+        one it did not give is revoked. One that was given is compared first: it is good only for
+        the verified grant it was signed from. While any is owed its revocation none is in use,
+        and no other is made."""
         async with self._minting:
             if self._closed:
                 raise ScopeViolation("mcp-credential", "the turn of this MCP credential ended")
             try:
-                stale = self._contained.signed_from is not self._contained.verified
-                if self._minted is not None and stale:
+                if self._minted is not None and contained.signed_from is not contained.verified:
                     await self._discard()
+                if self._minted is None and self._owed:
+                    # An earlier mint's, given or not: its revocation did not finish.
+                    await self._revoke_owed()
                 return await self._mint(destination, agent_id=agent_id)
             except BaseException:
-                # One that is in use has nothing to do with this failure, and stays.
                 if self._owed:
-                    ending = self._discard if self._minted is None else self._revoke_owed
-                    await asyncio.shield(ending())
+                    self._cleaning = act = asyncio.current_task()
+                    while act is not None and act.cancelling():
+                        act.uncancel()  # that cancel has arrived: `_discard` asks for a new one
+                    try:
+                        await self._discard()
+                    except Exception as error:
+                        # Still owed, for the next mint or the turn's end. What ended this
+                        # mint is what its caller is told.
+                        import structlog
+
+                        structlog.get_logger(__name__).warning(
+                            "template_mcp.revocation_owed", error_type=type(error).__name__
+                        )
+                    finally:
+                        self._cleaning = None
                 raise
+
+    async def _to_its_end(self, signing: Coroutine[Any, Any, tuple[str, UUID]]) -> tuple[str, UUID]:
+        """The signed credential once its row is written or is not, also for a mint that is
+        cancelled meanwhile: a commit that went on alone would leave a row nobody revokes."""
+        signed = asyncio.create_task(signing)
+        try:
+            return await asyncio.shield(signed)
+        except asyncio.CancelledError:
+            await asyncio.wait({signed})  # a mint is cancelled once (`_stop`)
+            if not signed.cancelled():
+                signed.exception()
+            raise
 
     async def _mint(self, destination: str, *, agent_id: UUID) -> str:
         from daimon.core.connector_relay import daimon_destination
@@ -301,50 +364,59 @@ class TemplateMCPCredential:
         )
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
         tenant, account = UUID(scope.tenant_id), UUID(scope.account_id)
-        async with request.deps.sessionmaker.begin() as db:
-            identity = await get_account_with_tenant(db, account_id=account)
-            if identity is None or identity.tenant_id != tenant:
-                raise ScopeViolation("mcp-credential", "MCP caller is outside the admitted tenant")
-            token = await mint_agent_mcp_token(
-                db,
-                account_id=account,
-                tenant_id=tenant,
-                agent_id=agent_id,
-                label=self._label,
-                secret=secret,
-                now=now,
-                ttl_days=ttl_s / 86400,  # pyright: ignore[reportArgumentType]
-                chat_execution=True,
-                surface="provider_turn",
-                hold=admission.hold,
-                slack_turn_context_id=admission.slack_turn_context_id,
-                seal_ids=admission.origin_seal_ids,
-                host_builtins=grant is None and host_builtins_allowed(),
-                # An agent step's run and lane, so its decider and claims apply.
-                workflow_execution=step,
-                isolated=not toolset.daimon_tools,
-                # A routine's fire, so the server knows the run for one.
-                routine_fire=fire,
-                template_turn=self._label in TEMPLATE_TURN_LABELS,
-                settings=request.deps.settings,
-                dm_routine_relay=relay if hosted_dm_fire else None,
-                dm_owner=(
-                    admission.grant.subject.platform_user_id
-                    if admission.grant is not None
-                    else None
-                ),
-                private_kind=private_kind,
-                contained_grant=grant,
-                contained_id=None if contained is None else contained.run.id,
-                # The signed grant names the run's place, as a hold's own label does.
-                platform=None if contained is None or admission.hold else contained.run.platform,
-                channel_id=None
-                if contained is None or admission.hold
-                else contained.run.channel_id,
-            )
-            jti = token_jti(token)
-            if contained is not None:
-                self._owed.add(jti)
+
+        async def sign() -> tuple[str, UUID]:
+            async with request.deps.sessionmaker.begin() as db:
+                identity = await get_account_with_tenant(db, account_id=account)
+                if identity is None or identity.tenant_id != tenant:
+                    raise ScopeViolation(
+                        "mcp-credential", "MCP caller is outside the admitted tenant"
+                    )
+                token = await mint_agent_mcp_token(
+                    db,
+                    account_id=account,
+                    tenant_id=tenant,
+                    agent_id=agent_id,
+                    label=self._label,
+                    secret=secret,
+                    now=now,
+                    ttl_days=ttl_s / 86400,  # pyright: ignore[reportArgumentType]
+                    chat_execution=True,
+                    surface="provider_turn",
+                    hold=admission.hold,
+                    slack_turn_context_id=admission.slack_turn_context_id,
+                    seal_ids=admission.origin_seal_ids,
+                    host_builtins=grant is None and host_builtins_allowed(),
+                    # An agent step's run and lane, so its decider and claims apply.
+                    workflow_execution=step,
+                    isolated=not toolset.daimon_tools,
+                    # A routine's fire, so the server knows the run for one.
+                    routine_fire=fire,
+                    template_turn=self._label in TEMPLATE_TURN_LABELS,
+                    settings=request.deps.settings,
+                    dm_routine_relay=relay if hosted_dm_fire else None,
+                    dm_owner=(
+                        admission.grant.subject.platform_user_id
+                        if admission.grant is not None
+                        else None
+                    ),
+                    private_kind=private_kind,
+                    contained_grant=grant,
+                    contained_id=None if contained is None else contained.run.id,
+                    # The signed grant names the run's place, as a hold's own label does.
+                    platform=None
+                    if contained is None or admission.hold
+                    else contained.run.platform,
+                    channel_id=None
+                    if contained is None or admission.hold
+                    else contained.run.channel_id,
+                )
+                jti = token_jti(token)
+                if contained is not None:
+                    self._owed.add(jti)
+            return token, jti
+
+        token, jti = await (sign() if contained is None else self._to_its_end(sign()))
         if contained is None:
             self._minted = token, jti
             self._start_renewal()
@@ -500,9 +572,17 @@ class TemplateMCPCredential:
 
     async def finalize(self) -> None:
         """The turn ended: discard its credential and renew no other. A contained run's end is
-        final, and is so before anything here waits."""
-        self._running, self._closed = False, self._contained is not None
-        await self._discard()
+        final, and is so before anything here waits. It waits for no check of a credential:
+        a mint is stopped, and the lock is free once what it made is ended."""
+        self._running = False
+        if self._contained is None:
+            await self._discard()
+            return
+        self._closed = True
+        for act in tuple(self._acts):
+            self._stop(act)
+        async with self._minting:
+            await self._discard()
 
     async def _discard(self) -> None:
         """Revoke this turn's MCP credential and close what the relay opened under it.

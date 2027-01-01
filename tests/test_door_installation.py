@@ -208,7 +208,7 @@ asyncio.run(check())
     _run(str(mcp_env / "bin/python"), "-I", "-c", mounted, env=env)
 
     archive = subprocess.run(
-        ("git", "archive", "2740b4823af85e46eb94556cafaa17627fa12ead", "packages/door"),
+        ("git", "archive", "8bd38a5f87717a750af3a19d9cf65d5f470a4773", "packages/door"),
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -229,7 +229,7 @@ asyncio.run(check())
         str(before / "packages/door"),
         env=env,
     )
-    assert len(list(incompatible.glob("daimon_door-0.5.0-*.whl"))) == 1
+    assert len(list(incompatible.glob("daimon_door-0.8.0-*.whl"))) == 1
     result = subprocess.run(
         (
             "uv",
@@ -250,4 +250,4 @@ asyncio.run(check())
         timeout=60,
     )
     assert result.returncode != 0
-    assert "daimon-door>=0.6.0" in result.stderr
+    assert "daimon-door>=0.9.0" in result.stderr

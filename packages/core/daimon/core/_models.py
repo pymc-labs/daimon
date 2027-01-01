@@ -19,6 +19,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    ColumnElement,
     Date,
     DateTime,
     Double,
@@ -790,9 +791,10 @@ class ThreadSession(Base):
     account_id: Mapped[uuid.UUID | None]
     ma_session_id: Mapped[str]
     ma_agent_id: Mapped[str | None]
-    # The channel the session runs for, recorded at creation: a thread's parent,
-    # or the channel a DM was moved from (`Admission.budget_channel_id`). NULL
-    # when unknown; agent reach then counts the session as possibly anywhere.
+    # The channel the session is billed to, recorded at creation: a thread's parent,
+    # the channel a DM was moved from, or the agent's budget channel
+    # (`Admission.budget_channel_id`). NULL when unknown; agent reach then counts the
+    # session as possibly anywhere. Where it ran is `ran_in`.
     channel_id: Mapped[str | None]
     # Where the session runs, recorded when it is made, so work outside a turn (a
     # token refresh) finds its Space: the platform, the room, the thread and whether
@@ -874,6 +876,11 @@ class ThreadSession(Base):
     updated_at: Mapped[TsNow]
     # When a turn last started on this mapping; conversation retention ages from it.
     last_turn_at: Mapped[TsNow]
+
+    @classmethod
+    def ran_in(cls) -> ColumnElement[str | None]:
+        """The channel a session ran in, for a query; see `ThreadSessionRow.ran_in`."""
+        return func.coalesce(cls.origin_channel_id, cls.channel_id)
 
 
 class TurnCardIntent(Base):

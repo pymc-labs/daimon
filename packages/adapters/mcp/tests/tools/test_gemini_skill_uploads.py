@@ -30,12 +30,12 @@ from daimon.core.config import Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -347,7 +347,7 @@ async def case(db_session_factory: async_sessionmaker[AsyncSession]) -> AsyncIte
             ),
         )
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(agent_rules={"helper": AgentRule(runs_in=(ROOM,))}),
@@ -531,7 +531,7 @@ async def test_actual_own_reader_policy_hides_unruled_helper_before_preview(
 ) -> None:
     case.auth = dataclasses.replace(case.auth, role=Role.USER, is_admin=False)
     async with case.world.runtime.session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=case.world.tenant_id,
             policy=TenantAccessPolicy(

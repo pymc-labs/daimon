@@ -1848,7 +1848,7 @@ async def recent_shared_chat_threads(
 ) -> set[tuple[str, str, str]]:
     """Recent shared chat rows for one answering agent."""
     rows = await session.execute(
-        select(ThreadSession.platform, ThreadSession.channel_id, ThreadSession.thread_id).where(
+        select(ThreadSession.platform, ThreadSession.ran_in(), ThreadSession.thread_id).where(
             ThreadSession.tenant_id == tenant_id,
             ThreadSession.ma_agent_id == agent_id,
             ThreadSession.last_turn_at >= since,

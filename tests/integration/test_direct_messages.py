@@ -35,7 +35,6 @@ from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import (
     insert_memory_store,
     insert_personal_memory_store,
@@ -58,6 +57,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_queue import TurnQueue
 from daimon.testing import build_turn_router
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.hang_limit import hang_limit
@@ -381,7 +381,7 @@ async def test_policy_revocation_and_disable_refuse_existing_dm(db_session, db_s
     tenant, deps, admission, sent, streams, created = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(invoker_user_ids=("someone-else",)),
@@ -994,7 +994,7 @@ async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
     )
     if denied:
         async with db_session_factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("other",))
             )
     bot = MagicMock()
@@ -1258,7 +1258,7 @@ async def test_slack_move_checks_invoker_policy_before_history_or_dm_delivery(
         db_session, db_session_factory, platform="slack", workspace="T1"
     )
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("other",))
         )
     runtime = MagicMock()
@@ -1525,7 +1525,7 @@ async def test_dm_from_a_sealed_source_is_refused_before_any_dm_exists(
     """H1: the DM sits outside the seal, so a sealed source never moves into one."""
     tenant, deps, _, _, _, created = await _setup(db_session, db_session_factory)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("source",))
         )
     admission = await admit(
@@ -1953,7 +1953,7 @@ async def _seal_and_expect_quarantine(
     db_session_factory, deps, tenant, route, sent, created, *, sealed, platform="discord"
 ):
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=sealed)
         )
     events_before = len(sent)
@@ -2098,7 +2098,7 @@ async def test_discord_dm_move_from_thread_under_sealed_parent_refuses_with_real
         db_session, db_session_factory
     )
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("100",))
         )
     thread = MagicMock(spec=discord.Thread)
@@ -2144,7 +2144,7 @@ async def test_slack_dm_move_withholds_a_thread_sealed_on_its_own_with_real_admi
         db_session, db_session_factory, platform="slack", workspace="T1"
     )
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(sealed_channel_ids=("C1:1700000000.000100",)),

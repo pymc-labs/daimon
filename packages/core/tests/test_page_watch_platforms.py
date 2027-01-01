@@ -8,7 +8,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from cryptography.fernet import Fernet
@@ -19,13 +19,13 @@ from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.continuity.poll_tools import validate_poll
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.stores import watches
-from daimon.core.stores.domain import TaskContinuationRow, WatchRow
+from daimon.core.stores.domain import ChatPlatform, SessionPlace, TaskContinuationRow, WatchRow
 from daimon.core.stores.identity import create_platform_principal, get_or_create_platform_principal
 from daimon.core.web_identity import place_of, thread_key
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.fresh_schema
@@ -182,6 +182,96 @@ async def test_a_web_watch_polls_a_pages_data(
             rule="change",
             interval=300,
         )
+
+
+@pytest.mark.parametrize(
+    ("platform", "thread", "source", "refused"),
+    [
+        ("discord", "dm:1", "callback", None),
+        (
+            "discord",
+            "dm:1",
+            "page_event",
+            "A page watch can't be made in a DM. Make it in a channel.",
+        ),
+        ("discord", "dm:1", "poll", "A watch can't be made in a DM here. Make it in a channel."),
+        ("teams", "a:1", "page_event", None),
+        (
+            "slack",
+            "dm:1",
+            "page_event",
+            "A watch can't be made in a DM here. Make it in a channel.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("billed", [None, "paying"], ids=["no channel pays", "a channel pays"])
+async def test_a_watch_in_a_private_chat_binds_where_it_runs_not_who_pays(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: ChatPlatform,
+    thread: str,
+    source: Literal["page_event", "callback", "poll"],
+    refused: str | None,
+    billed: str | None,
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    await watches.set_watch_control(db_session, scope="global", enabled=True)
+    tenant = await make_tenant(db_session, platform=platform)
+    owner = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform=platform, external_id="owner"
+    )
+    await new_thread_session(
+        db_session, tenant_id=tenant.id, platform=platform, thread_id=thread,
+        channel_id=billed, budget_channel_id=billed, account_id=owner.account_id,
+        ma_session_id="session", ma_agent_id="agent",
+        place=SessionPlace(platform, "private", thread),
+    )  # fmt: skip
+
+    async def register(channel: str) -> WatchRow:
+        binding = ContinuationRequest(
+            tenant_id=tenant.id,
+            platform=platform,
+            parent_channel_id=channel,
+            thread_id=thread,
+            requester_account_id=owner.account_id,
+            requester_external_user_id="owner",
+            target_ma_agent_id="agent",
+            target_name="analyst",
+            requested_work=None,
+            reason="watch_fired",
+            idempotency_key=uuid.uuid4(),
+        )
+        if source == "callback":
+            made, _token = await watches.register_callback_watch(
+                db_session, binding, instructions="Tally the votes.",
+                lifetime=timedelta(days=1), now=datetime.now(UTC),
+            )  # fmt: skip
+            return made
+        if source == "poll":
+            return await watches.register_poll_watch(
+                db_session, binding, instructions="Tally the votes.", tool="read_thread",
+                arguments={"thread_id": "4343"}, projection=".messages", rule="change",
+                interval=300, expires_at=datetime.now(UTC) + timedelta(days=1),
+                now=datetime.now(UTC),
+            )  # fmt: skip
+        return await watches.register_page_watch(
+            db_session, binding, source=source,
+            delivery="thread" if refused else watches.require_delivery(binding, "thread"),
+            instructions="Tally the votes.", page_id=uuid.uuid4(),
+            expires_at=datetime.now(UTC) + timedelta(days=1), now=datetime.now(UTC),
+        )  # fmt: skip
+
+    if refused is not None:
+        with pytest.raises(ValueError) as said:
+            await register("private")
+        assert str(said.value) == refused
+        assert await db_session.scalar(text("SELECT count(*) FROM watches")) == 0
+        return
+    with pytest.raises(ValueError, match="exact live conversation"):
+        await register("paying")
+    watch = await register("private")
+    assert (watch.parent_channel_id, watch.thread_id) == ("private", thread)
+    assert watch.delivery == ("dm" if source == "callback" else "thread")
 
 
 async def test_a_self_hosted_conversation_takes_a_watch_on_its_own_session(

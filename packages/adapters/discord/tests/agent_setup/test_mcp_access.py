@@ -36,10 +36,10 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import DeploymentDefault
 from daimon.core.specs import AgentSpec
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.domain import AccountRow, TenantRow
 from daimon.core.stores.mcp_tokens import count_tokens_for_account, get_mcp_token
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
@@ -744,7 +744,7 @@ async def test_on_coding_tools_binds_a_token_minted_in_a_sealed_channel(
     await _setup_tenant_and_account(
         db_session, tenant_id=tenant_id, account_id=account_id, external_id="guild-bound"
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("555",))
     )
     agent = ma_agent(id="agent_bound", name="expert-bot", tenant_id=tenant_id)

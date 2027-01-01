@@ -15,8 +15,8 @@ from daimon.core.channel_overview import (
     load_channel_overview,
 )
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_budgets import set_channel_budget
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -104,7 +104,7 @@ async def test_load_reads_one_channel_and_skips_what_the_viewer_cannot_see(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=POLICY)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=POLICY)
     await save_scope_environment(
         db_session,
         tenant_id=tenant.id,

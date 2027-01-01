@@ -38,6 +38,7 @@ from mux.contracts.config import ConfigRevision
 
 from ..test_agent_backend import owned as owned
 from ..test_signed_evidence import certified_room as certified_room
+from .conftest import statement_counts
 from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params, isolated_tools_of
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_full_source import CUSTOM, UNSEEDED_BUILT_INS, default_skill_bundles
@@ -1851,3 +1852,36 @@ async def test_only_the_conversation_its_host_continues_is_read(
         on(profile="x"),
     ):
         assert (await with_recorded(other)).admission.recorded_identity is None
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_an_ordinary_openai_preparation_reads_and_writes_what_it_did(template: Any) -> None:
+    """Before a contained run could hold its slot. Reads first, then writes."""
+    from .test_gemini_template_mcp import _bound
+
+    request, *_ = template
+    counts = await statement_counts(request, lambda: _bound(request, request.admission))
+    assert counts == {"fresh": (129, 27), "reused": (68, 4), "released": (132, 19)}
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_a_contained_run_is_refused_before_its_copy_is_made(template: Any) -> None:
+    """Admission reads the turn's copy at the provider, and makes it where there is none yet."""
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.testing.db import statements
+
+    from .test_contained_preparation import contained, firing, pinned
+
+    request, _, wire, _ = template
+    run, fire = await contained(request)
+    wire.requests.clear()
+    with (
+        firing(fire),
+        statements(run.deps.sessionmaker.kw["bind"]) as asked,
+        pytest.raises(AdmissionDenied) as refused,
+    ):
+        await pinned(run)
+    assert refused.value.reason == "backend_unsupported"
+    assert (wire.requests, asked) == ([], [])
+    assert await pinned(request) is not None
+    assert [call for call in wire.requests if call.method == "POST"], "an ordinary turn's"

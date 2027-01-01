@@ -407,9 +407,9 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         kind: RoutineDestinationKind | None,
         destination_id: str | None,
         asked: str | None,
-    ) -> tuple[str, RoutineCaller]:
-        """The agent a member's new routine gets from where it posts, and the member as
-        the service sees them: allowed to save that one agent, whatever its name finds."""
+    ) -> tuple[str, str, RoutineCaller]:
+        """The agent a member's new routine gets from where it posts, its name and ID, and the
+        member as the service sees them: allowed to save that one agent, whatever its name finds."""
         tenant_id = acting.tenant_id
         try:
             await routine_service.check_destination(
@@ -443,7 +443,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=422, detail=PLACE_AGENT)
         if asked not in (None, agent.id):
             raise HTTPException(status_code=422, detail=DAIMON_PICKS)
-        return _agent_name(agent), replace(acting, own_agent_ids=only)
+        return _agent_name(agent), agent.id, replace(acting, own_agent_ids=only)
 
     async def shown(
         caller: WebCaller, rows: list[RoutineRow], acting: RoutineCaller
@@ -573,11 +573,12 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
         env, acting, _ = await service(caller, owns=True)
         kind = _kind(body.dm, body.destination)
         destination_id = None if body.dm else body.destination
+        agent_id = body.agent_id
         if acting.is_admin:
             async with runtime.sessionmaker() as db:
-                name = await agent_named(db, caller, body.agent_id)
+                name = await agent_named(db, caller, agent_id)
         else:
-            name, acting = await placed(
+            name, agent_id, acting = await placed(
                 env, acting, caller, kind=kind, destination_id=destination_id, asked=body.agent_id
             )
         try:
@@ -586,6 +587,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                 acting,
                 NewRoutine(
                     agent_name=name,
+                    agent_id=agent_id,
                     name=body.name,
                     cron_expr=body.cron,
                     timezone=body.timezone,
@@ -623,6 +625,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
                 routine_id,
                 RoutineChange(
                     agent_name=name,
+                    agent_id=None if name is None else body.agent_id,
                     name=body.name,
                     cron_expr=body.cron,
                     timezone=body.timezone,

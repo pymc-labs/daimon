@@ -629,10 +629,10 @@ async def test_a_connection_sign_in_finishes_under_an_agent_pin_and_touches_no_a
     """A pin rule has no agent to judge here (it would refuse every member), and a connection
     attaches nothing: the grant is stored for the person and Managed Agents is never called."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     flow, _ = await _seed_connection_flow(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=flow.tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("C_PINNED",)}),

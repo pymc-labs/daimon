@@ -232,13 +232,13 @@ async def test_forget_mine_does_not_find_an_agent_hidden_from_this_channel(
     from daimon.adapters.teams.commands import CommandContext
     from daimon.adapters.teams.memory import show_memory
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     from .conftest import CHANNEL_ID, make_inbound
 
     anthropic = await _anthropic(db_session_factory, {"/team.md": "team"})
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(

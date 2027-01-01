@@ -125,8 +125,24 @@ def test_grant_admission_error_copy_is_safe_to_show(error_type: type[ValueError]
         "A change waiting to be saved can't be used. Review your choices.",
         "The access settings here could not be read, so nothing was changed. "
         "Ask an admin to check them.",
+        "This agent needs its own GitHub connection. In its Details, open GitHub repos, "
+        "press Connect GitHub and add the repo. Then open this request again and press Approve. "
+        "If it is your own request, ask the agent to continue.",
+        "Only an admin can approve this request.",
+        "Only an admin can connect repos.",
+        "Daimon doesn't know you as an admin yet. Send it a message, then try again.",
     ],
-    ids=["person wait", "channels", "connect first", "invalid change", "unreadable"],
+    ids=[
+        "person wait",
+        "channels",
+        "connect first",
+        "invalid change",
+        "unreadable",
+        "own connection",
+        "approve",
+        "connect",
+        "unknown admin",
+    ],
 )
 def test_a_known_refusal_is_safe_to_show(message: str) -> None:
     assert safe_github_error(ValueError(message)) == message

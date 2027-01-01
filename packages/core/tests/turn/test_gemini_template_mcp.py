@@ -50,6 +50,7 @@ from sqlalchemy import event
 from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
+from .conftest import statement_counts
 from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_codec import interaction
@@ -119,7 +120,8 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
         from daimon.core.features import snapshot
 
         monkeypatch.setattr(snapshot, "deployment_on", lambda _s, k, _p: k == "mcp_connector_relay")
-    native, calls, posts = {}, [], []
+    # `native` is the agent made last; Google holds each under its own id.
+    native, held, calls, posts = {}, {}, [], []
     made: list[str] = []  # environments made before a first interaction
 
     def environments(call):
@@ -147,12 +149,19 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
             return environments(call)
         if call.url.path.startswith("/v1beta/agents"):
             if call.method == "POST":
-                native.update(json.loads(call.content))
-            elif not native or (AGENT_READS_UNSEEN and AGENT_READS_UNSEEN.pop()):
-                # Google has no such agent (another project's key), or not yet for this
-                # read (a concurrent turn makes it before the next one).
+                made_now = json.loads(call.content)
+                native.clear()
+                native.update(made_now)
+                held[made_now["id"]] = made_now
+                return httpx.Response(200, json=made_now)
+            if not native:  # A test emptied it: another project's key.
+                held.clear()
+            found = held.get(call.url.path.rsplit("/", 1)[-1])
+            if found is None or (AGENT_READS_UNSEEN and AGENT_READS_UNSEEN.pop()):
+                # Google has no such agent, or not yet for this read (a concurrent turn
+                # makes it before the next one).
                 return httpx.Response(404, json={"error": {"message": "not found"}})
-            return httpx.Response(200, json=native)
+            return httpx.Response(200, json=found)
         if call.method == "POST":
             posts.append(json.loads(call.content))
             return httpx.Response(200, json=ran(f"turn-{len(posts)}"))
@@ -3576,3 +3585,11 @@ async def test_platform_skills_through_a_template_conversation(
     await platform_skills_load(
         request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
     )
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_an_ordinary_gemini_preparation_reads_and_writes_what_it_did(template: Any) -> None:
+    """Before a contained run could hold its slot. Reads first, then writes."""
+    request, *_ = template
+    counts = await statement_counts(request, lambda: _bound(request, request.admission))
+    assert counts == {"fresh": (86, 18), "reused": (49, 3), "released": (78, 9)}

@@ -79,6 +79,7 @@ from daimon.adapters.discord.gating import (
     is_plain_text_mention_candidate,
     should_process_message,
 )
+from daimon.adapters.discord.global_pause import end_pauses_on_time
 from daimon.adapters.discord.lead_notice import discord_lead_notifier, discord_named_hold_notifier
 from daimon.adapters.discord.lifecycle import (
     DiscordTurnLifecycle,
@@ -906,6 +907,8 @@ class DaimonBot(commands.Bot):
         if http_client is not None:
             self.http = http_client
             self._connection.http = http_client
+        else:
+            end_pauses_on_time(self.http)
         self._ingress_clock = clock
         self._gateway_live = False
         self._admission_events = AdmissionEvents()

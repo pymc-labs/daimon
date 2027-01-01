@@ -22,8 +22,8 @@ from daimon.adapters.discord.support_post import (
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import SupportSettings
 from daimon.core.stores import accounts
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy import text
@@ -39,7 +39,7 @@ _ESCALATION = "999"
 async def _seed(session: AsyncSession, *, sealed: bool = False) -> None:
     tenant = await make_tenant(session, platform="discord", workspace_id=_GUILD)
     if sealed:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(channel_rules={_CHANNEL: ChannelRule(readers="inside")}),

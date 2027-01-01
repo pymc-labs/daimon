@@ -69,6 +69,7 @@ from daimon.core.workflows.preflight import (
     step_provider,
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
+from daimon.core.workflows.signed_step import signed_tools
 from daimon.core.workflows.spec import (
     MACHINE_TRIGGERS,
     ActionNode,
@@ -666,7 +667,8 @@ async def _access_warnings(
     shown = {
         k: "company data this step reads"
         for k, n in steps.items()
-        if isinstance(n, AgentNode | ActionNode) and not known.isdisjoint(named_tools(n))
+        if isinstance(n, AgentNode | ActionNode)
+        and (signed_tools(n) or not known.isdisjoint(named_tools(n)))
     } | {
         k: "work emails this step lists"
         for k, n in steps.items()

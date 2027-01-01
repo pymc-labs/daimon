@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.connections import declared, review
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import agent_tool_rules, connection_moves, connections, workflows
@@ -396,6 +396,16 @@ async def test_a_version_keeps_the_data_tools_it_was_published_with(
     assert version is not None, "it published"
     kept = (version.agent_tools or {})["reader"]
     assert "records/get_item" in kept, "its runs are held to what this publish saw"
+
+    # The operator takes the tool out of the declaration.
+    (door,) = env.settings.mcp_identity.doors
+    server = door.model_dump()
+    server["door"]["tools"] = [each for each in _TOOLS if each[0] != "get_item"]
+    identity = McpIdentitySettings.model_validate({"servers": [server]})
+    later = replace(env, settings=env.settings.model_copy(update={"mcp_identity": identity}))
+    assert _codes(await _validated(later, world)) == ["reader cannot call records/get_item"]
+    started = await service.start(later, world.workflow_id, {})
+    assert started.status in ("queued", "running"), "what is published goes on"
 
 
 async def test_who_published_is_kept_by_what_the_server_declares(

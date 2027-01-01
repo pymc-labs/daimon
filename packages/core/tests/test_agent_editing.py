@@ -37,9 +37,10 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import door_settings
@@ -710,7 +711,7 @@ async def test_set_places_refuses_web_chat_for_a_channels_own_agent(
         agent_rules={"helper": AgentRule(runs_in=("c2",))},
         channel_rules={"c2": ChannelRule(readers="own", writers="own")},
     )
-    await set_access_policy(db_session, tenant_id=actor.tenant_id, policy=own)
+    await seed_access_policy(db_session, tenant_id=actor.tenant_id, policy=own)
     await db_session.commit()
     deps = _deps(_router(actor.tenant_id, []), db_session_factory)
     agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id="ag_x")
@@ -751,7 +752,7 @@ async def test_set_places_changes_no_private_channels_pick_from_outside_it(
     channel's setting: an admin outside it neither adds nor removes it."""
 
     from daimon.core.permissions import SEALED_REFUSAL
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     actor = await _actor(db_session, admin=True)
     deps = _deps(_router(actor.tenant_id, []), db_session_factory)
@@ -759,7 +760,7 @@ async def test_set_places_changes_no_private_channels_pick_from_outside_it(
     picked = [PlaceEdit("c_seal", True), PlaceEdit("web")]
     await agent_editing.set_places(deps, actor=actor, agent=agent, before=[], after=picked)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=actor.tenant_id,
             policy=TenantAccessPolicy(
@@ -797,14 +798,14 @@ async def test_set_places_rechecks_a_private_pick_made_after_its_check(
     write: the write still refuses to clear that private channel's pick."""
     from daimon.core.permissions import SEALED_REFUSAL
     from daimon.core.scope import ChannelScopeRef as Ref
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.scoped_config_write import set_fields
+    from daimon.testing.access_policy import seed_access_policy
 
     actor = await _actor(db_session, admin=True)
     deps = _deps(_router(actor.tenant_id, []), db_session_factory)
     agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id="ag_x")
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=actor.tenant_id,
             policy=TenantAccessPolicy(

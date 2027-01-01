@@ -29,9 +29,9 @@ from daimon.core.stores import (
     workflow_triggers,
     workflows,
 )
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.workflow_run_events import list_events
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_ledger_entry, make_platform_principal
 from daimon.testing.workflows import World, make_world
@@ -520,7 +520,7 @@ async def test_a_channel_kept_to_its_own_agents_gives_the_trigger_no_words(
     assert not await _recorded(world), "elsewhere the match sees the text"
     async with world.sm.begin() as s:
         rules = {str(ROOM): ChannelRule(readers="own", writers="own")}
-        await set_access_policy(
+        await seed_access_policy(
             s, tenant_id=world.tenant_id, policy=TenantAccessPolicy(channel_rules=rules)
         )
     await _said(world, server, message)

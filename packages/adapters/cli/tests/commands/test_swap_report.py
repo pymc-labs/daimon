@@ -56,7 +56,6 @@ from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, serv
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores import long_jobs, mux_state
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connector_tokens import upsert_connector_token
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import FeatureTarget, TenantRow
@@ -77,6 +76,7 @@ from daimon.core.tool_safety import (
     heal_reserved_server,
     operator_denied_key,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import tenant_metadata
@@ -861,7 +861,7 @@ async def test_report_uses_writer_validation_for_a_room_sealed_after_saving(
 ) -> None:
     tenant = await make_tenant(db_session)
     await _save(db_session, tenant, Saved("source/send_note", "deny", room="sealed"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={"sealed": ChannelRule(readers="inside")}),
@@ -1771,7 +1771,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
     if case == "spare-space":
         declared["south"] = {"member_roles": [ROLE], "mcp_servers": {}, "rooms": []}
     policy = TenantAccessPolicy.model_validate({"spaces": declared})
-    await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     if case != "stale":
         pinned_rooms = {name: rooms if name == "north" else [] for name in declared}
         await put_named_spaces(session, tenant_id=tenant.id, rooms=pinned_rooms)
@@ -1919,7 +1919,7 @@ async def _attach(session: AsyncSession, tenant: TenantRow) -> None:
         "rooms": [],
     }
     policy = TenantAccessPolicy.model_validate({"spaces": {"north": space}})
-    await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
     await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": []})
 
 

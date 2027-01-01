@@ -28,6 +28,10 @@ from daimon.core._models import (
     SecurityAuditEvent,
     TaskContinuation,
 )
+from daimon.core.github_request_decisions import (
+    RequesterUpdate,
+    requester_update,
+)
 from daimon.core.stores import (
     github_access,
     github_access_requests,
@@ -48,12 +52,13 @@ from daimon.core.stores.github_lock_order import acquire_github_locks
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
+    decline_admin_request,
     finish_confirmed_requests,
     go_on_with_granted_dms,
 )
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from daimon.testing.hang_limit import hang_limit
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -420,6 +425,61 @@ async def test_an_approval_decides_on_the_time_its_caller_gives(
     assert await made.left() == (UNTOUCHED if late else in_time)
 
 
+@pytest.mark.parametrize("decision", ["approve", "connect", "decline"])
+async def test_a_decision_reads_the_clock_once_and_the_queue_once(
+    committing_sessionmaker: Sessions, clock: Clock, decision: str
+) -> None:
+    """A second reading would find the request past its deadline."""
+    made = await scene(committing_sessionmaker, clock)
+    clock.after_reading = made.request.expires_at + timedelta(seconds=1)
+    queue_reads: list[str] = []
+
+    def record(_c: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "FROM task_continuations" in statement:
+            queue_reads.append(statement)
+
+    async with committing_sessionmaker.begin() as session:
+        connection = (await session.connection()).sync_connection
+        event.listen(connection, "before_cursor_execute", record)
+        asked = {"tenant_id": made.tenant_id, "request_id": made.request.id}
+        if decision == "decline":
+            assert await decline_admin_request(session, **asked)
+        else:
+            approve = {"approve": approve_connected_request, "connect": approve_connection_request}
+            assert await approve[decision](session, **asked, account_id=made.admin_id)
+    expected = {"approve": APPROVED, "connect": WAITING}
+    assert await made.left() == expected.get(decision, {**UNTOUCHED, "status": "declined"})
+    if decision != "approve":  # An approval also queues the work.
+        assert len(queue_reads) == 1
+
+
+async def test_a_request_that_the_release_before_finished_is_closed_at_the_decision(
+    committing_sessionmaker: Sessions, db_committing_engine: AsyncEngine, clock: Clock
+) -> None:
+    """The time saved is the one read after the last lock, not one from before the wait."""
+    made = await scene(committing_sessionmaker, clock)
+    async with made.sessions.begin() as session:
+        row = await session.get_one(GitHubAccessRequest, made.request.id)
+        row.approved_by_account_id = made.second_admin_id
+    decided = clock.at + timedelta(milliseconds=500)
+
+    def passes() -> None:
+        clock.at = decided
+
+    approved = await after_wait(
+        committing_sessionmaker,
+        db_committing_engine,
+        hold=hold_account(made.admin_id),
+        waiter=approving(made, approve_connected_request),
+        during=passes,
+        expect="FROM accounts",
+    )
+    assert approved is False
+    async with made.sessions() as session:
+        row = await session.get_one(GitHubAccessRequest, made.request.id)
+    assert (row.status, row.updated_at) == ("ready", decided)
+
+
 @pytest.mark.parametrize("approve", [approve_connected_request, approve_connection_request])
 @pytest.mark.parametrize(
     ("change", "answers", "saved"),
@@ -512,6 +572,49 @@ async def test_of_two_admins_who_decide_at_once_the_first_is_the_approver(
     async with made.sessions() as session:
         saved = await session.scalar(select(GitHubAccessRequest.approved_by_account_id))
     assert saved == made.second_admin_id != made.admin_id
+
+
+# ---- the requester's card --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "said", "can_cancel"),
+    [
+        ({"status": "waiting_github"}, "Waiting for GitHub confirmation.", True),
+        ({"status": "declined"}, "An admin declined GitHub access for this request.", True),
+        (
+            {"status": "ready", "approved_by_account_id": uuid.uuid4()},
+            "\u2713 Added. Helper is continuing.",
+            False,
+        ),
+        ({"status": "ready"}, "\u2713 Helper is continuing.", False),
+        ({"status": "cancelled"}, "Request cancelled.", False),
+        ({"status": "expired"}, "Stopped waiting for GitHub access. Ask again any time.", False),
+        ({"late": True}, "Stopped waiting for GitHub access. Ask again any time.", False),
+    ],
+    ids=["waiting", "declined", "ready", "signed in", "cancelled", "expired", "late"],
+)
+async def test_the_requesters_card_says_how_the_request_stands(
+    committing_sessionmaker: Sessions,
+    clock: Clock,
+    change: dict[str, object],
+    said: str,
+    can_cancel: bool,
+) -> None:
+    made = await scene(committing_sessionmaker, clock)
+    now = made.request.expires_at + timedelta(seconds=1 if "late" in change else -1)
+    update = requester_update(made.request.model_copy(update=change), now=now)
+    assert update == RequesterUpdate(said, can_cancel)
+
+
+async def test_an_open_request_has_nothing_to_say_on_its_card(
+    committing_sessionmaker: Sessions, clock: Clock
+) -> None:
+    request = (await scene(committing_sessionmaker, clock)).request
+    asked = request.model_copy(update={"admin_notified_at": datetime(2027, 1, 1, tzinfo=UTC)})
+    now = request.expires_at - timedelta(seconds=1)
+    for row in (request, asked):
+        assert requester_update(row, now=now) == RequesterUpdate("", True, is_open=True)
 
 
 # ---- a direct message whose repo an admin added ---------------------------

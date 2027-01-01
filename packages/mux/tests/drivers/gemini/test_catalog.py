@@ -39,8 +39,11 @@ from mux.testing.drivers.gemini.catalog_wire import (
 from mux.testing.drivers.gemini.catalog_wire import (
     case as case,
 )
+from mux.testing.drivers.gemini.edge import Edge
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
 from pydantic import TypeAdapter
+
+from .test_dispatch import Check
 
 _OBJECT: TypeAdapter[Object] = TypeAdapter(Object)
 
@@ -525,6 +528,8 @@ async def test_named_session_creates_and_reuses_an_environment_without_uploads(c
             )
         },
     )
+    # A session of contained tools is made only through a check.
+    vars(case.interactions)["dispatch_check"] = Check(Edge())
     session = await driver.sessions.create(SCOPE, session_spec, key="session")
     replay = await driver.sessions.create(SCOPE, session_spec, key="session")
     assert replay.ref == session.ref

@@ -15,8 +15,8 @@ from daimon.core import web_identity
 from daimon.core.access_policy import AgentApprovals, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.features import service as feature_service
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import write_workspace_default
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import WebClientFactory
@@ -100,7 +100,7 @@ async def test_a_channel_reads_the_approvals_of_the_agent_answering_there(
                 actor_account_id=None,
                 surface="web",
             )
-            await set_access_policy(
+            await seed_access_policy(
                 db,
                 tenant_id=admin.ws.tenant_id,
                 policy=TenantAccessPolicy(

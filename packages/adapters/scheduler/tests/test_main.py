@@ -2241,12 +2241,12 @@ async def test_fire_stamps_a_sealed_destinations_seal_on_the_routine_session(
     """A routine posting into a sealed thread opens its session stamped with the
     thread, its parent and the seal, so its transcript stays inside the channel."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
 
     now = datetime(2026, 5, 30, 12, 0, 0, tzinfo=UTC)
     tenant = await make_tenant(db_session)
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("room",))
     )
     row = await create_routine(
@@ -2309,13 +2309,13 @@ async def test_fire_checks_the_agent_pin_before_the_channel_budget(
     """A fire both pinned out and over its channel budget records the pin refusal:
     the budget gate runs last, after the pin is checked on the resolved agent."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.ma_models import ma_agent
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
     now = datetime(2026, 9, 28, 12, 0, 0, tzinfo=UTC)
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Acme Display": ("111000111",)}),
@@ -3516,9 +3516,9 @@ async def _fire_with_fake_turn(
     tenant = await make_tenant(db_session)
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=tenant_dms)
     if policy is not None:
-        from daimon.core.stores.access_policy import set_access_policy
+        from daimon.testing.access_policy import seed_access_policy
 
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)  # type: ignore[arg-type]
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)  # type: ignore[arg-type]
     await tenant_ledger.insert_entry(
         db_session,
         tenant_id=tenant.id,
@@ -3883,7 +3883,7 @@ async def test_fire_skips_a_routine_that_would_post_across_an_isolated_channels_
     thread saved before its parent was recorded may lie under that channel, so
     it is skipped too while anything is isolated."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.ma_models import ma_agent
 
     now = datetime(2026, 5, 30, 12, 0, 0, tzinfo=UTC)
@@ -3895,7 +3895,7 @@ async def test_fire_skips_a_routine_that_would_post_across_an_isolated_channels_
         reason="trial_credit",
         idempotency_key=f"trial:{tenant.id}",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -3972,12 +3972,12 @@ async def test_fire_checks_the_pin_on_the_agent_that_will_run_by_its_display_nam
     """The routine saved its config name; the pin is on the agent's display name.
     The fire must check the resolved agent's names, not the saved name alone."""
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from daimon.testing.ma_models import ma_agent
 
     now = datetime(2026, 9, 28, 12, 0, 0, tzinfo=UTC)
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(agent_channel_pins={"Acme Display": ("111000111",)}),
@@ -4442,8 +4442,8 @@ async def test_dm_fire_refuses_disabled_or_unverified_private_access(
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
     from daimon.core.config import DirectMessagePolicy
     from daimon.core.membership import CachedMembershipResolver, Membership
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session, platform="discord", workspace_id="424242")
     row = await create_routine(
@@ -4461,7 +4461,7 @@ async def test_dm_fire_refuses_disabled_or_unverified_private_access(
     )
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=mode != "tenant_disabled")
     if mode in ("sealed", "thread_sealed"):
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(

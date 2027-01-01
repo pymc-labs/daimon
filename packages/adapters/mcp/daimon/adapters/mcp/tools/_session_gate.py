@@ -303,7 +303,7 @@ async def _candidate_toolsets(
         FeaturePlace.of(
             auth.tenant_id,
             live.platform,
-            live.channel_id,
+            live.ran_in,
             live.thread_id,
             agent_id=agent.id,
             backend=MANAGED_AGENTS.provider,

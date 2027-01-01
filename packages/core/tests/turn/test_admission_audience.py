@@ -118,12 +118,12 @@ async def test_space_agent_missing_at_provider_keeps_the_space_answer_until_recr
     from daimon.core._models import FeatureValue
     from daimon.core.ma_resolver import MAResolverMissError
     from daimon.core.spaces import SpaceSpec
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from mux.testing.drivers.anthropic.ma import MARouter
 
     role = "710000000000000001"
     tenant = await _seed_admittable_tenant(db_session, policy=None)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

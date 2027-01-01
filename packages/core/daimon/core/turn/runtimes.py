@@ -78,6 +78,8 @@ class HostedBackend:
     reaches_loader: bool = False
     #: Its session creator consumes issued mail-step terms before any send.
     mail_session_terms: bool = False
+    #: The kinds of contained run its runtime builds a check for (`TurnRuntime.contained`).
+    contained_kinds: frozenset[str] = frozenset()
 
 
 #: Each hosted profile's module exports `BACKEND`; Anthropic is the default path.

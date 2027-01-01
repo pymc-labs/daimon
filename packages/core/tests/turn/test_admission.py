@@ -31,7 +31,7 @@ from daimon.core.ma_resolver import MAResolverMissError, ResolverCache, new_reso
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import connection_moves, connections, external_ids
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, FundingMode, HostRule, Role, TenantRow
 from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
@@ -76,6 +76,7 @@ from daimon.testing.factories import (  # isort: skip
     make_tenant_config,
     make_monthly_limit,
 )
+from daimon.testing.access_policy import seed_access_policy
 
 _tenant_config = partial(make_tenant_config, agent_name="daimon", environment_name="default")
 
@@ -1515,7 +1516,7 @@ async def _seed_admittable_tenant(
     await _tenant_config(db_session, tenant=tenant, agent_name=agent_name)
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     return tenant
 
@@ -1909,7 +1910,7 @@ async def test_admit_gate_order_invoker_refusal_wins_over_missing_config_and_bal
 ) -> None:
     """A refused invoker must not learn the tenant is mis-configured or out of credit."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_user_ids=("staff-1",))
     )
     await db_session.commit()
@@ -2901,15 +2902,15 @@ async def test_approval_gate_is_tenant_scoped_and_refreshed_at_reauthorization(
 ) -> None:
     from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
     from daimon.core.approval_gate import ApprovalGate
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.admission import reauthorize, refresh_approval_gate
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant = await make_tenant(db_session)
     await _tenant_config(db_session, tenant=tenant)
     await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
     other = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=other.id,
         policy=TenantAccessPolicy(approvals="off", approvals_set_by="foreign-admin"),
@@ -2933,7 +2934,7 @@ async def test_approval_gate_is_tenant_scoped_and_refreshed_at_reauthorization(
         ApprovalGate("inherit", "server", None, tenant.id) if not is_dm else None
     )
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(
@@ -3044,7 +3045,7 @@ async def test_a_dm_follows_approvals_only_with_dm_approvals_on(
     if follows:
         agent_id = admission.agent.id
         own = {agent_id: AgentApprovals(approvals="on", approvals_set_by="agent-admin")}
-        await set_access_policy(
+        await seed_access_policy(
             db_session,
             tenant_id=tenant.id,
             policy=policy.model_copy(update={"agent_approvals": own}),

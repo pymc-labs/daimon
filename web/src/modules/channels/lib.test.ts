@@ -6,7 +6,7 @@ import {
   accessAsk, accessFlags, agentChoices, agentsOf, budgetStops, channelTree, choiceOf, cronWords, defaultSource, describeChange, fillDays,
   type Filters, filterChannels, nameOf, overrideCount, spendLines, spentFor, spentIsEstimate, threadValue, toolRuleChange, treeFilter, unavailableText,
 } from "./lib"
-import type { Channel } from "./types"
+import type { Channel, ToolRule } from "./types"
 
 const channel = (id: string, name: string, more: Partial<Channel> = {}): Channel => ({
   id, platform: "discord", name, kind: "channel", status: "active", parent: null, path: [], last_seen_at: null, agent: { value: "daimon", source: "workspace" },
@@ -281,8 +281,16 @@ describe("channel rows", () => {
   })
 
   it("compares a tool rule with the revision of the same agent and tool", () => {
-    const rules = [{ agent: "a", tool: "x", tool_label: "X", server_name: "S", rule: "ask" as const, scope: "chat_and_routines" as const, revision: 4, active: true }]
-    expect(toolRuleChange({ agent: "a", tool: "x", rule: "deny" }, rules)).toMatchObject({ scope: "chat_and_routines", expected_revision: 4 })
-    expect(toolRuleChange({ agent: "a", tool: "y", rule: "allow" }, rules).expected_revision).toBe(0)
+    const rules = [{ agent: "a", agent_id: "ag_a", tool: "x", tool_label: "X", server_name: "S", rule: "ask" as const, scope: "chat_and_routines" as const, revision: 4, active: true }]
+    expect(toolRuleChange({ agent_id: "ag_a", tool: "x", rule: "deny" }, rules)).toEqual({ agent_id: "ag_a", tool: "x", rule: "deny", scope: "chat_and_routines", expected_revision: 4 })
+    expect(toolRuleChange({ agent_id: "ag_a", tool: "y", rule: "allow" }, rules).expected_revision).toBe(0)
+    expect(toolRuleChange({ agent_id: "ag_namesake", tool: "x", rule: "allow" }, rules).expected_revision, "another agent's rule").toBe(0)
+  })
+
+  it("goes by the name when the server sends no agent ID", () => {
+    const rule = (agent: string, revision: number) =>
+      ({ agent, tool: "x", tool_label: "X", server_name: "S", rule: "ask", scope: "chat", revision, active: true }) as ToolRule
+    const rules = [rule("a", 4), rule("b", 7)]
+    expect(toolRuleChange({ ...rules[1]!, rule: "deny" }, rules)).toEqual({ agent: "b", tool: "x", rule: "deny", scope: "chat", expected_revision: 7 })
   })
 })

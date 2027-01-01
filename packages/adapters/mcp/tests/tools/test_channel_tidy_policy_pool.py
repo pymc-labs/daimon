@@ -7,6 +7,7 @@ import pytest
 from daimon.adapters.mcp.tools import _tidy
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.stores import access_policy
+from daimon.testing.access_policy import seed_access_policy, unseed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.hang_limit import hang_limit
 from sqlalchemy import text
@@ -60,7 +61,7 @@ async def test_policy_waiters_leave_audit_headroom(
             transaction(factory, tenant_id=world.tenant_id) if transaction else factory.begin()
         )
         async with context as session:
-            await access_policy.set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=world.tenant_id, policy=TenantAccessPolicy()
             )
 
@@ -145,7 +146,7 @@ async def test_policy_acquisition_is_bounded_and_releases_resources(
             transaction(factory, tenant_id=world.tenant_id) if transaction else factory.begin()
         )
         async with context as session:
-            await access_policy.set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=world.tenant_id, policy=TenantAccessPolicy()
             )
 
@@ -226,11 +227,11 @@ async def test_caller_owned_store_transaction_fails_fast_on_busy(
             with pytest.raises(DaimonError, match="policy is busy, try again"):
                 async with committing_sessionmaker.begin() as session:
                     if operation == "set":
-                        await access_policy.set_access_policy(
+                        await seed_access_policy(
                             session, tenant_id=world.tenant_id, policy=TenantAccessPolicy()
                         )
                     else:
-                        await access_policy.clear_access_policy(session, tenant_id=world.tenant_id)
+                        await unseed_access_policy(session, tenant_id=world.tenant_id)
 
 
 @pytest.mark.parametrize("own", [True, False], ids=["keep", "release"])
@@ -254,7 +255,7 @@ async def test_channel_rule_writer_waits_for_tidy_effect(committing_sessionmaker
             mode="agent",
         )
         if not own:
-            await access_policy.set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=world.tenant_id,
                 policy=TenantAccessPolicy(

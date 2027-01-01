@@ -4,7 +4,11 @@ edge is replaced."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
+import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -15,25 +19,44 @@ import httpx
 import jwt
 import pytest
 from daimon.core._models import AgentToolRuleRecord, McpToken, Routine
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.contained_run import (
     LISTING_UNDECIDED,
     ContainedClaim,
     ContainedRun,
     RunIdentity,
+    kind_rules,
 )
 from daimon.core.execution_grant import current_execution, current_routine_start_private
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTAINED_CLAIM, NO_CONFIRMATION_LABEL, token_jti
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_approval import revision_now
+from daimon.core.stores import contained_sessions
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.routines import get_routine
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn import template_mcp
+from daimon.core.turn import runtimes, template_mcp
+from daimon.core.turn.admission import AdmissionGrant, counterpart_pin
+from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.contained_check import ContainedHold, VerifiedGrant
+from daimon.core.turn.contained_entrance import contained_pair
+from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.gemini_deployment import (
+    _contained_check,  # pyright: ignore[reportPrivateUsage]
+    load_gemini_deployment,
+)
+from daimon.core.turn.prepare import ContinuityOutcome, bind_session_impl
+from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.template_mcp import (
     TemplateMCPCredential,
     consented_catalogue,
 )
 from daimon.core.turn_origin import execution_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import (
     new_routine,
@@ -42,10 +65,17 @@ from daimon.testing.builders import (
     update_routine_execution,
 )
 from daimon.testing.coordination import wait_parked
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.settings_mock import bare_settings
+from daimon.testing.turn_fakes import RecordingLifecycle
+from mux.contracts.ids import ThreadRef
 from mux.errors import ContainmentRefused, ScopeViolation
+from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PROFILES
+from mux.state.lease import Slot
+from mux.state.store import released_successor
 from sqlalchemy import event, update
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
@@ -69,6 +99,14 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     named = [mark.args[0] for mark in metafunc.definition.iter_markers("parametrize")]
     if "switched_request" in metafunc.fixturenames and "switched_request" not in named:
         metafunc.parametrize("switched_request", [CONTAINED_PARAMS], indirect=True)
+
+
+STAND_IN = {
+    "type": "function",
+    "name": "daimon_no_tools",
+    "description": "No tools are available. Never call this; answer directly.",
+    "parameters": {"type": "object", "properties": {}},
+}
 
 
 @pytest.fixture
@@ -122,7 +160,10 @@ async def contained(request, *, tools=frozenset({"now"})):
         "private_job", tools, frozenset(), (), (), agent_id=run.agent_id, own_url=OWN
     )
     admission = replace(request.admission, contained=policy, contained_identity=run)
-    return replace(request, admission=admission), (routine.id, execution)
+    # An unattended turn on this provider runs only where the host's call gate is on.
+    settings = bare_settings().model_copy(update={"features": {"host_call_gate": "on"}})
+    deps = replace(request.deps, settings=settings)
+    return replace(request, deps=deps, admission=admission), (routine.id, execution)
 
 
 @contextmanager
@@ -133,6 +174,62 @@ def firing(fire):
     finally:
         current_routine_start_private.reset(private)
         current_execution.reset(held)
+
+
+async def bound(request):
+    return await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=True,
+    )
+
+
+async def pinned(request):
+    """The turn's provider copy, as admission reads it before the turn is prepared."""
+    return await counterpart_pin(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        now=datetime.now(UTC),
+    )
+
+
+async def sent(request, prepared, key="contained", *, attended=False, origin="routine"):
+    """The turn as a job's runner drives it: unattended."""
+
+    async def no_recovery():
+        pytest.fail("a contained run changed its admitted source or session")
+
+    return await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        thread_id=request.thread_id,
+        external_user_id=request.external_user_id,
+        user_message="Do the job",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=no_recovery,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        operation_key=key,
+        attended=attended,
+        origin=origin,
+    )
+
+
+def posted(calls, suffix: str) -> list[dict]:
+    return [
+        json.loads(c.content) for c in calls if c.method == "POST" and c.url.path.endswith(suffix)
+    ]
 
 
 async def test_a_contained_credential_signs_the_grant_it_was_prepared_with(template) -> None:
@@ -503,6 +600,10 @@ async def test_a_credential_whose_check_does_not_finish_is_revoked(
             call.cancel()
         with pytest.raises(expected):
             await call
+        # A cancelled caller leaves at once; its mint then ends what it made.
+        mints = _running("provider_turn.credential_mint")
+        async with hang_limit("the mint's own cleanup"):
+            await asyncio.gather(*mints, return_exceptions=True)
         assert await _live_tokens(request) == before
         await credential.finalize()
 
@@ -674,28 +775,236 @@ async def test_a_grant_that_changes_while_its_credential_is_checked_gives_none(
     assert await _live_tokens(request) == before
 
 
-async def test_a_turn_that_ends_while_its_credential_is_checked_leaves_none(
-    template, monkeypatch
-) -> None:
-    """Two calls: the turn ends while the first one's credential is listed."""
+@contextmanager
+def _parked(request, words: str):
+    """The first statement with these `words` waits for `go`; `there` says that it does."""
+    there, go = asyncio.Event(), asyncio.Event()
+
+    def park(_connection, _cursor, statement, *_rest) -> None:
+        if words in statement and not there.is_set():
+            there.set()
+            await_only(go.wait())
+
+    engine = request.deps.sessionmaker.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", park)
+    try:
+        yield there, go
+    finally:
+        event.remove(engine, "before_cursor_execute", park)
+
+
+def _running(name: str) -> list[asyncio.Task]:
+    return [task for task in asyncio.all_tasks() if task.get_name() == name]
+
+
+REFUSED = {"tools": [], "_meta": {LISTING_UNDECIDED: "read"}}
+
+
+@pytest.mark.parametrize("when", ["listed", "revoked", "stale-revoked", "bound-again"])
+async def test_a_caller_that_is_cancelled_leaves_no_credential(template, monkeypatch, when) -> None:
+    """It goes at once; the mint ends what it made without the turn's end. Cancelled while the
+    credential is listed, is revoked because it was refused, is revoked because the grant
+    changed, or is bound to the turn that began, whose renewal still runs."""
     ordinary, *_ = template
-    request, fire = await contained(ordinary)
-    waiting: list[asyncio.Task[str]] = []
+    request, fire = await contained(ordinary, tools=frozenset({"now", "convert"}))
+    asked = asyncio.Event()
 
     async def listing(_: httpx.Request) -> dict:
-        waiting.append(asyncio.create_task(credential.resolve(request.scope, reference, OWN)))
+        if when == "listed":
+            asked.set()
+            await asyncio.Event().wait()
+        return REFUSED
+
+    with firing(fire):
+        hold, credential, reference = await _credential(request)
+        before = await _live_tokens(request)
+        if when in ("listed", "revoked"):
+            _edge(monkeypatch, listing)
+        else:
+            await credential.resolve(request.scope, reference, OWN)
+            credential.start_turn(True)
+        if when == "stale-revoked":
+            _regrant(hold, {"now"})
+        origin = execution_origin(uuid4()) if when == "bound-again" else nullcontext()
+        words = "FROM turn_origins" if when == "bound-again" else "UPDATE mcp_tokens"
+        async with hang_limit("the cancelled mint"):
+            with origin, _parked(request, words) as (there, go):
+                caller = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                await wait_parked(asked if when == "listed" else there, caller, when)
+                (mint,) = _running("provider_turn.credential_mint")
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                assert not mint.done()
+                go.set()
+                await asyncio.wait({mint})
+        assert hold.listed is None
+        assert await _live_tokens(request) == before
+        assert _running("provider_turn.credential_renew") == []
         await credential.finalize()
-        return LISTED
+
+
+async def test_a_cancelled_callers_cleanup_never_ends_the_next_credential(
+    template, monkeypatch
+) -> None:
+    """The refused one is being revoked as its caller is cancelled, and another caller waits:
+    it begins when that is done, and its credential is left alone and renewed."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    lists = [REFUSED, LISTED]
+
+    async def listing(_: httpx.Request) -> dict:
+        return lists.pop(0)
 
     with firing(fire):
         hold, credential, reference = await _credential(request)
         before = await _live_tokens(request)
         _edge(monkeypatch, listing)
-        with pytest.raises(ScopeViolation, match="invalid scoped MCP credential"):
-            await credential.resolve(request.scope, reference, OWN)
-        (second,) = waiting
-        with pytest.raises(ScopeViolation, match="the turn of this MCP credential ended"):
-            await second
+        credential.start_turn(True)
+        async with hang_limit("both mints"):
+            with _parked(request, "UPDATE mcp_tokens") as (there, go):
+                first = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                await wait_parked(there, first, "the first one's revocation")
+                second = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                first.cancel()
+                waited = asyncio.wait({second}, timeout=0.3)  # sleep-ok: the time a mint needs
+                done, _ = await waited
+                listed, cleaning = len(lists), _running("provider_turn.credential_mint")
+                go.set()
+                token = await second
+                await asyncio.gather(*cleaning, return_exceptions=True)
+        assert first.cancelled()
+        assert await _live_tokens(request) - before == {token_jti(token)}
+        assert hold.listed == frozenset({"now"})
+        assert len(_running("provider_turn.credential_renew")) == 1
+        assert (done, listed) == (set(), 1), "the second mint waits for the first one's cleanup"
+        await credential.finalize()
+    assert await _live_tokens(request) == before
+
+
+async def test_a_mint_that_is_cancelled_as_its_row_is_committed_leaves_none(
+    template, monkeypatch
+) -> None:
+    """The database library finishes a commit behind a caller that is cancelled. The mint waits
+    for it, so that it finds the row it has to revoke; the next one's is then the only one."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    signing, there, go = [], asyncio.Event(), asyncio.Event()
+
+    def signed(_connection, _cursor, statement, *_rest) -> None:
+        if "INSERT INTO mcp_tokens" in statement:
+            signing.append(statement)
+
+    def commit(_connection) -> None:
+        if signing and not there.is_set():
+            there.set()
+            await_only(go.wait())
+
+    async def listing(_: httpx.Request) -> dict:
+        return LISTED
+
+    engine = request.deps.sessionmaker.kw["bind"].sync_engine
+    with firing(fire):
+        _, credential, reference = await _credential(request)
+        before = await _live_tokens(request)
+        _edge(monkeypatch, listing)
+        event.listen(engine, "before_cursor_execute", signed)
+        event.listen(engine, "commit", commit)
+        try:
+            async with hang_limit("both mints"):
+                caller = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                await wait_parked(there, caller, "the commit")
+                (mint,) = _running("provider_turn.credential_mint")
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                waited = asyncio.wait({mint}, timeout=0.3)  # sleep-ok: the time a cleanup needs
+                done, _ = await waited
+                second = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                go.set()
+                await asyncio.wait({mint})
+                token = await second
+        finally:
+            event.remove(engine, "before_cursor_execute", signed)
+            event.remove(engine, "commit", commit)
+        assert await _live_tokens(request) - before == {token_jti(token)}
+        assert done == set(), "the mint goes on until the row is there"
+        await credential.finalize()
+    assert await _live_tokens(request) == before
+
+
+async def test_a_turn_that_ends_still_revokes_what_a_stopped_mint_could_not(
+    template, monkeypatch
+) -> None:
+    """The turn's end stops a mint at a server that never answers, and its revocation fails.
+    Its caller, whom nobody cancelled, is told of the turn's end and not of the database."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    asked = asyncio.Event()
+
+    async def listing(_: httpx.Request) -> dict:
+        asked.set()
+        await asyncio.Event().wait()
+        return LISTED
+
+    with firing(fire):
+        _, credential, reference = await _credential(request)
+        before = await _live_tokens(request)
+        _edge(monkeypatch, listing)
+        async with hang_limit("the turn's end and its caller"):
+            caller = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+            await wait_parked(asked, caller, "the listing")
+            with capture_logs() as logs, _unreadable(request, "-", "UPDATE mcp_tokens", only=1):
+                await credential.finalize()
+            with pytest.raises(ScopeViolation, match="the turn of this MCP credential ended"):
+                await caller
+    assert [entry for entry in logs if entry["event"] == "template_mcp.revocation_owed"] == [
+        {
+            "event": "template_mcp.revocation_owed",
+            "error_type": "OperationalError",
+            "log_level": "warning",
+        }
+    ]
+    assert await _live_tokens(request) == before
+
+
+@pytest.mark.parametrize("when", ["listed", "revoked"])
+async def test_a_turn_that_ends_while_its_credential_is_checked_leaves_none(
+    template, monkeypatch, when
+) -> None:
+    """Two calls, and the first one's credential is listed, by a server that never answers, or
+    is being revoked. The turn's end stops the one and waits for the other."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    asked = asyncio.Event()
+
+    async def listing(_: httpx.Request) -> dict:
+        if when == "listed":
+            asked.set()
+            await asyncio.Event().wait()
+        return REFUSED
+
+    with firing(fire):
+        hold, credential, reference = await _credential(request)
+        before = await _live_tokens(request)
+        _edge(monkeypatch, listing)
+        async with hang_limit("the turn's end and both callers"):
+            with _parked(request, "UPDATE mcp_tokens") as (there, go):
+                first = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                await wait_parked(asked if when == "listed" else there, first, when)
+                second = asyncio.create_task(credential.resolve(request.scope, reference, OWN))
+                ending = asyncio.create_task(credential.finalize())
+                await wait_parked(there, ending, "a revocation")
+                assert not ending.done()
+                go.set()
+                await ending
+            ended = "the turn of this MCP credential ended"
+            for call, why in (
+                (first, ended if when == "listed" else "invalid scoped MCP credential"),
+                (second, ended),
+            ):
+                with pytest.raises(ScopeViolation, match=why):
+                    await call
     assert hold.listed is None
     assert await _live_tokens(request) == before
 
@@ -759,14 +1068,19 @@ async def test_a_renewal_that_failed_keeps_no_credential_alive(template, monkeyp
     ]
 
 
+@pytest.mark.parametrize(
+    ("how", "left"),
+    [("refused", {"now"}), ("narrowed", {"now"}), ("bound-again", {"now", "convert"})],
+    ids=["never-given", "given-and-narrowed", "given-and-bound-again"],
+)
 async def test_a_refused_credential_is_out_of_use_before_it_is_revoked(
-    template, monkeypatch
+    template, monkeypatch, how, left
 ) -> None:
-    """Its revocation fails: the next caller gets another one. A later mint that fails revokes
-    the refused one and leaves the other in use; the turn's end revokes that."""
+    """Its revocation fails: no other is made while it is live, whether it was given or not. A
+    later mint that fails leaves the one in use; the turn's end revokes that."""
     ordinary, *_ = template
-    request, fire = await contained(ordinary)
-    lists = [{"tools": [], "_meta": {LISTING_UNDECIDED: "read"}}, LISTED]
+    request, fire = await contained(ordinary, tools=frozenset({"now", "convert"}))
+    lists = [REFUSED, LISTED]
 
     async def listing(_: httpx.Request) -> dict:
         return lists.pop(0)
@@ -774,21 +1088,1066 @@ async def test_a_refused_credential_is_out_of_use_before_it_is_revoked(
     with firing(fire):
         hold, credential, reference = await _credential(request)
         before = await _live_tokens(request)
-        _edge(monkeypatch, listing)
+        if how == "refused":
+            _edge(monkeypatch, listing)
+        else:
+            given = token_jti(await credential.resolve(request.scope, reference, OWN))
+            assert await _live_tokens(request) - before == {given}
+        if how == "narrowed":
+            _regrant(hold, left)
+        live, told = [], []
         with (
             _unreadable(request, "mcp_tokens", "UPDATE mcp_tokens"),
-            pytest.raises(OperationalError),
+            # No turn with this origin runs, so the credential can't be bound to it.
+            execution_origin(uuid4()) if how == "bound-again" else nullcontext(),
         ):
-            await credential.resolve(request.scope, reference, OWN)
-        (refused,) = await _live_tokens(request) - before
-        assert hold.listed is None
+            for _ in range(3):
+                with pytest.raises((ScopeViolation, OperationalError)) as failed:
+                    await credential.resolve(request.scope, reference, OWN)
+                told.append(failed.type)
+                assert hold.listed is None
+                live.append(await _live_tokens(request) - before)
+        (old,) = live[0]
+        assert live == [{old}] * 3 and (how == "refused" or old == given)
+        # What ended each mint: its own refusal, and then the revocation it begins with.
+        own = OperationalError if how == "narrowed" else ScopeViolation
+        assert told == [own, OperationalError, OperationalError]
         token = await credential.resolve(request.scope, reference, OWN)
-        assert await _live_tokens(request) - before == {refused, token_jti(token)}
-        assert (token_jti(token) == refused, hold.listed) == (False, frozenset({"now"}))
+        assert await _live_tokens(request) - before == {token_jti(token)} != {old}
+        claims = jwt.decode(token, options={"verify_signature": False})
+        run = request.admission.contained_identity
+        assert claims[CONTAINED_CLAIM] == ContainedClaim.of(hold.verified.grant, run).as_dict()
+        assert hold.listed == frozenset(left)
         with pytest.raises(ScopeViolation, match="no verified source binding"):
             await credential.resolve(request.scope, reference, "https://elsewhere.invalid/mcp")
         assert await _live_tokens(request) - before == {token_jti(token)}
-        assert hold.listed == frozenset({"now"})
         assert await credential.resolve(request.scope, reference, OWN) == token
         await credential.finalize()
     assert await _live_tokens(request) == before
+
+
+async def test_a_contained_turn_sends_exactly_its_grant(template) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    run = request.admission.contained_identity
+    with firing(fire), capture_logs() as logs:
+        prepared = await bound(request)
+        await sent(request, prepared)
+    (environment,) = posted(calls, "/environments")
+    assert environment == {"sources": [], "network": "disabled"}
+    assert [c for c in calls if c.method == "PUT"] == [], "no key file and no skill is placed"
+    (body,) = posted(calls, "/interactions")
+    (server,) = body["tools"]
+    token = server.pop("headers")["Authorization"].removeprefix("Bearer ")
+    assert server == {
+        "type": "mcp_server",
+        "name": "daimon_mcp",
+        "url": OWN,
+        "allowed_tools": [{"mode": "auto", "tools": ["now"]}],
+    }
+    claims = jwt.decode(token, options={"verify_signature": False})
+    grant = request.admission.contained.granted(prepared._native_spec)
+    assert claims[CONTAINED_CLAIM] == ContainedClaim.of(grant, run).as_dict()
+    assert claims[CONTAINED_CLAIM]["id"] == str(run.id)
+    assert "host_builtins" not in claims
+    # The mint is a task of its own: without the turn's context it would bind nothing.
+    assert uuid.UUID(claims["chat_session_id"])
+    async with request.deps.sessionmaker() as db:
+        (row,) = await contained_sessions.of_run(db, run)
+    assert (row.session_id, row.kind, row.replaces) == (
+        prepared.ma_session_id,
+        "private_job",
+        None,
+    )
+    assert row.surface == [("daimon_mcp", ["now"])]
+    assert row.request_posted_at is not None
+    (line,) = [entry for entry in logs if entry["event"] == "contained.request_passed"]
+    assert line == {
+        "event": "contained.request_passed",
+        "log_level": "info",
+        "session_id": prepared.ma_session_id,
+        "kind": "private_job",
+        "tools": 1,
+        "surface": hashlib.sha256(b'[["daimon_mcp",["now"]]]').hexdigest(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("closed", "listed"), [({"convert"}, ["now"]), ({"now", "convert"}, [])], ids=["one", "all"]
+)
+async def test_a_contained_turn_with_closed_tools_is_sent(template, closed, listed) -> None:
+    """The provider is still given the grant's names; what was listed is noted."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request, tools=frozenset({"now", "convert"}))
+    for tool in closed:
+        await _deny(request, tool)
+    with firing(fire):
+        prepared = await bound(request)
+        await sent(request, prepared)
+    (body,) = posted(calls, "/interactions")
+    assert [(tool["name"], tool["allowed_tools"]) for tool in body["tools"]] == [
+        ("daimon_mcp", [{"mode": "auto", "tools": ["convert", "now"]}])
+    ]
+    async with request.deps.sessionmaker() as db:
+        (row,) = await contained_sessions.of_run(db, request.admission.contained_identity)
+    assert row.surface == [("daimon_mcp", listed)]
+
+
+async def _rows(request):
+    run = request.admission.contained_identity
+    async with request.deps.sessionmaker() as db:
+        rows = await contained_sessions.of_run(db, run)
+    return [(row.session_id, row.replaces) for row in rows]
+
+
+async def test_an_empty_grant_sends_the_stand_in_and_mints_nothing(template) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request, tools=frozenset())
+    with firing(fire):
+        prepared = await bound(request)
+        async with request.deps.sessionmaker() as db:
+            before = {row.jti for row in await _tokens(db, request)}
+        await sent(request, prepared)
+    (body,) = posted(calls, "/interactions")
+    assert body["tools"] == [STAND_IN]
+    async with request.deps.sessionmaker() as db:
+        assert {row.jti for row in await _tokens(db, request)} == before
+
+
+@pytest.mark.parametrize("change", ["fewer", "more", "address", "empty"])
+async def test_a_request_that_differs_from_the_grant_is_not_posted(template, change) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        prepared = await bound(request)
+        hold = prepared.runtime.contained.hold
+        await _minted(request, prepared)
+        changes = {
+            "fewer": {"daimon_tools": frozenset()},
+            "more": {"daimon_tools": frozenset({"now", "convert"})},
+            "address": {"own_url": "https://mcp.invalid/other"},
+        }
+        held = hold.current()
+        hold.clear()
+        if change != "empty":
+            hold.verified = replace(held, grant=replace(held.grant, **changes[change]))
+        if change in ("fewer", "empty"):  # Nothing to sign a credential from, so none is given.
+            outcome = await sent(request, prepared)
+            assert "mcp_secret_unavailable" in str(outcome.state.error)
+        else:  # A credential of the other grant: the check compares the request with it.
+            with pytest.raises(ContainmentRefused):
+                await sent(request, prepared)
+    assert posted(calls, "/interactions") == []
+
+
+def _connection_ref(prepared) -> str:
+    (server,) = prepared._native_spec.mcp_servers
+    return server.credential_ref
+
+
+async def _minted(request, prepared, reference: str | None = None) -> None:
+    """The turn's credential, as the driver asks for it before the request."""
+    await prepared.runtime.transport_factory(
+        request.admission.backend_revision, request.scope
+    ).mcp_secrets(request.scope, reference or _connection_ref(prepared), OWN)
+
+
+async def test_a_run_that_loses_its_authority_after_its_credential_posts_nothing(template) -> None:
+    """The driver has the credential, bound to the running turn, and the check has begun."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    given: list[object] = []
+
+    def withdraw(_connection, _cursor, statement, *_rest) -> None:
+        if given or "FROM contained_sessions" not in statement or "FOR UPDATE" not in statement:
+            return
+        given.append(prepared.runtime.contained.hold.listed)
+        await_only(_withdraw(request, fire))
+
+    engine = request.deps.sessionmaker.kw["bind"].sync_engine
+    with firing(fire):
+        prepared = await bound(request)
+        assert prepared.runtime.contained.hold.listed is None, "no credential yet"
+        event.listen(engine, "before_cursor_execute", withdraw)
+        try:
+            with pytest.raises(ContainmentRefused, match="the run's authority ended"):
+                await sent(request, prepared)
+        finally:
+            event.remove(engine, "before_cursor_execute", withdraw)
+    assert given == [frozenset({"now"})]
+    assert posted(calls, "/interactions") == []
+
+
+async def test_a_run_that_loses_its_authority_before_its_credential_gets_none(template) -> None:
+    """The server lists the run nothing any more, so the credential fails before the check."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        prepared = await bound(request)
+        await _withdraw(request, fire)
+        outcome = await sent(request, prepared)
+    assert outcome.state.error is not None
+    assert "mcp_secret_unavailable" in str(outcome.state.error)
+    assert posted(calls, "/interactions") == []
+
+
+@pytest.mark.parametrize("cause", list(UNDECIDED_CAUSES))
+async def test_a_run_whose_list_could_not_be_decided_posts_nothing(
+    template, switched_request, cause
+) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        prepared = await bound(request)
+        async with _undecided(cause, request, fire, switched_request[5]):
+            if cause == "unread-features":  # the turn's gate reads them too, and comes first
+                with pytest.raises(OperationalError):
+                    await sent(request, prepared)
+                assert posted(calls, "/interactions") == []
+                return
+            outcome = await sent(request, prepared)
+    assert outcome.state.error is not None
+    assert "mcp_secret_unavailable" in str(outcome.state.error)
+    assert posted(calls, "/interactions") == []
+
+
+async def test_the_server_answers_before_the_create_does(template, source_mcp, monkeypatch) -> None:
+    """The provider lists our server before it answers the create: that list, made while the
+    post is out, is the one made after it."""
+    request, *_ = template
+    request, fire = await contained(request, tools=frozenset({"now", "convert"}))
+    original, seen = httpx.MockTransport.handle_async_request, []
+
+    async def listed(token):
+        answer = await mcp_session(source_mcp, token=token, method="tools/list")
+        return {tool["name"] for tool in answer["result"]["tools"]}
+
+    async def early(self, call):
+        if call.method != "POST" or not call.url.path.endswith("/interactions"):
+            return await original(self, call)
+        (server,) = json.loads(call.content)["tools"]
+        token = server["headers"]["Authorization"].removeprefix("Bearer ")
+        seen.append(await listed(token))
+        called = await _call(source_mcp, token, "now")
+        seen.append(called.get("isError", False))
+        reply = await original(self, call)
+        seen.append(await listed(token))
+        return reply
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", early)
+    with firing(fire):
+        prepared = await bound(request)
+        await sent(request, prepared)
+    assert seen == [{"now", "convert"}, False, {"now", "convert"}]
+
+
+async def test_a_run_without_authority_makes_no_environment(template) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    await _withdraw(request, fire)
+    with firing(fire), pytest.raises(ContainmentRefused, match="authority ended"):
+        await bound(request)
+    assert posted(calls, "/environments") == [] and posted(calls, "/interactions") == []
+
+
+@pytest.mark.parametrize("profile", sorted({*PROFILES, *runtimes.hosted_profiles()}))
+async def test_every_provider_checks_a_contained_run_or_refuses_it_at_the_entrance(
+    template, switched_request, profile
+) -> None:
+    """Where admission reads the provider's copy, and where the turn is prepared. Refused,
+    nothing was asked of any provider and the slot is free."""
+    ordinary, _, _, calls, _ = template
+    reads = switched_request[6]
+    request, fire = await contained(ordinary)
+    revision = request.admission.backend_revision
+    revision = (
+        None
+        if profile == MANAGED_AGENTS.profile_id
+        else revision.model_copy(update={"profile": profile, "backend": PROFILES[profile].provider})
+    )
+    request = replace(request, admission=replace(request.admission, backend_revision=revision))
+    calls.clear()
+    reads.clear()
+    with firing(fire):
+        if profile == INLINE_REUSE.profile_id:
+            assert await pinned(request) is not None
+            prepared = await bound(request)
+            assert prepared.runtime.contained.hold.run == request.admission.contained_identity
+            return
+        for entrance in (pinned, bound):
+            with pytest.raises(AdmissionDenied) as refused:
+                await entrance(request)
+            assert refused.value.reason == "backend_unsupported"
+            assert (calls, reads, await _rows(request)) == ([], [], [])
+    assert await request.deps.state_store.get_binding(_slot(ordinary)) is None
+
+
+@pytest.mark.parametrize("missing", ["contained", "contained_identity"])
+async def test_half_of_a_contained_run_is_refused_at_the_entrance(
+    template, switched_request, missing
+) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    half = replace(request, admission=replace(request.admission, **{missing: None}))
+    calls.clear()
+    switched_request[6].clear()
+    with firing(fire), pytest.raises(AdmissionDenied) as refused:
+        await bound(half)
+    assert refused.value.reason == "backend_unsupported"
+    assert (calls, switched_request[6]) == ([], [])
+
+
+async def test_a_provider_that_says_it_checks_a_kind_and_does_not_is_refused(
+    template, monkeypatch
+) -> None:
+    """The turn was prepared by then, so it is ended too: its credential is revoked."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    profile = INLINE_REUSE.profile_id
+    host = runtimes.hosted_backend(profile)
+    before, minted = await _live_tokens(request), set()
+
+    async def unchecked(selected):
+        prepared = await host.prepare(selected)
+        await _minted(request, prepared, _connection(selected).credential_ref)
+        minted.update(await _live_tokens(request) - before)
+        return replace(prepared, runtime=replace(prepared.runtime, contained=None))
+
+    monkeypatch.setitem(runtimes._BACKENDS, profile, replace(host, prepare=unchecked))
+    with firing(fire), pytest.raises(AdmissionDenied) as refused:
+        await bound(request)
+    assert refused.value.reason == "backend_unsupported"
+    assert posted(calls, "/interactions") == []
+    assert (len(minted), await _live_tokens(request)) == (1, before)
+
+
+async def _gated(request):
+    """`request` for an agent that needs role 71, whose owner holds it; and the roles that the
+    platform answers with from now on."""
+    roles = ["71"]
+
+    async def fetch(*_args) -> Membership:
+        return Membership(is_member=True, role_ids=tuple(roles))
+
+    agent = request.admission.agent
+    rule = TenantAccessPolicy(agent_rules={agent.name: AgentRule(invoker_role_ids=("71",))})
+    async with request.deps.sessionmaker.begin() as db:
+        await seed_access_policy(db, tenant_id=request.tenant_id, policy=rule)
+    channel = request.admission.backend_revision.channel.channel_id
+    place = Place(channel_id=channel)
+    grant = AdmissionGrant(
+        tenant_id=request.tenant_id,
+        subject=Subject(
+            platform_user_id="555",
+            role_ids=("71",),
+            verified_membership=True,
+            membership_fresh=True,
+        ),
+        surface=Surface.ROUTINE,
+        turn_place=place,
+        agent=AgentRef.of(agent.name),
+        run_place=place,
+        channel_id=channel,
+        thread_id=request.thread_id,
+        is_dm=False,
+    )
+    deps = replace(request.deps, membership_resolver=CachedMembershipResolver(fetch))
+    return replace(request, deps=deps, admission=replace(request.admission, grant=grant)), roles
+
+
+async def test_an_owner_who_loses_the_role_during_preparation_makes_no_environment(
+    template,
+) -> None:
+    """Lost after every check of the admission, as the run's session is written."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    request, roles = await _gated(request)
+
+    def lose(_connection, _cursor, statement, *_rest) -> None:
+        if statement.startswith("INSERT INTO contained_sessions"):
+            roles.clear()
+
+    engine = request.deps.sessionmaker.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", lose)
+    try:
+        with (
+            firing(fire),
+            pytest.raises((ContainmentRefused, AdmissionDenied)) as refused,
+        ):
+            await bound(request)
+    finally:
+        event.remove(engine, "before_cursor_execute", lose)
+    assert roles == [] and posted(calls, "/environments") == []
+    assert refused.value.reason == "private_job: check failed (AdmissionDenied)"
+
+
+async def test_an_owner_who_loses_the_role_after_preparation_posts_nothing(template) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    request, roles = await _gated(request)
+    with firing(fire):
+        prepared = await bound(request)
+        roles.clear()
+        with pytest.raises((ContainmentRefused, AdmissionDenied)):
+            await sent(request, prepared)
+    assert posted(calls, "/interactions") == []
+
+
+async def _sealed(request) -> None:
+    """The room of `_gated`'s run is sealed from now on."""
+    name = request.admission.agent.name
+    policy = TenantAccessPolicy(
+        agent_rules={name: AgentRule(invoker_role_ids=("71",))},
+        channel_rules={request.admission.grant.channel_id: ChannelRule(readers="inside")},
+    )
+    async with request.deps.sessionmaker.begin() as db:
+        await seed_access_policy(db, tenant_id=request.tenant_id, policy=policy)
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_a_run_decided_again_before_it_is_prepared_is_the_same_run(template, limited) -> None:
+    """The entrance asks about the admission it is given, the provider is made from the one
+    decided again. A limit that came between them is on the run; its policy is the same."""
+    request, fire = await contained(template[0])
+    request, _ = await _gated(request)
+    if limited:
+        await _sealed(request)
+    with firing(fire):
+        prepared = await bound(request)
+    admitted, now = request.admission, prepared.admission
+    assert (now == admitted) is not limited
+    assert contained_pair(now, request.tenant_id, {"private_job"}) == (
+        admitted.contained,
+        admitted.contained_identity,
+    )
+    assert prepared.runtime.contained.hold.run == admitted.contained_identity
+    channel = admitted.grant.channel_id
+    assert now.origin_seal_ids == (frozenset({channel}) if limited else frozenset())
+
+
+@pytest.mark.parametrize("when", ["preparing", "made", "prepared"])
+async def test_a_limit_that_comes_while_a_run_is_prepared_stops_it(
+    template, monkeypatch, when
+) -> None:
+    """As the provider is first asked, as the run's session is written, or before its send."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    request, _ = await _gated(request)
+    before, limits = await _live_tokens(request), []
+    original = httpx.MockTransport.handle_async_request
+
+    async def limit() -> None:
+        if not limits:
+            limits.append(when)
+            await _sealed(request)
+
+    async def asked(self, call):
+        if when == "preparing" and "/agents/" in call.url.path:
+            await limit()
+        return await original(self, call)
+
+    def written(_connection, _cursor, statement, *_rest) -> None:
+        if when == "made" and statement.startswith("INSERT INTO contained_sessions"):
+            await_only(limit())
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", asked)
+    engine = request.deps.sessionmaker.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", written)
+    try:
+        with firing(fire), pytest.raises(SessionBusyError) as waits:
+            prepared = await bound(request)
+            assert when == "prepared"
+            await limit()
+            await sent(request, prepared)
+    finally:
+        event.remove(engine, "before_cursor_execute", written)
+    assert (limits, waits.value.pending_reasons) == ([when], ("seal",))
+    assert posted(calls, "/interactions") == []
+    assert await _live_tokens(request) == before
+
+
+async def test_a_send_asks_the_platform_about_the_owner_once_for_both_gates(template) -> None:
+    """The turn's gate and the request's check are one gate, with one memory."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    request, _ = await _gated(request)
+    asked = []
+
+    async def fetch(*_args) -> Membership:
+        asked.append("owner")
+        return Membership(is_member=True, role_ids=("71",))
+
+    resolver = CachedMembershipResolver(fetch)
+    request = replace(request, deps=replace(request.deps, membership_resolver=resolver))
+    with firing(fire):
+        prepared = await bound(request)
+        asked.clear()
+        await sent(request, prepared)
+    assert len(posted(calls, "/interactions")) == 1
+    # The turn's own admission, decided again before it runs. The gates go by the answer that
+    # the preparation had less than a minute ago.
+    assert asked == ["owner"]
+
+
+async def test_a_contained_run_sent_as_an_attended_turn_posts_nothing(template) -> None:
+    """Only the unattended invocation has the gate that each send must pass."""
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        prepared = await bound(request)
+        with pytest.raises(ContainmentRefused) as refused:
+            await sent(request, prepared, attended=True, origin="chat")
+    assert refused.value.reason == "private_job: no gate"
+    assert posted(calls, "/interactions") == []
+
+
+async def test_a_conversation_another_turn_made_is_refused(template) -> None:
+    request, _, _, calls, _ = template
+    await bound(replace(request, external_user_id="555"))
+    calls.clear()
+    request, fire = await contained(request)
+    with firing(fire), pytest.raises(ContainmentRefused, match="not this run's"):
+        await bound(request)
+    assert posted(calls, "/environments") == [] and await _rows(request) == []
+
+
+async def test_the_same_run_prepared_again_replaces_its_own_session(template) -> None:
+    request, _, _, calls, _ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        first = await bound(request)
+        second = await bound(request)
+        await sent(request, second)
+    assert first.ma_session_id != second.ma_session_id
+    assert await _rows(request) == [
+        (first.ma_session_id, None),
+        (second.ma_session_id, first.ma_session_id),
+    ]
+    assert len(posted(calls, "/interactions")) == 1
+
+
+async def test_the_grant_is_held_only_while_its_counterpart_is_verified(template) -> None:
+    request, *_ = template
+    request, fire = await contained(request)
+    with firing(fire):
+        selected, runtime = await _prepared(request)
+        connection = _connection(selected)
+        transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+        assert runtime.contained.hold.current().grant.daimon_tools == frozenset({"now"})
+        fresh = request.deps.turn_runtime_factory(selected)
+        assert fresh.contained.hold.verified is None
+        with pytest.raises(AdmissionDenied):
+            await runtime.read_agent_counterpart(replace(selected, source=None))
+        assert runtime.contained.hold.verified is None
+        for unverified in (
+            transport,
+            fresh.transport_factory(request.admission.backend_revision, request.scope),
+        ):
+            with pytest.raises(ScopeViolation):
+                await unverified.mcp_secrets(
+                    request.scope, connection.credential_ref, connection.url
+                )
+
+
+async def test_a_source_that_changes_at_the_last_check_leaves_no_grant(
+    template, switched_request
+) -> None:
+    """The counterpart is verified, then the source is read once more and differs."""
+    request, _, _, calls, _ = template
+    router, build = switched_request[5], request.deps.turn_runtime_factory
+    runtimes = []
+
+    def drifting(selected):
+        runtime = build(selected)
+
+        async def read(actual):
+            counterpart = await runtime.read_agent_counterpart(actual)
+            router.routes.clear()
+            edited = request.admission.agent.model_copy(update={"system": "Edited meanwhile"})
+            router.add_agent(edited)
+            router.add_environment(request.admission.environment)
+            return counterpart
+
+        runtimes.append(runtime)
+        return replace(runtime, read_agent_counterpart=read)
+
+    request = replace(request, deps=replace(request.deps, turn_runtime_factory=drifting))
+    request, fire = await contained(request)
+    with firing(fire), pytest.raises(AdmissionDenied) as refused:
+        await bound(request)
+    assert refused.value.cause == "preparation_busy"
+    (runtime,) = runtimes
+    assert runtime.contained.hold.verified is None
+    with pytest.raises(ContainmentRefused, match="private_job: no verified grant"):
+        runtime.contained.granted()
+    assert posted(calls, "/environments") == [] and posted(calls, "/interactions") == []
+    assert await _rows(request) == []
+
+
+async def test_a_policy_made_for_another_agent_builds_no_check(template) -> None:
+    """Its grant holds no tool, so no credential would be signed that compares the agent."""
+    request, *_ = template
+    request, _ = await contained(request, tools=frozenset())
+    assert _contained_check(request, load_gemini_deployment(request)) is not None
+    policy = replace(request.admission.contained, agent_id="agent_other")
+    with pytest.raises(AdmissionDenied) as refused:
+        _contained_check(
+            replace(request, admission=replace(request.admission, contained=policy)),
+            load_gemini_deployment(request),
+        )
+    assert refused.value.reason == "backend_unsupported"
+
+
+async def refused_before_anything_is_made(request, calls) -> None:
+    """The run's preparation, whatever it is granted: no call to the provider, and of all
+    credentials, the revoked ones included, only the one that source capture lists the server's
+    tools with and ends itself. No turn is given that one."""
+    for tools in ({"now"}, ()):
+        run, fire = await contained(request, tools=frozenset(tools))
+        async with run.deps.sessionmaker() as db:
+            before = {row.jti for row in await _tokens(db, run)}
+        calls.clear()
+        with firing(fire), pytest.raises(AdmissionDenied) as refused:
+            await bound(run)
+        assert refused.value.reason == "backend_unsupported"
+        assert calls == []
+        async with run.deps.sessionmaker() as db:
+            made = [row for row in await _tokens(db, run) if row.jti not in before]
+        assert {row.label for row in made} <= {"source-catalogue"}
+        assert [row.jti for row in made if row.revoked_at is None] == []
+
+
+async def test_a_deployment_without_its_agents_own_server_serves_no_contained_run(
+    template, tmp_path
+) -> None:
+    """It serves an ordinary turn, without that server. `test_gemini_full_source.py` has the
+    deployment that brings its own credential."""
+    ordinary, _, _, calls, _ = template
+    manifest = tmp_path / "runtime.json"
+    (row,) = json.loads(manifest.read_text())
+    assert row.pop("template_capabilities") == "mcp"
+    manifest.write_text(json.dumps([row]))
+    await refused_before_anything_is_made(ordinary, calls)
+    await sent(ordinary, await bound(ordinary), key="ordinary", attended=True, origin="chat")
+    assert len(posted(calls, "/interactions")) == 1
+
+
+def test_a_provider_serves_only_kinds_that_may_be_sent() -> None:
+    """A provider names the kinds it builds a check for, and that check refuses a kind whose own
+    rules do not say so. The two change together."""
+    hosts = [runtimes.hosted_backend(profile) for profile in runtimes.hosted_profiles()]
+    served = {kind for host in hosts if host is not None for kind in host.contained_kinds}
+    assert served == {"private_job"}
+    assert {kind for kind in served if (rules := kind_rules(kind)) and rules.dispatched} == served
+
+
+async def test_a_watch_report_is_refused_by_name_until_its_own_change(template) -> None:
+    """Its policy and its run match; the kind itself is what is not served yet."""
+    request, *_ = template
+    request, _ = await contained(request)
+    selected, _ = await _prepared(request)
+    admission = selected.admission
+    watch = replace(
+        admission,
+        contained=replace(admission.contained, kind="watch_report"),
+        contained_identity=replace(admission.contained_identity, kind="watch_report"),
+    )
+    with capture_logs() as logs, pytest.raises(AdmissionDenied) as refused:
+        _contained_check(replace(selected, admission=watch), load_gemini_deployment(selected))
+    assert refused.value.reason == "backend_unsupported"
+    assert [entry for entry in logs if entry["event"].startswith("contained.")] == [
+        {
+            "event": "contained.kind_not_served",
+            "log_level": "warning",
+            "kind": "watch_report",
+            "run_id": str(admission.contained_identity.id),
+        }
+    ]
+
+
+@pytest.mark.parametrize("change", ["none", "kind", "account", "agent"])
+async def test_a_policy_without_its_own_run_builds_no_runtime(template, change) -> None:
+    request, *_ = template
+    request, fire = await contained(request)
+    selected, _ = await _prepared(request)
+    run = request.admission.contained_identity
+    other = {
+        "none": None,
+        "kind": replace(run, kind="watch_report"),
+        "account": replace(run, account_id=fire[0]),
+        "agent": replace(run, agent_id="agent_other"),
+    }[change]
+    changed = replace(selected, admission=replace(selected.admission, contained_identity=other))
+    with pytest.raises(AdmissionDenied):
+        request.deps.turn_runtime_factory(changed)
+
+
+class _LostBeforeTheBinding(PostgresStateStore):
+    """The real store; its worker loses the database where a binding is first written."""
+
+    async def put_binding(self, binding, *, expected_generation):
+        raise ConnectionError("lost")
+
+
+@pytest.mark.parametrize("window", ["first", "replacement"])
+@pytest.mark.parametrize("next_turn", ["same-run", "another-run", "ordinary"])
+async def test_a_session_made_and_never_bound_is_given_to_no_other_turn(
+    template, window, next_turn
+) -> None:
+    ordinary, _, _, calls, _ = template
+    request, fire = await contained(ordinary)
+    lost = replace(
+        request,
+        deps=replace(request.deps, state_store=_LostBeforeTheBinding(ordinary.deps.sessionmaker)),
+    )
+    with firing(fire):
+        if window == "replacement":
+            await bound(request)
+        with pytest.raises(ConnectionError, match="lost"):
+            await bound(lost)
+    made = [session for session, _ in await _rows(request)]
+    assert len(made) == (1 if window == "first" else 2)
+    calls.clear()
+    if next_turn == "ordinary":
+        turn = replace(ordinary, external_user_id="555")
+        prepared = await bound(turn)
+        await sent(turn, prepared, key="next", attended=True, origin="chat")
+        assert prepared.ma_session_id not in made
+    elif next_turn == "same-run":
+        with firing(fire):
+            prepared = await bound(request)
+            await sent(request, prepared)
+        assert prepared.ma_session_id == made[-1], "its own create is replayed"
+    else:
+        other, fire = await contained(ordinary)
+        with firing(fire):
+            if window == "replacement":
+                # The slot still holds the first run's session.
+                with pytest.raises(ContainmentRefused, match="not this run's"):
+                    await bound(other)
+                assert await _rows(other) == []
+                return
+            prepared = await bound(other)
+            await sent(other, prepared, key="next")
+        assert await _rows(other) == [(prepared.ma_session_id, None)]
+        assert prepared.ma_session_id not in made
+    assert len(posted(calls, "/interactions")) == 1
+
+
+async def test_an_ordinary_turn_has_no_check(template) -> None:
+    request, *_ = template
+    _, runtime = await _prepared(request)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    assert runtime.contained is None
+    assert transport.transport.dispatch_check is None
+
+
+async def test_a_contained_policy_never_runs_in_a_shared_thread(template) -> None:
+    request, *_ = template
+    request, _ = await contained(request)
+    selected, _ = await _prepared(request)
+    shared = replace(selected.admission, shared_owner=uuid.uuid4())
+    with pytest.raises(AdmissionDenied):
+        _contained_check(replace(selected, admission=shared), load_gemini_deployment(selected))
+
+
+async def test_an_ordinary_turn_starts_its_own_conversation_after_a_contained_run(
+    template,
+) -> None:
+    ordinary, _, _, calls, _ = template
+    request, fire = await contained(ordinary)
+    with firing(fire):
+        run = await bound(request)
+        await sent(request, run)
+    (runs_agent,) = posted(calls, "/agents")
+    calls.clear()
+    ordinary = replace(ordinary, external_user_id="555")
+    prepared = await bound(ordinary)
+    (own_agent,) = posted(calls, "/agents")
+    assert own_agent["id"] != runs_agent["id"], "neither's preparation touches the other's agent"
+    assert prepared.ma_session_id != run.ma_session_id
+    assert (prepared.reused, prepared.continuity) == (False, ContinuityOutcome(state="continued"))
+    await sent(ordinary, prepared, key="ordinary", attended=True, origin="chat")
+    (body,) = posted(calls, "/interactions")
+    assert "previous_interaction_id" not in body
+    (text,) = body["input"]
+    assert text["text"].endswith("\n\nDo the job")
+    assert text["text"].count("Do the job") == 1, "no transcript of the run comes with it"
+    again = await bound(ordinary)
+    assert (again.ma_session_id, again.reused) == (prepared.ma_session_id, True)
+
+
+class _ChangedBetweenReads(PostgresStateStore):
+    """The real store; each of `meanwhile` runs once, after one more read of the slot."""
+
+    meanwhile: tuple[Callable[[], Awaitable[None]], ...] = ()
+
+    async def get_binding(self, slot, *, include_released=False):
+        found = await super().get_binding(slot, include_released=include_released)
+        if self.meanwhile:
+            step, *rest = self.meanwhile
+            self.meanwhile = tuple(rest)
+            await step()
+        return found
+
+
+async def test_an_ordinary_turn_leaves_a_run_that_came_while_it_prepared(template) -> None:
+    """The slot was free when the turn first looked, and holds a finished run when its host does."""
+    ordinary, _, _, calls, _ = template
+    request, fire = await contained(ordinary)
+    ordinary = replace(ordinary, external_user_id="555")
+    store, runs = _ChangedBetweenReads(ordinary.deps.sessionmaker), list[str]()
+
+    async def run() -> None:
+        with firing(fire):
+            prepared = await bound(request)
+            await sent(request, prepared)
+        runs.append(prepared.ma_session_id)
+
+    store.meanwhile = (run,)
+    prepared = await bound(replace(ordinary, deps=replace(ordinary.deps, state_store=store)))
+    assert prepared.ma_session_id not in runs and len(runs) == 1
+    assert (prepared.reused, prepared.continuity) == (False, ContinuityOutcome(state="continued"))
+
+
+@pytest.mark.parametrize(
+    ("run", "reason"),
+    [("sending", "session_active"), ("prepared-again", "binding_changed")],
+)
+async def test_an_ordinary_turn_never_takes_the_slot_of_a_run_that_goes_on(
+    template, run, reason
+) -> None:
+    ordinary, _, _, calls, _ = template
+    request, fire = await contained(ordinary)
+    with firing(fire):
+        await bound(request)
+    ordinary = replace(ordinary, external_user_id="555")
+    store, slot = _ChangedBetweenReads(ordinary.deps.sessionmaker), _slot(request)
+
+    async def nothing() -> None: ...
+
+    async def again() -> None:
+        with firing(fire):
+            await bound(request)
+
+    if run == "sending":
+        await store.acquire_lease(
+            slot, holder="run", turn_id="run", now=datetime.now(UTC), ttl=timedelta(minutes=1)
+        )
+    else:
+        store.meanwhile = (nothing, again)
+    racing = replace(ordinary, deps=replace(ordinary.deps, state_store=store))
+    calls.clear()
+    with pytest.raises(SessionBusyError) as busy:
+        await bound(racing)
+    assert busy.value.pending_reasons == (reason,)
+    rows = await _rows(request)
+    held = await request.deps.state_store.get_binding(slot)
+    assert held.native_refs["session"] == rows[-1][0]
+    assert len(rows) == len(posted(calls, "/environments")) + 1, "the run's own alone"
+
+
+def _slot(request) -> Slot:
+    return Slot(
+        thread=ThreadRef(
+            channel=request.admission.backend_revision.channel, thread_id=request.thread_id
+        ),
+        account_id=str(request.session_account_id),
+    )
+
+
+async def _release(request) -> None:
+    store, slot = request.deps.state_store, _slot(request)
+    live = await store.get_binding(slot)
+    await store.put_binding(
+        released_successor(live, released_at=datetime.now(UTC)),
+        expected_generation=live.generation,
+    )
+
+
+async def test_an_ordinary_turn_never_takes_the_settings_a_run_recorded(template) -> None:
+    """The run recorded the agent's skills as On; here they are Off, so the ordinary
+    conversation that follows has none."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    with firing(fire):
+        await bound(request)
+    left = await ordinary.deps.state_store.get_binding(_slot(ordinary))
+    assert left.native_refs["contained"] == "1"
+    place = FeaturePlace(ordinary.tenant_id, "slack", "channel", None)
+    off = FeatureSnapshot(
+        place, 1, {"agent_skills": ResolvedFeature("agent_skills", "off", "channel")}
+    )
+    ordinary = replace(
+        ordinary, external_user_id="555", admission=replace(ordinary.admission, features=off)
+    )
+    prepared = await bound(ordinary)
+    assert (prepared.reused, prepared.continuity) == (False, ContinuityOutcome(state="continued"))
+    own = await ordinary.deps.state_store.get_binding(_slot(ordinary))
+    assert own.native_refs["session"] == prepared.ma_session_id
+    assert "contained" not in own.native_refs
+    assert json.loads(own.native_refs["identity_features"]) == [["agent_skills", "off"]]
+
+
+async def test_a_run_never_takes_the_settings_an_ordinary_turn_recorded(template) -> None:
+    """The other direction: an ordinary conversation recorded the agent's skills as On, and is
+    released while the run reads its agent. The run's own are Off."""
+    ordinary, *_ = template
+    place = FeaturePlace(ordinary.tenant_id, "slack", "channel", None)
+
+    def skills(request, state):
+        found = {"agent_skills": ResolvedFeature("agent_skills", state, "channel")}
+        snapshot = FeatureSnapshot(place, 1, found)
+        return replace(request, admission=replace(request.admission, features=snapshot))
+
+    ordinary = skills(replace(ordinary, external_user_id="555"), "on")
+    await bound(ordinary)
+    build, taken, leaves = ordinary.deps.turn_runtime_factory, list[object](), False
+
+    def releasing(selected):
+        runtime = build(selected)
+
+        async def read(actual):
+            taken.append(actual.admission.recorded_identity)
+            held = await ordinary.deps.state_store.get_binding(_slot(ordinary))
+            if leaves and held is not None:
+                await _release(ordinary)
+            return await runtime.read_agent_counterpart(actual)
+
+        return replace(runtime, read_agent_counterpart=read)
+
+    request, fire = await contained(ordinary)
+    request = skills(request, "off")
+    request = replace(request, deps=replace(request.deps, turn_runtime_factory=releasing))
+    with firing(fire):
+        # The run's admission asks first, while the ordinary conversation is still bound.
+        copy = await pinned(request)
+        assert (copy is None, taken) == (False, [None] * len(taken))
+        assert taken
+        leaves = True
+        prepared = await bound(request)
+    assert taken and all(found is None for found in taken), "what shapes the run's source"
+    own = await ordinary.deps.state_store.get_binding(_slot(ordinary))
+    assert own.native_refs["session"] == prepared.ma_session_id
+    assert json.loads(own.native_refs["identity_features"]) == [["agent_skills", "off"]]
+
+
+async def test_a_turn_is_admitted_where_a_finished_run_still_holds_the_slot(template) -> None:
+    """Admission reads the slot before it is left: it takes nothing from it and moves
+    nothing, and the agent it verified is the one that is then prepared."""
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    with firing(fire):
+        run = await bound(request)
+    ordinary = replace(ordinary, external_user_id="555")
+    copy = await pinned(ordinary)
+    assert copy is not None
+    held = await ordinary.deps.state_store.get_binding(_slot(ordinary))
+    assert held.native_refs["session"] == run.ma_session_id
+    admitted = replace(ordinary.admission, backend_counterpart=copy)
+    prepared = await bound(replace(ordinary, admission=admitted))
+    assert prepared.ma_session_id != run.ma_session_id
+
+
+async def test_a_released_contained_session_is_never_carried_over(template) -> None:
+    ordinary, *_ = template
+    request, fire = await contained(ordinary)
+    with firing(fire):
+        prepared = await bound(request)
+    await _release(request)
+    released = await request.deps.state_store.get_binding(_slot(request), include_released=True)
+    kept = {name: released.native_refs.get(f"previous.{name}") for name in ("session", "contained")}
+    assert kept == {"session": prepared.ma_session_id, "contained": "1"}
+    assert await thread_predecessor(ordinary, request.deps.state_store, _slot(request)) is None
+
+
+async def _creation_keys(prepared, conversation) -> set[str]:
+    """The agent and the copies of skills are shared, and made under keys of their own."""
+    async with prepared.runtime.journal.storage.read() as records:
+        keys = {key for _, _, key in records.creations}
+    return {key for key in keys if key.startswith(str(conversation))}
+
+
+async def test_an_ordinary_turn_is_prepared_and_sent_as_without_a_check(template) -> None:
+    """All that a contained run changes, pinned for an ordinary turn as it was before one
+    could run: its session's extension, its environment, its files, its request, and the keys
+    its creations replay by."""
+    ordinary, _, _, calls, _ = template
+    ordinary = replace(ordinary, external_user_id="555")
+    prepared = await bound(ordinary)
+    await sent(ordinary, prepared, key="ordinary", attended=True, origin="chat")
+    journal = prepared.runtime.journal
+    async with journal.storage.read() as records:
+        (stored,) = records.sessions.values()
+    assert {name: held.value for name, held in stored.spec.extensions.items()} == {
+        "gemini.session": {
+            "binding_id": stored.session.binding.id,
+            "thread": {
+                "channel": {
+                    "tenant_id": str(ordinary.tenant_id),
+                    "platform": "slack",
+                    "channel_id": "channel",
+                },
+                "thread_id": "thread",
+            },
+        }
+    }
+    (environment,) = posted(calls, "/environments")
+    assert set(environment) == {"sources"}
+    placed = [c.url.path.rpartition("/files/")[2] for c in calls if c.method == "PUT"]
+    assert placed[-1] == ".daimon/", "the agent's keys file"
+    (body,) = posted(calls, "/interactions")
+    (text,) = body.pop("input")
+    assert text["text"].endswith("\n\nDo the job")
+    server = body["tools"][-1]
+    assert server.pop("headers")["Authorization"].startswith("Bearer ")
+    system = body.pop("system_instruction")
+    lost = "mcp_tool:daimon-mcp:add_server_skill, "  # and the other tools it goes without
+    assert system.startswith(
+        "Authoritative source instructions\n\nUnavailable capabilities: " + lost
+    )
+    made_last = body.pop("environment")
+    assert re.fullmatch(r"env-\d+", made_last)
+    assert body == {
+        "background": True,
+        "store": True,
+        "agent": journal.deployment.native_agent.ref.id,
+        "agent_config": {"type": "antigravity", "model": "gemini-3.8-flash"},
+        "tools": [
+            {"type": "code_execution"},
+            {"type": "google_search"},
+            {
+                "type": "mcp_server",
+                "name": "daimon_mcp",
+                "url": OWN,
+                "allowed_tools": [
+                    {
+                        "mode": "auto",
+                        "tools": [
+                            "call_tool",
+                            "get_long_job",
+                            "memory_create",
+                            "memory_delete",
+                            "memory_str_replace",
+                            "memory_view",
+                            "search_tools",
+                            "web_fetch",
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    # Each creation of a conversation has one key, and after a release another: a changed form
+    # would make a second session where a worker that was lost had made the first.
+    place = (
+        f'{{"thread":{{"channel":{{"tenant_id":"{ordinary.tenant_id}","platform":"slack",'
+        f'"channel_id":"channel"}},"thread_id":"thread"}},'
+        f'"account_id":"{ordinary.admission.account_id}"}}'
+    )
+    conversation = uuid.uuid5(uuid.NAMESPACE_URL, "gemini.host:" + place)
+    first = {f"{conversation}:environment", f"{conversation}:session"}
+    assert await _creation_keys(prepared, conversation) == first
+    await _release(ordinary)
+    again = {f"{conversation}:g2:environment", f"{conversation}:g2:session"}
+    assert await _creation_keys(await bound(ordinary), conversation) == first | again

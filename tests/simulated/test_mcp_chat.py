@@ -13,13 +13,13 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps
 from daimon.core.authz import Subject, Surface
 from daimon.core.coding_keys import mint_coding_key
 from daimon.core.config import McpSettings
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.sim.discord import DiscordAPI
 from daimon.testing.sim.script import Tool, Turn
@@ -103,7 +103,7 @@ async def _key_of_someone_on_the_team(
     """A server that holds people from outside, and the coding key one of its own team made."""
     now = dt.datetime.now(dt.UTC)
     async with w.sessions.begin() as db:
-        await set_access_policy(
+        await seed_access_policy(
             db, tenant_id=tenant_id, policy=TenantAccessPolicy(internal_role_ids=(TEAM_ROLE,))
         )
         await set_feature_value(

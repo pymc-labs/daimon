@@ -74,6 +74,7 @@ MAX_PERMANENT_PER_OWNER = 5
 POLLED_SOURCES = ("poll", "mcp_poll")
 #: Where a page watch can be made; each runs its report turns and rechecks the owner's access.
 PAGE_WATCH_PLATFORMS = ("discord", "slack", "teams", "web")
+_NO_DM_WATCH = "A watch can't be made in a DM here. Make it in a channel."
 #: Where a watch can report into a new thread per firing.
 NEW_THREAD_PLATFORMS = ("discord", "web")
 #: The one tool a web poll watch may check: a page's own data, read as its owner.
@@ -235,7 +236,7 @@ async def live_conversation(
     return LiveConversation(
         live.ma_session_id,
         live.ma_agent_id,
-        live.channel_id,
+        live.ran_in,
         None if config is None else config.chat_session_id,
     )
 
@@ -310,8 +311,11 @@ async def register_page_watch(
     (`events.check_where`) wakes the watch only for events that match it.
     """
     require_watch_platform(binding.platform, source)
-    if source == "page_event":
+    if source != "callback":
         delivery = require_delivery(binding, delivery)
+        if delivery == "dm":  # Only a callback watch can report to a private chat.
+            page = "A page watch can't be made in a DM. Make it in a channel."
+            raise ValueError(page if source == "page_event" else _NO_DM_WATCH)
     if select_path is not None:
         projection_path(select_path)
     where = check_where(where) if where else None
@@ -845,7 +849,7 @@ async def follow_live_session(session: AsyncSession, live: ThreadSessionRow) -> 
     A relay-scoped thread gets a fresh session every turn, and the job a wake link was
     made for may end turns later. Every other thread watch stays on its own session.
     """
-    if live.ma_agent_id is None or live.channel_id is None or live.account_id is None:
+    if live.ma_agent_id is None or live.ran_in is None or live.account_id is None:
         return
     await session.execute(
         update(Watch)
@@ -854,7 +858,7 @@ async def follow_live_session(session: AsyncSession, live: ThreadSessionRow) -> 
             Watch.owner_account_id == live.account_id,
             Watch.platform == live.platform,
             Watch.thread_id == live.thread_id,
-            Watch.parent_channel_id == live.channel_id,
+            Watch.parent_channel_id == live.ran_in,
             Watch.agent_id == live.ma_agent_id,
             Watch.source == "callback",
             Watch.delivery == "thread",
@@ -1322,7 +1326,7 @@ def require_delivery_place(
         if delivery == "new_thread":
             raise ValueError("A watch made in a DM reports in that DM")
         if platform != "discord":
-            raise ValueError("A watch can't be made in a DM here. Make it in a channel.")
+            raise ValueError(_NO_DM_WATCH)
         return "dm"
     if delivery != "thread" and platform not in NEW_THREAD_PLATFORMS:
         raise ValueError("Watches here can only report in this thread. Leave delivery as thread.")
@@ -2256,7 +2260,7 @@ async def import_page_watch(
         if delivery == "thread"
         else None
     )
-    if live is not None and (live.ma_agent_id != agent_id or live.channel_id != channel_id):
+    if live is not None and (live.ma_agent_id != agent_id or live.ran_in != channel_id):
         live = None
     row = Watch(
         tenant_id=tenant_id,

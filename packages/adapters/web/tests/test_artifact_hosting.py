@@ -19,7 +19,7 @@ from daimon.core.artifact_pages.model import page_url
 from daimon.core.artifact_pages.tickets import fernet_of
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.stores.domain import ArtifactRow
-from daimon.testing.turn_router import build_turn_router
+from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from httpx import AsyncClient, Response
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -258,7 +258,7 @@ async def test_an_ask_needs_the_viewers_consent_for_the_current_version(
             state = await client.get(f"/api/artifacts/{page.id}/consent")
             await publish(db_session_factory, t.owner, html="<p>New</p>", ask=True)
             republished = await ask(client)
-            await client.post(api + "consent", json={}, headers=OWN)
+            await client.post(api + "consent", json={"version": 2}, headers=OWN)
             revoked = await client.delete(f"/api/artifacts/{page.id}/consent", headers=OWN)
             after = await ask(client)
 
@@ -270,6 +270,92 @@ async def test_an_ask_needs_the_viewers_consent_for_the_current_version(
     assert republished.status_code == 403, "a new version asks again"
     assert revoked.status_code == 204 and after.status_code == 403, "revoked in the web app"
     assert pool.opened >= 5, "page routes use the page pool"
+
+
+CHANGED = "Open the current version of this page before allowing it to ask."
+
+
+async def test_a_page_that_is_not_the_latest_version_cannot_be_allowed_to_ask(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """A tab opened before the page was published again, and its owner's look at version 1."""
+    t = await team(db_session_factory)
+    page = await publish(db_session_factory, t.owner, ask=True)
+    turns = build_turns(db_session_factory, build_turn_router(str(t.tenant_id)), tmp_path)
+    address, api = f"/a/{page.public_id}/{page.slug}", f"/a/{page.public_id}/_api/"
+
+    async def refused(client: AsyncClient, seen: dict[str, object]) -> None:
+        for call, body in (("ask", {"text": "Who won?", **seen}), ("consent", seen)):
+            answer = await client.post(api + call, json=body, headers=OWN)
+            assert answer.status_code == 403, answer.text
+            # `outdated` has the shell say it: page code may ignore the refusal.
+            assert answer.json()["error"] == {
+                "code": "forbidden",
+                "message": CHANGED,
+                "outdated": True,
+            }
+        state = await client.get(f"/api/artifacts/{page.id}/consent")
+        assert state.json() == {"allowed": False}
+
+    async with page_client(db_session_factory, t.member, turns=turns) as client:
+        tab = _bridge(await client.get(address))["version"]
+        await publish(db_session_factory, t.owner, html="<p>New</p>", ask=True)
+        assert tab == 1
+        await refused(client, {"version": tab})
+        await refused(client, {})  # a page opened before the release sends no version
+        reloaded = _bridge(await client.get(address))["version"]
+        assert reloaded == 2
+        yes = await client.post(api + "consent", json={"version": reloaded}, headers=OWN)
+        state = await client.get(f"/api/artifacts/{page.id}/consent")
+        assert (yes.status_code, state.json()) == (200, {"allowed": True})
+    async with page_client(db_session_factory, t.owner, turns=turns) as client:
+        earlier = _bridge(await client.get(address, params={"v": 1}))["version"]
+        assert earlier == 1
+        await refused(client, {"version": earlier})
+
+
+async def test_an_allow_counts_only_for_the_agent_and_version_its_sheet_was_for(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The page moves to another agent, or is published again, while the sheet is open."""
+    t = await team(db_session_factory)
+    page = await publish(db_session_factory, t.owner, ask=True)
+    turns = build_turns(db_session_factory, build_turn_router(str(t.tenant_id)), tmp_path)
+    api = f"/a/{page.public_id}/_api/"
+
+    async def moved_to(agent_id: str) -> None:
+        async with db_session_factory.begin() as db:
+            await db.execute(
+                update(Artifact).where(Artifact.id == page.id).values(agent_id=agent_id)
+            )
+
+    async with page_client(db_session_factory, t.member, turns=turns) as client:
+
+        async def allowed() -> bool:
+            answer = await client.get(f"/api/artifacts/{page.id}/consent")
+            return answer.json() == {"allowed": True}
+
+        sheet = await client.post(api + "ask", json={"text": "Who won?"}, headers=OWN)
+        error = sheet.json()["error"]
+        assert error["agent_id"] == AGENT_ID
+        named = {"agent_id": AGENT_ID, "version": 1}
+        await moved_to("ag_other")
+        late = await client.post(api + "consent", json=named, headers=OWN)
+        assert (late.status_code, late.json()["error"]["message"]) == (
+            403,
+            "Allow this page to ask first.",
+        )
+        assert await allowed() is False
+        await moved_to(AGENT_ID)
+        yes = await client.post(api + "consent", json=named, headers=OWN)
+        assert (yes.status_code, await allowed()) == (200, True)
+        await publish(db_session_factory, t.owner, html="<p>New</p>", ask=True)
+        late = await client.post(api + "consent", json=named, headers=OWN)
+        assert (late.status_code, late.json()["error"]["message"]) == (403, CHANGED)
+        assert await allowed() is False
+        newer = {"agent_id": AGENT_ID, "version": 2}
+        yes = await client.post(api + "consent", json=newer, headers=OWN)
+        assert (yes.status_code, await allowed()) == (200, True)
 
 
 async def test_a_managers_preview_sets_a_thumbnail_everyone_who_opens_the_page_sees(

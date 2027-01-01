@@ -1,0 +1,1 @@
+- **GitHub requests tell admins when to connect a repo directly for an agent.**

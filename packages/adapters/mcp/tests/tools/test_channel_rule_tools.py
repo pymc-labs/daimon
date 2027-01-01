@@ -21,8 +21,9 @@ from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -55,7 +56,7 @@ async def _world(
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=POLICY,
@@ -224,7 +225,7 @@ async def test_widening_an_agent_rule_says_its_repos_come_too(
 
     tenant_id, account_id, runtime = await _world(committing_sessionmaker)
     async with committing_sessionmaker.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(agent_rules={"bot": AgentRule(runs_in=(ROOM, OTHER))}),

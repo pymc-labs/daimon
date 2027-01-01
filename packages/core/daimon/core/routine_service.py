@@ -211,6 +211,8 @@ class NewRoutine:
     """The channel it was made from; the caller's place when unset."""
     name: str | None = None
     private: bool = False
+    agent_id: str | None = None
+    """The agent the person picked, where known: `agent_name` must still mean it."""
 
 
 @dataclass(frozen=True)
@@ -229,6 +231,8 @@ class RoutineChange:
     name: str | None = None
     """A new title; empty clears it."""
     private: bool | None = None
+    agent_id: str | None = None
+    """As on `NewRoutine`, beside an `agent_name`."""
 
 
 def destination_channel_of(
@@ -618,7 +622,7 @@ async def create_routine(env: RoutineEnv, caller: RoutineCaller, new: NewRoutine
     match = await find_agent_by_daimon_tag(
         env.anthropic, tenant_id=caller.tenant_id, name=new.agent_name, records=env.sessionmaker
     )
-    if match is None or not view.viewer.sees_agent(match):
+    if match is None or new.agent_id not in (None, match.id) or not view.viewer.sees_agent(match):
         raise UnknownAgent(f"no agent named {new.agent_name!r} found here")
     agent = build_agent_ref(match.name, match.metadata, new.agent_name)
     caller = await _with_fresh_subject(caller, policy, agent)
@@ -812,11 +816,13 @@ async def update_routine(
 
         # A new name is resolved to the live agent id; an unknown name is refused.
         new_agent_id: str | None = None
-        if change.agent_name is not None and change.agent_name != row.agent_name:
+        if change.agent_name is not None and (
+            change.agent_name != row.agent_name or change.agent_id not in (None, row.agent_id)
+        ):
             match = await find_agent_by_daimon_tag(
                 env.anthropic, tenant_id=tenant_id, name=change.agent_name, records=env.sessionmaker
             )
-            if match is None:
+            if match is None or change.agent_id not in (None, match.id):
                 raise UnknownAgent(f"no agent named {change.agent_name!r} found here")
             new_agent_id = match.id
         if any_agent_rules(policy) or any_own_readers(policy):

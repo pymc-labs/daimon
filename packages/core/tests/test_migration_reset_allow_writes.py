@@ -8,8 +8,9 @@ from types import ModuleType
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.feature_values import feature_revision
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,7 +60,7 @@ async def test_upgrade_clears_allow_writes_on_workspace_channel_and_thread_only(
 ) -> None:
     """Only "off" choices become inherit; "on" and inherit stay, and so do other tenants."""
     tenant, quiet = await make_tenant(db_session), await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -74,7 +75,7 @@ async def test_upgrade_clears_allow_writes_on_workspace_channel_and_thread_only(
             },
         ),
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=quiet.id,
         policy=TenantAccessPolicy(
@@ -117,7 +118,7 @@ async def test_upgrade_drops_the_rules_key_when_every_rule_was_only_allow_writes
 ) -> None:
     """The policy omits an empty rule list, so the migration leaves none behind."""
     tenant = await make_tenant(db_session)
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(channel_rules={"chan-off": _rule("off")}),

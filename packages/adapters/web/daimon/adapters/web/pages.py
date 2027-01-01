@@ -112,6 +112,7 @@ _WRITES: Final = frozenset({"db.set", "db.add", "db.delete"})
 _NO_PAGE = "There is no page here, or you can't open it."
 _NO_LINK = "This link doesn't work"
 _ASK_FIRST = "Allow this page to ask first."
+_OUTDATED = "Open the current version of this page before allowing it to ask."
 _SIGN_IN = "Sign in to use this page."
 
 
@@ -145,8 +146,21 @@ class _Notify(_Params):
     data: JsonValue = None
 
 
-class _Ask(_Params):
+class _Loaded(_Params):
+    """`version` is the one on the viewer's screen. A page opened before it was sent names
+    none, and only one that was never published again is sure to be the first."""
+
+    version: int = 1
+
+
+class _Ask(_Loaded):
     text: str = Field(min_length=1, max_length=100_000)
+
+
+class _Consent(_Loaded):
+    """`agent_id` is the agent the viewer's sheet named; None from an older page."""
+
+    agent_id: str | None = Field(default=None, max_length=200)
 
 
 type _PageCall = (
@@ -238,6 +252,11 @@ def _error(error: ArtifactError, **extra: JsonValue) -> JSONResponse:
         status_code=_STATUS[error.code],
         headers=_HEADERS,
     )
+
+
+def _outdated() -> JSONResponse:
+    """The viewer's tab shows another version. The shell says so itself: page code may not."""
+    return _error(ArtifactError("forbidden", _OUTDATED), outdated=True)
 
 
 def _capabilities(artifact: ArtifactRow) -> list[str]:
@@ -480,9 +499,15 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             if not agents:
                 raise ArtifactError("forbidden", "This page's agent isn't available to you.")
             if not consented:
+                if params.version != artifact.current_version:
+                    return _outdated()
                 # The viewer allows each version once, in the shell, outside the page's
                 # reach; the shell shows them this agent's name.
-                return _error(ArtifactError("forbidden", _ASK_FIRST), consent=agents[0].name)
+                return _error(
+                    ArtifactError("forbidden", _ASK_FIRST),
+                    consent=agents[0].name,
+                    agent_id=agents[0].id,
+                )
             async with runtime.pages_db.begin() as db:
                 thread = await chat_store.get_ask_thread(
                     db, person_id=caller.person.id, artifact_id=artifact.id
@@ -525,13 +550,21 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         try:
             if not session_token(request, runtime.web):
                 raise ArtifactError("unauthenticated", _SIGN_IN)
+            seen = _Consent.model_validate_json(await _read_capped(request))
             async with runtime.pages_db.begin() as db:
                 await consent_viewer(db, request, public_id)
                 artifact, person_id = await consent_viewer(db, request, public_id, for_update=True)
+                if seen.version != artifact.current_version:
+                    return _outdated()
+                if seen.agent_id not in (None, artifact.agent_id):
+                    # It moved under the sheet: the next ask opens one for its agent now.
+                    raise ArtifactError("forbidden", _ASK_FIRST)
                 await consents_store.record_consent(db, artifact, person_id)
             return JSONResponse({}, headers=_HEADERS)
         except ArtifactError as exc:
             return _error(exc)
+        except ValidationError:
+            return _error(ArtifactError("invalid", "Consent takes {agent_id, version}."))
 
     @router.post("/a/{public_id}/_api/{method}", response_model=None)
     async def api(public_id: str, method: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]
@@ -778,6 +811,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         nonce = secrets.token_urlsafe(16)
         bridge = {
             "api": f"/a/{public_id}/_api/",
+            "version": version.version,
             "link": link,
             "share": page_url(runtime.web.pages_url, public_id, artifact.slug, link),
             # postMessage's target: an opaque frame has no origin to name.

@@ -8,15 +8,15 @@ that same card, and nothing else is posted.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any, Final
+from functools import partial
+from typing import Any, Final, Literal
 
 import aiohttp
 import structlog
 from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
 from daimon.adapters.discord.agent_setup.github_home import connect_button
-from daimon.adapters.discord.agent_setup.github_requests import agent_refusal, connected_names
 from daimon.adapters.discord.card import card_edit, card_rows, card_view
 from daimon.adapters.discord.checks import PressRefused, card_presser
 from daimon.adapters.discord.names import server_name
@@ -25,7 +25,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.discord_card import component_text
 from daimon.core.dm_access import private_chat_over
 from daimon.core.github_connect_cards import resolve_connect_card
-from daimon.core.github_panel import safe_github_error, sync_connect_admin
+from daimon.core.github_panel import sync_connect_admin
 from daimon.core.github_request_cards import (
     ShownServer,
     continuation_card_text,
@@ -34,33 +34,38 @@ from daimon.core.github_request_cards import (
     requester_card,
 )
 from daimon.core.github_request_decisions import (
+    EXPIRED_TEXT,
+    WAITING,
     ConnectOrigin,
-    added_text,
+    RequesterUpdate,
+    agent_state,
     approve_connected,
     approve_with_connect,
+    refusal_text,
+    requester_update,
+    review,
+    write_requester_card,
 )
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.github_access_requests import (
-    PERSON_WAIT_ERROR,
     AccessRequest,
     added_by_admin,
     cancel_request,
     get_delivery,
-    is_person_wait,
     list_thread_requests,
     lookup_request,
 )
 from daimon.core.stores.github_connect import digest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.github_personal_links import mint_link
+from daimon.core.stores.github_request_choices import CONNECT_FIRST_TEXT, AdminChoices, ConnectFirst
 from daimon.core.stores.tenants import get_tenant
 
 import discord
 
 __all__ = ["press_in_dm", "show_connected", "show_expired", "show_ready"]
 
-EXPIRED: Final = "Stopped waiting for GitHub access. Ask again any time."
-_OVER: Final = "This request is over. Ask again any time."
+EXPIRED: Final = EXPIRED_TEXT
 _LINK: Final = "Open GitHub to link your account.\nThe link works for 10 minutes."
 _NONE: Final = discord.AllowedMentions.none()
 #: How far back a sign-in card is looked for. Its message id is not kept.
@@ -97,6 +102,74 @@ def _card(
     return card_view(detail, title=title, controls=card_rows(buttons))
 
 
+def _ask_card(
+    choices: AdminChoices, *, server: str | ShownServer | None, lead: str
+) -> discord.ui.LayoutView:
+    """The question again, to an asker who can answer it themselves. `lead` says why they have
+    to connect the repo first."""
+    request = choices.request
+    ask = requester_card(request, choices=choices, in_dm=True)
+    text = ask.text
+    if choices.adds == "connect":
+        title, _, detail = text.partition("\n")
+        text = f"{title}\n{lead} {detail}"
+    buttons = [_button(request, ask.primary, choices.adds)] if ask.primary and choices.adds else []
+    if ask.secondary:
+        buttons.append(_cancel(request))
+    return _card(request, text, server=server, buttons=buttons, names_repos=ask.names_repos)
+
+
+async def _settle(
+    runtime: DiscordRuntime,
+    request: AccessRequest,
+    show: Callable[[discord.ui.LayoutView], Awaitable[object]],
+    *,
+    server: str | ShownServer | None,
+    lead: str | None = None,
+    link: tuple[Literal["open", "waiting_github"], discord.ui.LayoutView] | None = None,
+) -> bool:
+    """Put on the asker's card how the request stands, and look again after each write.
+
+    `lead` begins the question of a request that is still open. `link` is a card with a link, and
+    the state it was made for: in any other state the card shows what that state has. With neither
+    the card of an open request stays. So does the card of one that waits for GitHub, which the
+    press that opened GitHub shows, unless this has written an older state. Answers whether this
+    or that press says something."""
+    wrote = others = False
+
+    async def write(update: RequesterUpdate) -> bool:
+        nonlocal wrote, others
+        live = "open" if update.is_open else "waiting_github" if update == WAITING else None
+        if update == WAITING and link is None and not wrote:
+            others = True
+            return False
+        if link is not None and link[0] == live:
+            view = link[1]
+        elif live == "open":
+            choices = await review(
+                runtime.sessionmaker,
+                runtime.anthropic,
+                request=request,
+                account_id=request.requester_account_id,
+            )
+            if (
+                choices is None
+                or requester_update(choices.request, now=datetime.now(UTC)) != update
+            ):
+                return True  # It changed while the provider was asked: look again.
+            view = _ask_card(choices, server=server, lead=lead or CONNECT_FIRST_TEXT)
+        else:
+            buttons = [_cancel(request)] if live else []
+            view = _card(request, update.text, server=server, buttons=buttons)
+        await show(view)
+        wrote = True
+        return True
+
+    asks = lead is not None or link is not None
+    written = await write_requester_card(runtime.sessionmaker, request.id, write, asks=asks)
+    return written or others
+
+
 def _named_on(message: discord.Message | None) -> ShownServer | None:
     """The server a card already names: the bot's own list of servers is empty after a restart."""
     return dm_card_server(component_text(message.components)) if message else None
@@ -118,21 +191,29 @@ async def press_in_dm(
     async def show(view: discord.ui.LayoutView) -> None:
         await interaction.edit_original_response(**card_edit(view), allowed_mentions=_NONE)
 
-    async def say(text: str, *buttons: Button) -> None:
-        await show(_card(request, text, server=server, buttons=buttons))
+    settle = partial(_settle, runtime, request, show, server=server)
+
+    async def refuse(text: str) -> None:
+        # The line goes under the card as it was read, which may have ended since.
+        await tell_presser(interaction, text)
+        await settle()
+
+    async def outcome() -> None:
+        if not await settle():
+            await tell_presser(interaction, "This request is unavailable.")
 
     if action == "cancel":
         # Always possible, since it only takes back: also after leaving the server.
         async with runtime.sessionmaker.begin() as session:
-            cancelled = await cancel_request(
+            await cancel_request(
                 session, tenant_id=tenant.id, request_id=request.id, account_id=account_id
             )
-        await say("Request cancelled." if cancelled else _OVER)
+        await outcome()
         return
     try:
         presser = await card_presser(interaction, runtime, tenant.id)
     except PressRefused as refused:
-        await tell_presser(interaction, str(refused))
+        await refuse(str(refused))
         return
     async with runtime.sessionmaker() as session:
         over = await private_chat_over(
@@ -143,18 +224,13 @@ async def press_in_dm(
             scope_id=request.thread_id,
         )
     if over is not None:
-        await tell_presser(interaction, over)
+        await refuse(over)
         return
-    if request.status == "expired" or request.expires_at <= datetime.now(UTC):
-        await say(EXPIRED)
-        return
-    if request.status not in ("open", "waiting_github"):
-        await say(_OVER)
-        return
+
     if action == "link":
         root = runtime.settings.mcp.app_root_url
         if root is None:
-            await tell_presser(interaction, "GitHub linking is unavailable.")
+            await refuse("GitHub linking is unavailable.")
             return
         async with runtime.sessionmaker.begin() as session:
             url = await mint_link(
@@ -165,21 +241,17 @@ async def press_in_dm(
                 platform_user_id=presser.user_id,
                 root_url=root,
             )
-        await say(
-            _LINK,
+        buttons = [
             Button(label="Open GitHub", style=discord.ButtonStyle.link, url=url),
             _button(request, "Get a new link", "link"),
             _cancel(request),
-        )
+        ]
+        await settle(link=("open", _card(request, _LINK, server=server, buttons=buttons)))
         return
     if action not in ("approve", "connect") or not presser.admin:
-        await tell_presser(interaction, "Only a server admin can approve GitHub requests.")
+        await refuse("Only a server admin can approve GitHub requests.")
         return
-    refusal = PERSON_WAIT_ERROR if is_person_wait(request) else None
-    refusal = refusal or await agent_refusal(runtime, request)
-    if refusal is not None:
-        await tell_presser(interaction, refusal)
-        return
+    agent = await agent_state(runtime.anthropic, runtime.sessionmaker, request)
     try:
         async with runtime.sessionmaker.begin() as session:
             await sync_connect_admin(
@@ -190,13 +262,14 @@ async def press_in_dm(
                 is_platform_admin=presser.admin,
             )
         if action == "approve":
-            if await approve_connected(
+            await approve_connected(
                 runtime.sessionmaker,
                 tenant_id=tenant.id,
                 request_id=request.id,
                 account_id=account_id,
-            ):
-                await say(added_text(request.agent_name))
+                agent=agent,
+            )
+            await outcome()
             return
         url, changed = await approve_with_connect(
             runtime.sessionmaker,
@@ -215,12 +288,17 @@ async def press_in_dm(
                 followup_token=None,
                 followup_expires_at=None,
             ),
+            agent=agent,
         )
+    except ConnectFirst as error:
+        await settle(lead=refusal_text(error, reviewed=False))
+        return
     except ValueError as error:
-        await tell_presser(interaction, safe_github_error(error))
+        await refuse(refusal_text(error, reviewed=False))
         return
     if not changed:
-        return  # Another press answered it a moment ago, and its card is on the way.
+        await outcome()
+        return
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,
@@ -232,7 +310,7 @@ async def press_in_dm(
         requested_repo=", ".join(request.repo_names),
     )
     controls = card_rows([connect_button(url), _cancel(request)])
-    await show(connect_card(card, controls=controls, server=server))
+    await settle(link=("waiting_github", connect_card(card, controls=controls, server=server)))
 
 
 async def _posted(
@@ -332,22 +410,14 @@ async def show_connected(
             continue
         if goes_on or request.status != "open":
             return  # `show_ready`, the agent or the end of the wait changes it.
-        async with runtime.sessionmaker() as session:
-            names = tuple(await connected_names(session, request))
-        ask = requester_card(
-            request, connected_names=names, asker_is_admin=True, ability="write", in_dm=True
-        )
-        title, _, detail = ask.text.partition("\n")
         got = ", ".join(repo["name"] for repo in notice.connected_repos)
-        text = ask.text if names else f"{title}\nYou connected {got} only. {detail}"
-        primary = _button(request, ask.primary or "", "approve" if names else "connect")
-        view = _card(
-            request,
-            text,
-            server=server,
-            buttons=(primary, _cancel(request)),
-            names_repos=ask.names_repos,
-        )
+
+        async def show(asks: discord.ui.LayoutView, at: discord.Message = card) -> None:
+            await at.edit(**card_edit(asks), allowed_mentions=_NONE)
+
+        lead = f"You connected {got} only."
+        await _settle(runtime, request, show, server=server, lead=lead)
+        return
     if card is not None:
         await card.edit(**card_edit(view), allowed_mentions=_NONE)
     else:

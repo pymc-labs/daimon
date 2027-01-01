@@ -46,7 +46,6 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import insert_memory_store, insert_personal_memory_store
 from daimon.core.stores.domain import (
     FeatureTarget,
@@ -68,6 +67,7 @@ from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.web_identity import place_of, principal_of, thread_key
 from daimon.core.workspace_transfer import TranscriptOnly
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
 from mux.contracts.config import ConfigRevision
@@ -559,7 +559,7 @@ async def test_a_channel_bound_agent_is_refused_with_a_card(
 ) -> None:
     ws = await funded_workspace(db_session_factory)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=ws.tenant_id,
             policy=TenantAccessPolicy(agent_channel_pins={DEFAULT_AGENT_NAME: ("C1",)}),

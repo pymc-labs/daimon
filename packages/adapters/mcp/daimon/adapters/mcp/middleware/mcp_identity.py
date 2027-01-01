@@ -48,9 +48,8 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
 )
 from daimon.adapters.mcp.middleware.content_free_request import (
-    CLOSED_TOOL_NAMES,
-    UNLISTED_TOOL,
     kept_tool_name,
+    own_tool_names,
 )
 from daimon.adapters.mcp.middleware.held_tools import (
     held_tool_refusal,
@@ -103,11 +102,14 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPERATOR_DENIAL_REASON,
     PROXY_TOOL_NAME,
+    UNLISTED_TOOL,
     ToolSafetyPolicy,
     operator_denied_key,
     operator_refusal,
 )
 from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows.runs import running_agent_node
+from daimon.core.workflows.signed_step import signed_names
 from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -293,21 +295,20 @@ class IdentityMiddleware(Middleware):
         token_kind = claims.get(TOKEN_KIND_CLAIM)
         token_jti = claims.get(TOKEN_JTI_CLAIM)
         content_free = claims.get(CONTENT_FREE_CLAIM) is True
-        if content_free and context.method == "tools/call":
-            context = _without_made_up_call(context)
-        name = (
-            getattr(context.message, "name", None)
-            if context.method == "tools/call"
-            else "tools/list"
-        )
-        tool_name = (
-            name
-            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", name)
-            else "<invalid>"
-        )
-        tool_name = kept_tool_name(tool_name, method=context.method, content_free=content_free)
+        made_up = content_free and context.method == "tools/call"
+        # A content-free call's own name only once its step's tools are known.
+        tool_name = UNLISTED_TOOL if made_up else _plain_tool_name(context)
         with capture_decision() as decision:
             try:
+                if made_up:
+                    listed = await self._signed_names(tenant_id, claims)
+                    context = _without_made_up_call(context, listed)
+                    tool_name = kept_tool_name(
+                        _plain_tool_name(context),
+                        method=context.method,
+                        content_free=True,
+                        listed=listed,
+                    )
                 result = await self._resolve_request(context, call_next)
                 if getattr(result, "is_error", False) is True and decision.reason in {
                     "completed",
@@ -380,6 +381,21 @@ class IdentityMiddleware(Middleware):
                             at=started_at,
                         ),
                     )
+
+    async def _signed_names(
+        self, tenant_id: uuid.UUID, claims: Mapping[str, object]
+    ) -> frozenset[str]:
+        """The company data tools of the closed step this credential runs, none once its claim is
+        over: the only names of a made-up call that a record may keep."""
+        ids = claims.get("workflow_run_id"), claims.get("execution_id")
+        run_id, execution_id = (_uuid_or_none(i) if isinstance(i, str) else None for i in ids)
+        if run_id is None or execution_id is None:
+            return frozenset()
+        async with self._sessionmaker() as session:
+            found = await running_agent_node(
+                session, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
+            )
+        return frozenset() if found is None else signed_names(found[1])
 
     async def _monitored_agent(
         self, tenant_id: uuid.UUID, agent_id: uuid.UUID | None
@@ -992,13 +1008,23 @@ def _call_arguments(message: object) -> Mapping[str, object] | None:
     return cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
 
 
-def _without_made_up_call(context: MiddlewareContext) -> MiddlewareContext:
-    """A content-free credential's call, emptied and renamed unless it runs a declared tool, so
-    no check, log line or error after this point sees a name or an argument of a call the model
-    made up. Such a call is refused under either name (`step_refusal`)."""
+def _plain_tool_name(context: MiddlewareContext) -> str:
+    """What the record calls this request: the tool's name as sent, or `tools/list`."""
+    if context.method != "tools/call":
+        return "tools/list"
+    name = getattr(context.message, "name", None)
+    plain = isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", name)
+    return name if plain and isinstance(name, str) else "<invalid>"
+
+
+def _without_made_up_call(context: MiddlewareContext, listed: frozenset[str]) -> MiddlewareContext:
+    """A content-free credential's call, emptied and renamed unless it runs one of its
+    `own_tool_names`, so no check, log line or error after this point sees a name or an argument
+    of a call the model made up. Such a call is refused under either name (`step_refusal`)."""
     message = context.message
     called, _ = _called_tool(message)
-    if called in CLOSED_TOOL_NAMES or not isinstance(message, CallToolRequestParams):
+    declared = called in own_tool_names(listed)
+    if declared or not isinstance(message, CallToolRequestParams):
         return context
     return context.copy(message=message.model_copy(update={"name": UNLISTED_TOOL, "arguments": {}}))
 

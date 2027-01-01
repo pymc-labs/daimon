@@ -16,6 +16,7 @@ from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import connection_urls, rule_counts, tool_server_url
 from daimon.core.connections.calls import CallDeps, own_tools, tool_names
+from daimon.core.connections.declared import shown
 from daimon.core.connections.model import lists_per_person
 from daimon.core.connections.people import person_of
 from daimon.core.connections.review import INSTRUCTIONS
@@ -88,8 +89,12 @@ async def connection_choices(
         person = await person_of(session, actor.tenant_id, actor.account_id)
         conns = await connection_store.list_connections(session, tenant_id=actor.tenant_id)
         noted = {
-            conn.id: await connection_store.list_tools(
-                session, tenant_id=actor.tenant_id, connection_id=conn.id
+            conn.id: shown(
+                calls.upstream.identity,
+                conn,
+                await connection_store.list_tools(
+                    session, tenant_id=actor.tenant_id, connection_id=conn.id
+                ),
             )
             for conn in conns
             if not (conn.withdrawn or lists_per_person(conn))

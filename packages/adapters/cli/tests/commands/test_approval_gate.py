@@ -11,6 +11,7 @@ from daimon.adapters.cli.commands import channels
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.security_audit import list_events
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -42,11 +43,10 @@ async def test_legacy_policy_clear_cannot_remove_gate_settings(
 ) -> None:
     import typer
     from daimon.adapters.cli.commands.tenants import tenants_access_policy_set
-    from daimon.core.stores.access_policy import set_access_policy
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="123")
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(approvals="on", approvals_set_by="admin"),

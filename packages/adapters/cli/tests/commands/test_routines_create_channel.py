@@ -14,9 +14,9 @@ from daimon.core.errors import UserFacingError
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL, Placement, RoutineRefused
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.testing import ma_agent
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import MARouter
 from mux.testing.drivers.anthropic.ma import list_response
@@ -34,7 +34,7 @@ async def _setup(db_session_factory, *, restrict=None):
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="424242")
         if restrict is not None:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(channel_rules={restrict: ChannelRule(writers="none")}),
@@ -179,7 +179,7 @@ async def test_a_role_gated_agent_asks_for_the_roles_not_for_a_live_read(db_sess
     """The owner's roles are read live, so a missing role is named as one, never as unreadable."""
     tenant, rt = await _setup(db_session_factory)
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant.id,
             policy=TenantAccessPolicy(agent_rules={"daimon": AgentRule(invoker_role_ids=("7",))}),

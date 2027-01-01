@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsSession
@@ -37,6 +38,10 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn_origin import current_execution_origin_id
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.core.features.model_input import SessionToolset
 
 _log = structlog.get_logger(__name__)
 
@@ -174,9 +179,90 @@ def validate_watch_snapshot(snapshot: BetaManagedAgentsSession) -> None:
     if allowed.allow_builtins or allowed.allow_skills:
         raise AdmissionDenied(reason="backend_unsupported")
     capabilities.require_allowed_capabilities(snapshot, allow_skills=allowed.allow_skills)
-    servers = [tool.mcp_server_name for tool in snapshot.agent.tools if tool.type == "mcp_toolset"]
+    _require_one_toolset_each(capabilities.SessionToolConfig.of(snapshot))
+
+
+def _require_one_toolset_each(config: capabilities.SessionToolConfig) -> None:
+    servers = [tool["mcp_server_name"] for tool in config.tools if tool["type"] == "mcp_toolset"]
     if len(servers) != len(set(servers)):
         raise AdmissionDenied(reason="backend_unsupported")
+
+
+def named_reads(
+    config: capabilities.SessionToolConfig, policy: ToolSafetyPolicy
+) -> frozenset[capabilities.ServerTool]:
+    """The tools a report may have, on every provider: the ones its agent names, each turned on,
+    of a server it still has, whose name says that they read. One that only its server's default
+    turns on is not among them."""
+    strict = read_report_policy(policy)
+    servers = {server["name"] for server in config.mcp_servers}
+    return frozenset(
+        capabilities.ServerTool(tool["mcp_server_name"], named["name"])
+        for tool in config.tools
+        if tool["type"] == "mcp_toolset" and tool["mcp_server_name"] in servers
+        for named in tool.get("configs") or ()
+        if named["enabled"]
+        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", named["name"])
+        and classify_tool(strict, server_name=tool["mcp_server_name"], tool_name=named["name"])
+        == "read"
+    )
+
+
+def report_tools(
+    agent: BetaManagedAgentsAgent,
+    policy: ToolSafetyPolicy,
+    *,
+    hidden_mcp_server_names: frozenset[str],
+    toolset: SessionToolset,
+    public_url: str | None,
+) -> capabilities.SessionToolConfig:
+    """What a report of `agent` has where its provider makes no session first: the `named_reads`
+    of the session it would be made with here (`session_tools`), cut as `watch_capabilities` cuts
+    that session, without Daimon's own server, whose calls a report is refused anyway.
+
+    Tools and servers that a session is refused for are refused here too. No rule is read here
+    and none leaves a tool out: the caller must ask the agent's rule for each tool before it
+    grants that read. The caller settles first that the run has no skills and that its agent is
+    no coordinator (`require_allowed_capabilities`). A session's maker also passes which calls
+    ask, which changes no report, and the names of older memory servers: there it drops a
+    reader that is named twice, and here the whole list is refused."""
+    from daimon.core.session_snapshot import session_mcp_servers, session_tools
+
+    tools = session_tools(
+        agent,
+        hidden_mcp_server_names,
+        tool_safety=policy,
+        public_url=public_url,
+        toolset=toolset,
+        has_skills=False,
+    )
+    servers = session_mcp_servers(
+        agent, hidden_mcp_server_names, tool_safety=policy, public_url=public_url, toolset=toolset
+    )
+    config = capabilities.SessionToolConfig(
+        tools=[tool.model_dump(mode="json") for tool in tools],
+        mcp_servers=[server.model_dump(mode="json") for server in servers],
+    )
+    capabilities.require_reviewed_tools(config)
+    _require_one_toolset_each(config)
+    config = replace(
+        config, mcp_servers=[s for s in config.mcp_servers if s["name"] != DAIMON_SERVER_NAME]
+    )
+    return _servers_only(
+        capabilities.unattended_tools(
+            config,
+            read_report_policy(policy),
+            public_url=public_url,
+            tool_allowlist=named_reads(config, policy),
+        )
+    )
+
+
+def _servers_only(config: capabilities.SessionToolConfig) -> capabilities.SessionToolConfig:
+    return capabilities.SessionToolConfig(
+        tools=[tool for tool in config.tools if tool["type"] == "mcp_toolset"],
+        mcp_servers=config.mcp_servers,
+    )
 
 
 async def watch_capabilities(
@@ -189,30 +275,16 @@ async def watch_capabilities(
 ) -> capabilities.ConstrainedSession:
     """Prepare enabled named reads through the shared policy, before mutation."""
     validate_watch_snapshot(snapshot)
-    strict = read_report_policy(policy)
-    servers = {server.name for server in snapshot.agent.mcp_servers}
-    allowlist = frozenset(
-        capabilities.ServerTool(tool.mcp_server_name, config.name)
-        for tool in snapshot.agent.tools
-        if tool.type == "mcp_toolset" and tool.mcp_server_name in servers
-        for config in tool.configs
-        if config.enabled
-        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", config.name)
-        and classify_tool(strict, server_name=tool.mcp_server_name, tool_name=config.name) == "read"
-    )
     constrained = await capabilities.constrain_capabilities(
         snapshot,
-        strict,
+        read_report_policy(policy),
         public_url=public_url,
         session_factory=sessions,
         tenant_id=tenant_id,
         allow_skills=capabilities.capability_policy("watch").allow_skills,
-        tool_allowlist=allowlist,
+        tool_allowlist=named_reads(capabilities.SessionToolConfig.of(snapshot), policy),
     )
-    send = capabilities.SessionToolConfig(
-        tools=[tool for tool in constrained.send.tools if tool["type"] == "mcp_toolset"],
-        mcp_servers=constrained.send.mcp_servers,
-    )
+    send = _servers_only(constrained.send)
     return capabilities.ConstrainedSession(
         send=send, original=constrained.original, changed=send != constrained.original
     )

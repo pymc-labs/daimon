@@ -20,7 +20,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
-from daimon.core.execution_grant import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution, lane_grant
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores.security_audit import list_events
@@ -31,6 +31,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma import no_agents
 from daimon.testing.mcp_server import MCPTestServer
 from daimon.testing.sentry_capture import capture_sentry
+from daimon.testing.workflows import make_world
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server import create_proxy
@@ -542,13 +543,13 @@ async def test_an_authorize_refusal_a_tool_raises_is_audited_with_its_reason(
     from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.scope import DeploymentDefault
-    from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.domain import Role
+    from daimon.testing.access_policy import seed_access_policy
 
     tenant, account = uuid.uuid4(), uuid.uuid4()
     await seed_identity(committing_sessionmaker, tenant, account)
     async with committing_sessionmaker() as session, session.begin():
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant, policy=TenantAccessPolicy(protected_channel_ids=("c1",))
         )
     server = make_audited_server(committing_sessionmaker, tenant, account)
@@ -697,3 +698,72 @@ async def test_a_closed_step_keeps_only_declared_tool_names(
     assert marker not in json.dumps(logs, default=repr), "not in a log line before its cut"
     assert marker not in printed.out + printed.err, "not in a framework line after its cut"
     assert report.payloads and marker not in report.rendered()
+
+
+async def _token(sessions, world, run_id: uuid.UUID, secret: str) -> str:
+    """The credential of the run's one item, for the lane it has now."""
+    (item,) = (await world.items(run_id)).values()
+    async with sessions.begin() as session:
+        token, _, _ = await mint_chat_mcp_token(
+            session,
+            account_id=world.owner,
+            agent_id=uuid.uuid4(),
+            secret=secret.encode(),
+            now=dt.datetime.now(dt.UTC),
+            chat_session_id="sesn_synthetic",
+            workflow_execution=WorkflowExecution(run_id, lane_grant(run_id, item.lane or "")),
+            content_free=True,
+        )
+    return token
+
+
+async def test_a_company_data_tool_is_named_only_while_its_step_lists_it(
+    committing_sessionmaker,
+) -> None:
+    """The record's name is the fixed label until the running step's own list was read."""
+    secret = "a" * 32
+    do = {
+        "kind": "agent", "agent": "a", "instructions": "x", "session": "fresh",
+        "contained": {"profile": "closed"}, "tools": ["records/read_item", "records/end_item"],
+    }  # fmt: skip
+    each = {"kind": "for_each", "items": "${{ ['item_1'] }}", "do": do, "next": "f"}
+    async with committing_sessionmaker() as session:
+        world = await make_world(session, {"each": each, "f": {"kind": "finish"}}, "each")
+    run = await world.run()
+    token = await _token(committing_sessionmaker, world, run.id, secret)
+    app = create_mcp_app(
+        settings=Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+            anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+            mcp=McpSettings(jwt_secret=SecretStr(secret), public_url=HttpUrl("https://x/mcp")),
+        ),
+        sessionmaker=committing_sessionmaker,
+        anthropic=no_agents(),
+    )
+
+    async def kept(*names: str) -> list[str]:
+        async with committing_sessionmaker() as session:
+            before = len(await list_events(session, tenant_id=world.tenant_id))
+        for name in names:
+            params: dict[str, object] = {"name": name, "arguments": {}}
+            await mcp_session(app, token=token, method="tools/call", params=params)
+        await drain_identity_writers()
+        async with committing_sessionmaker() as session:
+            rows = await list_events(session, tenant_id=world.tenant_id)
+        return sorted(row.tool_name for row in rows[before:])
+
+    assert await kept("read_item") == ["unlisted_tool"], "nothing runs yet"
+    await world.claim(run.id, "each[0]")
+    token = await _token(committing_sessionmaker, world, run.id, secret)
+    assert await kept("read_item", "end_item", "get_item", "the mail text") == [
+        "end_item", "read_item", "unlisted_tool", "unlisted_tool",
+    ]  # fmt: skip
+    assert await kept("lead_intake_decide") == ["unlisted_tool"], "a tool of another closed step"
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(text("update workflow_versions set spec = '{}'"))
+    assert await kept("read_item") == ["unlisted_tool"], "its list can't be read"
+    async with committing_sessionmaker.begin() as session:
+        (*_, last) = await list_events(session, tenant_id=world.tenant_id)
+        assert (last.outcome, last.reason) == ("error", "request_error")
+        await session.execute(text("update workflow_steps set status = 'failed'"))
+    assert await kept("read_item") == ["unlisted_tool"], "its claim is over"

@@ -40,10 +40,11 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import channel_budgets
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -563,7 +564,7 @@ async def test_agents_rule_set_anywhere_drops_an_archived_agents_leftover_rule(
     """The operator's way out of a rule an archived agent left behind."""
     tenant_id = await _isolatable(db_session_factory, "discord", GUILD)
     async with db_session_factory() as s, s.begin():
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(agent_rules={"ghost": AgentRule(runs_in=(CHANNEL,))}),
@@ -622,7 +623,7 @@ async def test_list_json_carries_each_channels_readers_and_writers(
     await provision_tenant(db_session_factory, platform="slack", workspace_id="T1")
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id="T1")
     async with db_session_factory.begin() as s:
-        await set_access_policy(
+        await seed_access_policy(
             s,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(

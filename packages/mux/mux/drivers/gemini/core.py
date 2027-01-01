@@ -290,6 +290,19 @@ class Base:
         held = self._held_environment(record)
         return DispatchFacts(record.session.ref.id, held, record.current, pin)
 
+    def _require_check(self, spec: SessionSpec) -> None:
+        """Refuse a session of contained tools, even of none, on a transport without a check.
+
+        Asked before anything is made, placed, sent or repeated for one: a stored session may be
+        restored by a process that does not know what its tools were held to. Not asked to cancel,
+        retrieve, stream, list or download: nothing leaves for the run by these, and stopping or
+        reading a contained run must work from any process."""
+        if (
+            contained_tools(spec) is not None
+            and getattr(self._transport, "dispatch_check", None) is None
+        ):
+            refuse("unchecked_transport")
+
     def _needs_environment(self, record: SessionRecord) -> bool:
         return record.environment_id is None and contained_tools(record.spec) is not None
 
@@ -885,6 +898,8 @@ def compile_agent(
         # The API rejects it ("Unknown parameter 'thinking_level' at 'agent_config'",
         # measured 2026-11-15); generation_config is refused beside `agent`.
         refuse("agent_thinking_level")
+    # A run of a named agent may override its model here and nothing else: a token limit gives
+    # HTTP 400 there and is taken on the base agent (probe: named agent limits, 1 Jan).
     config: Object = {"type": "antigravity", "model": spec.model.id}
     result = {
         "agent": BASE_AGENT,
@@ -1108,6 +1123,7 @@ class GeminiSessions(Base):
             raise ValueError(
                 f"gemini.session accepts {', '.join(SESSION_KEYS[:-1])} and {SESSION_KEYS[-1]}"
             )
+        self._require_check(spec)
         thread = ThreadRef.model_validate(ext.value["thread"])
         if thread.channel.tenant_id != scope.tenant_id:
             raise ScopeViolation(thread.thread_id, "thread is outside tenant scope")
@@ -1243,6 +1259,7 @@ class GeminiSessions(Base):
                 session_keys(ref.id, lock=True, refs=True)
             ) as records:
                 record = self._record(records, scope, ref)
+                self._require_check(record.spec)
                 needs_environment = self._needs_environment(record)
                 if not record.uploading and not needs_environment:
                     return record.session
@@ -1503,6 +1520,7 @@ class GeminiSessions(Base):
         directory, name = posixpath.split(path)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
             record = self._record(records, scope, ref)
+            self._require_check(record.spec)
             if isinstance(record.request["environment"], str):
                 return False  # a self-hosted environment is the worker's, not a workspace
             environment_id, placed = record.environment_id, record.placed.get(path)
@@ -1906,6 +1924,7 @@ class GeminiEvents(Base):
             self._storage.transaction(session_keys(session.id, lock=True, refs=True)) as records,
         ):
             record = self._record(records, scope, session)
+            self._require_check(record.spec)
             if record.uploading or self._needs_environment(record):
                 # Its large skills are still uploading: create the session again first.
                 raise ProviderError("conflict", retryable=True, native_code="skill_upload_pending")

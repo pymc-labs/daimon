@@ -22,9 +22,9 @@ from daimon.adapters.mcp.tools.environments import (
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import EnvironmentSpec
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant, make_thread_session
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
@@ -416,7 +416,7 @@ async def _archive_world(
                 tenant_id=tenant_id,
                 environment_name="e",
             )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(
@@ -510,7 +510,7 @@ async def test_opening_or_archiving_a_sealed_channels_environment_needs_confirmi
             tenant_id=tenant_id,
             environment_name="wide",
         )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(sealed_channel_ids=(sealed,)),
@@ -597,7 +597,7 @@ async def test_a_sealed_thread_counts_under_the_channel_a_session_ran_it_in(
             tenant_id=tenant.id,
             environment_name="closed",
         )
-        await set_access_policy(
+        await seed_access_policy(
             session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("200",))
         )
 

@@ -23,6 +23,7 @@ from typing import Final, Literal
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.continuity.wakes import cancel_wake
 from daimon.core.errors import DaimonError
+from daimon.core.stores.direct_messages import get_conversation_in_scope
 from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
 from daimon.core.stores.task_continuations import (
     count_pending_timer_rows,
@@ -128,6 +129,11 @@ async def provider_at_fire(
             caller_id=caller_id,
             agent_id=agent.agent_id,
             daimon_record=agent.daimon_record,
+            # Main's present limit, kept on purpose until a timer stores its conversation: it
+            # does not know the channel a private chat was opened from, which pays for it, so
+            # nobody would be charged. Only an agent on Claude is refused: the other providers
+            # keep a record of their own, which was always asked first, and their timers run.
+            billed_here=thread_id.startswith(DM_SCOPE_PREFIX),
         )
     except (ScopeViolation, BackendUnsupported):
         return None
@@ -164,7 +170,8 @@ async def _require_can_fire(
     caller_id: str,
     target_ma_agent_id: str,
 ) -> None:
-    """Refuse a timer whose turn could never run (`provider_at_fire`)."""
+    """Refuse a timer whose turn could never run (`provider_at_fire`), or whose private chat is
+    gone."""
     from daimon.core.turn.notices import provider_name
 
     provider = await provider_at_fire(
@@ -176,7 +183,13 @@ async def _require_can_fire(
         caller_id=caller_id,
         target_ma_agent_id=target_ma_agent_id,
     )
-    if provider is None:
+    gone = (
+        thread_id.startswith(DM_SCOPE_PREFIX)
+        and not in_own_scope(platform, thread_id)
+        and await get_conversation_in_scope(session, tenant_id=tenant_id, scope_id=thread_id)
+        is None
+    )
+    if provider is None or gone:
         raise TimerError(
             "A timer can't run in this conversation. Nothing was saved. Tell the person to start "
             "a new conversation and ask for it there."

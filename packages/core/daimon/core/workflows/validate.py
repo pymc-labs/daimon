@@ -55,6 +55,7 @@ from daimon.core.workflows.graph import (
 )
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.people import names_person
+from daimon.core.workflows.signed_step import tools_problem
 from daimon.core.workflows.spec import (
     MACHINE_TRIGGERS,
     MAX_AGENT_TIMEOUT,
@@ -102,12 +103,13 @@ from daimon.core.workflows.taint import (
     node_scopes,
     node_writes,
     offers,
+    step_tools,
     tainted_steps,
     tool_label,
     tool_writes,
     waiver_of,
 )
-from daimon.core.workflows.tool_declarations import CONTAINED_TOOLS, tools_fit
+from daimon.core.workflows.tool_declarations import CONTAINED_TOOLS, own_tool, tools_fit
 from daimon.core.workflows.unattended import bound_by, other_tools_of, preapproved, unset_rule
 from pydantic import BaseModel, JsonValue, ValidationError
 
@@ -753,6 +755,20 @@ def _longer(duration: str | None, limit: timedelta) -> bool:
     return parse_duration(duration) > limit
 
 
+def _uncallable(
+    catalog: Catalog, agent: str | None, tool: str, *, contained: bool = False
+) -> str | None:
+    """Why a step of `agent` can't call the tool, in words; None when it can. What the agent's
+    company data server keeps for contained steps (`step_tools`) is theirs alone, whether or not
+    anyone ever listed the server."""
+    kept = tool in step_tools(catalog, agent)
+    if kept and not contained:
+        return f"Only a contained step can use {tool_label(tool)}"
+    if kept or offers(catalog.tools if agent is None else catalog.agents[agent], tool):
+        return None
+    return f"{agent} cannot call {tool}" if agent else f"Unknown tool: {tool}"
+
+
 def _check_action(
     spec: Spec, node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report
 ) -> None:
@@ -795,10 +811,7 @@ def _check_action(
     ):
         message = f"The agent has two servers named {server}, so no call can pick one"
         report.error("duplicate_server", message, node_id)
-    elif catalog is not None and not offers(
-        catalog.tools if agent is None else catalog.agents[agent], node.tool
-    ):
-        message = f"{agent} cannot call {node.tool}" if agent else f"Unknown tool: {node.tool}"
+    elif catalog is not None and (message := _uncallable(catalog, agent, node.tool)):
         report.error("unknown_tool", message, node_id)
     elif catalog is not None:
         if agent is not None:
@@ -1097,8 +1110,8 @@ def _check_poll(
         return
     if agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", where)
-    elif not offers(catalog.agents[agent], tool):
-        report.error("unknown_tool", f"{agent} cannot call {tool}", where)
+    elif message := _uncallable(catalog, agent, tool):
+        report.error("unknown_tool", message, where)
 
 
 def _check_agent(
@@ -1110,7 +1123,7 @@ def _check_agent(
     _check_scopes(node_id, node, catalog, report)
     _check_place(spec, node_id, node, report)
     _check_writes(spec, node_id, node, report)
-    _check_contained(spec, node_id, node, report)
+    _check_contained(spec, node_id, node, catalog, report)
     if catalog is not None and catalog.skills is not None:
         for skill in node.skills or []:
             if skill not in catalog.skills:
@@ -1127,9 +1140,10 @@ def _check_agent(
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
         return
     listed = node.tools if isinstance(node.tools, list) else []
+    contained = node.contained is not None
     for tool in [*listed, *(s.tool for s in node.writes_to or []), *_ruled(node)]:
-        if not offers(catalog.agents[agent], tool):
-            report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
+        if message := _uncallable(catalog, agent, tool, contained=contained):
+            report.error("unknown_tool", message, node_id)
     _check_rules(node_id, agent, node, catalog, report)
 
 
@@ -1139,13 +1153,15 @@ def _check_data_tools(
     """A company data tool a step names, held to what its runs may do with it: read it on
     Discord, and in an agent step change data only as publishing approves (`writes: allow`, or
     `writes_to`). The step names it, so the publisher says yes to the connection."""
-    known = data_tools(catalog)
     for node_id, outer in spec.nodes.items():
         node = outer.do if isinstance(outer, ForEachNode) else outer
         if not isinstance(node, AgentNode | ActionNode):
             continue
-        scoped = {s.tool for s in node.writes_to or []}
         agent = agent_of(spec, node) or ""
+        known = data_tools(catalog)
+        if isinstance(node, AgentNode) and node.contained is not None:
+            known = {**known, **step_tools(catalog, agent)}
+        scoped = {s.tool for s in node.writes_to or []}
         for tool in named_tools(node):
             if (use := known.get(tool)) is None:
                 continue
@@ -1173,7 +1189,7 @@ def _check_data_tools(
                 report.error("data_tool", problem, node_id)
 
 
-def contained_step_problems(spec: Spec, node_id: str) -> list[str]:
+def contained_step_problems(spec: Spec, node_id: str, catalog: Catalog | None = None) -> list[str]:
     """Why the step at `node_id` may not run contained, by code; empty when it may.
 
     Publish reports these and a tool server's admission checks them again as the step runs
@@ -1188,7 +1204,16 @@ def contained_step_problems(spec: Spec, node_id: str) -> list[str]:
     if not isinstance(outer, ForEachNode):
         problems.append("contained_item")
     tools = step.tools if isinstance(step.tools, list) else []
-    if not tools_fit(profile, tools):
+    if profile == "closed" and tools and not any(own_tool(tool) for tool in tools):
+        # What its server says of each. With no catalog read nobody can say.
+        approved = [tool for tool in tools if preapproved(step, tool)]
+        found = (
+            tools_problem(tools, step_tools(catalog, agent_of(spec, step)), approved)
+            if catalog is not None
+            else "contained_unread"
+        )
+        problems += [found] if found else []
+    elif not tools_fit(profile, tools):
         problems.append("contained_tool")
     extras = (
         step.builtins not in (None, "none")
@@ -1216,6 +1241,12 @@ _CONTAINED_MESSAGES: Final = {
     "contained_tool": (
         "A contained step lists only tools made for its profile: this one lists another, or none"
     ),
+    "contained_unread": "The server of this step's tools can't be read now. Try again",
+    "contained_server": "A contained step uses the tools of one server",
+    "contained_end": (
+        "A contained step needs a tool that can end it, by what its server says, with its writes"
+        " allowed"
+    ),
     "contained_profile": (
         "A contained step starts fresh for each item and holds only what its profile"
         " allows: choose Fresh, and give it no inputs, memory, questions, early finish,"
@@ -1225,7 +1256,9 @@ _CONTAINED_MESSAGES: Final = {
 }
 
 
-def _check_contained(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
+def _check_contained(
+    spec: Spec, node_id: str, node: AgentNode, catalog: Catalog | None, report: _Report
+) -> None:
     if node.contained is None:
         if report.published and (node_id, node_hash(spec.nodes[node_id])) in report.published:
             return
@@ -1239,7 +1272,7 @@ def _check_contained(spec: Spec, node_id: str, node: AgentNode, report: _Report)
                 node_id,
             )
         return
-    for code in contained_step_problems(spec, node_id):
+    for code in contained_step_problems(spec, node_id, catalog):
         report.error(code, _CONTAINED_MESSAGES[code], node_id)
 
 
@@ -1259,7 +1292,8 @@ def _check_rules(
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
         rule = rules.get(tool)
-        if rule is None or tool in data_tools(catalog) or not offers(catalog.agents[agent], tool):
+        company = tool in data_tools(catalog) or tool in step_tools(catalog, agent)
+        if rule is None or company or not offers(catalog.agents[agent], tool):
             continue
         if rule == "ask" and isinstance(node, AgentNode) and preapproved(node, tool):
             continue

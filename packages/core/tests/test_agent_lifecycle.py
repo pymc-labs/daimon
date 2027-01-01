@@ -47,7 +47,6 @@ from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
     load_access_policy,
-    set_access_policy,
 )
 from daimon.core.stores.agent_avatars import (
     AvatarRow,
@@ -62,6 +61,7 @@ from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -151,7 +151,7 @@ async def _seed_archived(
 ) -> ChannelScopeRef:
     scope = ChannelScopeRef(tenant_id=tenant_id, channel_id="c1")
     await set_fields(session, scope=scope, tenant_id=tenant_id, agent_name="doomed")
-    await set_access_policy(
+    await seed_access_policy(
         session, tenant_id=tenant_id, policy=TenantAccessPolicy(agent_rules=rules)
     )
     await session.commit()
@@ -365,7 +365,7 @@ async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outsi
             tenant_id=tenant.id,
             agent_name=picked,
         )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -388,7 +388,7 @@ async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outsi
     assert outside is not None and outside.startswith(SEALED_REFUSAL), "its MA name counts too"
     assert await refusal(Subject(is_admin=True, origin_channel_ids=frozenset({"c_seal"}))) is None
     assert await refusal(Subject(is_admin=True, operator=True)) is None, "the operator CLI recovers"
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=TenantAccessPolicy())
     assert await refusal(Subject(is_admin=True)) is None, "open channels archive as before"
 
 
@@ -530,7 +530,7 @@ async def test_archive_cleanup_waits_for_name_reuse(
             )
             for name, channel in channels.items():
                 await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name=name)
-            await set_access_policy(
+            await seed_access_policy(
                 writer, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
             )
 
@@ -833,7 +833,7 @@ async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(
     archived = ma_agent(id="ag_target", name="Helper", tenant_id=tenant.id)
     live = ma_agent(id="ag_live", name="helper", tenant_id=tenant.id)
     avatar = await get_or_create_avatar(db_session, tenant_id=tenant.id, agent_name="helper")
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(
@@ -1016,7 +1016,7 @@ async def _hold_name(session: AsyncSession, tenant: TenantRow) -> _Held:
     )
     policy = await load_access_policy(session, tenant_id=tenant.id)
     rules = {"support": AgentRule(runs_in=("c1",))}
-    await set_access_policy(
+    await seed_access_policy(
         session, tenant_id=tenant.id, policy=policy.model_copy(update={"agent_rules": rules})
     )
     avatar = await get_or_create_avatar(session, tenant_id=tenant.id, agent_name="support")

@@ -45,12 +45,12 @@ from daimon.core.private_job import SHARED_JOB_HINT, tools_digest
 from daimon.core.routine_approval import revision_now
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy as policy_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import create_origin, get_live_origin, mark_reach_read
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.builders import new_routine, new_routine_execution, set_routine_private
 from daimon.testing.factories import make_platform_principal, make_tenant
@@ -275,7 +275,7 @@ async def _caller(
     principal = await make_platform_principal(
         db, platform="discord", external_id=_CALLER, tenant=tenant
     )
-    await set_access_policy(
+    await seed_access_policy(
         db,
         tenant_id=tenant.id,
         policy=policy or TenantAccessPolicy(),

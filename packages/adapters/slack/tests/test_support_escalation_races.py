@@ -29,16 +29,13 @@ from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.config import SupportSettings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.stores import support_escalation as ledger
-from daimon.core.stores.access_policy import (
-    load_access_policy,
-    policy_write_transaction,
-    set_access_policy,
-)
+from daimon.core.stores.access_policy import load_access_policy, policy_write_transaction
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.support import PENDING_RECEIVED
 from daimon.core.support_escalation import RECORDED_UNDELIVERED, received_text
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.settings_mock import mock_settings
@@ -98,7 +95,7 @@ async def _seed(
         )
         account_id = account.id
     if policy_row:
-        await set_access_policy(session, tenant_id=tenant_id, policy=TenantAccessPolicy())
+        await seed_access_policy(session, tenant_id=tenant_id, policy=TenantAccessPolicy())
     await session.commit()
     return tenant_id, account_id, key
 
@@ -187,7 +184,7 @@ async def test_an_edit_committed_while_waiting_on_the_credit_lock_refuses(
         submitting = asyncio.create_task(run_support_submission(runtime, decision))
         await _blocked_by(race_engine, await recorder_pid, await _pid(holder))
         async with policy_write_transaction(factory, tenant_id=tenant_id) as editor:
-            await set_access_policy(editor, tenant_id=tenant_id, policy=_EDITS[edit])
+            await seed_access_policy(editor, tenant_id=tenant_id, policy=_EDITS[edit])
     await asyncio.wait_for(submitting, 10)
 
     assert await _count(factory) == 0, "a refused request must spend no credit"
@@ -219,7 +216,7 @@ async def test_an_edit_arriving_while_the_recorder_holds_the_locks_waits_then_ap
     async def edit() -> None:
         async with policy_write_transaction(factory, tenant_id=tenant_id) as editor:
             editor_pid.set_result(await _pid(editor))
-            await set_access_policy(editor, tenant_id=tenant_id, policy=_EDITS["protect-source"])
+            await seed_access_policy(editor, tenant_id=tenant_id, policy=_EDITS["protect-source"])
 
     async with factory() as holder, holder.begin():
         # Hold the asker's account row, so the recorder's insert (whose
@@ -272,7 +269,7 @@ async def test_destination_protected_during_the_permalink_call_gets_no_post(
     async def permalink_then_protect(url: Any, **kwargs: Any) -> CallbackResult:
         # The protection commits while the permalink request is in flight.
         async with policy_write_transaction(factory, tenant_id=dest_tenant) as editor:
-            await set_access_policy(editor, tenant_id=dest_tenant, policy=protect)
+            await seed_access_policy(editor, tenant_id=dest_tenant, policy=protect)
         return CallbackResult(payload={"ok": True, "permalink": _PERMALINK})
 
     fake_slack_web_client.mock.get(  # pyright: ignore[reportUnknownMemberType]

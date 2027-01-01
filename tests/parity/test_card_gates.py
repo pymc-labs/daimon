@@ -178,7 +178,11 @@ class World:
     tried: list[str] = field(default_factory=list[str])
     #: Whether only the first call fails, and the calls that were answered after it.
     once: bool = False
+    #: What Discord answers a look for the thread, when Daimon has lost it.
+    lost: Exception | None = None
     shown: list[str] = field(default_factory=list[str])
+    #: What happens while the platform takes a card in the conversation, before it shows.
+    while_written: Callable[[str], Awaitable[None]] | None = None
 
     def fail(self) -> Any:
         bad = self.bad
@@ -192,8 +196,19 @@ class World:
     said: list[str] = field(default_factory=list[str])
     #: Everything Slack was sent, as it was sent.
     sent: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    #: Whether the Discord bot already knows who is in the server, and the last press it was given.
+    members_known: bool = True
+    pressed: Any = None
+    #: What happens while Slack shows the next windows, one for each.
+    while_shown: list[Callable[[], Awaitable[None]]] = field(
+        default_factory=list[Callable[[], Awaitable[None]]]
+    )
     #: Who Slack says is an admin of the workspace.
     admins: set[str] = field(default_factory=lambda: {ADMIN})
+    #: Whether the provider still has the agent, and what else happens while it is asked.
+    agent_there: bool = True
+    provider_down: bool = False
+    meanwhile: str | None = None
 
     @property
     def workspace(self) -> str:
@@ -249,10 +264,17 @@ class World:
     def adapter(self) -> Any:
         """What the chat adapters read of their runtime."""
         agents = MARouter()
-        agents.add_agent_list(ma_agent(id="agent_x", name="Researcher", tenant_id=self.tenant_id))
+        there = [ma_agent(id="agent_x", name="Researcher", tenant_id=self.tenant_id)]
+        agents.add_agent_list(*there * self.agent_there)
 
-        def dispatch(request: httpx.Request) -> httpx.Response:
+        async def dispatch(request: httpx.Request) -> httpx.Response:
             self.steps.append("agent lookup")
+            if self.meanwhile is not None:
+                async with self.sessions.begin() as session:
+                    await session.execute(text(self.meanwhile))
+                self.meanwhile = None
+            if self.provider_down:
+                return httpx.Response(503)
             return agents.dispatch(request)
 
         return SimpleNamespace(
@@ -318,7 +340,13 @@ class _platform:
                     raise bad
                 return bad.decode() if isinstance(bad, bytes) else bad
             if shows:
-                world.shown.append(json.dumps(kwargs.get("json"), ensure_ascii=False))
+                card = json.dumps(kwargs.get("json"), ensure_ascii=False)
+                if world.while_written is not None:
+                    await world.while_written(card)
+                world.shown.append(card)
+            if world.lost is not None and route.path == "/channels/{channel_id}":
+                world.tried.append(f"{route.method} {route.path}")
+                raise world.lost
             # The thread of a room; every other id names what `_Discord` knows.
             reads.type = 11 if str(getattr(route, "channel_id", "")) == THREAD else 1
             answer: Any = await reads.handler(route, kwargs)
@@ -336,10 +364,12 @@ class _platform:
     def __enter__(self) -> None:
         mock: Any = self.slack.__enter__()
 
-        def answer(url: object, **sent: Any) -> CallbackResult:
+        async def answer(url: object, **sent: Any) -> CallbackResult:
+            fields = sent.get("json") or {}
+            if self.world.while_written is not None and str(url).endswith("postEphemeral"):
+                await self.world.while_written(json.dumps(fields, ensure_ascii=False))
             bad = self.world.bad
             self.world.tried.append(str(url).rpartition("/")[2])
-            fields = sent.get("json") or {}
             self.world.sent.append(fields)
             for card in (fields, *fields.get("attachments", ())):
                 self.world.said += [card[key] for key in ("text", "fallback") if card.get(key)]
@@ -347,6 +377,8 @@ class _platform:
                     b for b in card.get("blocks", ()) if b["type"] == "section" and "text" in b
                 ]
                 self.world.said += [block["text"]["text"] for block in sections]
+            if "view" in fields and self.world.while_shown:
+                await self.world.while_shown.pop(0)()
             if isinstance(bad, Exception):
                 raise bad
             if isinstance(bad, bytes):

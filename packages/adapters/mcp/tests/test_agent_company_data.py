@@ -118,6 +118,10 @@ DOOR: dict[str, Any] = {
     },
     "from_apps": {"edit": "everyday", "share": "sensitive", "chat": "chat_only"},
 }
+#: What the server of the variation `step-tools` keeps for a workflow's contained step.
+STEP_TOOLS = (("open_item", "read"), ("finish", "write"))
+UNDECLARED = (("dropped", "write"),)
+"""A tool the server still lists and an admin set a level for, that its declaration has no more."""
 
 
 @dataclass
@@ -196,6 +200,14 @@ async def chat(
             "tools": [*DOOR["tools"], ["rename", "write"]],
             "from_apps": {**DOOR["from_apps"], "rename": "everyday"},
         }
+    if variation == "step-tools":
+        door = DOOR | {
+            "step_tools": {
+                name: {"kind": kind, "description": "Clicks", "input_schema": {"type": "object"}}
+                for name, kind in STEP_TOOLS
+            }
+        }
+    steps = (*STEP_TOOLS, *UNDECLARED) if variation == "step-tools" else ()
     tools = [
         {
             "name": name,
@@ -206,7 +218,7 @@ async def chat(
                 "destructiveHint": name in DOOR["cannot_undo"],
             },
         }
-        for name, kind in door["tools"]
+        for name, kind in (*door["tools"], *steps)
     ]
     original = httpx.AsyncHTTPTransport.handle_async_request
 
@@ -234,7 +246,7 @@ async def chat(
             door=door,
         )
     ]
-    if variation not in (None, "connected-teams", "cardless", "hub-replies"):
+    if variation not in (None, "connected-teams", "cardless", "hub-replies", "step-tools"):
         servers.append(
             _personal_receiver(
                 "other",

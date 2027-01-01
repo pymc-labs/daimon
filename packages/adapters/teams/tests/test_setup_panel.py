@@ -32,7 +32,6 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.setup_conversations import setup_thread_name
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.identity import mark_principal_foreign
@@ -42,6 +41,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_agent_bindings import list_active_bindings
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
@@ -259,7 +259,7 @@ async def test_routing_hides_an_isolated_channels_environment_from_outside(
     environment in Who answers where; an admin sees every channel's."""
     isolated, open_channel = "19:vault@thread.tacv2", "19:lobby@thread.tacv2"
     async with service_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(
@@ -291,7 +291,7 @@ async def test_details_hides_an_isolated_channels_name_from_a_member(
     channel's name, or that the agent answers there; an admin sees it."""
     isolated, open_channel = "19:vault@thread.tacv2", "19:lobby@thread.tacv2"
     async with db_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(
@@ -332,7 +332,7 @@ async def test_the_agents_list_hides_an_isolated_channels_own_agent_from_outside
     an isolated channel's own agent there, nor opens its Details; an admin does."""
     isolated = "19:vault@thread.tacv2"
     async with service_session_factory.begin() as session:
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=TENANT,
             policy=TenantAccessPolicy(

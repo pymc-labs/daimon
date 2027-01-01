@@ -23,7 +23,6 @@ from daimon.core.session_compat import ISOLATING_REASONS
 from daimon.core.session_mutation import SessionRetired
 from daimon.core.session_preparation import PreparedReplacement
 from daimon.core.session_preparation_stages import lock_preparation
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
@@ -48,6 +47,7 @@ from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _install_audience_gate, _replace_dead_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.web_identity import place_of
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_web_person
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.room_spaces import TEAM_ROLE, put_room_in_space
@@ -148,7 +148,7 @@ async def setup(db_session, db_committing_engine, *, room="vault"):
         else:
             value = TenantAccessPolicy(sealed_channel_ids=("vault",))
         async with factory.begin() as session:
-            await set_access_policy(session, tenant_id=tenant.id, policy=value)
+            await seed_access_policy(session, tenant_id=tenant.id, policy=value)
 
     return tenant, account, factory, transport, deps, admitted, bind, policy
 
@@ -1407,7 +1407,7 @@ async def test_dm_source_sealed_during_replacement_is_not_a_preparation_failure(
 
     async def seal_source_during_transfer(**kwargs):
         async with factory.begin() as session:
-            await set_access_policy(
+            await seed_access_policy(
                 session,
                 tenant_id=tenant.id,
                 policy=TenantAccessPolicy(sealed_channel_ids=("source",)),

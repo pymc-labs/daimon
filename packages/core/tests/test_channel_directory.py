@@ -20,7 +20,6 @@ from daimon.core.channel_directory import (
 )
 from daimon.core.platform_names import ChannelSighting
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.domain import ChannelNameRow, FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -28,6 +27,7 @@ from daimon.core.stores.platform_names import upsert_channel_names
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.core.stores.tenant_ledger import insert_entry
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant, make_usage_event
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -97,7 +97,7 @@ async def test_the_directory_unions_every_channel_source(
         ends_at=None,
         set_by_account_id=None,
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

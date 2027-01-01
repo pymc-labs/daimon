@@ -17,7 +17,6 @@ import pytest
 from daimon.adapters.discord import audience_sync
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import discord_raw_facts as raw_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.discord_raw_facts import (
     Channel,
     Member,
@@ -29,6 +28,7 @@ from daimon.core.stores.discord_raw_facts import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -673,7 +673,7 @@ async def test_an_inactive_workspace_does_not_keep_retrying_its_switch(
         await asyncio.wait_for(retry_pauses.get(), 2)
     if inactive in ("no-roles", "roles-removed"):
         async with pooled.begin() as session:
-            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+            await seed_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
 
     try:
         if inactive == "roles-removed":

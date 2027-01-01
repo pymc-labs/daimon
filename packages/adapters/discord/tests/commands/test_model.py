@@ -19,13 +19,13 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.model_switch import SwitchRefusal
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.thread_models import (
     get_thread_effort,
     get_thread_model,
     set_thread_model,
 )
 from daimon.core.thread_models import ThreadModelChange
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.turn_fakes import deps_for
@@ -96,7 +96,7 @@ async def _registered_guild(
     async with db_session_factory() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=str(guild_id))
         if policy is not None:
-            await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+            await seed_access_policy(session, tenant_id=tenant.id, policy=policy)
         await session.commit()
 
 

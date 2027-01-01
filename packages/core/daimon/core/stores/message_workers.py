@@ -100,6 +100,13 @@ async def stop_worker(session: AsyncSession, *, owner_key: int) -> None:
     await session.flush()
 
 
+async def others_alive(session: AsyncSession, *, me: int) -> list[int]:
+    """The registered processes, without this one, that count as alive."""
+    key = MessageWorker.owner_key
+    found = await session.execute(select(key).where(key != me, alive(key)))
+    return list(found.scalars())
+
+
 def writer(owner: SQLColumnExpression[int] | int) -> ColumnElement[bool]:
     """Whether a process is registered as a writer, alive or not, as SQL like `alive`."""
     worker = MessageWorker.__table__.alias()

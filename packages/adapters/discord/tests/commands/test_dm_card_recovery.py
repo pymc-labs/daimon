@@ -25,12 +25,12 @@ from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
     get_turn_card_intent,
     list_recoverable_turn_card_intents,
 )
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.turn_fakes import deps_for
 from sqlalchemy import text
@@ -60,7 +60,7 @@ async def _rows(real_dm: Any) -> list[Any]:
 async def _revoke(real_dm: Any) -> None:
     policy = TenantAccessPolicy(agent_rules={"daimon": AgentRule(runs_in=("123",))})
     async with real_dm.factory.begin() as session:
-        await set_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
+        await seed_access_policy(session, tenant_id=real_dm.tenants[0].id, policy=policy)
 
 
 @pytest.mark.parametrize("ending", ["answered", "stopped", "refused", "failed"])

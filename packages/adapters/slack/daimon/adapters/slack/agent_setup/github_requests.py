@@ -28,13 +28,14 @@ from daimon.core.github_connect_cards import (
 from daimon.core.github_panel import safe_github_error, sync_connect_admin
 from daimon.core.github_request_cards import slack_dm_card_text, slack_mrkdwn_escape
 from daimon.core.github_request_decisions import (
-    DECLINED,
     WAITING,
     ConnectOrigin,
+    RequesterUpdate,
     added_text,
     approve_connected,
     approve_with_connect,
     decline,
+    write_requester_card,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.github_access import list_authorized_repos
@@ -202,7 +203,6 @@ async def update_requester_card(
     can_cancel: bool,
     link_url: str | None = None,
     link_label: str = "Get a new link",
-    skip_account_id: uuid.UUID | None = None,
 ) -> bool:
     """Post an updated ephemeral requester card at the original conversation. A handled failure
     to post does not stop the decision or queued work.
@@ -212,8 +212,6 @@ async def update_requester_card(
     async with runtime.sessionmaker() as session:
         request = await lookup_request(session, request_id=request_id)
         if request is None or request.tenant_id != tenant_id:
-            return False
-        if request.requester_account_id == skip_account_id:
             return False
         delivery = await get_delivery(
             session,
@@ -272,6 +270,28 @@ async def update_requester_card(
                 message_id=message_id,
             )
     return True
+
+
+async def show_requester_card(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+) -> None:
+    """Make the requester's card say how their request stands now, after someone else decided."""
+
+    async def write(update: RequesterUpdate) -> bool:
+        return await update_requester_card(
+            runtime,
+            client,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            text=update.text,
+            can_cancel=update.can_cancel,
+        )
+
+    await write_requester_card(runtime.sessionmaker, request_id, write)
 
 
 async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
@@ -437,6 +457,32 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 error=error,
             )
 
+    def own_request() -> bool:
+        return principal is not None and principal.account_id == request.requester_account_id
+
+    own_card = not modal and own_request()
+
+    async def show_own_card(name: Callable[[], Awaitable[str | None]] | None = None) -> None:
+        """After the requester's own press: a notice without a button, which takes no lock. The card
+        they pressed stays, and its Cancel button goes on working."""
+
+        async def write(update: RequesterUpdate) -> bool:
+            await respond(update.text, name=name)
+            return True
+
+        await write_requester_card(runtime.sessionmaker, request_id, write)
+
+    async def show_requesters_card() -> None:
+        # Who decides on their own request has the answer where they pressed.
+        if not own_request():
+            await show_requester_card(runtime, client, tenant_id=tenant_id, request_id=request_id)
+
+    async def show_result(text: str) -> None:
+        """After a decision: the presser reads what they pressed, and the requester's card says
+        how the request stands."""
+        await (show_own_card() if own_card else respond(text))
+        await show_requesters_card()
+
     async def refusal(error: ValueError) -> None:
         await respond(safe_github_error(error), error=True)
 
@@ -469,9 +515,10 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 request_id=request_id,
                 account_id=principal.account_id,
             )
-        await respond(
-            "Request cancelled." if changed else "This request is unavailable.", error=not changed
-        )
+        if changed:
+            await show_result("Request cancelled.")
+        else:
+            await respond("This request is unavailable.", error=True)
         return
     async with runtime.sessionmaker() as session:
         over = await private_chat_over(
@@ -509,17 +556,10 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         except ValueError as error:
             await refusal(error)
             return
-        await respond("Declined." if changed else "This request is unavailable.", error=not changed)
-        if changed:
-            await update_requester_card(
-                runtime,
-                client,
-                tenant_id=tenant_id,
-                request_id=request_id,
-                text=DECLINED.text,
-                can_cancel=DECLINED.can_cancel,
-                skip_account_id=principal.account_id,
-            )
+        if not changed:
+            await respond("This request is unavailable.", error=True)
+            return
+        await show_result("Declined.")
         return
     if decision == "approve":
         try:
@@ -528,24 +568,15 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                 tenant_id=tenant_id,
                 request_id=request_id,
                 account_id=principal.account_id,
+                agent="unknown",
             )
         except ValueError as error:
             await refusal(error)
             return
-        await respond(
-            added_text(request.agent_name) if changed else "This request is unavailable.",
-            error=not changed,
-        )
-        if changed:
-            await update_requester_card(
-                runtime,
-                client,
-                tenant_id=tenant_id,
-                request_id=request_id,
-                text=added_text(request.agent_name),
-                can_cancel=False,
-                skip_account_id=principal.account_id,
-            )
+        if not changed:
+            await respond("This request is unavailable.", error=True)
+            return
+        await show_result(added_text(request.agent_name))
         return
     try:
         url, changed = await approve_with_connect(
@@ -569,6 +600,7 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
                     else None
                 ),
             ),
+            agent="unknown",
         )
     except ValueError as error:
         await refusal(error)
@@ -581,15 +613,23 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
         await respond(WAITING.text, url=url)
     else:
         server: str | None = None
+        asked = False
 
         async def workspace_name() -> str | None:
-            nonlocal server
-            server = await _workspace_name(client)
+            nonlocal server, asked
+            if not asked:
+                server = await _workspace_name(client)
+                asked = True
             return server
 
         # The link the presser waits for comes after this card, with the name it found.
         await as_notice(
-            lambda: respond(WAITING.text, name=workspace_name), call="slack.waiting_card"
+            lambda: (
+                show_own_card(workspace_name)
+                if own_card
+                else respond(WAITING.text, name=workspace_name)
+            ),
+            call="slack.waiting_card",
         )
         await send_link(
             client,
@@ -604,12 +644,4 @@ async def handle_action(runtime: SlackRuntime, payload: dict[str, Any]) -> None:
             if runtime.settings.mcp.app_root_url
             else None,
         )
-    await update_requester_card(
-        runtime,
-        client,
-        tenant_id=tenant_id,
-        request_id=request_id,
-        text=WAITING.text,
-        can_cancel=WAITING.can_cancel,
-        skip_account_id=principal.account_id,
-    )
+    await show_requesters_card()

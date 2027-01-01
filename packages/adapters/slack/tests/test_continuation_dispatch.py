@@ -616,7 +616,7 @@ async def test_skip_copy_reaches_only_a_thread_the_agent_may_post_in(
     gets nothing; the row settles either way. `open` is the control."""
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.continuity.continuation import ResponderChanged
-    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.testing.access_policy import seed_access_policy
     from sqlalchemy.exc import OperationalError
 
     thread_id = "9200000009.000001"
@@ -625,7 +625,7 @@ async def test_skip_copy_reaches_only_a_thread_the_agent_may_post_in(
     )
     if target == "protected":
         async with db_session_factory() as s:
-            await set_access_policy(
+            await seed_access_policy(
                 s,
                 tenant_id=request.tenant_id,
                 policy=TenantAccessPolicy(protected_channel_ids=("C_CONT_DISPATCH",)),

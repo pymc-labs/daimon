@@ -9,9 +9,12 @@ agent's turns are real.
 from __future__ import annotations
 
 import json
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -19,6 +22,7 @@ import aiohttp
 import httpx
 import pytest
 import yarl
+from aioresponses import CallbackResult
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -27,15 +31,25 @@ from daimon.adapters.mcp.tools.github_requests import request_github_access_impl
 from daimon.adapters.slack.agent_setup.github_requests import handle_action, update_requester_card
 from daimon.adapters.slack.blockkit import NEUTRAL_COLOR
 from daimon.adapters.slack.credential_submissions import run_env_credential_submission
+from daimon.adapters.slack.direct_messages import handle_direct_message
+from daimon.core import output_delivery
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.continuity.timers import TimerError, schedule_timer
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_request_expiry import poll_expired_requests_once
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.native_admins import GroupMembersCache
 from daimon.core.stores import github_access, github_app_installations
+from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.direct_messages import set_dm_enabled, start_conversation
+from daimon.core.stores.direct_messages import (
+    get_conversation_by_scope,
+    set_dm_enabled,
+    start_conversation,
+)
+from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import ContinuationReason, FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access_requests import (
@@ -52,24 +66,31 @@ from daimon.core.stores.github_person_identity import pair
 from daimon.core.stores.github_request_actions import go_on_with_granted_dms
 from daimon.core.stores.task_continuations import get_continuation, list_pending_continuations
 from daimon.core.turn_origin import turn_origin
-from daimon.testing.connect_contract import AGENT, ANSWER, Who
+from daimon.testing.connect_contract import AGENT, ANSWER, SOURCE, Who
 from daimon.testing.factories import (
     make_github_account_access,
     make_github_repo_facts,
     make_tenant_github_repo,
 )
 from daimon.testing.sim.slack import SlackAPI
-from mux.errors import ProviderError
+from mux.errors import ProviderError, ScopeViolation
+from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import HttpUrl, SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy import text
 
 from .conftest import shown_text
 from .credential_helpers import _EPHEMERAL_URL
-from .test_connection_cards import _CARD_TS, _TEAM, ADMIN, MEMBER, Scene, _Private
+from .test_connection_cards import _CARD_TS, _TEAM, _USERS_INFO, ADMIN, MEMBER, Scene, _Private
 from .test_connection_cards import scene as scene
 
 SITE = "acme/site"
+
+
+@pytest.fixture(autouse=True)
+def one_listing_settles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A reply ends without the 2 and 4 s it gives the service to list a late output file."""
+    monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))
 
 
 def private_posts(scene: Scene) -> list[dict[str, Any]]:
@@ -150,7 +171,13 @@ async def replaced(chat: _Private, who: Who) -> None:
         await start_conversation(session, conversation=new)
 
 
-async def queued(chat: _Private, reason: ContinuationReason) -> None:
+async def queued(
+    chat: _Private,
+    reason: ContinuationReason,
+    *,
+    key: uuid.UUID | None = None,
+    agent: str = AGENT,
+) -> None:
     person, row = chat.person("member"), chat.rooms.chats["member"]
     async with chat.scene.runtime.sessionmaker.begin() as session:
         await enqueue_wake(
@@ -162,14 +189,50 @@ async def queued(chat: _Private, reason: ContinuationReason) -> None:
                 thread_id=row.scope_id,
                 requester_account_id=person.account_id,
                 requester_external_user_id=MEMBER,
-                target_ma_agent_id=AGENT,
+                target_ma_agent_id=agent,
                 target_name="helper",
                 requested_work="fix the footer",
                 reason=reason,
-                idempotency_key=uuid.uuid4(),
+                idempotency_key=key or uuid.uuid4(),
             ),  # fmt: skip
             available_at=datetime.now(UTC) - timedelta(seconds=1),
         )
+
+
+async def only_staff(chat: _Private, members: Callable[[], Awaitable[list[str] | None]]) -> None:
+    """The agent answers the Slack group S_STAFF only. None: Slack could not say who is in it."""
+    scene = chat.scene
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_grant(
+            session, tenant_id=scene.tenant_id, agent_name=DEFAULT_AGENT_NAME, who="listed",
+            user_ids=[], group_ids=["S_STAFF"], set_by=None, now=datetime.now(UTC),
+        )  # fmt: skip
+
+    async def groups(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["usergroup"] == "S_STAFF"
+        if (users := await members()) is None:
+            return httpx.Response(200, json={"ok": False, "error": "fatal_error"})
+        return httpx.Response(200, json={"ok": True, "users": users})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(groups))
+    # Each lookup that fails is asked again at once.
+    cache = GroupMembersCache(failure_ttl_s=0)
+    scene.runtime = chat.app.runtime = replace(scene.runtime, http_client=http, group_members=cache)
+
+
+async def cache_says(chat: _Private, members: list[str]) -> None:
+    """An earlier lookup left this in the cache, which keeps it for a minute."""
+
+    async def earlier() -> frozenset[str]:
+        return frozenset(members)
+
+    await chat.scene.runtime.group_members.members(("slack", _TEAM, "S_STAFF"), earlier)
+
+
+async def due_again(chat: _Private) -> None:
+    """The wait of the work that went back to the queue is over."""
+    async with chat.scene.runtime.sessionmaker.begin() as session:
+        await session.execute(text("UPDATE task_continuations SET available_at = now()"))
 
 
 async def waiting(chat: _Private) -> int:
@@ -180,6 +243,15 @@ async def waiting(chat: _Private) -> int:
                 session, tenant_id=person.tenant_id, platform="slack", thread_id=row.scope_id
             )
         )
+
+
+async def ended(chat: _Private) -> list[tuple[str, str | None]]:
+    """How each piece of queued work ended: its stored status, and why it was skipped."""
+    async with chat.scene.runtime.sessionmaker() as session:
+        rows = await session.execute(
+            text("SELECT status, skip_reason FROM task_continuations ORDER BY created_at")
+        )
+        return [(status, reason) for status, reason in rows]
 
 
 async def test_an_admin_adds_the_repo_and_reads_it_in_the_direct_message(scene: Scene) -> None:
@@ -702,6 +774,32 @@ async def test_the_connect_link_is_sent_once_when_the_card_before_it_cannot_be_s
     assert saved is not None and saved.status == "waiting_github"
 
 
+async def test_a_card_that_is_written_twice_asks_for_the_workspaces_name_once(scene: Scene) -> None:
+    """Maya cancels while the card says that it waits."""
+    chat = await _Private.of(scene)
+    _can_connect(chat)
+    request = await ask(chat, "admin")
+    scene.slack.answer("auth.test", {"ok": True, "team": "Acme", "user_id": "UBOT"})
+    looked = _name_lookups(scene)
+    url = scene.slack._forget("chat.postEphemeral")  # pyright: ignore[reportPrivateUsage]
+
+    async def posted(_url: object, **_sent: Any) -> CallbackResult:
+        async with scene.runtime.sessionmaker.begin() as session:
+            await session.execute(text("UPDATE github_access_requests SET status = 'cancelled'"))
+        return CallbackResult(payload={"ok": True, "message_ts": "9.9"})
+
+    answers: Any = scene.slack.mock
+    answers.post(url, callback=posted, repeat=True)
+    action = {"action_id": "github_request__decision", "value": f"{request.id}:connect"}
+    await handle_action(scene.runtime, scene.click(ADMIN, action, channel="D_ADMIN"))
+    facts = f"Server: Acme\nRepo: {SITE}"
+    assert [shown_text(post).strip() for post in private_posts(scene)[:2]] == [
+        f"Waiting for GitHub confirmation.\n{facts}",
+        f"Request cancelled.\n{facts}",
+    ]
+    assert _name_lookups(scene) == looked + 1
+
+
 @pytest.mark.parametrize("named", [True, False], ids=["server and repo", "repo only"])
 async def test_the_connect_link_and_its_confirmation_say_what_they_are_for(
     scene: Scene, named: bool
@@ -771,6 +869,113 @@ async def test_a_refused_key_form_says_so_in_the_direct_message(scene: Scene) ->
     assert any("no longer valid" in said for said in reached(scene, "D_MEMBER"))
 
 
+async def approved_github(chat: _Private) -> None:
+    """An admin adds the repo in the server, and the scheduled pass goes on."""
+    scene = chat.scene
+    request = await ask(chat, "member")
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+            key="github_user_access", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await github_access.stage_grant(
+            session, tenant_id=scene.tenant_id, agent_id=request.agent_id, repo_id=701,
+            baseline_access="none", ceiling_access="write",
+            granted_by_account_id=scene.accounts[ADMIN],
+        )  # fmt: skip
+    async with scene.runtime.sessionmaker.begin() as session:
+        assert await go_on_with_granted_dms(session, tenant_id=scene.tenant_id) == 1
+
+
+async def saved_input(chat: _Private) -> None:
+    """The person types the value a form asked for."""
+    scene, person, row = chat.scene, chat.person("member"), chat.rooms.chats["member"]
+    token = mint_request_token()
+    async with scene.runtime.sessionmaker.begin() as session:
+        await create_credential_request(
+            session, token=token, kind="env", tenant_id=person.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=person.tenant_id, ma_agent_id=AGENT),
+            account_id=person.account_id, target="TOGGL_TOKEN", mcp_server_url=None,
+            requester_platform_user_id=MEMBER, channel_id=row.channel_id, platform="slack",
+            parent_channel_id=row.channel_id, origin_thread_id=row.scope_id,
+            posted_message_id=_CARD_TS, expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            idempotency_key=uuid.uuid4(), target_ma_agent_id=AGENT, target_name="helper",
+            requested_work="fix the footer",
+        )  # fmt: skip
+
+    async def later(**_: object) -> None:
+        """The wake poller picks the work up."""
+
+    await run_env_credential_submission(
+        scene.runtime, team_id=_TEAM, user_id=MEMBER, channel_id=row.channel_id,
+        message_ts=_CARD_TS, token=token, value="s3cr3t", dispatch_continuations=later,
+    )  # fmt: skip
+
+
+async def writes(chat: _Private, *, ago: float = 0) -> list[str]:
+    """The person writes to the agent; what they get back."""
+    async with chat.scene.runtime.sessionmaker.begin() as session:
+        await set_feature_value(
+            session, tenant_id=chat.scene.tenant_id, target=FeatureTarget("workspace"),
+            key="dm_debounce_seconds", value="0", set_by=None, surface="cli",
+        )  # fmt: skip
+    before = len(chat.scene.posted())
+    message = {
+        "type": "message", "channel_type": "im", "channel": "D_MEMBER", "user": MEMBER,
+        "ts": f"{time.time() - ago:.6f}", "text": "Good morning",
+    }  # fmt: skip
+    await handle_direct_message(chat.scene.runtime, message, team_id=_TEAM)
+    return [shown_text(post).split("\n\n_Ref ")[0] for post in chat.scene.posted()[before:]]
+
+
+async def wrote(chat: _Private) -> None:
+    """The person wrote a minute ago and has the answer."""
+    assert await writes(chat, ago=60) == [ANSWER]
+    assert len(chat.rooms.asked()) == 1, "the earlier turn ran"
+    chat.rooms.sent.clear()
+
+
+@pytest.mark.parametrize("before", [False, True], ids=["first turn", "later turn"])
+@pytest.mark.parametrize("start", [approved_github, saved_input], ids=lambda start: start.__name__)
+async def test_queued_work_starts_in_a_direct_message_opened_from_a_channel(
+    scene: Scene, start: Callable[[_Private], Awaitable[None]], before: bool
+) -> None:
+    """The conversation is billed to that channel, but it runs in the direct message."""
+    chat = await _Private.of(scene)
+    if before:
+        await wrote(chat)
+    await start(chat)
+    assert await chat.poll() == [ANSWER]
+    [asked] = chat.rooms.asked()
+    assert "fix the footer" in asked and await waiting(chat) == 0
+
+
+@pytest.mark.parametrize("start", [approved_github, saved_input], ids=lambda start: start.__name__)
+@pytest.mark.parametrize("limit", [5, 0], ids=["has room", "used up"])
+async def test_queued_work_is_paid_by_the_channel_the_direct_message_came_from(
+    scene: Scene, start: Callable[[_Private], Awaitable[None]], limit: int
+) -> None:
+    chat = await _Private.of(scene)
+    async with scene.runtime.sessionmaker.begin() as session:
+        await set_channel_budget(
+            session, tenant_id=scene.tenant_id, platform="slack", channel_id=SOURCE,
+            limit_usd=Decimal(limit), window="monthly", starts_at=None, ends_at=None,
+            set_by_account_id=None,
+        )  # fmt: skip
+    await start(chat)
+    said = "\n".join(await chat.poll())
+    async with scene.runtime.sessionmaker() as session:
+        paid = (await session.scalars(text("SELECT channel_id FROM usage_events"))).all()
+    if limit:
+        assert ANSWER in said and paid == [SOURCE], (said, paid)
+        assert await ended(chat) == [("delivered", None)]
+    else:
+        assert said.count("The channel budget for this conversation is used up.") == 1, said
+        assert chat.rooms.asked() == [] and paid == [], "no turn runs"
+        assert await ended(chat) == [("skipped", "admission_denied:channel_budget_exceeded")]
+    assert await chat.poll() == [], "and hears it once"
+
+
 @pytest.mark.parametrize("reason", ["github_access_ready", "task_handoff"])
 async def test_queued_work_runs_as_the_next_turn_of_the_direct_message(
     scene: Scene, reason: ContinuationReason
@@ -782,12 +987,281 @@ async def test_queued_work_runs_as_the_next_turn_of_the_direct_message(
     assert "fix the footer" in asked and await waiting(chat) == 0
 
 
-async def test_a_timer_answers_in_the_direct_message(scene: Scene) -> None:
+async def test_queued_work_waits_for_the_reply_that_runs_and_then_runs_once(scene: Scene) -> None:
     chat = await _Private.of(scene)
-    await queued(chat, "timer")
+    await queued(chat, "github_access_ready")
+
+    async def nothing() -> None: ...
+
+    assert await chat.rooms.while_it_waits("member", chat.poll, nothing) == [ANSWER]
+    assert len(chat.rooms.asked()) == 1 and await ended(chat) == [("delivered", None)]
+    assert await chat.poll() == []
+
+
+@pytest.mark.parametrize("by", ["a message", "queued work"])
+async def test_a_person_who_leaves_the_group_while_their_turn_waits_gets_none(
+    scene: Scene, by: str
+) -> None:
+    chat = await _Private.of(scene)
+    staff = [MEMBER]
+
+    async def members() -> list[str]:
+        return list(staff)
+
+    async def leaves() -> None:
+        staff.clear()
+
+    await only_staff(chat, members)
+    if by == "a message":
+        assert await chat.rooms.while_it_waits("member", lambda: writes(chat), leaves) == [
+            "You can't have a private conversation with this agent here.\n\n"
+            "Ask an admin if you think you should have access."
+        ]
+    else:
+        await cache_says(chat, [MEMBER])
+        await queued(chat, "github_access_ready")
+        assert await chat.rooms.while_it_waits("member", chat.poll, leaves) == []
+        assert await ended(chat) == [("skipped", "dispatch_failed")]
+    assert chat.rooms.asked() == [], "the agent is not asked"
+
+
+async def test_queued_work_of_a_person_who_just_joined_the_group_runs(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+
+    async def members() -> list[str]:
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [])
+    await queued(chat, "github_access_ready")
+    assert await chat.poll() == [ANSWER]
+    assert await ended(chat) == [("delivered", None)]
+
+
+async def test_a_first_message_is_answered_on_the_fresh_look_that_let_it_start(
+    scene: Scene,
+) -> None:
+    """The cache still says the person is not in the group."""
+    chat = await _Private.of(scene)
+
+    async def members() -> list[str]:
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [])
+    async with scene.runtime.sessionmaker.begin() as session:
+        await session.execute(text("DELETE FROM direct_message_conversations"))
+    assert await writes(chat) == [ANSWER]
+
+
+async def test_a_message_in_an_open_conversation_reads_the_group_from_the_cache(
+    scene: Scene,
+) -> None:
+    chat = await _Private.of(scene)
+    lookups: list[str] = []
+
+    async def members() -> list[str]:
+        lookups.append("S_STAFF")
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [MEMBER])
+    slack_says_of_the_person(scene, lambda: lookups.append("the person"))
+    assert await writes(chat) == [ANSWER]
+    assert lookups == ["the person"]
+
+
+def slack_says_of_the_person(scene: Scene, answer: Callable[[], Any]) -> None:
+    """What `users.info` answers: an exception is raised, None is Slack's usual answer."""
+    [info] = [m for m in scene.slack.mock._matches.values() if m.url_or_pattern == _USERS_INFO]
+    usual = info.callback
+
+    def asked(url: yarl.URL, **_: object) -> Any:
+        said = answer()
+        if isinstance(said, Exception):
+            raise said
+        return usual(url) if said is None else said
+
+    info.callback = asked
+
+
+@pytest.mark.parametrize(
+    "unread",
+    [
+        "the group",
+        CallbackResult(payload={"ok": False, "error": "internal_error"}),
+        aiohttp.ClientError("no answer"),
+        TimeoutError(),
+    ],
+    ids=["the group", "Slack's error", "the network", "a timeout"],
+)
+async def test_queued_work_waits_while_slack_cannot_say_who_the_person_is(
+    scene: Scene, unread: Any
+) -> None:
+    chat = await _Private.of(scene)
+    down = True
+
+    async def members() -> list[str] | None:
+        return None if down and unread == "the group" else [MEMBER]
+
+    await only_staff(chat, members)
+    slack_says_of_the_person(scene, lambda: unread if down and unread != "the group" else None)
+    await queued(chat, "github_access_ready")
+    assert await chat.poll() == [] and chat.rooms.asked() == [], "nothing is said"
+    assert await ended(chat) == [("pending", None)], "it goes back to the queue"
+    down = False
+    await due_again(chat)
+    assert await chat.poll() == [ANSWER]
+    assert len(chat.rooms.asked()) == 1 and await ended(chat) == [("delivered", None)]
+
+
+async def test_queued_work_put_back_before_it_was_sent_runs_later_once(scene: Scene) -> None:
+    """The first try had the conversation already, which answers each message id only once."""
+    chat = await _Private.of(scene)
+    await queued(chat, "github_access_ready")
+    service = scene.runtime.turn_deps.anthropic._client  # pyright: ignore[reportPrivateUsage]
+
+    async def an_admin_makes_memory_read_only(request: httpx.Request) -> None:
+        if (request.method, request.url.path) == ("POST", "/v1/sessions"):
+            async with scene.runtime.sessionmaker.begin() as session:
+                await set_feature_value(
+                    session, tenant_id=scene.tenant_id, target=FeatureTarget("workspace"),
+                    key="dm_memory_read_only", value="on", set_by=None, surface="cli",
+                )  # fmt: skip
+
+    service.event_hooks = {"request": [an_admin_makes_memory_read_only]}
+    assert await chat.poll() == [] and chat.rooms.asked() == []
+    assert await ended(chat) == [("pending", None)], "it goes back to the queue"
+    await due_again(chat)
+    assert await chat.poll() == [ANSWER]
+    assert len(chat.rooms.asked()) == 1 and await ended(chat) == [("delivered", None)]
+    assert await chat.poll() == []
+
+
+async def test_work_that_comes_due_during_another_turn_runs_through_the_conversation_too(
+    scene: Scene,
+) -> None:
+    chat = await _Private.of(scene)
+    first, second = uuid.uuid4(), uuid.uuid4()
+    await queued(chat, "github_access_ready", key=first)
+
+    async def members() -> list[str]:
+        if len(await ended(chat)) == 1:
+            await queued(chat, "private_input_applied", key=second)
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    assert await chat.poll() == [ANSWER]
+    assert await ended(chat) == [("delivered", None), ("pending", None)]
+    assert await chat.poll() == [ANSWER]
+    assert len(chat.rooms.asked()) == 2 and await ended(chat) == [("delivered", None)] * 2
+    async with scene.runtime.sessionmaker() as session:
+        row = chat.rooms.chats["member"]
+        now = await get_conversation_by_scope(
+            session, tenant_id=row.tenant_id, account_id=row.account_id, scope_id=row.scope_id
+        )
+    assert now is not None
+    assert [i.partition(":")[0] for i in now.recent_message_ids] == [str(first), str(second)]
+    assert await chat.poll() == []
+
+
+async def test_queued_work_for_another_agent_says_who_answers_now(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+    await queued(chat, "github_access_ready", agent="agent_before")
+    [told] = await chat.poll()
+    assert told.startswith("Work here was queued for helper, but ")
+    assert "Ask again and the current agent will pick it up." in told
+    assert chat.rooms.asked() == []
+    assert await ended(chat) == [("skipped", "skip_target_changed")]
+    assert await chat.poll() == []
+
+
+async def set_timer(chat: _Private) -> None:
+    """The agent sets a timer in this conversation, as its timer tool does."""
+    person, row = chat.person("member"), chat.rooms.chats["member"]
+    await schedule_timer(
+        chat.scene.runtime.sessionmaker, tenant_id=person.tenant_id, platform="slack",
+        parent_channel_id=row.channel_id, thread_id=row.scope_id,
+        requester_account_id=person.account_id, requester_external_user_id=MEMBER,
+        target_ma_agent_id=AGENT, target_name="helper", note="fix the footer",
+        fire_at=datetime.now(UTC) + timedelta(hours=1),
+    )  # fmt: skip
+
+
+def while_looked_up(scene: Scene, happens: Callable[[], Awaitable[None]]) -> None:
+    """`happens` once while Slack is asked who the person is."""
+    found = scene.slack.mock._matches.values()
+    [info] = [each for each in found if each.url_or_pattern == _USERS_INFO]
+    answer, left = info.callback, [happens]
+
+    async def asked(url: yarl.URL, **_: object) -> Any:
+        if left:
+            await left.pop()()
+        return answer(url)
+
+    info.callback = asked
+
+
+async def opened_by_itself(chat: _Private) -> None:
+    """The person wrote to the app directly, from no channel."""
+    async with chat.scene.runtime.sessionmaker.begin() as session:
+        await session.execute(
+            text(
+                "UPDATE direct_message_conversations SET source_channel_id = NULL, "
+                "source_url = 'Private conversation'"
+            )
+        )
+
+
+@pytest.mark.parametrize("by", ["the person", "Daimon, about a machine"])
+async def test_no_timer_is_set_or_runs_where_a_channel_would_have_to_pay(
+    scene: Scene, by: str
+) -> None:
+    """It does not know its conversation yet, so nobody would be charged for it."""
+    chat = await _Private.of(scene)
+    await wrote(chat)
+    with pytest.raises(TimerError) as refused:
+        await set_timer(chat)
+    assert str(refused.value) == (
+        "A timer can't run in this conversation. Nothing was saved. Tell the person to start "
+        "a new conversation and ask for it there."
+    )
+    assert await ended(chat) == [], "nothing was saved"
+    # One that waits already stays in the queue until the person starts a new conversation.
+    key = uuid.uuid4() if by == "the person" else uuid.uuid5(uuid.NAMESPACE_URL, "a machine")
+    await queued(chat, "timer", key=key)
+    count = text("SELECT count(*) FROM usage_events")
+    async with scene.runtime.sessionmaker() as session:
+        paid = await session.scalar(count)
+    before = len(scene.posted())
+    with pytest.raises(ScopeViolation, match="session history differs from authorized channel"):
+        await chat.poll()
+    async with scene.runtime.sessionmaker() as session:
+        assert await session.scalar(count) == paid, "nothing is charged"
+    assert len(scene.posted()) == before and chat.rooms.asked() == []
+    assert await ended(chat) == [("pending", None)]
+
+    await replaced(chat, "member")
+    [told] = await chat.poll()
+    assert "A reminder from an earlier conversation is due:\n“fix the footer”" in told
+    assert await ended(chat) == [("skipped", "thread_unavailable")]
+    assert await chat.poll() == [] and chat.rooms.asked() == [], "told once"
+
+
+@pytest.mark.parametrize("gone", [False, True], ids=["still there", "replaced while it starts"])
+async def test_a_timer_answers_in_a_direct_message_of_its_own(scene: Scene, gone: bool) -> None:
+    chat = await _Private.of(scene)
+    await opened_by_itself(chat)
+    await wrote(chat)
+    await set_timer(chat)
+    async with scene.runtime.sessionmaker.begin() as session:
+        await session.execute(text("UPDATE task_continuations SET available_at = now()"))
+    if gone:
+        while_looked_up(scene, lambda: replaced(chat, "member"))
     said = "\n".join([*await chat.poll(), scene.card_now()])
-    assert ANSWER in said
-    assert len(chat.rooms.asked()) == 1 and await waiting(chat) == 0
+    assert (ANSWER in said) is not gone, said
+    assert len(chat.rooms.asked()) == (0 if gone else 1)
+    assert await ended(chat) == [("skipped", "dispatch_failed") if gone else ("delivered", None)]
 
 
 async def test_queued_work_the_ai_service_refuses_is_told_once_and_settled(scene: Scene) -> None:
@@ -801,14 +1275,30 @@ async def test_queued_work_the_ai_service_refuses_is_told_once_and_settled(scene
     assert await chat.poll() == [] and chat.rooms.asked() == []
 
 
-@pytest.mark.parametrize("reason", ["github_access_ready", "timer"])
+@pytest.mark.parametrize(
+    ("reason", "waits", "why"),
+    [
+        ("github_access_ready", False, "admission_denied:invoker_not_allowed"),
+        ("github_access_ready", True, "admission_denied:invoker_not_allowed"),
+        ("timer", False, "thread_unavailable"),
+    ],
+    ids=["a repo", "a repo whose turn waits", "a reminder"],
+)
 async def test_queued_work_of_a_replaced_conversation_never_runs(
-    scene: Scene, reason: ContinuationReason
+    scene: Scene,
+    reason: ContinuationReason,
+    waits: bool,
+    why: str,
 ) -> None:
     chat = await _Private.of(scene)
     await queued(chat, reason)
-    await replaced(chat, "member")
-    said = await chat.poll()
+    if waits:
+        said = await chat.rooms.while_it_waits(
+            "member", chat.poll, lambda: replaced(chat, "member")
+        )
+    else:
+        await replaced(chat, "member")
+        said = await chat.poll()
     assert chat.rooms.asked() == []
     if reason == "timer":
         [told] = said
@@ -817,7 +1307,7 @@ async def test_queued_work_of_a_replaced_conversation_never_runs(
         assert card["color"] == NEUTRAL_COLOR, "news, not an error"
     else:
         assert said == []
-    assert await waiting(chat) == 0, "and nothing waits for it to come back"
+    assert await ended(chat) == [("skipped", why)]
     assert await chat.poll() == [], "told once"
 
 

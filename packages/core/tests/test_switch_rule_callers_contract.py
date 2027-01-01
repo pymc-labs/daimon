@@ -91,6 +91,9 @@ _CORE_RULES = {
     ("continuity/timers.py", "can_fire_on"): ProviderRule(
         "static", "false", "Whether `provider` runs a turn nobody waits on (`runs_scope_timers`)."
     ),
+    ("continuity/watch_turn.py", "_require_one_toolset_each"): ProviderRule(
+        "runtime", "raises", "the watch's agent lists a server's tools twice"
+    ),
     ("continuity/watch_turn.py", "validate_watch_snapshot"): ProviderRule(
         "runtime", "raises", "current watch session snapshot and toolset"
     ),
@@ -272,6 +275,17 @@ _CORE_RULES = {
     ),
     ("turn/gemini_deployment.py", "GeminiPlan.read_counterpart.verify_native"): ProviderRule(
         "runtime", "raises", "prepared source, environment, and runtime plan"
+    ),
+    ("turn/contained_entrance.py", "contained_pair"): ProviderRule(
+        "runtime", "raises", "A contained policy runs only as the run it was admitted for."
+    ),
+    ("turn/prepare.py", "bind_session_impl._checked"): ProviderRule(
+        "runtime", "raises", "A provider that serves a contained kind must return its check."
+    ),
+    ("turn/gemini_deployment.py", "_contained_check"): ProviderRule(
+        "runtime",
+        "raises",
+        "A contained run needs a template plan, its kind's rules and a signing secret.",
     ),
     ("turn/gemini_deployment.py", "build_gemini_runtime"): ProviderRule(
         "runtime", "raises", "prepared source, environment, and runtime plan"
@@ -1182,6 +1196,10 @@ _EXTRA_RULES = {
         "SlackApp._run_continuation_turn_observed",
     ): ProviderRule("runtime", "raises", "current chat turn, owner, or spend state"),
     (
+        "packages/adapters/slack/daimon/adapters/slack/direct_messages.py",
+        "_answerer.answer.standing",
+    ): ProviderRule("unrelated", "raises", "current membership lookup"),
+    (
         "packages/adapters/slack/daimon/adapters/slack/watch_access.py",
         "require_watch_post_access",
     ): ProviderRule("runtime", "raises", "current watch owner and delivery access"),
@@ -1222,6 +1240,9 @@ _EXTRA_RULES = {
     ),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
+    ),
+    ("packages/core/daimon/core/direct_messages.py", "require_dm_turn_grant"): ProviderRule(
+        "unrelated", "raises", "current groups of the person, independent of provider choice"
     ),
     ("packages/core/daimon/core/direct_messages.py", "start_cold_dm"): ProviderRule(
         "runtime", "raises", "current private conversation permission and agent choice"
@@ -1408,6 +1429,10 @@ _SITE_COUNTS = {
         "SlackApp._run_continuation_turn_observed",
     ): (2, 0),
     (
+        "packages/adapters/slack/daimon/adapters/slack/direct_messages.py",
+        "_answerer.answer.standing",
+    ): (1, 0),
+    (
         "packages/adapters/slack/daimon/adapters/slack/watch_access.py",
         "require_watch_post_access",
     ): (1, 0),
@@ -1431,12 +1456,14 @@ _SITE_COUNTS = {
     (
         "packages/core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations.run",
-    ): (2, 0),
+    ): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): (3, 0),
-    ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (2, 0),
+    ("packages/core/daimon/core/continuity/watch_turn.py", "_require_one_toolset_each"): (1, 0),
+    ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "_nothing_may_leave"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "admit_cold_dm"): (1, 0),
+    ("packages/core/daimon/core/direct_messages.py", "require_dm_turn_grant"): (1, 0),
     ("packages/core/daimon/core/direct_messages.py", "start_cold_dm"): (1, 0),
     ("packages/core/daimon/core/door_comparison.py", "require_current_permission"): (1, 0),
     ("packages/core/daimon/core/door_comparison.py", "require_room_reader"): (2, 0),
@@ -1499,6 +1526,9 @@ _SITE_COUNTS = {
         "packages/core/daimon/core/turn/gemini_deployment.py",
         "GeminiPlan.read_counterpart.verify_native",
     ): (3, 0),
+    ("packages/core/daimon/core/turn/gemini_deployment.py", "_contained_check"): (2, 0),
+    ("packages/core/daimon/core/turn/contained_entrance.py", "contained_pair"): (2, 0),
+    ("packages/core/daimon/core/turn/prepare.py", "bind_session_impl._checked"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime"): (4, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime.read"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "build_gemini_runtime.transport"): (
@@ -1510,7 +1540,7 @@ _SITE_COUNTS = {
         "build_gemini_runtime.verify_storage",
     ): (2, 0),
     ("packages/core/daimon/core/turn/gemini_deployment.py", "load_gemini_deployment"): (3, 0),
-    ("packages/core/daimon/core/turn/gemini_prepare.py", "_prepare_gemini_turn"): (10, 0),
+    ("packages/core/daimon/core/turn/gemini_prepare.py", "_prepare_gemini_turn"): (11, 0),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "old_gemini_session"): (1, 0),
     ("packages/core/daimon/core/turn/gemini_prepare.py", "prepare_gemini_turn"): (2, 0),
     ("packages/core/daimon/core/turn/gemini_state.py", "_FlashAccounting.before_attempt"): (2, 0),

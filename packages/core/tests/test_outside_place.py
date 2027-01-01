@@ -10,11 +10,11 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.outside_place import identity_server_closure, place_github
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,7 +66,7 @@ async def test_a_place_and_a_person_give_the_rule_answer_in_every_mode(
     monkeypatch.setattr("daimon.core.outside_place.audience_mode", read_mode)
     monkeypatch.setattr("daimon.core.channel_audience.audience_mode", read_mode)
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g-5")
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=(INTERNAL,))
     )
     now = datetime.now(UTC)

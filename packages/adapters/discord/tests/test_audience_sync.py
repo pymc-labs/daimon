@@ -26,10 +26,11 @@ from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
 from daimon.core.discord_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.core.stores import audience_facts as store
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
+from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import set_provision_status
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -65,7 +66,7 @@ async def _setup(
     guild_id: int = fake.GUILD,
 ) -> None:
     await make_tenant(session, platform="discord", workspace_id=str(guild_id))
-    await set_access_policy(
+    await seed_access_policy(
         session,
         tenant_id=tenant_of(guild_id),
         policy=TenantAccessPolicy(internal_role_ids=internal, team_role_ids=team),
@@ -260,7 +261,7 @@ async def test_a_read_that_cannot_publish_leaves_no_newer_facts_standing(
         await set_provision_status(pooled, tenant_id=TENANT, archive=True)
     elif case == "no_internal_roles":
         async with pooled.begin() as session:
-            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+            await seed_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
     elif case != "missing_tenant":
         error = asyncio.CancelledError() if case == "cancelled" else SQLAlchemyError(case)
         _database_steps(
@@ -1094,7 +1095,7 @@ async def test_a_policy_save_between_the_compute_and_the_close_makes_the_close_w
 
     async def save_then_close(session: AsyncSession, **kwargs: Any) -> bool:
         async with pooled() as other:
-            await set_access_policy(
+            await seed_access_policy(
                 other,
                 tenant_id=TENANT,
                 policy=TenantAccessPolicy(
@@ -1433,7 +1434,7 @@ async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
             await session.execute(
                 text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id}
             )
-        await set_access_policy(
+        await seed_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(
@@ -1804,7 +1805,7 @@ async def test_a_policy_set_or_changed_after_startup_is_picked_up_within_one_tic
     assert world.server.reads["guild"] == 0, "no internal roles: no read"
     assert await _status(db_session_factory, clock) is None
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=TENANT,
         policy=TenantAccessPolicy(internal_role_ids=ROLES, team_role_ids=(str(fake.CORE),)),
@@ -1814,14 +1815,14 @@ async def test_a_policy_set_or_changed_after_startup_is_picked_up_within_one_tic
     assert await _fact(db_session_factory, clock, "2") == RoomFacts(True, False), "set"
 
     # The friend role stops being internal: the friend now counts as an outsider.
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=TENANT, policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE),))
     )
     await db_session.commit()
     await tick()
     assert (await _fact(db_session_factory, clock, "1")).contained, "the friend is an outsider"
 
-    await set_access_policy(
+    await seed_access_policy(
         db_session, tenant_id=TENANT, policy=TenantAccessPolicy(internal_role_ids=())
     )
     await db_session.commit()
@@ -1948,7 +1949,7 @@ async def test_role_lists_that_changed_before_the_publish_retire_the_facts(
     async def lock(*args: Any, **kwargs: Any) -> None:
         if not wrote[0]:
             wrote[0] = True
-            await set_access_policy(db_session, tenant_id=TENANT, policy=changed)
+            await seed_access_policy(db_session, tenant_id=TENANT, policy=changed)
             await db_session.commit()
         await real(*args, **kwargs)
 

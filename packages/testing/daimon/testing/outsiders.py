@@ -7,12 +7,13 @@ from datetime import UTC, datetime
 
 from daimon.core.access_policy import TenantAccessPolicy, tells_people_apart
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy, spaces_on
+from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_platform_principal
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +34,7 @@ async def hold_audience(
         keys.insert(0, "spaces")
         spaces = from_yaml_spaces({"north": {"member_roles": ["9003"]}})
         policy = TenantAccessPolicy.model_validate(spaces)
-    await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+    await seed_access_policy(session, tenant_id=tenant_id, policy=policy)
     for key in keys:
         await set_feature_value(
             session,

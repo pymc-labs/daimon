@@ -16,13 +16,13 @@ from daimon.adapters.mcp.tools._ctx import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import spend_allowances
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_outcomes import list_for_tenant
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_account, make_channel_budget, make_tenant
 from fastmcp.exceptions import ToolError
 from sqlalchemy import text
@@ -75,7 +75,7 @@ async def _member(
     account = await make_account(db_session, tenant=tenant)
     await set_role(db_session, account.id, role)
     if policy is not None:
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+        await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     return AuthIdentity(
         account_id=account.id, tenant_id=tenant.id, role=role, platform_user_id="u1"
@@ -302,7 +302,7 @@ async def test_admission_recheck_refuses_a_bound_key_once_its_pin_moves_away(
         auth, sessionmaker=db_session_factory, tool_name="start_turn", agent_names=_pinned_names
     )
     await recheck()
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=auth.tenant_id,
         policy=TenantAccessPolicy(agent_channel_pins={"acme-project": ("c-new",)}),

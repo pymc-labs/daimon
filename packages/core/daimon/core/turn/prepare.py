@@ -119,6 +119,7 @@ from daimon.core.turn.agent_notices import (
     missing_skills_notice,
 )
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
+from daimon.core.turn.contained_entrance import admitted_pair
 from daimon.core.turn.continuity_decision import ContinuityDecision
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -374,24 +375,32 @@ async def with_recorded(request: ProviderPreparationRequest) -> ProviderPreparat
     """`request` with what the conversation its host continues recorded
     (`Admission.recorded_identity`): its slot's binding, on the turn's own revision, provider
     and profile, in a thread or a DM alike. A new one (no reuse, a hand-over, another
-    backend) records nothing and takes the place's values. An agent's turn and its pin read
-    it in `prepare_source`, once its refusals have passed."""
+    backend) and a contained run record nothing and take the place's values. An agent's turn
+    and its pin read it in `prepare_source`, once its refusals have passed."""
     from daimon.core.skill_loading import recorded_identity
     from mux.contracts.ids import ThreadRef
     from mux.state.lease import Slot
+    from mux.state.store import CONTAINED_REF
 
     admission, revision = request.admission, request.admission.backend_revision
     recorded = None
-    if revision is not None and request.reuse_existing and request.transfer is None:
+    if (
+        revision is not None
+        and admission.contained is None
+        and request.reuse_existing
+        and request.transfer is None
+    ):
         store = request.deps.state_store or mux_state.PostgresStateStore(request.deps.sessionmaker)
         account = None if admission.shared_owner is not None else request.scope.account_id
         thread = ThreadRef(channel=revision.channel, thread_id=request.thread_id)
         binding = await store.get_binding(Slot(thread=thread, account_id=account))
-        if binding is not None and (
-            binding.config_revision,
-            binding.provider,
-            binding.profile,
-        ) == (revision.local, revision.backend, revision.profile):
+        # What a contained run recorded is its own: its host leaves that session too.
+        if (
+            binding is not None
+            and CONTAINED_REF not in binding.native_refs
+            and (binding.config_revision, binding.provider, binding.profile)
+            == (revision.local, revision.backend, revision.profile)
+        ):
             recorded = recorded_identity(binding.native_refs)
     return replace(request, admission=replace(admission, recorded_identity=recorded))
 
@@ -1630,6 +1639,10 @@ async def bind_session_impl(
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
 
     profile = _admitted_profile(admission)
+    contained = admitted_pair(admission, tenant_id) is not None
+    if contained:
+        # Made from its grant alone: nothing that the conversation recorded before is its own.
+        reuse_existing = False
     scope = admitted_session_scope(admission, tenant_id=tenant_id, session_id="preparation")
     request = ProviderPreparationRequest(
         deps,
@@ -1718,6 +1731,8 @@ async def bind_session_impl(
             result: PreparedTurn,
             runtimes: ScopedTurnRuntimes | None,
         ) -> PreparedTurn:
+            if contained and (result.runtime is None or result.runtime.contained is None):
+                raise AdmissionDenied(reason="backend_unsupported")
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.
             native_spec = (

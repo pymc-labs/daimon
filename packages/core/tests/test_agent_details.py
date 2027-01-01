@@ -35,10 +35,10 @@ from daimon.core.scope import (
     ResolvedConfig,
 )
 from daimon.core.stores import github_access, github_app_installations, scoped_config_write
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.stores.github_access import AskerNotKnown
 from daimon.core.stores.thread_agent_bindings import create_binding
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -460,7 +460,7 @@ async def test_load_agent_details_hides_an_isolated_channels_agent_from_a_member
         tenant_id=tenant.id,
         agent_name="local",
     )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(

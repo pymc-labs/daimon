@@ -67,14 +67,16 @@ CallWhere = Literal[
     "run",
     "own_run",
     "step",
+    "closed",
     "app",
     "own_app",
     "nowhere",
 ]
 """Where a connection is used: a private chat or a room (`hosted`, `hosted_room`: with an agent
 another provider runs, which changes nothing there), a routine's run (`own_run`: a private job's,
-with its proof), a workflow's test run or its Action, an agent step of a workflow's live run, a
-conversation with an agent asked from an app, or a person's own app."""
+with its proof), a workflow's test run or its Action, an agent step of a workflow's live run
+(`closed`: a contained one), a conversation with an agent asked from an app, or a
+person's own app."""
 ToolFit = Literal["runs", "prepared", "in_chat", "no"]
 """`prepared`: listed, for its inputs, though only the tools that prepare a change start it.
 `in_chat`: a change that is made only in a chat, never from an app."""
@@ -195,6 +197,8 @@ def _read_shown(door: DoorSettings, tool: str, *, private: bool, hosted: bool = 
 def tool_fit(door: DoorSettings, tool: str, where: CallWhere) -> ToolFit:
     """Whether a declared tool works where a connection is used."""
     kind, app = dict(door.tools).get(tool), where in ("app", "own_app")
+    if where == "closed":
+        return "runs" if tool in door.step_tools else "no"
     if kind is None or where == "nowhere" or (app and not door.personal_claims):
         return "no"
     use = door.from_apps.get(tool)

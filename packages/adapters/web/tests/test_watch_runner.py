@@ -26,7 +26,6 @@ from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.continuity.watch_reports import dispatch_watch_report
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import (
     TaskContinuationRow,
@@ -42,6 +41,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.errors import SessionBusyError, TurnNotStarted
 from daimon.core.turn.state import TurnState
 from daimon.core.web_identity import place_of, principal_of, thread_key
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.builders import file_meta
 from daimon.testing.hang_limit import HANG_LIMIT_S, hang_limit
 from daimon.testing.turn_router import AGENT_TEXT, ENV_ID, build_turn_router, turn_events
@@ -330,7 +330,7 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
         async with db_session_factory.begin() as db:
             if change == "role_needed":
                 policy = TenantAccessPolicy(invoker_role_ids=("9009",))
-                await set_access_policy(db, tenant_id=ws.tenant_id, policy=policy)
+                await seed_access_policy(db, tenant_id=ws.tenant_id, policy=policy)
             elif unreadable:
                 await make_unreadable(db, unreadable)
             elif change == "budget_used_up":
@@ -379,7 +379,7 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
     # Access is back and the person asks in the same chat, twice.
     provider.after_answer = None
     async with db_session_factory.begin() as db:
-        await set_access_policy(db, tenant_id=ws.tenant_id, policy=TenantAccessPolicy())
+        await seed_access_policy(db, tenant_id=ws.tenant_id, policy=TenantAccessPolicy())
     with monkeypatch.context() as quick:
         quick.setattr("daimon.core.output_delivery._POLL_DELAYS_S", (0.0, 0.0, 0.0))
         quick.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0.0)

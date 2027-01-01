@@ -1,4 +1,4 @@
-"""What a contained run's check holds, and what the turn's preparation asks of it."""
+"""What a contained run's check holds. `contained_entrance` has what every turn asks first."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from daimon.core.contained_run import ContainedGrant, RunIdentity
+from daimon.core.turn.mutation_gate import SharedGate
 from mux.drivers.gemini import BASE_AGENT, DispatchCheck
 from mux.errors import ContainmentRefused
 
@@ -47,6 +48,12 @@ class ContainedHold:
 
 class ContainedCheck(DispatchCheck, Protocol):
     """The provider driver's check of one contained run, as its preparation uses it."""
+
+    @property
+    def owner_gate(self) -> SharedGate:
+        """The gate on the run's owner; the turn's own gate asks this one too, so a send has
+        one answer about the owner."""
+        ...
 
     def verified(self, grant: ContainedGrant, agent: str) -> None:
         """Take the grant and its agent, once nothing about them is left to verify."""

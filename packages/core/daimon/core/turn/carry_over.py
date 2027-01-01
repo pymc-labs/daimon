@@ -51,7 +51,13 @@ from mux.drivers.anthropic import AnthropicManagedAgents
 from mux.errors import MuxError
 from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
-from mux.state.store import SESSION_REF, StateStore, is_released, previous_refs
+from mux.state.store import (
+    CONTAINED_REF,
+    SESSION_REF,
+    StateStore,
+    is_released,
+    previous_refs,
+)
 
 log = structlog.get_logger()
 
@@ -86,12 +92,15 @@ async def thread_predecessor(
     """The session this slot's next provider carries over, as its binding was.
 
     No `session` ref means there was one that can no longer be found. None when
-    the slot is bound (its host replaces it) or nothing came before.
+    the slot is bound (its host replaces it), nothing came before, or that session was
+    a contained run's.
     """
     released = await store.get_binding(slot, include_released=True)
     if released is not None and not is_released(released):
         return None
     refs = previous_refs(released) if released is not None else {}
+    if CONTAINED_REF in refs:
+        return None
     released_at = datetime.fromisoformat(refs["released_at"]) if "released_at" in refs else None
     to_managed_agents = request.admission.backend_revision is None or (
         request.admission.backend_revision.profile == MANAGED_AGENTS.profile_id

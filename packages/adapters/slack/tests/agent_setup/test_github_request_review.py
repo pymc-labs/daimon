@@ -295,9 +295,8 @@ async def test_review_requires_card_ts_and_live_admin(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["cancel", "approve"])
-async def test_ephemeral_requester_buttons_use_container_ts(
-    monkeypatch: pytest.MonkeyPatch, decision: str
+async def test_a_reposted_requester_card_binds_its_new_message(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request_id, tenant_id, account_id = (uuid.uuid4() for _ in range(3))
     request = SimpleNamespace(
@@ -312,35 +311,12 @@ async def test_ephemeral_requester_buttons_use_container_ts(
     )
     delivery = SimpleNamespace(message_id="123.456", dismissed_at=None)
     client = SimpleNamespace(chat_postEphemeral=AsyncMock(return_value={"message_ts": "123.789"}))
-    monkeypatch.setattr(module, "derive_tenant_uuid", lambda **_kw: tenant_id)
-    monkeypatch.setattr(module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(module, "lookup_request", AsyncMock(return_value=request))
-    monkeypatch.setattr(
-        module,
-        "find_platform_principal",
-        AsyncMock(return_value=SimpleNamespace(account_id=account_id)),
-    )
     monkeypatch.setattr(module, "get_delivery", AsyncMock(return_value=delivery))
-    monkeypatch.setattr(module, "resolve_is_platform_admin", AsyncMock(return_value=True))
-    monkeypatch.setattr(module, "cancel_request", AsyncMock(return_value=True))
-    monkeypatch.setattr(decisions, "approve_connected_request", AsyncMock(return_value=True))
     monkeypatch.setattr(module, "lock_delivery_slot", AsyncMock())
     record = AsyncMock(return_value=True)
     monkeypatch.setattr(module, "record_reposted_requester_card", record)
     runtime = SimpleNamespace(sessionmaker=_Sessions())
-    payload = {
-        "team": {"id": "T1"},
-        "user": {"id": "U1"},
-        "channel": {"id": "C1"},
-        "container": {"message_ts": "123.456"},
-        "actions": [{"action_id": "github_request__decision", "value": f"{request_id}:{decision}"}],
-    }
-    await module.handle_action(runtime, payload)  # type: ignore[arg-type]
-    if decision == "cancel":
-        module.cancel_request.assert_awaited_once()  # type: ignore[attr-defined]
-    else:
-        decisions.approve_connected_request.assert_awaited_once()  # type: ignore[attr-defined]
-        assert "✓ Added. Helper is continuing." in str(client.chat_postEphemeral.await_args.kwargs)
     # Re-posting the requester card replaces the bound timestamp.
     await module.update_requester_card(
         runtime,

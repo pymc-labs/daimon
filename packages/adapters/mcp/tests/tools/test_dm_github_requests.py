@@ -49,7 +49,6 @@ from daimon.core.github_request_decisions import approve_connected
 from daimon.core.integration_views import load_github_overview
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import github_access, github_app_installations, github_request_actions
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role, TaskContinuationRow, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
@@ -72,6 +71,7 @@ from daimon.core.stores.task_continuations import get_continuation, record_conti
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, delete_origin, get_active_origin
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import (
     make_account,
     make_agent_github_grant,
@@ -84,9 +84,11 @@ from daimon.testing.factories import (
 )
 from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent
+from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import SecretStr
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -197,8 +199,11 @@ async def _saved_with_card(dm: Dm, result: GitHubRequestResult, message_id: str 
     assert (delivery.message_id if delivery else None) == message_id
 
 
-def admin(dm: Dm) -> None:
+async def admin(dm: Dm) -> None:
+    """The asker is an admin, whom the turn they write in stores as one."""
     dm.auth = replace(dm.auth, is_admin=True, is_platform_admin=True)
+    async with dm.runtime.session_factory.begin() as session:
+        await set_role(session, dm.auth.account_id, Role.ADMIN)
 
 
 async def connect(dm: Dm, *, granted: bool = False) -> None:
@@ -341,7 +346,7 @@ async def test_on_admin_gets_approval_card_and_failed_post_fallback(
 ) -> None:
     dm = person_dm
     await _on_admin_wait(dm, room=room)
-    admin(dm)
+    await admin(dm)
     first = await dm.ask()
     assert first.status == "waiting"
     if room:
@@ -522,7 +527,7 @@ async def test_on_admin_wait_in_a_dm_asks_nobody(
 
 
 async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm) -> None:
-    admin(dm)
+    await admin(dm)
     result = await dm.ask()
     assert (result.status, result.message) == ("waiting", ""), "the card says it all"
     assert list(dm.cards) == ["9101"]
@@ -534,7 +539,7 @@ async def test_an_admin_gets_one_card_that_names_the_server_and_the_repo(dm: Dm)
 
 
 async def test_an_admin_whose_server_has_the_repo_can_add_it_at_once(dm: Dm) -> None:
-    admin(dm)
+    await admin(dm)
     await connect(dm)
     await dm.ask()
     assert dm.buttons() == {"Add repo": "approve", "Cancel request": "cancel"}
@@ -754,9 +759,41 @@ async def test_a_card_that_could_not_be_posted_is_not_promised(dm: Dm, chat: Any
     chat.member = 10007  # Maya left the server
     result = await dm.ask()
     assert result.message == f"I haven't asked an admin. {STEP}"
-    admin(dm)
+    await admin(dm)
     assert "couldn't show you the GitHub card" in (await dm.ask()).message
     assert dm.cards == {}
+
+
+@pytest.mark.parametrize("room", [False, True])
+async def test_an_admin_is_answered_when_the_reads_for_their_card_fail(
+    person_dm: Dm, chat: Any, room: bool
+) -> None:
+    """The database refuses one read, after the request is saved."""
+    dm = person_dm
+    if room:
+        await _on_admin_wait(dm, room=True)
+        chat.type = 11
+    await admin(dm)
+    engine = dm.runtime.session_factory.kw["bind"].sync_engine
+    failed: list[str] = []
+
+    def fails_once(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "FROM agent_github_grant_drafts" in statement and not failed:
+            failed.append(statement)
+            raise OperationalError(statement, {}, Exception("the connection is gone"))
+
+    event.listen(engine, "before_cursor_execute", fails_once)
+    try:
+        result = await dm.ask()
+    finally:
+        event.remove(engine, "before_cursor_execute", fails_once)
+    assert len(failed) == 1
+    assert (result.status, result.message) == (
+        "waiting",
+        "I couldn't show you the GitHub card. Run /github connect to add the repo.",
+    )
+    assert dm.cards == {}
+    await _saved_with_card(dm, result, None)
 
 
 async def test_a_person_who_must_link_github_gets_the_button_on_the_card(dm: Dm) -> None:
@@ -850,6 +887,7 @@ async def test_pairing_removed_during_last_request_lock_is_handled_after_admin_a
         tenant_id=dm.auth.tenant_id,
         request_id=first.request_id,
         account_id=admin_account.id,
+        agent="unknown",
     )
     async with dm.runtime.session_factory() as session:
         approved = await lookup_request(session, request_id=first.request_id)
@@ -1451,7 +1489,7 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
             chat.type = 11
             await session.execute(text("UPDATE turn_origins SET thread_id = '555'"))
         if pinned:
-            await set_access_policy(
+            await seed_access_policy(
                 session, tenant_id=dm.auth.tenant_id,
                 policy=TenantAccessPolicy(agent_rules={"Researcher": AgentRule(runs_in=("9",))}),
             )  # fmt: skip
@@ -1459,7 +1497,7 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
     assert first.request_id is not None
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     assert await request_status(dm, first.request_id) == "ready"
     # The turn the approval started asks again, which is a new request: the first is closed.
@@ -1486,27 +1524,31 @@ async def test_an_approved_request_goes_on_when_its_asker_signs_in(
 
 async def next_turn(dm: Dm) -> None:
     """The turn that asked is over, and another one runs in the same conversation."""
-    now = datetime.now(UTC)
     async with dm.runtime.session_factory.begin() as session:
-        place = await session.execute(
-            text("SELECT tenant_id, account_id, platform FROM turn_origins WHERE id = :id"),
-            {"id": dm.origin.id},
-        )
-        tenant_id, account_id, platform = place.one()
-        over = await get_active_origin(
-            session, origin_id=dm.origin.id, tenant_id=tenant_id, account_id=account_id,
-            platform=platform, now=now,
-        )  # fmt: skip
-        assert over is not None
-        await delete_origin(session, origin_id=over.id)
-        dm.origin = await create_origin(
-            session, tenant_id=over.tenant_id, account_id=over.account_id,
-            platform=over.platform, parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
-            responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
-            configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
-            expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
-            shared_channel=False, chat_session_id=over.chat_session_id,
-        )  # fmt: skip
+        await end_turn_and_begin_next(dm, session)
+
+
+async def end_turn_and_begin_next(dm: Dm, session: AsyncSession) -> None:
+    now = datetime.now(UTC)
+    place = await session.execute(
+        text("SELECT tenant_id, account_id, platform FROM turn_origins WHERE id = :id"),
+        {"id": dm.origin.id},
+    )
+    tenant_id, account_id, platform = place.one()
+    over = await get_active_origin(
+        session, origin_id=dm.origin.id, tenant_id=tenant_id, account_id=account_id,
+        platform=platform, now=now,
+    )  # fmt: skip
+    assert over is not None
+    await delete_origin(session, origin_id=over.id)
+    dm.origin = await create_origin(
+        session, tenant_id=over.tenant_id, account_id=over.account_id,
+        platform=over.platform, parent_channel_id=over.parent_channel_id, thread_id=over.thread_id,
+        responder_ma_agent_id=over.responder_ma_agent_id, responder_name=over.responder_name,
+        configuration_target_ma_agent_id=None, configuration_target_name=None, role=Role.USER,
+        expires_at=now + timedelta(minutes=10), now=now, sender_foreign=False,
+        shared_channel=False, chat_session_id=over.chat_session_id,
+    )  # fmt: skip
 
 
 WORK = "Fix the footer of the site"
@@ -1520,7 +1562,7 @@ async def approved(dm: Dm) -> uuid.UUID:
     assert asked.request_id is not None
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=asked.request_id, account_id=await make_admin(dm),
+        request_id=asked.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     return asked.request_id
 
@@ -1586,7 +1628,7 @@ async def test_an_approval_closes_the_request_and_queues_its_work_once(
         )  # fmt: skip
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=asked.request_id, account_id=await make_admin(dm),
+        request_id=asked.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     assert await request_status(dm, asked.request_id) == "ready"
     assert await queued_work(dm) == {asked.request_id: "pending"}
@@ -1635,7 +1677,7 @@ async def test_the_turn_that_asked_does_not_start_or_repeat_work_an_approval_que
             )  # fmt: skip
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
     cards = dict(dm.cards)
 
@@ -1662,6 +1704,50 @@ async def saved_work(dm: Dm) -> dict[uuid.UUID | None, tuple[str | None, str]]:
         return {turn: (work, status) for turn, work, status in rows}
 
 
+@pytest.mark.parametrize(
+    ("mode", "granted"),
+    [("off", False), ("off", True), ("on", False), ("on", True)],
+    ids=["off, asks", "off, has access", "on, asks", "on, has access"],
+)
+async def test_a_call_that_outlives_its_turn_leaves_the_newer_turns_request_alone(
+    person_dm: Dm, mode: str, granted: bool
+) -> None:
+    """The footer's call waits for a lock. Its turn ends, and the next one asks for the header."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    await connect(dm, granted=granted)
+    await maya_reaches(dm, 701, "write")
+    async with dm.runtime.session_factory.begin() as holder:
+        await holder.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"github-tenant-grants:{dm.auth.tenant_id}"},
+        )
+        late = asyncio.create_task(dm.ask())
+        try:
+            await until_waiting(dm, holder, late)
+            # The newer turn's call had the lock first.
+            await end_turn_and_begin_next(dm, holder)
+            await request_access(
+                holder, tenant_id=dm.auth.tenant_id, platform="discord",
+                requester_account_id=dm.auth.account_id, requester_platform_user_id="42",
+                parent_channel_id=dm.origin.parent_channel_id,
+                thread_id=dm.origin.thread_id, agent_id=_agent_id(dm),
+                ma_agent_id=dm.origin.responder_ma_agent_id, agent_name="Researcher",
+                repo_name=SITE, requested_work=HEADER, is_admin=False,
+                waits_for="person" if granted else None, turn_origin_id=dm.origin.id,
+            )  # fmt: skip
+        except BaseException:
+            late.cancel()
+            await asyncio.gather(late, return_exceptions=True)
+            raise
+    async with hang_limit("the call of the turn that ended"):
+        with pytest.raises(ToolError, match="^That reply has ended, so nothing was asked"):
+            await late
+    assert await saved_work(dm) == {dm.origin.id: (HEADER, "open")}
+    assert dm.cards == {} and await queued_work(dm) == {}
+
+
 @pytest.mark.parametrize("linked", [False, True], ids=["signed out", "signed in"])
 async def test_a_later_turns_other_work_in_the_repo_is_not_taken_for_a_repeat(
     person_dm: Dm, linked: bool
@@ -1675,7 +1761,7 @@ async def test_a_later_turns_other_work_in_the_repo_is_not_taken_for_a_repeat(
     await next_turn(dm)
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
 
     second = await dm.ask(work=HEADER)
@@ -1707,7 +1793,7 @@ async def test_a_request_that_a_later_turn_saved_again_is_that_turns_own(
     await connect_for(dm, agent="write")
     assert await approve_connected(
         dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-        request_id=first.request_id, account_id=await make_admin(dm),
+        request_id=first.request_id, account_id=await make_admin(dm), agent="unknown",
     )  # fmt: skip
 
     again = await dm.ask(work=HEADER)
@@ -1732,6 +1818,46 @@ async def granted_in_the_server(dm: Dm) -> uuid.UUID:
 
 async def scheduled_pass(dm: Dm) -> None:
     await resume_github_requests(dm.runtime.session_factory, dm.runtime.settings, None)
+
+
+async def other_repo_too(dm: Dm) -> None:
+    """The agent and Maya get write in a second repo of the same GitHub account."""
+    async with dm.runtime.session_factory.begin() as session:
+        await github_app_installations.upsert(
+            session, installation_id=701, account_login="acme", repo_full_names=[SITE, "acme/other"]
+        )
+        await make_tenant_github_repo(
+            session, tenant_id=dm.auth.tenant_id, repo_id=702, full_name="acme/other",
+            installation_id=701,
+        )  # fmt: skip
+        await make_agent_github_grant(
+            session, tenant_id=dm.auth.tenant_id, agent_id=_agent_id(dm), repo_id=702
+        )
+    await maya_reaches(dm, 702, "write")
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize("pass_first", [True, False], ids=["the pass first", "the call first"])
+async def test_two_repos_granted_during_a_turn_start_its_saved_work_once(
+    person_dm: Dm, mode: str, pass_first: bool
+) -> None:
+    """Maya's change needs two repos. An admin gives the agent both in the server."""
+    dm = person_dm
+    await link(dm)
+    await set_mode(dm, mode)
+    assert (await dm.ask(work=WORK)).status in ("waiting", "no_admin")
+    await granted_in_the_server(dm)
+    await maya_reaches(dm, 701, "write")
+    await other_repo_too(dm)
+    if pass_first:
+        await scheduled_pass(dm)
+
+    second = await dm.ask(repo="acme/other", work=HEADER)
+
+    assert second.status == "ready"
+    await scheduled_pass(dm)
+    assert await saved_work(dm) == {dm.origin.id: (WORK, "ready")}
+    assert await run_queue(dm) == [WORK] and await run_queue(dm) == []
 
 
 async def set_mode(dm: Dm, mode: str) -> None:
@@ -1938,7 +2064,7 @@ async def test_only_a_message_after_the_approval_replaces_the_approved_work(
         approving = asyncio.create_task(
             approve_connected(
                 dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-                request_id=asked.request_id, account_id=admin_id,
+                request_id=asked.request_id, account_id=admin_id, agent="unknown",
             )
         )  # fmt: skip
         try:
@@ -2146,7 +2272,7 @@ async def test_a_request_that_the_release_before_queued_is_finished(
     elif met_by == "approval":
         assert not await approve_connected(
             dm.runtime.session_factory, tenant_id=dm.auth.tenant_id,
-            request_id=first.request_id, account_id=admin_id,
+            request_id=first.request_id, account_id=admin_id, agent="unknown",
         )  # fmt: skip
     else:
         async with dm.runtime.session_factory.begin() as session:

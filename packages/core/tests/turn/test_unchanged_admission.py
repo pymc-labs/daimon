@@ -20,7 +20,6 @@ from daimon.core import direct_messages, provider_routine
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import ChatCaller, _admit_as
 from daimon.core.audience_facts import RoomFacts
-from daimon.core.contained_run import ContainedRun
 from daimon.core.direct_messages import (
     admit_cold_dm,
     run_channel_timer,
@@ -34,7 +33,7 @@ from daimon.core.provider_routine import admit_provider_routine
 from daimon.core.routine_hold import routine_hold
 from daimon.core.rule_views import routine_origin
 from daimon.core.scope import HelperTarget
-from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.shared_channels import mark_channel_shared
@@ -57,6 +56,7 @@ from daimon.core.turn.prepare import (
     bind_session_impl,
 )
 from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.testing.access_policy import seed_access_policy
 from mux.contracts.ids import ResourceRef
 from mux.state.memory import MemoryStateStore
 
@@ -330,7 +330,7 @@ async def _room(db_session, ask: _Ask, room: Room, roles: tuple[str, ...]) -> _A
             source="platform",
         )
     policy = TenantAccessPolicy(internal_role_ids=(TEAM,), **POLICIES.get(room, {}))
-    await set_access_policy(db_session, tenant_id=ask.tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=ask.tenant.id, policy=policy)
     await db_session.commit()
     # Last: a change of the rules retires the facts, and a turn then waits for new ones.
     if room in ("contained", "narrow", "team"):
@@ -453,11 +453,7 @@ async def test_an_unchanged_private_turn_is_never_told_to_wait(
 async def test_an_outsider_in_a_team_room_runs_held_on_a_hosted_provider(
     db_session, ask, provider_keys, monkeypatch, entry
 ):
-    """These entry points ask for no role at admission, so only the re-decision holds the person.
-    What the admission narrows the turn to stays."""
+    """These entry points ask for no role at admission, so only the re-decision holds the person."""
     ask = await _room(db_session, ask, "team", ("42",))
-    narrowed = ContainedRun("private_job", frozenset({"list_routines"}), frozenset(), (), ())
-    admission = replace(await IN_ROOM[entry](ask), contained=narrowed)
-    current, _ = await _prepared(ask, admission, monkeypatch)
+    current, _ = await _prepared(ask, await IN_ROOM[entry](ask), monkeypatch)
     assert current.hold is not None and current.hold.client
-    assert current.contained == narrowed

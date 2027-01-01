@@ -38,12 +38,12 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_owners import set_owner
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.mcp_tokens import get_mcp_token, list_mcp_tokens
 from daimon.core.stores.security_audit import list_events
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.slack_notices import shown_text
@@ -219,7 +219,7 @@ async def test_coding_tools_click_by_a_member_refuses_and_mints_nothing(
             actor_user_id="owner",
             is_platform_admin=True,
         )
-    await set_access_policy(
+    await seed_access_policy(
         db_session,
         tenant_id=tenant.id,
         policy=TenantAccessPolicy(sealed_channel_ids=(_CHANNEL_ID,)),
@@ -456,7 +456,7 @@ async def test_coding_tools_click_binds_a_token_minted_in_a_sealed_or_pinned_cha
     bound: str | None,
 ) -> None:
     tenant = await make_tenant(db_session, platform="slack", workspace_id=_TEAM_ID)
-    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    await seed_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     await db_session.commit()
     runtime = _build_runtime(db_session_factory, tenant_id=tenant.id)
 
