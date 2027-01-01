@@ -291,6 +291,12 @@ async def test_spend_reads_match_the_ledger(sessions):
     )
     usage = observation(searches=5, model="gemini-3.8-flash", observed_at=at)
     assert await record(sessions, usage, rate)
+    # The read prices a row on the day it was stored, so fix that day.
+    async with sessions() as session, session.begin():
+        await session.execute(
+            text("UPDATE usage_events SET occurred_at = :at WHERE event_id = :id"),
+            {"at": at, "id": usage.id},
+        )
     async with sessions() as session:
         spend = await usage_events.cost_for_tenant_since(
             session, tenant_id=TENANT, since=at - timedelta(days=1)
