@@ -5,13 +5,15 @@ from __future__ import annotations
 import ast
 import asyncio
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable, MutableMapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from anthropic import InternalServerError
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_editing, agent_lifecycle, agent_ownership
 from daimon.core._models import ThreadModelConsent
@@ -47,9 +49,15 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     set_access_policy,
 )
-from daimon.core.stores.agent_avatars import get_avatar_by_token, get_or_create_avatar
+from daimon.core.stores.agent_avatars import (
+    AvatarRow,
+    get_agent_avatar,
+    get_avatar_by_token,
+    get_or_create_avatar,
+)
 from daimon.core.stores.agent_memory_stores import get_memory_store_id, insert_memory_store
 from daimon.core.stores.agent_owners import owner_of
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -70,6 +78,7 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
+from structlog.testing import capture_logs
 
 
 async def test_archive_best_effort_happy_path(
@@ -155,12 +164,15 @@ async def _archive_with_fake_provider(
     tenant_id: uuid.UUID,
     name: str,
     agent: BetaManagedAgentsAgent,
+    active: list[BetaManagedAgentsAgent] | None = None,
 ) -> None:
+    """`active` holds the provider's live agents; a test may add one while this runs."""
+    listed = [agent] if active is None else active
     archive = make_archive_agent_handler(name=agent.name)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/v1/agents":
-            return list_response([agent.model_dump(mode="json")])
+            return list_response([each.model_dump(mode="json") for each in listed])
         return archive(request)
 
     async with build_fake_anthropic(respond) as client:
@@ -456,7 +468,6 @@ async def test_agent_rule_refuses_when_its_agent_is_archived_while_waiting(
 async def test_archive_cleanup_waits_for_name_reuse(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
     requested_name: str,
     reused_name: str,
 ) -> None:
@@ -481,11 +492,6 @@ async def test_archive_cleanup_waits_for_name_reuse(
         else ma_agent(id="ag_replacement", name=reused_name, tenant_id=tenant.id)
     )
     active: list[BetaManagedAgentsAgent] = [archived]
-
-    async def list_active(*_args: object, **_kwargs: object) -> list[BetaManagedAgentsAgent]:
-        return list(active)
-
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", list_active)
     rules = {
         name: AgentRule(runs_in=("c1",))
         for name in (requested_name, "provider-name", "config-name")
@@ -513,7 +519,7 @@ async def test_archive_cleanup_waits_for_name_reuse(
     ):
         cleanup = tasks.create_task(
             _archive_with_fake_provider(
-                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived, active=active
             )
         )
         await _wait_for_name_lock(sessions, tenant.id, reused_name, cleanup)
@@ -558,11 +564,10 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
     tenant = await make_tenant(db_session)
     scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
-    listing = AsyncMock(side_effect=[RuntimeError("agent list unavailable"), [agent]])
+    provider = _Provider(agent, failing_lists={1})
+    client = build_fake_anthropic(provider.respond)
     archive = AsyncMock()
     memory = AsyncMock()
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", listing)
     monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
 
@@ -576,9 +581,10 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
             scope=resource_scope(tenant_id=str(tenant.id)),
         )
 
-    with pytest.raises(RuntimeError, match="agent list unavailable"):
+    with pytest.raises(InternalServerError, match="agent list unavailable"):
         await try_archive()
 
+    assert provider.calls == [_LISTED]
     archive.assert_not_awaited()
     memory.assert_not_awaited()
     async with sessions() as session:
@@ -586,6 +592,7 @@ async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
         assert "doomed" in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
 
     await try_archive()
+    assert provider.calls == [_LISTED] * 3, "the retry lists before and after the archive"
     archive.assert_awaited_once()
     memory.assert_awaited_once()
     async with sessions() as session:
@@ -746,11 +753,11 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
             await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name="doomed")
         creator_done.set()
 
-    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", AsyncMock(return_value=[agent]))
     monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
     monkeypatch.setattr(agent_lifecycle, "_clear_references", cleanup)
     monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
-    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    provider = _Provider(agent)
+    client = build_fake_anthropic(provider.respond)
     try:
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
             tasks.create_task(
@@ -766,13 +773,16 @@ async def test_creator_waits_for_archive_and_reference_cleanup(
             await archive_started.wait()
             creator = tasks.create_task(create())
             await _wait_for_name_lock(observers, tenant.id, "doomed", creator)
+            assert provider.calls == [_LISTED], "one list before the archive"
             release_archive.set()
             await cleanup_started.wait()
+            assert provider.calls == [_LISTED, _LISTED], "one between the archive and the cleanup"
             assert not creator.done()
             release_cleanup.set()
     finally:
         await engine.dispose()
 
+    assert provider.calls == [_LISTED, _LISTED], "nothing else"
     async with observers() as session:
         replacement_pick = await get_scope(session, scope=channel)
         assert replacement_pick is not None and replacement_pick.agent_name == "doomed"
@@ -815,7 +825,7 @@ async def test_archive_refuses_when_the_target_changed_before_taking_the_lock(
 
 
 async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(
-    db_session: AsyncSession, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
@@ -830,10 +840,9 @@ async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(
         ),
     )
     await db_session.commit()
-    monkeypatch.setattr(
-        agent_lifecycle, "list_agents_by_tenant", AsyncMock(return_value=[archived, live])
+    await _archive_with_fake_provider(
+        sessions, tenant_id=tenant.id, name="Helper", agent=archived, active=[archived, live]
     )
-    await _archive_with_fake_provider(sessions, tenant_id=tenant.id, name="Helper", agent=archived)
     async with sessions() as session:
         assert (
             await get_avatar_by_token(session, token=avatar.token, sha12=avatar.sha256[:12])
@@ -844,16 +853,57 @@ async def test_archive_keeps_a_replacement_avatar_with_the_same_normalised_name(
         }
 
 
-class _Provider:
-    """Anthropic's live agent list and archive, with every request it was sent."""
+def _unavailable() -> httpx.Response:
+    return httpx.Response(
+        500,
+        headers={"x-should-retry": "false"},  # no backoff in a test
+        json={
+            "type": "error",
+            "error": {"type": "api_error", "message": "agent list unavailable"},
+        },
+    )
 
-    def __init__(self, *agents: BetaManagedAgentsAgent) -> None:
+
+def _malformed() -> httpx.Response:
+    """Synthetic: a success cut short."""
+    return httpx.Response(200, headers={"content-type": "application/json"}, content=b'{"data": [')
+
+
+def _html() -> httpx.Response:
+    """Synthetic, as a proxy may answer."""
+    return httpx.Response(200, headers={"content-type": "text/html"}, content=b"<html></html>")
+
+
+def _null() -> httpx.Response:
+    """Synthetic."""
+    return httpx.Response(200, headers={"content-type": "application/json"}, content=b"null")
+
+
+def _empty() -> httpx.Response:
+    """Synthetic."""
+    return httpx.Response(200, headers={"content-type": "application/json"}, content=b"{}")
+
+
+class _Provider:
+    """Anthropic's live agent list and archive, with every request it was sent.
+    `failing_lists` counts from one; those lists answer with `failure`."""
+
+    def __init__(
+        self,
+        *agents: BetaManagedAgentsAgent,
+        failing_lists: Collection[int] = (),
+        failure: Callable[[], httpx.Response] = _unavailable,
+    ) -> None:
         self.agents = agents
+        self.failing_lists = failing_lists
+        self.failure = failure
         self.calls: list[tuple[str, str]] = []
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         self.calls.append((request.method, request.url.path))
         if request.method == "GET" and request.url.path == "/v1/agents":
+            if self.calls.count(_LISTED) in self.failing_lists:
+                return self.failure()
             return list_response(
                 [a.model_dump(mode="json") for a in self.agents if a.id not in self.archived]
             )
@@ -913,6 +963,76 @@ def _namesakes(tenant_id: uuid.UUID) -> tuple[BetaManagedAgentsAgent, BetaManage
         for id_, year in (("ag_old", 2025), ("ag_new", 2026))
     )
     return old, new
+
+
+@dataclass(frozen=True)
+class _Left:
+    rule: AgentRule | None
+    default: str | None
+    avatar: bool
+    old_key_works: bool
+    new_key_works: bool
+
+
+@dataclass(frozen=True)
+class _Held:
+    """What the name `support` has: a rule, channel c1 and an avatar; and a key of each of the
+    two agents `_namesakes` makes."""
+
+    tenant_id: uuid.UUID
+    avatar: AvatarRow
+    old_key: uuid.UUID
+    new_key: uuid.UUID
+
+    async def left(self, sessions: async_sessionmaker[AsyncSession]) -> _Left:
+        async with sessions() as s:
+            policy = await load_access_policy(s, tenant_id=self.tenant_id)
+            room = await get_scope(
+                s, scope=ChannelScopeRef(tenant_id=self.tenant_id, channel_id="c1")
+            )
+            avatar = await get_agent_avatar(s, tenant_id=self.tenant_id, agent_name="support")
+            old, new = [await get_mcp_token(s, jti=jti) for jti in (self.old_key, self.new_key)]
+        assert old is not None and new is not None
+        if avatar is not None:
+            kept = (self.avatar.token, self.avatar.sha256)
+            assert (avatar.token, avatar.sha256) == kept, "not another image"
+        return _Left(
+            rule=policy.agent_rules.get("support"),
+            default=None if room is None else room.agent_name,
+            avatar=avatar is not None,
+            old_key_works=old.revoked_at is None,
+            new_key_works=new.revoked_at is None,
+        )
+
+
+async def _hold_name(session: AsyncSession, tenant: TenantRow) -> _Held:
+    account = await make_account(session, tenant=tenant)
+    await set_fields(
+        session,
+        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="c1"),
+        tenant_id=tenant.id,
+        agent_name="support",
+    )
+    policy = await load_access_policy(session, tenant_id=tenant.id)
+    rules = {"support": AgentRule(runs_in=("c1",))}
+    await set_access_policy(
+        session, tenant_id=tenant.id, policy=policy.model_copy(update={"agent_rules": rules})
+    )
+    avatar = await get_or_create_avatar(session, tenant_id=tenant.id, agent_name="support")
+    keys = {"ag_old": uuid.uuid4(), "ag_new": uuid.uuid4()}
+    for agent_id, jti in keys.items():
+        await create_mcp_token_row(
+            session,
+            jti=jti,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=str(derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)),
+            label=None,
+            created_at=datetime.now(UTC),
+            purpose="coding",
+        )
+    await session.commit()
+    return _Held(tenant.id, avatar, keys["ag_old"], keys["ag_new"])
 
 
 @pytest.mark.parametrize(
@@ -1036,6 +1156,7 @@ async def test_an_agent_that_answers_no_space_is_archived_right_after_the_lookup
     assert provider.calls == [
         *[_LISTED] * (1 + looked_up.count("list")),
         ("POST", "/v1/agents/ag_support/archive"),
+        _LISTED,  # which names are still used
     ]
     async with db_session_factory() as s:
         assert await get_scope(s, scope=room) is None, "its channel falls back"
@@ -1072,11 +1193,12 @@ async def test_an_archive_is_decided_on_the_lookup_and_not_on_the_first_listing(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], newer: str
 ) -> None:
     """A newer namesake that is gone by the lookup leaves the older one answering, so it
-    stays; one made by then answers instead, so the older one may go."""
+    stays; one made by then answers instead, so the older one may go, and the newer one keeps
+    what the name had."""
     tenant = await make_tenant(db_session)
     await save_space_agents(db_session, tenant_id=tenant.id, agents={"Acme": "support"})
-    await db_session.commit()
     old, new = _namesakes(tenant.id)
+    held = await _hold_name(db_session, tenant)
 
     class Changing(_Provider):
         def respond(self, request: httpx.Request) -> httpx.Response:
@@ -1093,6 +1215,141 @@ async def test_an_archive_is_decided_on_the_lookup_and_not_on_the_first_listing(
     else:
         await archive
         assert provider.archived == ["ag_old"]
+    assert await held.left(db_session_factory) == _Left(
+        rule=AgentRule(runs_in=("c1",)),
+        default="support",
+        avatar=True,
+        old_key_works=newer == "gone",
+        new_key_works=True,
+    )
+
+
+class _ListFailsAfterArchive(_Provider):
+    """The list after the archive can fail; `made` appears while the archive runs."""
+
+    def __init__(
+        self,
+        *agents: BetaManagedAgentsAgent,
+        made: tuple[BetaManagedAgentsAgent, ...] = (),
+        failure: Callable[[], httpx.Response] | None = _unavailable,
+    ) -> None:
+        if failure is None:
+            super().__init__(*agents)
+        else:
+            super().__init__(*agents, failing_lists={2}, failure=failure)
+        self.made = made
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            self.agents = (*self.agents, *self.made)
+        return super().respond(request)
+
+
+_NAME_KEPT = _Left(
+    rule=AgentRule(runs_in=("c1",)),
+    default="support",
+    avatar=True,
+    old_key_works=False,
+    new_key_works=True,
+)
+_NAME_CLEARED = _Left(
+    rule=None, default=None, avatar=False, old_key_works=False, new_key_works=True
+)
+
+
+def _warned(logs: Sequence[MutableMapping[str, object]]) -> list[tuple[object, ...]]:
+    said = ("event", "tenant_id", "ma_agent_id", "agent_names", "decided_from")
+    return [tuple(log.get(k) for k in said) for log in logs if log["log_level"] == "warning"]
+
+
+def _list_failed(tenant_id: uuid.UUID) -> tuple[object, ...]:
+    return (
+        "agent_ownership.list_after_archive_failed",
+        str(tenant_id),
+        "ag_old",
+        ("support",),
+        "the listing before the archive",
+    )
+
+
+@pytest.mark.parametrize(
+    ("namesake", "failure", "left"),
+    [
+        ("made during the archive", None, _NAME_KEPT),
+        ("none", None, _NAME_CLEARED),
+        ("none", _unavailable, _NAME_CLEARED),
+        ("none", _malformed, _NAME_CLEARED),
+        ("there before", _unavailable, _NAME_KEPT),
+        ("there before", _malformed, _NAME_KEPT),
+        ("there before", _html, _NAME_KEPT),
+        ("there before", _null, _NAME_KEPT),
+    ],
+)
+async def test_an_archive_clears_a_name_only_when_no_other_agent_uses_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    namesake: str,
+    failure: Callable[[], httpx.Response] | None,
+    left: _Left,
+) -> None:
+    """No Space is saved. The names still used are listed once the archive is done; when that
+    list fails, the one before the archive decides and the archive stands."""
+    tenant = await make_tenant(db_session)
+    old, new = _namesakes(tenant.id)
+    held = await _hold_name(db_session, tenant)
+    provider = _ListFailsAfterArchive(
+        *((old, new) if namesake == "there before" else (old,)),
+        made=(new,) if namesake == "made during the archive" else (),
+        failure=failure,
+    )
+
+    with capture_logs() as logs:
+        await _archive(db_session_factory, provider, tenant_id=tenant.id, name="support", agent=old)
+
+    assert await held.left(db_session_factory) == left
+    assert _warned(logs) == ([] if failure is None else [_list_failed(tenant.id)])
+    assert provider.calls == [_LISTED, ("POST", "/v1/agents/ag_old/archive"), _LISTED]
+
+
+async def test_known_limit_an_empty_answer_after_the_archive_is_believed(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Not wanted, only accepted: `{}` reads as a list with no agents, so it is no failure and
+    the name is cleared although another agent has it."""
+    tenant = await make_tenant(db_session)
+    old, new = _namesakes(tenant.id)
+    held = await _hold_name(db_session, tenant)
+    provider = _ListFailsAfterArchive(old, new, failure=_empty)
+
+    with capture_logs() as logs:
+        await _archive(db_session_factory, provider, tenant_id=tenant.id, name="support", agent=old)
+
+    assert await held.left(db_session_factory) == _NAME_CLEARED
+    assert _warned(logs) == []
+    assert provider.calls == [_LISTED, ("POST", "/v1/agents/ag_old/archive"), _LISTED]
+
+
+async def test_known_limit_a_namesake_made_during_an_archive_loses_its_rule_if_the_list_fails(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Not wanted, only accepted: nothing then shows that the newer agent exists. Keeping
+    every name when the listing fails could leave a channel pointing at an archived agent when
+    no replacement exists."""
+    tenant = await make_tenant(db_session)
+    old, new = _namesakes(tenant.id)
+    held = await _hold_name(db_session, tenant)
+
+    with capture_logs() as logs:
+        await _archive(
+            db_session_factory,
+            _ListFailsAfterArchive(old, made=(new,)),
+            tenant_id=tenant.id,
+            name="support",
+            agent=old,
+        )
+
+    assert _warned(logs) == [_list_failed(tenant.id)]
+    assert await held.left(db_session_factory) == _NAME_CLEARED
 
 
 async def test_a_daimon_records_archive_waits_for_its_store_after_the_lookup(
