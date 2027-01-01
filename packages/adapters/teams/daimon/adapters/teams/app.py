@@ -20,11 +20,21 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from datetime import UTC, datetime
-from typing import Any, NamedTuple
+from typing import Any, Concatenate, Literal, NamedTuple, TypedDict
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import anthropic
 import structlog
@@ -36,12 +46,14 @@ from daimon.adapters.teams.admissions import (
     NOT_HELD,
     RECLAIM_INTERVAL_S,
     TeamsAdmissions,
+    body,
     too_old_to_replay,
 )
 from daimon.adapters.teams.attachments import (
     BotToken,
     PreparedAttachments,
     prepare_attachments,
+    readable_until,
 )
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
@@ -83,18 +95,42 @@ from daimon.adapters.teams.installations import TeamInstalls
 from daimon.adapters.teams.lifecycle import (
     SEND_TIMEOUT_S,
     TEAMS_SEND_ERRORS,
+    HandlerRevoked,
     TeamsSender,
     TeamsTurnLifecycle,
     TimedSender,
     retry_hint,
     send_error_details,
+    sending_while,
 )
 from daimon.adapters.teams.member_sync import TeamMembers
+from daimon.adapters.teams.message_lifecycle import (
+    CALL_S,
+    MAY_POST_S,
+    Arrival,
+    FormRows,
+    Grip,
+    GripBatch,
+    HandlerSender,
+    HandOver,
+    Place,
+    StartRefused,
+    TeamsMessages,
+    entered,
+    new_grip,
+)
 from daimon.adapters.teams.names import remember_inbound
 from daimon.adapters.teams.output_delivery import TeamsOutputDelivery
 from daimon.adapters.teams.participation import TeamsParticipation
 from daimon.adapters.teams.personal_chat import chat_groups, route_personal_chat
-from daimon.adapters.teams.private_replies import SENDER_ONLY, PrivateReplies, reply_privately
+from daimon.adapters.teams.private_replies import (
+    SENDER_ONLY,
+    PrivateReplies,
+    SendGuard,
+    reply_privately,
+    tell_sender_only,
+    unsupported,
+)
 from daimon.adapters.teams.provider_actions import TeamsProviderActions
 from daimon.adapters.teams.provisioning import provision_configured_tenant
 from daimon.adapters.teams.reactions import React, TeamsReactions
@@ -137,7 +173,12 @@ from daimon.core.dm_debounce import DmBurst, DmBursts, debounce_seconds
 from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import FULL_HISTORY, HistoryDepth
-from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
+from daimon.core.features.snapshot import (
+    FeaturePlace,
+    may_turn_on,
+    place_feature,
+    place_feature_or_none,
+)
 from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
@@ -156,7 +197,9 @@ from daimon.core.stores.domain import (
     TeamsChannelSubscriptionRow,
     TurnCardIntentRow,
 )
+from daimon.core.stores.message_endings import Key, decide_at_card
 from daimon.core.stores.teams_installations import list_teams_installations
+from daimon.core.stores.teams_message_admissions import TEAMS_MESSAGES, Claim
 from daimon.core.stores.tenants import get_tenant, get_turn_cap
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
@@ -169,7 +212,7 @@ from daimon.core.stores.turn_card_intents import (
 )
 from daimon.core.stores.worker_ownership import OWNER_REVIVAL_LIMIT_S
 from daimon.core.teams_graph import GraphMessage
-from daimon.core.teams_threads import conversation_of
+from daimon.core.teams_threads import conversation_of, is_personal_chat
 from daimon.core.turn import turn_deadline
 from daimon.core.turn.admission import (
     Admission,
@@ -186,9 +229,17 @@ from daimon.core.turn.errors import (
     SessionPreparationFailed,
     TurnNotStarted,
 )
+from daimon.core.turn.finalizers import finalize
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.message_endings import CloseAborted, MessagePass, end, start_live_failure
+from daimon.core.turn.message_queue import Lease, MessageQueue
 from daimon.core.turn.mutation_gate import send_prefix
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
+from daimon.core.turn.notices import (
+    FAILED_NOTICE,
+    UNSURE_NOTICE,
+    RefusalNouns,
+    admission_refusal_text,
+)
 from daimon.core.turn.outcomes import finish_with_error, observe_turn, record_refusal
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn, bind_session
 from daimon.core.turn.protection import ProtectionState, protection_state
@@ -201,7 +252,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
-from daimon.core.turn.steering import Attached, Load
+from daimon.core.turn.steering import Attached, Load, Reply
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -235,6 +286,7 @@ from microsoft_teams.api import (
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
 from mux.errors import MuxError, ProviderError, ScopeViolation
+from sqlalchemy import false
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -251,6 +303,24 @@ DRAIN_GRACE_S = 60.0
 # The controls card waits this long at most for the output sweep it goes below.
 CONTROLS_WAIT_S = 30.0
 _RECOVERY_MAX_RETRY_DELAY_S = 30.0
+# With `teams_message_lifecycle`. How often the pass looks for messages nobody finishes, and
+# how long one row may take before the round goes on to the next.
+PASS_INTERVAL_S = 30.0
+_PASS_ROW_S = 10.0
+# A live notice, with its fresh reads of the permission. A holding notice has less: several
+# chats wait for theirs in the queue's 3 s.
+_NOTICE_S = 10.0
+_HOLD_NOTICE_S = 2.5
+# All the files of a follow-up, found and read before it is offered to the running reply. Past
+# it the message waits for its own turn.
+OFFER_LOAD_S = 30.0
+# How long a replay waits for those before it in its chat and for the boot sweep.
+_REPLAY_WAIT_S = 60.0
+# A writer's stop after its turns' minute, inside the container's 90 s (`docs/teams.md`).
+CANCEL_JOIN_S = 2.0
+QUEUE_CLOSE_S = 3.0
+PASS_CLOSE_S = 6.0
+REACTIONS_CLOSE_S = 1.0
 _FAILED = "Sorry, something went wrong handling that. Please try again."
 # Daimon's own short-lived contention (an admin's settings write held the policy fence
 # past the wait): nothing is wrong, and the same message works in a moment.
@@ -408,6 +478,39 @@ def _compose(items: list[TeamsInbound]) -> TeamsInbound:
     )
 
 
+def _arrivals_by_author(queued: list[Arrival]) -> list[list[Arrival]]:
+    return group_by_author(
+        queued,
+        lambda item: item.inbound.user_id,
+        separate=lambda item: item.inbound.handover_agent_id is not None,
+    )
+
+
+def _asks(inbound: TeamsInbound) -> bool:
+    """Whether a message's words are stored: it is addressed, or may be by a typed name."""
+    return not inbound.unprompted or inbound.by_name
+
+
+class _Grips(TypedDict, total=False):
+    grip: Grip
+
+
+def _kept(grip: Grip | None) -> _Grips:
+    """A row's grip to pass on; nothing at all on the path without one."""
+    return {} if grip is None else {"grip": grip}
+
+
+class _LeftToTheSweep(Exception):
+    """This process may not start the work of a card that is up: the next one closes it."""
+
+
+class _LostAtCard(Exception):
+    """Some of a composed turn's messages are no longer this process's: no card goes up."""
+
+    def __init__(self, keys: Collection[Key]) -> None:
+        self.keys = set(keys)
+
+
 def _admission_refusal(
     err: MissingTurnConfigError | MAResolverMissError | AdmissionDenied,
     tenant_id: uuid.UUID,
@@ -464,8 +567,27 @@ async def _retire_intent(
         await retire_turn_card_intent(session, id=intent_id, expected_message_id=message_id)
 
 
+def _awaited_at_stop[**P](
+    handler: Callable[Concatenate[TeamsApp, P], Coroutine[Any, Any, None]],
+) -> Callable[Concatenate[TeamsApp, P], Coroutine[Any, Any, None]]:
+    """A request's handler that a writer's stop waits for, from its first step."""
+
+    @functools.wraps(handler)
+    async def run(self: TeamsApp, *args: P.args, **kwargs: P.kwargs) -> None:
+        with self.awaited_at_stop():
+            await handler(self, *args, **kwargs)
+
+    return run
+
+
 class TeamsApp:
-    """Handlers the SDK app routes to, plus the turn state they share."""
+    """Handlers the SDK app routes to, plus the turn state they share.
+
+    With `teams_message_lifecycle` on (`_writes`), a message of a channel or group chat is a
+    *row*: its admission row records how it ended, and the shared queue and pass
+    (`message_lifecycle`) own it between the steps here. A `Grip` marks that path. Personal
+    chats, and every message with the setting off, take the other one.
+    """
 
     def __init__(
         self,
@@ -500,7 +622,35 @@ class TeamsApp:
         self._tenant_id = derive_tenant_uuid(platform="teams", workspace_id=teams.tenant_id)
         # With Graph subscriptions, a channel send refused as not in the roster drops the
         # channel: a lost removal event would otherwise keep its subscription alive.
-        self._sender = TimedSender(subscriptions.watch(sender) if subscriptions else sender)
+        timed = TimedSender(subscriptions.watch(sender) if subscriptions else sender)
+        # `teams_message_lifecycle`, read once at the start.
+        self._writes = runtime.writes_messages
+        self._messages = TeamsMessages(
+            sessionmaker=runtime.sessionmaker,
+            tenant_id=self._tenant_id,
+            me=runtime.owner_key,
+            heartbeat=runtime.heartbeat,
+            stopping=lambda: self.taking_over_ended or self.draining,
+            cut_off=lambda: self._pass.cut_off,
+            post_state=self._post_state,
+            typed_names_on=self._typed_names_on,
+            send_notice=self._send_notice,
+            refused_now=self._refused_now,
+            start_replay=self._start_replay,
+        )
+        self._pass = MessagePass(self._messages, row_s=_PASS_ROW_S)
+        self._pass_loop: asyncio.Task[None] | None = None
+        # A notice about a row goes out also after its handlers were given up.
+        self._notices: TeamsSender = timed
+        self._sender: TeamsSender = (
+            HandlerSender(timed, lambda: self._messages.handlers_kept) if self._writes else timed
+        )
+        guard = SendGuard(live=self._messages.handlers_live, allowed=self._may_notify)
+        self._guard = guard if self._writes else None
+        # Commands and refusals: a lost process sends none, not even the first answer.
+        self._answers: TeamsSender = (
+            HandlerSender(timed, self._messages.handlers_live) if self._writes else timed
+        )
         self._bot_token = bot_token
         # Channel history and media through Graph; None replays nothing.
         self._reader = reader
@@ -513,10 +663,11 @@ class TeamsApp:
         # Commands and sender-only notices; `direct` opens a channel command's 1:1 chat.
         self._private = PrivateReplies(
             runtime=self.runtime,
-            sender=self._sender,
+            sender=self._answers,
             commands=commands,
             direct=direct,
             is_admin=self._is_admin,
+            guard=self._guard,
         )
         # Posts routine results to their channels; None leaves them pending.
         self._routine_poster = routine_poster
@@ -557,6 +708,38 @@ class TeamsApp:
         self._dm_bursts: DmBursts[str, TeamsInbound] = DmBursts(
             lambda item: item.text, lambda item: item.activity_id
         )
+        # Follow-ups of busy chats, for rows; None with the setting off.
+        self._queue: MessageQueue[str, Arrival] | None = None
+        if self._writes:
+            self._queue = self._messages.queue = MessageQueue(
+                self._messages,
+                self._processing,
+                joined_by=self._pass,
+                key_of=lambda item: self._admissions.key_of(item.inbound),
+                offer_key=lambda item: item.inbound.activity_id,
+                accepts=lambda _, reply: self._recorded_cards.get(reply),
+                may_act=self._messages.may_act,
+                may_post=self._may_post_row,
+                ended=lambda item, _: self._unmark(item.inbound),
+                release=self._release,
+                on_stop="leave",
+                deadline_s=5.0,
+                say_s=5.0,
+                settle_s=8.0,
+            )
+        # Queued rows that may still be marked: a late reaction asks here first.
+        self._queued_here: set[Key] = set()
+        # The card intent of each running reply whose card is up and recorded.
+        self._recorded_cards: WeakKeyDictionary[Reply, uuid.UUID] = WeakKeyDictionary()
+        # One holding notice at a time in each chat, from its record to its send's result.
+        self._hold_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Requests under way, which a writer's stop waits for.
+        self.entries: set[asyncio.Task[Any]] = set()
+        # When a writer's stop began, and that its time for running work is over.
+        self._stopped_at: float | None = None
+        self._cut_off = False
+        #: When the time of running turns is over (`time.monotonic`); None before a drain.
+        self._starts_end: float | None = None
         # Controls held for a turn's output sweep, by conversation: the next turn
         # there posts them before its own card.
         self._held_controls: dict[str, TeamsTurnLifecycle] = {}
@@ -596,14 +779,30 @@ class TeamsApp:
             self._tenant_id,
             runtime.owner_key,
             lost=lost,
-            stopping=lambda: self.taking_over_ended or self.draining or lost(),
+            stopping=(
+                (lambda: not self._messages.may_act())
+                if self._writes
+                else (lambda: self.taking_over_ended or self.draining or lost())
+            ),
+            mode="writer" if self._writes else "reader",
+            **self._fences() if self._writes else {},
         )
         self._reclaimer: asyncio.Task[None] | None = None
         # A replayed message's (conversation, activity) -> set once it holds its
         # place in the thread queue, so the chat's next replay may follow.
-        self._replay_queued: dict[tuple[str, str], asyncio.Event] = {}
+        self._replay_queued: dict[tuple[str, str], asyncio.Event | Place] = {}
+        # The last replayed row of each chat, which the next one goes behind.
+        self._replays: dict[str, Place] = {}
         # Messages whose fence hit a database error: the reclaim loop runs them again.
         self._unfenced: list[TeamsInbound] = []
+
+    def _fences(self) -> dict[str, Any]:
+        """What `TeamsAdmissions` asks of a process that gives handlers up at a stop."""
+        return {
+            "require_handler": self._messages.require_handlers,
+            "require_open": self._messages.require_open,
+            "unanswerable": lambda: not self._messages.handlers_live(),
+        }
 
     def lost(self) -> bool:
         """Whether others may soon count this process as dead. Reads the last confirmed beat
@@ -625,8 +824,12 @@ class TeamsApp:
 
     def _task_done(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
-        if not task.cancelled() and task.exception() is not None:
-            log.error("teams.task_failed", task_name=task.get_name(), exc_info=task.exception())
+        if task.cancelled() or (error := task.exception()) is None:
+            return
+        if isinstance(error, HandlerRevoked):  # a stop or a loss ended it, as it should
+            log.info("teams.task_given_up", task_name=task.get_name())
+            return
+        log.error("teams.task_failed", task_name=task.get_name(), exc_info=error)
 
     def start(self) -> asyncio.Task[None]:
         """Start the boot sweep (turns wait for it), tenant provisioning and the wake poller."""
@@ -644,6 +847,8 @@ class TeamsApp:
                 self._reclaimer = asyncio.create_task(
                     self._reclaim_loop(), name="teams.admission-reclaim"
                 )
+                # A loop of its own: its notices do not wait for the boot sweep.
+                self._pass_loop = asyncio.create_task(self._run_passes(), name="teams.message-pass")
                 if self._routine_poster is not None:
                     deliveries = run_delivery_poller(
                         self.runtime.sessionmaker,
@@ -747,6 +952,22 @@ class TeamsApp:
         restart's replays, a reclaim, Graph's notices. See `TeamInstalls.refused_now`."""
         return self._installs is not None and await self._installs.refused_now()
 
+    async def _standing(self) -> Literal["served", "unreadable", "withdrawn"]:
+        return "served" if self._installs is None else await self._installs.standing()
+
+    async def _run_passes(self) -> None:
+        """Finish the channel messages that no task holds, now and every `PASS_INTERVAL_S`."""
+        while not self.draining:
+            await self._run_pass()
+            await asyncio.sleep(PASS_INTERVAL_S)
+
+    async def _run_pass(self) -> None:
+        """One look at every owing message; nothing is told for a refused organisation."""
+        try:
+            await self._pass.run_once()
+        except Exception as exc:
+            log.error("teams.messages.pass_failed", error_type=type(exc).__name__)
+
     async def _reclaim(self) -> None:
         """Replay what an exited process admitted but never handled, oldest first per chat.
 
@@ -755,6 +976,13 @@ class TeamsApp:
         A failed pass leaves the rows for the next one, and a stopping process takes none.
         """
         if self.taking_over_ended or self.draining or await self._refused_now():
+            return
+        if self._writes:
+            batch = GripBatch(self._messages.held)
+            try:
+                await self._reclaim_rows(batch)
+            finally:
+                batch.close()
             return
         try:
             reclaimed = await self._admissions.reclaim(now=datetime.now(UTC))
@@ -771,11 +999,98 @@ class TeamsApp:
         if reclaimed.stale:
             self.spawn(self._tell_stale(reclaimed.stale), name="teams.admission-stale")
         for inbound in reclaimed.replay:
-            # The pre-filter learns it too, so a redelivery here is dropped cheaply.
-            root = inbound.conversation_id.removesuffix(f";messageid={inbound.activity_id}")
-            for conversation in {inbound.conversation_id, root}:
-                self._first_delivery(conversation, inbound.activity_id)
+            self._know(inbound)
         self._replay(reclaimed.replay)
+
+    def _know(self, inbound: TeamsInbound) -> None:
+        """Teach the pre-filter a replayed message, so a redelivery here is dropped cheaply."""
+        root = inbound.conversation_id.removesuffix(f";messageid={inbound.activity_id}")
+        for conversation in {inbound.conversation_id, root}:
+            self._first_delivery(conversation, inbound.activity_id)
+
+    async def _reclaim_rows(self, batch: GripBatch) -> None:
+        """A writer's `_reclaim`. `batch` holds every row before it is this process's, so the
+        pass never runs one beside its replay; one that stays in it is the pass's."""
+        try:
+            # Not given up on a clock: what was committed is known only from its answer.
+            reclaimed = await self._admissions.reclaim(now=datetime.now(UTC), take=batch.take)
+        except _DB_ERRORS as exc:
+            log.error("teams.admission.reclaim_failed", exc_info=exc)
+            return
+        if not reclaimed.replay and not reclaimed.stale:
+            return
+        log.info(
+            "teams.admission.reclaimed",
+            replayed=len(reclaimed.replay),
+            stale=len(reclaimed.stale),
+        )
+        if reclaimed.stale:  # of 1:1 chats; the pass tells about the others
+            self.spawn(self._tell_stale(reclaimed.stale), name="teams.admission-stale")
+        personal: list[TeamsInbound] = []
+        for inbound in reclaimed.replay:
+            grip = batch.find(self._admissions.key_of(inbound))
+            if grip is not None:
+                self._start_replay(inbound, batch.move(grip))
+            else:
+                self._know(inbound)
+                personal.append(inbound)
+        self._replay(personal)
+
+    def _start_replay(self, inbound: TeamsInbound, grip: Grip) -> bool:
+        """Run a stored row again in a task that owns its grip, behind those before it in its
+        chat. False when this process may start nothing; the grip is let go then."""
+        if self._cut_off or not self._messages.may_act():
+            grip.let_go()
+            return False
+        grip.replayed = True
+        self._know(inbound)
+        chat, slot = inbound.conversation_id, (inbound.conversation_id, inbound.activity_id)
+        before = self._replays.get(chat)
+        place = Place(asyncio.Event(), before, functools.partial(self._forget_place, chat))
+        if before is not None:
+            before.after = place
+        self._replays[chat] = self._replay_queued[slot] = place
+
+        def finished(_: object) -> None:
+            # Here and not in the task: one that is cancelled before it starts runs nothing.
+            grip.let_go()
+            if self._replay_queued.get(slot) is place:
+                del self._replay_queued[slot]
+            place.set()
+
+        try:
+            task = self.spawn(self._replay_row(inbound, grip, before), name="teams.replay")
+        except BaseException:
+            finished(None)
+            raise
+        task.add_done_callback(finished)
+        return True
+
+    def _forget_place(self, chat: str, place: Place) -> None:
+        if self._replays.get(chat) is place:
+            del self._replays[chat]
+
+    async def _replay_row(self, inbound: TeamsInbound, grip: Grip, before: Place | None) -> None:
+        try:
+            async with asyncio.timeout(_REPLAY_WAIT_S):
+                if before is not None:
+                    await before.over.wait()
+                if self._recovery is not None:
+                    await asyncio.shield(self._recovery)
+        except TimeoutError:
+            return  # the pass starts it again
+        if not self._messages.may_act():
+            return
+        try:
+            served = await self._messages.bounded(CALL_S, self._standing()) == "served"
+        except Exception as exc:
+            log.warning("teams.messages.standing_unread", error_type=type(exc).__name__)
+            return
+        if not served or not self._messages.may_act():
+            return
+        # A predecessor that queued it may have left ⌛ on it.
+        self._reactions.clear_held([inbound])
+        await self._intake(inbound, grip=grip)
 
     def _replay(self, items: list[TeamsInbound]) -> None:
         chats: dict[str, list[TeamsInbound]] = {}
@@ -804,8 +1119,12 @@ class TeamsApp:
             await asyncio.sleep(RECLAIM_INTERVAL_S)
             await self._reclaim()
             await self._retry_unfenced()
+            # What a withdrawn organisation is still owed is never told: its rows may go.
+            withdrawn = await self._standing() == "withdrawn"
             try:
-                await self._admissions.prune(now=datetime.now(UTC))
+                await self._admissions.prune(
+                    now=datetime.now(UTC), scope=false() if withdrawn else None
+                )
             except _DB_ERRORS as exc:
                 log.warning("teams.admission.prune_failed", error_type=type(exc).__name__)
 
@@ -900,6 +1219,9 @@ class TeamsApp:
 
     async def _hold_inbound(self, parsed: TeamsInbound) -> None:
         """Admit and hold a message parsed while draining, if it would start a turn."""
+        if self._writes and self._is_row(parsed):
+            await self._hold_arriving_row(parsed)
+            return
         if parsed.by_name:
             if not await self._plain_text_mentions_on(parsed.channel_id):
                 return
@@ -925,6 +1247,9 @@ class TeamsApp:
 
         Claimed first, so a drain during a slow boot sweep leaves it for the next boot.
         """
+        if self._writes and self._is_row(parsed) and _asks(parsed):
+            await self._admit_row(parsed)
+            return
         if not await self._claim(parsed):
             return
         if self._recovery is not None:
@@ -941,16 +1266,752 @@ class TeamsApp:
             return False
         if not claimed:
             log.info("teams.message.duplicate", conversation_type=parsed.kind)
-        return claimed
+        return bool(claimed)
 
-    async def _intake(self, parsed: TeamsInbound) -> None:
+    async def _intake(self, parsed: TeamsInbound, *, grip: Grip | None = None) -> None:
         """Route an admitted message as a fresh one: a replay takes this path too."""
+        kept = _kept(grip)
         if parsed.by_name:
-            await self._route_by_name(parsed)
+            await self._route_by_name(parsed, **kept)
         elif parsed.unprompted:
             await self._observe(parsed)
         else:
-            await self._handle(parsed)
+            await self._handle(parsed, **kept)
+
+    # --- rows: a writer's messages in channels and group chats ---
+
+    def _is_row(self, inbound: TeamsInbound) -> bool:
+        """Whether a writer records how this message ends. Ask `_writes` first."""
+        return inbound.kind != "dm"
+
+    async def _has_row(self, inbound: TeamsInbound) -> bool:
+        """Whether the message was routed before. A failed read says no: the claim decides."""
+        try:
+            return await self._messages.bounded(CALL_S, self._admissions.exists(inbound))
+        except Exception as exc:
+            log.warning("teams.admission.read_failed", error_type=type(exc).__name__)
+            return False
+
+    async def _admit_row(self, parsed: TeamsInbound) -> None:
+        if self.draining:  # it passed the intake before the stop
+            await self._hold_inbound(parsed)
+            return
+        grip = await self._claim_row(parsed)
+        if grip is None:
+            return
+        try:
+            if self._recovery is not None:
+                await asyncio.shield(self._recovery)
+            await self._intake(parsed, grip=grip)
+        finally:
+            grip.let_go()
+
+    async def _claim_row(
+        self, inbound: TeamsInbound, batch: GripBatch | None = None
+    ) -> Grip | None:
+        """Claim a message whose words are stored; None when it is not for this task to handle.
+
+        Held from before the claim, or the pass could run it again at once.
+        """
+        if self._cut_off:
+            return None
+        key, stored = self._admissions.key_of(inbound), body(inbound)
+        if batch is None:
+            grip = new_grip(self._messages.held, key, stored)
+        else:
+            grip = batch.take(key, stored)
+        claimed = Claim.NO
+        try:
+            claimed = await self._claimed(inbound)
+        finally:
+            if claimed is Claim.NO:
+                grip.let_go()
+        if claimed is Claim.NO:
+            return None
+        grip.rowless = claimed is Claim.ROWLESS
+        return grip
+
+    async def _claimed(self, inbound: TeamsInbound) -> Claim:
+        """The claim's answer, read back from the row when it was lost on its way.
+
+        A row that is there counts as somebody else's even when it is this process's: another
+        task may hold it for another delivery. If none does, the pass runs it. With no answer
+        at all the sender is told, and may get an answer as well.
+        """
+        for _ in range(2):
+            if not self._messages.handlers_kept:
+                return Claim.NO
+            try:
+                claimed = await self._messages.bounded(
+                    CALL_S, self._admissions.claim(inbound, now=datetime.now(UTC))
+                )
+            except (TimeoutError, *_DB_ERRORS) as exc:
+                log.error("teams.admission.claim_failed", exc_info=exc)
+            else:
+                if claimed is Claim.NO:
+                    log.info("teams.message.duplicate", conversation_type=inbound.kind)
+                return claimed
+            try:
+                left = await self._messages.bounded(CALL_S, self._admissions.standing_of(inbound))
+            except (TimeoutError, *_DB_ERRORS) as exc:
+                log.error("teams.admission.read_failed", error_type=type(exc).__name__)
+                break
+            if left != "none":
+                return Claim.NO
+        if inbound.by_name:
+            if not await self._typed_names_on(inbound.channel_id):
+                return Claim.NO  # off, or unread: a typed name may have asked nothing
+            inbound = _as_mention(inbound)
+        await self._told(inbound, FAILED_NOTICE)
+        return Claim.NO
+
+    async def _parked(self, inbound: TeamsInbound, grip: Grip) -> bool:
+        """Whether this process may start nothing more: the message then waits for the next
+        one, and its chat is told so. Asked after every wait on the way to a turn."""
+        if self._messages.may_act():
+            return False
+        if grip.rowless:  # no row that a next process could find
+            await self._told(inbound, FAILED_NOTICE)
+        else:
+            await self._hold_row(inbound)
+        return True
+
+    async def _hold_row(
+        self, inbound: TeamsInbound, *, live: Callable[[], bool] | None = None
+    ) -> None:
+        """Leave a waiting row for the next process and tell its chat, once.
+
+        The chat's messages take turns, from the record to the result of the send: when one's
+        notice does not go out, its record is taken back and the next one tries.
+        """
+        may = live or self._messages.handlers_live
+        if inbound.unprompted:
+            return
+        chat = inbound.conversation_id
+        lock = self._hold_locks.get(chat)
+        if lock is None:
+            lock = self._hold_locks[chat] = asyncio.Lock()
+        async with lock:
+            if not may():
+                return
+            told = False
+            try:
+                owed = await self._messages.bounded(
+                    CALL_S, self._admissions.hold(inbound, proceed=may)
+                )
+                if not owed:
+                    told = True  # by another message, or there is nothing to hold
+                    return
+                told = await self._send_notice(
+                    inbound, HOLDING, live=may, error=False, limit_s=_HOLD_NOTICE_S
+                )
+            except (TimeoutError, *_DB_ERRORS) as exc:
+                log.error("teams.admission.notice_unrecorded", error_type=type(exc).__name__)
+            finally:
+                if not told:
+                    await self._unhold(inbound)
+
+    async def _unhold(self, inbound: TeamsInbound) -> None:
+        try:
+            await self._messages.bounded(CALL_S, self._admissions.unhold(inbound))
+        except (TimeoutError, HandlerRevoked, *_DB_ERRORS) as exc:
+            log.error("teams.admission.notice_unrecorded", error_type=type(exc).__name__)
+
+    async def _hold_arriving_row(self, parsed: TeamsInbound) -> None:
+        """A row that arrives during a stop: stored as it came, so a typed name is still one
+        for the next process, which reads the setting again."""
+        if self._cut_off or not _asks(parsed):
+            return
+        on = not parsed.by_name or await self._typed_names_on(parsed.channel_id)
+        if on is False:
+            return
+        state = await self._post_state(parsed.channel_id, parsed.thread_id)
+        if state is ProtectionState.PROTECTED:
+            return
+        grip = await self._claim_row(parsed)
+        if grip is None:
+            return
+        try:
+            if on and state.may_post:
+                await self._hold_row(_as_mention(parsed) if parsed.by_name else parsed)
+        finally:
+            grip.let_go()
+
+    async def _typed_names_on(self, channel_id: str) -> bool | None:
+        """`_plain_text_mentions_on`; None when the setting cannot be read."""
+        place = FeaturePlace.of(self._tenant_id, "teams", channel_id)
+        read = place_feature_or_none(
+            self.runtime.sessionmaker, self.runtime.settings, place, "plain_text_mentions"
+        )
+        try:
+            found = await self._messages.bounded(CALL_S, read)
+        except TimeoutError:
+            return None
+        return None if found is None else found.on
+
+    async def _may_notify(self, channel_id: str, thread_id: str, *, unserved: bool = False) -> bool:
+        """Whether a notice about a row may be posted there, by fresh reads. `unserved`: also
+        for an organisation this process does not serve."""
+        state = await self._post_state(channel_id, thread_id)
+        return state.may_post and (unserved or await self._standing() == "served")
+
+    async def _may_post_row(self, item: Arrival) -> Literal["yes", "no", "unknown"]:
+        if self._messages.lost():
+            return "unknown"
+        inbound = item.inbound
+        state = await self._messages.bounded(
+            MAY_POST_S, self._post_state(inbound.channel_id, inbound.thread_id)
+        )
+        if state is ProtectionState.UNKNOWN or self._messages.lost():
+            return "unknown"
+        return "yes" if state.may_post else "no"
+
+    async def _send_notice(
+        self,
+        inbound: TeamsInbound,
+        text: str,
+        *,
+        live: Callable[[], bool],
+        sender_only: bool = False,
+        error: bool = True,
+        unserved: bool = False,
+        limit_s: float = _NOTICE_S,
+        throttled: Callable[[float], None] | None = None,
+    ) -> bool:
+        """The one way a row's notice goes out. True only once Teams accepted it; never raises.
+        With `throttled` a throttled one is not tried again here: the caller is told the wait.
+
+        The permission is read now, however lately it was read before, and `live` is asked in
+        the step of each send. What only the bot could see is answered to its sender alone.
+        """
+        if inbound.unprompted:
+            return False
+        allowed = functools.partial(self._may_notify, unserved=unserved)
+
+        async def work(wanted: Callable[[], bool]) -> bool:
+            def may() -> bool:
+                return wanted() and live()
+
+            with sending_while(may, throttled=throttled):
+                return await send(may)
+
+        async def send(may: Callable[[], bool]) -> bool:
+            if not await allowed(inbound.channel_id, inbound.thread_id):
+                return False
+            if inbound.is_targeted:
+                return await tell_sender_only(self._notices, inbound, text, live=may, error=error)
+            if sender_only:
+                return await self._private.tell_sender(
+                    inbound,
+                    text,
+                    error=error,
+                    sender=self._notices,
+                    guard=SendGuard(may, allowed),
+                    live=may,
+                )
+            if not may():
+                return False
+            await self._notices.send(
+                inbound.conversation_id,
+                notice_card(text, error=error),
+                service_url=inbound.service_url,
+            )
+            return True
+
+        try:
+            return await self._messages.attempt(limit_s, work)
+        except Exception as exc:
+            log.warning("teams.notice.failed", error_type=type(exc).__name__)
+            return False
+
+    async def _told(
+        self,
+        inbound: TeamsInbound,
+        text: str,
+        *,
+        sender_only: bool = False,
+        error: bool = True,
+        unserved: bool = False,
+        still: Callable[[], bool] = lambda: True,
+    ) -> bool:
+        """`_send_notice` of a task that handles the message, while `still`."""
+        return await self._send_notice(
+            inbound,
+            text,
+            live=lambda: self._messages.handlers_live() and still(),
+            sender_only=sender_only,
+            error=error,
+            unserved=unserved,
+        )
+
+    async def _end_row(
+        self,
+        inbound: TeamsInbound,
+        ending: Literal["failed", "refused"],
+        text: str | None,
+        *,
+        sender_only: bool = False,
+        unserved: bool = False,
+    ) -> bool:
+        """End a waiting row without a turn, and tell its sender `text`; whether this did it.
+
+        On an error nothing is said, and the pass has the row once its grip is let go.
+        """
+        say = None
+        if text is not None:
+            say = functools.partial(
+                self._told, inbound, text, sender_only=sender_only, unserved=unserved
+            )
+        return await self._end_rows([self._admissions.key_of(inbound)], ending, say)
+
+    async def _end_rows(
+        self,
+        keys: Collection[Key],
+        ending: Literal["failed", "refused"],
+        say: Callable[[], Awaitable[bool]] | None,
+        *,
+        live: Callable[[], bool] | None = None,
+    ) -> bool:
+        may = live or self._messages.handlers_live
+        if not may():
+            return False
+        try:
+            decided = await end(
+                self._messages, keys, ending, say=say, joined_by=self._pass, live=may
+            )
+        except Exception as exc:
+            log.error("teams.admission.finish_failed", error_type=type(exc).__name__)
+            return False
+        return bool(decided)
+
+    async def _route_row(
+        self, inbound: TeamsInbound, tenant_id: uuid.UUID | None, grip: Grip
+    ) -> None:
+        """`_route` for a row, once its organisation was looked up."""
+        if tenant_id is None:
+            if grip.rowless:
+                await self._told(inbound, DENIED, sender_only=True, unserved=True)
+            elif not grip.replayed:  # a replay waits for the organisation
+                await self._end_row(inbound, "refused", DENIED, sender_only=True, unserved=True)
+            return
+        if grip.rowless:  # recorded since: a row like any other, if this claim makes it one
+            try:
+                claimed = await self._messages.bounded(
+                    CALL_S, self._admissions.claim(inbound, now=datetime.now(UTC))
+                )
+            except (TimeoutError, *_DB_ERRORS) as exc:
+                # Silent: if it was recorded, the pass runs it.
+                log.error("teams.admission.claim_failed", exc_info=exc)
+                return
+            if claimed is Claim.ROWLESS:
+                await self._told(inbound, DENIED, sender_only=True, unserved=True)
+            if claimed is not Claim.ROW:
+                return
+            grip.rowless = False
+        if await self._parked(inbound, grip):
+            return
+        command = None if inbound.handover_agent_id is not None else self._private.command(inbound)
+        if command is None:
+            if inbound.is_targeted:
+                await self._end_row(inbound, "refused", unsupported(inbound))
+            else:
+                await self._orchestrate(inbound, tenant_id, grip=grip)
+            return
+        # Decided and silent before it acts, by a write that sees a stop or a loss under its
+        # lock: a command that changes something must not run twice.
+        decided = await self._end_rows(
+            [self._admissions.key_of(inbound)],
+            "refused",
+            None,
+            live=lambda: self._messages.may_act() and self._messages.handlers_live(),
+        )
+        if not decided:
+            await self._parked(inbound, grip)
+            return
+        try:
+            await self._private.run(inbound, tenant_id, command)
+        except _TURN_ERRORS as exc:
+            self._log_failed(inbound, exc)
+            await self._told(inbound, _FAILED, sender_only=True)
+
+    def _log_failed(self, inbound: TeamsInbound, exc: BaseException) -> None:
+        status, error_code = send_error_details(exc)
+        log.error(
+            "teams.message.failed",
+            causes=backend_refusal_causes(exc),
+            conversation_id=inbound.conversation_id,
+            status=status,
+            error_code=error_code,
+            exc_info=exc,
+        )
+        capture_exception_with_scope(exc)
+
+    def _unmark(self, inbound: TeamsInbound) -> None:
+        """The queue let go of a message: no mark of waiting stays or comes late."""
+        self._queued_here.discard(self._admissions.key_of(inbound))
+        self._reactions.clear_queued([inbound])
+        self._reactions.mark_waiting(inbound, on=False)
+
+    async def _queue_row(self, inbound: TeamsInbound, tenant_id: uuid.UUID, grip: Grip) -> None:
+        """`_orchestrate` for a row whose chat is busy. Called with no await since it looked."""
+        assert self._queue is not None
+        key, row = inbound.conversation_id, self._admissions.key_of(inbound)
+        placed = self._queue.add(key, Arrival(inbound, grip.body))
+        if placed == "stopping":
+            await self._parked(inbound, grip)
+            return
+        grip.let_go()  # the queue has it, or, without a lease there, the pass
+        if placed != "added":
+            log.info("teams.message.not_queued", reason=placed)
+            return
+        self._queued_here.add(row)
+        self._remember_message(inbound)
+        allowed = functools.partial(self._may_start_turn, inbound, tenant_id)
+        generation = self._processing.generation(key)
+        notify = self._processing.should_notify(key)
+        self._supersede_batch(inbound)
+
+        async def answer_name() -> str | None:
+            return await current_answer_name(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                platform="teams",
+                channel_id=inbound.channel_id,
+                thread_id=inbound.thread_id,
+                user_id=inbound.user_id,
+                default=self.runtime.deployment_default,
+            )
+
+        def still_waits() -> bool:
+            """Asked in the step of whatever says so; no more of it once a stop began."""
+            here = row in self._queued_here and self._processing.is_current(key, generation)
+            return here and self._messages.may_act()
+
+        self._reactions.mark_queued(inbound, allowed=allowed, still=still_waits)
+        if _steerable(inbound):
+            offer = await self._queue.offer_for_answer(
+                key,
+                inbound.user_id,
+                inbound.text,
+                inbound.activity_id,
+                answer=answer_name,
+                load=self._load(inbound, limit_s=OFFER_LOAD_S),
+            )
+            if offer in ("taken", "offered"):
+                if still_waits():  # 👀 for ⌛ says the running reply took it.
+                    self._reactions.clear_queued([inbound])
+                    self._reactions.mark_waiting(
+                        inbound, on=True, allowed=allowed, still=still_waits
+                    )
+                return
+        if notify and await allowed():
+            await self._told(inbound, QUEUE_NOTICE, still=still_waits)
+
+    async def _run_row(
+        self, inbound: TeamsInbound, tenant_id: uuid.UUID, ticket: TurnTicket, grip: Grip
+    ) -> None:
+        """`_orchestrate` for a row whose chat is free: answer it, and what arrives meanwhile."""
+        assert self._queue is not None
+        key = inbound.conversation_id
+        async with self._leased(key, ticket) as lease:
+            if lease is not None and self._queue.add(key, Arrival(inbound, grip.body)) == "added":
+                grip.let_go()
+                await self._drain_rows(lease, tenant_id)
+                return
+        await self._parked(inbound, grip)
+
+    @contextlib.asynccontextmanager
+    async def _leased(
+        self, key: str, ticket: TurnTicket
+    ) -> AsyncIterator[Lease[str, Arrival] | None]:
+        """`_holding` for a chat whose follow-ups the queue has. None when nothing may start."""
+        assert self._queue is not None
+        with holding(ticket):
+            # Asked before the claim, which begins a reply.
+            if key in self._processing or not self._messages.may_act():
+                yield None
+                return
+            self._processing.add(key)
+            lease = self._queue.own(key)
+            if lease is None:
+                self._release(key)
+                yield None
+                return
+
+            def live() -> bool:
+                return leaving.live and self._messages.may_send()
+
+            async def say(item: Arrival) -> bool:
+                return await self._send_notice(item.inbound, _FAILED, live=live, limit_s=5.0)
+
+            async def hold(item: Arrival) -> None:
+                await self._hold_row(item.inbound, live=live)
+
+            try:
+                yield lease
+            finally:
+                leaving = lease.release(say=say, hold=hold)
+
+    async def _drain_rows(self, lease: Lease[str, Arrival], tenant_id: uuid.UUID) -> None:
+        with contextlib.suppress(StartRefused):  # what waits is held as the lease is let go
+            await lease.drain(
+                compose=_arrivals_by_author,
+                run=functools.partial(self._run_rows, lease, tenant_id),
+            )
+
+    async def _run_rows(
+        self,
+        lease: Lease[str, Arrival],
+        tenant_id: uuid.UUID,
+        batch: list[Arrival],
+        handed: Callable[[Collection[Key]], None],
+    ) -> Collection[Key]:
+        """One author's turn. Returns the messages that are another's by now: then none ran."""
+        arrivals = {self._admissions.key_of(item.inbound): item for item in batch}
+        for item in batch:
+            self._unmark(item.inbound)
+        # Only a read: the words stay until the card is owed.
+        try:
+            mine = await self._messages.bounded(
+                CALL_S, self._admissions.still_mine([item.inbound for item in batch])
+            )
+        except (TimeoutError, *_DB_ERRORS) as exc:
+            log.error("teams.admission.read_failed", error_type=type(exc).__name__)
+            handed(arrivals.keys())  # the pass runs them again
+            return ()
+        if gone := arrivals.keys() - mine:
+            return gone
+        if not self._messages.may_act():
+            raise StartRefused
+        hand_over = HandOver(arrivals, handed)
+        turn = _compose([item.inbound for item in batch])
+        await self._run_row_turn(turn, tenant_id, hand_over)
+        if hand_over.lost:
+            return hand_over.lost
+        if hand_over.stopped:
+            raise StartRefused
+        await self._dispatch_continuations(
+            turn.thread_id, tenant_id, turn.service_url, start_turn=lease.start_turn
+        )
+        return ()
+
+    async def _run_row_turn(
+        self, turn: TeamsInbound, tenant_id: uuid.UUID, hand_over: HandOver
+    ) -> None:
+        """`_run_turn_guarded` for rows: an error before the card is owed ends them, a later
+        one is told by `_card_failed`. Any other error before it is the queue's to end."""
+        try:
+            await self._run_turn(turn, tenant_id, hand_over=hand_over)
+        except Exception as exc:
+            self._card_failed(turn, hand_over, exc)  # unless the turn did that, or has a card
+            known = isinstance(exc, _TURN_ERRORS)
+            if known:
+                log.error(
+                    "teams.turn.failed",
+                    causes=backend_refusal_causes(exc),
+                    conversation_id=turn.conversation_id,
+                    exc_info=exc,
+                )
+                capture_exception_with_scope(exc)
+            if hand_over.failure is not None:
+                await asyncio.shield(hand_over.failure)
+            elif hand_over.phase == "waiting" and known:
+                hand_over.phase = "over"
+                say = functools.partial(self._told, turn, failure_notice(exc))
+                await self._end_rows(hand_over.arrivals.keys(), "failed", say)
+                hand_over.handed()
+            elif hand_over.phase == "recorded" and known:
+                await self._told(turn, failure_notice(exc))
+            if not known:
+                raise
+
+    async def _hand_to_card(
+        self, inbound: TeamsInbound, tenant_id: uuid.UUID, hand_over: HandOver
+    ) -> uuid.UUID | None:
+        """Decide a turn's messages for its card, in the transaction that records the card's
+        intent. None when it has none to answer, or may not start any more."""
+        try:
+            async with self.runtime.sessionmaker.begin() as session:
+                intent = await self._create_intent(session, inbound, tenant_id)
+                lost = await decide_at_card(
+                    session,
+                    TEAMS_MESSAGES,
+                    hand_over.arrivals.keys(),
+                    me=self.runtime.owner_key,
+                    intent_id=intent.id,
+                    proceed=self._messages.may_act,
+                )
+                # Before `lost` is read: a stop under the lock leaves them all undecided, and
+                # one that came after it must still roll both writes back.
+                self._messages.require_handlers()
+                if not self._messages.may_act():
+                    raise StartRefused
+                if lost:
+                    raise _LostAtCard(lost)
+                hand_over.phase = "attempted"  # from here only the commit's answer is missing
+        except _LostAtCard as error:
+            hand_over.lost, hand_over.phase = error.keys, "over"
+            return None
+        except StartRefused:
+            hand_over.stopped = True
+            return None
+        except BaseException as exc:
+            self._card_failed(inbound, hand_over, exc)
+            raise
+        hand_over.phase, hand_over.intent_id = "committed", intent.id
+        hand_over.handed()
+        return intent.id
+
+    def _card_failed(
+        self,
+        turn: TeamsInbound,
+        hand_over: HandOver,
+        exc: BaseException,
+        lifecycle: TeamsTurnLifecycle | None = None,
+    ) -> None:
+        """A turn ended after it was handed to its card and before the card was recorded:
+        tell the sender and record it, in a task that outlives this one. No await, so that
+        nothing comes before it. Once for a turn: whoever asks later finds it `over`.
+
+        A lost process records it too, as not told: nobody else knows that the card never went
+        up. It says nothing itself, and a card that is up is left to the next process's sweep,
+        which needs the card's id (`_keep_card`)."""
+        if not hand_over.in_doubt:
+            return
+        raised = hand_over.phase == "attempted"
+        hand_over.phase = "over"  # first: nobody starts a second one
+        card = lifecycle if lifecycle is not None and lifecycle.posted_id else None
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        if not self._messages.handlers_kept:  # given up: this task may write nothing
+            hand_over.handed()
+            return
+        if card is not None and (cancelled or self._messages.lost()):
+            hand_over.failure = self._keep_card(hand_over, card)
+            hand_over.handed()
+            return
+
+        async def say(wording: Literal["failed", "uncertain"]) -> bool:
+            if cancelled:  # recorded as not told: the pass tells it
+                return False
+            text = UNSURE_NOTICE if wording == "uncertain" else failure_notice(exc)
+            if card is not None:
+                return await self._close_card(card, text)
+            return await self._send_notice(
+                turn, text, live=lambda: self._messages.may_send() and not self._pass.cut_off
+            )
+
+        hand_over.failure = start_live_failure(
+            self._messages,
+            self._pass,
+            hand_over.arrivals.keys(),
+            say=say,
+            commit_raised=raised,
+            bodies={key: item.body for key, item in hand_over.arrivals.items()},
+            say_s=_NOTICE_S,
+        )
+        hand_over.handed()
+
+    def _keep_card(self, hand_over: HandOver, card: TeamsTurnLifecycle) -> asyncio.Future[None]:
+        """Store the id of a card that is up, in a task that outlives the turn's: without it the
+        next process's sweep finds no card in a group chat. When it cannot be stored, the turn
+        is recorded as failed and not told, and the pass tells it."""
+        intent_id, message_id = hand_over.intent_id, card.posted_id
+        assert intent_id is not None and message_id is not None
+
+        async def write() -> bool:
+            async with self._messages.transaction() as session:
+                return await record_turn_card_message(session, id=intent_id, message_id=message_id)
+
+        async def not_told(_: object) -> bool:
+            return False
+
+        async def keep() -> None:
+            kept = False
+            try:
+                kept = await self._messages.bounded(CALL_S, write())
+            except Exception as exc:
+                log.error("teams.turn_card_intent.id_not_kept", error_type=type(exc).__name__)
+            finally:  # also when the end of the stop cuts it
+                if not kept:
+                    start_live_failure(
+                        self._messages,
+                        self._pass,
+                        hand_over.arrivals.keys(),
+                        say=not_told,
+                        commit_raised=False,
+                        bodies={key: item.body for key, item in hand_over.arrivals.items()},
+                    )
+
+        keeping = asyncio.create_task(keep(), name="teams.card-id")
+        self._pass.join_at_close(keeping)
+        return keeping
+
+    async def _close_card(self, card: TeamsTurnLifecycle, text: str) -> bool:
+        """Put `text` into a card that is up; True as soon as Teams took it, whether or not
+        the bookkeeping of that edit ends."""
+        now, given_up = asyncio.get_running_loop().time, False
+        by = now() + _NOTICE_S
+
+        def live() -> bool:
+            wanted = not given_up and now() < by
+            return wanted and self._messages.may_send() and not self._pass.cut_off
+
+        if not live():
+            return False
+        with sending_while(live):  # the task keeps it, for an edit that waits
+            closing = self.spawn(card.close_with_notice(text), name="teams.card-notice")
+        landed = asyncio.ensure_future(card.notice_landed.wait())
+        try:
+            await asyncio.wait({closing, landed}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            given_up = True
+            closing.cancel()
+            raise
+        finally:
+            landed.cancel()
+        return card.notice_landed.is_set()
+
+    async def _refuse_row_turn(
+        self, inbound: TeamsInbound, hand_over: HandOver, text: str | None, *, sender_only: bool
+    ) -> None:
+        """Admission refused a turn: end its messages, and say why if there is a reason to."""
+        say = None
+        if text is not None:
+            say = functools.partial(self._told, inbound, text, sender_only=sender_only)
+        hand_over.phase = "over"
+        await self._end_rows(hand_over.arrivals.keys(), "refused", say)
+        hand_over.handed()
+
+    def awaited_at_stop(self) -> contextlib.AbstractContextManager[None]:
+        """Have a writer's stop wait for the current task until the block ends."""
+        return entered(self.entries) if self._writes else contextlib.nullcontext()
+
+    @property
+    def form_rows(self) -> FormRows | None:
+        """How the wizard keeps a submitted form; None with the setting off."""
+        return _Forms(self) if self._writes else None
+
+    def hold_form(self, inbound: TeamsInbound) -> Grip | None:
+        """A form is this process's from before the transaction that submits it."""
+        if not self._is_row(inbound):
+            return None
+        return new_grip(self._messages.held, self._admissions.key_of(inbound), body(inbound))
+
+    async def admit_form(self, session: AsyncSession, inbound: TeamsInbound) -> Claim:
+        if not self._messages.may_act():
+            return Claim.NO  # the form stays open, for the next process
+        return await self._admissions.claim_in(session, inbound, now=datetime.now(UTC))
+
+    async def form_standing(self, inbound: TeamsInbound) -> Literal["mine", "other", "none"]:
+        return await self._messages.bounded(CALL_S, self._admissions.standing_of(inbound))
+
+    def start_form_turn(self, inbound: TeamsInbound, grip: Grip) -> None:
+        """Run a stored form's turn in a task that owns its grip; past a stop it waits."""
+        if self._cut_off or not self._messages.may_act():
+            grip.let_go()
+            return
+        task = self.spawn(self._handle(inbound, grip=grip), name="teams.wizard-turn")
+        task.add_done_callback(lambda _: grip.let_go())
 
     async def _finish(
         self, items: list[TeamsInbound], *, answered: bool = False
@@ -988,6 +2049,124 @@ class TeamsApp:
             allowed=AllowedWorkspaces.of(settings),
         )
 
+    def begin_stop(self, at: float) -> None:
+        """A stop was asked for at `at` (`time.monotonic`), or the process ends without one.
+        From this step on no round looks for messages, and a writer starts no turn but those
+        whose card is already recorded, sends no offer and runs nothing again; what arrives is
+        held for the next process. Never call it from a signal handler, which can interrupt
+        the queue."""
+        self.taking_over_ended = True
+        self.runtime.turn_deps.running_turns.begin_shutdown()
+        self._pass.freeze()
+        if self._queue is None:
+            return
+        if self._stopped_at is None:
+            self._stopped_at = at
+        self.draining = True
+        self._queue.stop()
+
+    async def _drain_writer(self, timeout: float) -> None:
+        """A writer's `drain`. `timeout` counts from the stop signal, and every step after it
+        has a share of a budget that leaves room before its container is killed."""
+        assert self._queue is not None
+        self.begin_stop(time.monotonic())
+        self._dm_bursts.stop()
+        if self._participation is not None:
+            self._participation.cancel_all()
+        pollers = {poller for poller in self._pollers() if poller is not None}
+        for poller in pollers:
+            poller.cancel()
+
+        def working() -> set[asyncio.Task[Any]]:
+            tasks = {*pollers, *self._tasks, *self.entries}
+            if self._recovery is not None:
+                tasks.add(self._recovery)
+            return {task for task in tasks if not task.done()}
+
+        now = time.monotonic
+        deadline = (now() if self._stopped_at is None else self._stopped_at) + timeout
+        self._starts_end = deadline
+        try:
+            while (tasks := working()) and (left := deadline - now()) > 0:
+                await asyncio.wait(tasks, timeout=left)
+            self._cut_off = True
+            await self._cancel_all(working)
+        finally:
+            self._cut_off = True
+            self._messages.revoke_handlers()
+            try:
+                await self._queue.close(within_s=QUEUE_CLOSE_S)
+            finally:
+                await self._close_pass()
+        rest = (self._reactions.close(), self._messages.calls_ended())
+        ending = [asyncio.ensure_future(step) for step in rest]
+        await asyncio.wait(ending, timeout=REACTIONS_CLOSE_S)
+        for step in ending:
+            step.cancel()
+        self.outputs.close()
+
+    async def end_without_drain(self) -> None:
+        """End what needs the clients and the owner key, which are given up next, if nothing
+        drained it, as after an error or a second Ctrl+C. Call `begin_stop` first."""
+        if self._writes:
+            if not self._cut_off:
+                await self.drain(timeout=0)
+            return
+        if self._pass_loop is not None:
+            self._pass_loop.cancel()
+            await asyncio.gather(self._pass_loop, return_exceptions=True)
+        await self._close_pass()
+
+    async def _cancel_all(self, working: Callable[[], set[asyncio.Task[Any]]]) -> None:
+        """Cancel what still runs, what that starts included, and wait `CANCEL_JOIN_S` for it."""
+        self.runtime.turn_deps.running_turns.begin_shutdown()  # a turn keeps its marker
+        now = asyncio.get_running_loop().time
+        deadline = now() + CANCEL_JOIN_S
+        cancelled: set[asyncio.Task[Any]] = set()
+        while tasks := working():
+            for task in tasks - cancelled:
+                task.cancel()
+            cancelled |= tasks
+            if (left := deadline - now()) <= 0:
+                log.warning("teams.drain.stuck", tasks=len(tasks))
+                return
+            await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+
+    async def _close_pass(self) -> None:
+        """Close the pass and wait until it is closed, also when this is cancelled meanwhile:
+        its last tries need the database. Afterwards nothing of it writes or sends."""
+        cancelled = False
+        try:
+            while True:
+                try:
+                    left = await self._pass.close(within_s=PASS_CLOSE_S)
+                except CloseAborted as aborted:
+                    left = aborted.left
+                except asyncio.CancelledError:
+                    cancelled = True
+                    continue
+                break
+            if left.unrecorded or left.rows:
+                log.warning(
+                    "teams.messages.close_abandoned", unrecorded=left.unrecorded, rows=left.rows
+                )
+        finally:
+            self._messages.shut()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    def _pollers(self) -> tuple[asyncio.Task[None] | None, ...]:
+        return (
+            self._wake_poller,
+            self._delivery_poller,
+            self._budget_alert_poller,
+            self._reclaimer,
+            self._pass_loop,
+            self._renewals,
+            self._channel_listing,
+            self._member_rounds,
+        )
+
     async def drain(self, timeout: float) -> None:
         """Stop admitting, give turns, output sweeps and the boot sweep `timeout`, then
         cancel the rest.
@@ -999,20 +2178,15 @@ class TeamsApp:
         session's next sweep.
         """
         self.runtime.turn_deps.running_turns.begin_shutdown()
+        self._pass.freeze()
+        if self._writes:
+            await self._drain_writer(timeout)
+            return
         self.draining = True
         self._dm_bursts.stop()
         if self._participation is not None:
             self._participation.cancel_all()
-        pollers = (
-            self._wake_poller,
-            self._delivery_poller,
-            self._budget_alert_poller,
-            self._reclaimer,
-            self._renewals,
-            self._channel_listing,
-            self._member_rounds,
-        )
-        for poller in pollers:
+        for poller in self._pollers():
             if poller is not None:
                 # Wake dispatches drain with the turns; due rows wait for the next boot, and
                 # a delivery cut short settles as interrupted, never posted twice.
@@ -1033,6 +2207,7 @@ class TeamsApp:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             break
+        await self._close_pass()
         # A held message keeps its ⌛ until the next boot replays it (`_replay_chat`).
         await self._reactions.close()
         self.outputs.close()
@@ -1052,6 +2227,7 @@ class TeamsApp:
             self._seen.popitem(last=False)
         return True
 
+    @_awaited_at_stop
     async def handle_message(self, ctx: ActivityContext[MessageActivity]) -> None:
         """SDK message handler: verify, then hand off. Returns before any turn work."""
         activity = ctx.activity
@@ -1074,7 +2250,7 @@ class TeamsApp:
                 activity.conversation.id,
                 activity.id,
                 activity.conversation.conversation_type,
-                reply_privately(ctx),
+                reply_privately(ctx, guard=self._guard),
             )
             return
         if parsed.kind == "channel" and parsed.team_id and self._subscriptions is not None:
@@ -1092,6 +2268,7 @@ class TeamsApp:
             )
         self._dispatch_inbound(parsed)
 
+    @_awaited_at_stop
     async def handle_graph_message(
         self,
         message: GraphMessage,
@@ -1121,6 +2298,7 @@ class TeamsApp:
         else:
             await self._refuse_graph(parsed, message, source)
 
+    @_awaited_at_stop
     async def catch_up_graph_messages(
         self, source: GraphSource, messages: list[GraphMessage]
     ) -> None:
@@ -1135,6 +2313,8 @@ class TeamsApp:
         if await self._refused_now():
             return  # the list refuses this organisation: a restart replays nothing for it
         fresh: list[TeamsInbound] = []
+        rows: list[tuple[TeamsInbound, Grip]] = []
+        batch = GripBatch(self._messages.held)
         try:
             for message in messages:
                 if self.draining:
@@ -1143,6 +2323,9 @@ class TeamsApp:
                     parsed = self._parse_graph(message, source, mentions=True)
                     if isinstance(parsed, Refusal):
                         await self._refuse_graph(parsed, message, source)
+                        continue
+                    row = self._writes and self._is_row(parsed)
+                    if row and await self._has_row(parsed):
                         continue
                     if await workflow_asks.claim_inbound(
                         self.runtime, parsed, self._tenant_id, self._sender, self._reader
@@ -1154,13 +2337,23 @@ class TeamsApp:
                     ):
                         await self._handled(parsed)
                         continue  # a workflow's mention trigger started a run, not a turn
-                    if not self._ignored_unprompted(parsed) and await self._claim(parsed):
+                    if self._ignored_unprompted(parsed):
+                        continue
+                    if row and _asks(parsed):
+                        if (grip := await self._claim_row(parsed, batch)) is not None:
+                            rows.append((parsed, grip))
+                    elif await self._claim(parsed):
                         fresh.append(parsed)
                 except Exception:
                     # One message must not strand the rows already claimed for replay.
                     log.exception("teams.restart_catch_up.message_failed")
         finally:
-            self._replay(fresh)
+            try:
+                for parsed, grip in rows:
+                    self._start_replay(parsed, batch.move(grip))
+                self._replay(fresh)
+            finally:
+                batch.close()
 
     def _parse_graph(
         self, message: GraphMessage, source: GraphSource, *, mentions: bool
@@ -1184,7 +2377,7 @@ class TeamsApp:
             conversation += f";messageid={message.reply_to_id or message.id}"
 
         async def reply(text: str) -> object:
-            return await self._sender.send(
+            return await self._answers.send(
                 conversation, notice_card(text), service_url=source.service_url
             )
 
@@ -1212,18 +2405,20 @@ class TeamsApp:
             return  # a typed name with the switch off asked nothing
         if not await self._may_post(conversation_id.split(";", 1)[0], conversation_id):
             return
+        if self._writes and not self._messages.handlers_live():
+            return  # a receipt without its refusal would hide the message from the next process
         try:
             fresh = await self._admissions.claim_receipt(
                 conversation_id, message_id, now=datetime.now(UTC)
             )
-        except _DB_ERRORS as exc:
+        except (HandlerRevoked, *_DB_ERRORS) as exc:
             # Unrecorded, another process could send it too: stay silent.
             log.warning("teams.admission.claim_failed", error_type=type(exc).__name__)
             return
         if fresh:
             try:
                 await asyncio.wait_for(reply(refusal.text), SEND_TIMEOUT_S)
-            except TEAMS_SEND_ERRORS as exc:
+            except (HandlerRevoked, *TEAMS_SEND_ERRORS) as exc:
                 log.warning(
                     "teams.refusal.send_failed",
                     conversation_type=conversation_type,
@@ -1236,6 +2431,8 @@ class TeamsApp:
         self.spawn(self._answer_or_admit(parsed), name="teams.turn")
 
     async def _answer_or_admit(self, parsed: TeamsInbound) -> None:
+        if self._writes and self._is_row(parsed) and await self._has_row(parsed):
+            return  # routed before: whoever has it finishes it
         if await workflow_asks.claim_inbound(
             self.runtime, parsed, self._tenant_id, self._sender, self._reader
         ):
@@ -1277,8 +2474,21 @@ class TeamsApp:
         )
         return found.on
 
-    async def _route_by_name(self, inbound: TeamsInbound) -> None:
+    async def _route_by_name(self, inbound: TeamsInbound, *, grip: Grip | None = None) -> None:
         """A typed "@<bot name>": a mention with the tenant's switch on, else as before."""
+        if grip is not None:
+            on = await self._typed_names_on(inbound.channel_id)
+            if on is None:
+                return  # unread: the row waits, and the pass runs it again
+            if on:
+                log.info("plain_text_mention.accepted", conversation_type="channel")
+                await self._handle(_as_mention(inbound), grip=grip)
+                return
+            asked_nothing = grip.rowless or await self._end_row(inbound, "refused", None)
+            may_judge = may_turn_on(self.runtime.settings, "participation", "teams")
+            if asked_nothing and inbound.unprompted and may_judge:
+                await self._observe(dataclasses.replace(inbound, by_name=False))
+            return
         if await self._plain_text_mentions_on(inbound.channel_id):
             log.info("plain_text_mention.accepted", conversation_type="channel")
             await self._handle(_as_mention(inbound))
@@ -1362,6 +2572,20 @@ class TeamsApp:
             )
             return
         self._remember_message(trigger)
+        if self._writes and self._is_row(trigger):
+            async with self._leased(key, ticket) as lease:
+                if lease is None:
+                    return
+                if self._participation is not None:
+                    await self._participation.record(trigger, tenant_id)
+                if not lease.start_turn():
+                    return
+                await self._run_turn_guarded(trigger, tenant_id)
+                await self._dispatch_continuations(
+                    trigger.thread_id, tenant_id, trigger.service_url, start_turn=lease.start_turn
+                )
+                await self._drain_rows(lease, tenant_id)
+            return
         async with self._holding(key, ticket):
             # Written on admission, not on answer: a turn that ends silent still spent.
             if self._participation is not None:
@@ -1433,17 +2657,22 @@ class TeamsApp:
             )
         return state
 
-    async def _handle(self, inbound: TeamsInbound) -> None:
+    async def _handle(self, inbound: TeamsInbound, *, grip: Grip | None = None) -> None:
         """Error boundary around tenant lookup, routing, commands and the turn loop.
 
         May-post is decided first, so no post below (denial, pointer, shed, error) skips it.
         """
         state = await self._post_state(inbound.channel_id, inbound.thread_id)
         if state is ProtectionState.UNKNOWN:
-            self._unfenced.append(inbound)  # the policy went unread: retried, not dropped
-            return
+            if grip is None:
+                self._unfenced.append(inbound)  # the policy went unread: retried, not dropped
+            return  # a row waits, and the pass runs it again
         if not state.may_post:
-            await self._finish([inbound])  # nothing to answer, so nothing to replay
+            # Nothing to answer, so nothing to replay.
+            if grip is None:
+                await self._finish([inbound])
+            elif not grip.rowless:
+                await self._end_row(inbound, "refused", None)
             return
         # For the billing card's names; in the background, never failing the turn.
         remember_inbound(self.runtime.sessionmaker, self._tenant_id, inbound)
@@ -1459,29 +2688,31 @@ class TeamsApp:
                 name="teams.learn-channel",
             )
         try:
-            await self._route(inbound)
+            await self._route(inbound, **_kept(grip))
         except _TURN_ERRORS as exc:
-            status, error_code = send_error_details(exc)
-            log.error(
-                "teams.message.failed",
-                causes=backend_refusal_causes(exc),
-                conversation_id=inbound.conversation_id,
-                status=status,
-                error_code=error_code,
-                exc_info=exc,
+            self._log_failed(inbound, exc)
+            if grip is None and not await self._finish([inbound]):
+                return  # unfinished, it replays: say nothing
+            command = (
+                inbound.handover_agent_id is None and self._private.command(inbound) is not None
             )
-            capture_exception_with_scope(exc)
-            if await self._finish([inbound]):  # unfinished, it replays: say nothing
-                command = (
-                    inbound.handover_agent_id is None and self._private.command(inbound) is not None
-                )
+            if grip is None:
                 with contextlib.suppress(*TEAMS_SEND_ERRORS):
                     await self._say(inbound, _FAILED, sender_only=command)
+            elif grip.rowless:
+                await self._told(inbound, _FAILED, sender_only=command)
+            elif grip.is_open:  # else the queue has it, or its turn told the person
+                await self._end_row(inbound, "failed", _FAILED, sender_only=command)
 
-    async def _route(self, inbound: TeamsInbound) -> None:
+    async def _route(self, inbound: TeamsInbound, *, grip: Grip | None = None) -> None:
         if self._recovery is not None:
             await asyncio.shield(self._recovery)
+        if grip is not None and await self._parked(inbound, grip):
+            return
         tenant_id = await live_tenant_id(self.runtime.sessionmaker, inbound.entra_tenant_id)
+        if grip is not None:
+            await self._route_row(inbound, tenant_id, grip)
+            return
         if tenant_id is None:
             if await self._finish([inbound]):
                 await self._say(inbound, DENIED, sender_only=True)
@@ -1526,27 +2757,35 @@ class TeamsApp:
             history_images=history_images,
         )
 
-    def _load(self, inbound: TeamsInbound) -> Load | None:
-        """Read a steered message's files as a new reply's are; a channel's are on Graph.
-        A message with none has nothing to read, so a steered text never waits on Graph."""
+    def _load(self, inbound: TeamsInbound, *, limit_s: float | None = None) -> Load | None:
+        """Read a steered message's files as a new reply's are, all of them in `limit_s`; a
+        channel's are on Graph. A message with none has nothing to read, so a steered text
+        never waits on Graph."""
         if not inbound.files:
             return None
 
         async def load() -> Attached:
-            attachments = await self._attachments(inbound)
+            reading = self._attachments(inbound)
+            if limit_s is None:
+                found = await reading
+            else:
+                # The offer reads the rest after this returns, in what is left of the time.
+                by = asyncio.get_running_loop().time() + limit_s
+                found = readable_until(by, await self._messages.bounded(limit_s, reading))
             return Attached(
-                attachments.prefix + inbound.text,
-                attachments.image_blocks,
-                attachments.videos,
-                attachments.files,
+                found.prefix + inbound.text, found.image_blocks, found.videos, found.files
             )
 
         return load
 
-    async def _orchestrate(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
+    async def _orchestrate(
+        self, inbound: TeamsInbound, tenant_id: uuid.UUID, *, grip: Grip | None = None
+    ) -> None:
         key = inbound.conversation_id
         # Read first: no await may split the queue check from the claim below.
         cap = await self._turn_cap(tenant_id)
+        if grip is not None and await self._parked(inbound, grip):
+            return
         if replayed := self._replay_queued.get((key, inbound.activity_id)):
             replayed.set()  # wakes only at the next await, after the claim, join or enqueue
         personal = inbound.kind == "dm" and not inbound.setup_thread_id
@@ -1577,6 +2816,9 @@ class TeamsApp:
                     may_send=self._may_offer,
                 )
             await burst.mark(inbound, self._burst_mark(tenant_id))
+            return
+        if key in self._processing and grip is not None:
+            await self._queue_row(inbound, tenant_id, grip)
             return
         if key in self._processing:
             self._remember_message(inbound)
@@ -1635,11 +2877,16 @@ class TeamsApp:
                 cap=cap,
                 reason="queue_full",
             )
-            if await self._finish([inbound]):
+            if grip is not None:
+                await self._end_row(inbound, "refused", _SHED)
+            elif await self._finish([inbound]):
                 await self._say(inbound, _SHED)
             return
         self._remember_message(inbound)
         self._supersede_batch(inbound)
+        if grip is not None:
+            await self._run_row(inbound, tenant_id, ticket, grip)
+            return
         async with self._holding(key, ticket):
             if personal:
                 await self._answer_burst(key, tenant_id, [inbound])
@@ -1832,6 +3079,7 @@ class TeamsApp:
         handoff: HandoffFactory | None = None,
         reraise: bool = False,
         continuation: TaskContinuationRow | None = None,
+        hand_over: HandOver | None = None,
     ) -> None:
         """The turn inside one outcome observation, so a failure before bind still records.
 
@@ -1851,7 +3099,12 @@ class TeamsApp:
                 alertable=not inbound.unprompted,
             ):
                 await self._run_turn_observed(
-                    inbound, tenant_id, handoff=handoff, reraise=reraise, continuation=continuation
+                    inbound,
+                    tenant_id,
+                    handoff=handoff,
+                    reraise=reraise,
+                    continuation=continuation,
+                    **({} if hand_over is None else {"hand_over": hand_over}),
                 )
         finally:
             release_turn_slot()
@@ -1864,6 +3117,7 @@ class TeamsApp:
         handoff: HandoffFactory | None,
         reraise: bool,
         continuation: TaskContinuationRow | None,
+        hand_over: HandOver | None = None,
     ) -> None:
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
@@ -1876,7 +3130,12 @@ class TeamsApp:
             force=False,
         ):
             return await self._run_turn_observed_guarded(
-                inbound, tenant_id, handoff=handoff, reraise=reraise, continuation=continuation
+                inbound,
+                tenant_id,
+                handoff=handoff,
+                reraise=reraise,
+                continuation=continuation,
+                **({} if hand_over is None else {"hand_over": hand_over}),
             )
 
     async def _run_turn_observed_guarded(
@@ -1887,12 +3146,14 @@ class TeamsApp:
         handoff: HandoffFactory | None,
         reraise: bool,
         continuation: TaskContinuationRow | None,
+        hand_over: HandOver | None = None,
     ) -> None:
         """Turn body: admit → card → bind → marker → run → watermark. Mirrors Slack's.
 
         `reraise` (continuations) re-raises a refusal or failure after telling
         the person (nothing, in a protected channel), so the dispatcher can
-        settle or re-queue the work.
+        settle or re-queue the work. `hand_over` has the rows this turn answers:
+        they are decided for its card before that is posted.
         """
         deps, role = self.runtime.turn_deps, await self._role(inbound)
         org, home_id = _requester_org(inbound)
@@ -1924,7 +3185,12 @@ class TeamsApp:
             if refusal is not None and continuation is None:  # queued work settles silently
                 private = isinstance(err, AdmissionDenied) and err.reason in SENDER_ONLY
                 refusal = await with_admin_team_if_asked(self.runtime, refusal)
-                await self._say(inbound, refusal, sender_only=private)
+                if hand_over is None:
+                    await self._say(inbound, refusal, sender_only=private)
+                else:
+                    await self._refuse_row_turn(inbound, hand_over, refusal, sender_only=private)
+            elif hand_over is not None:
+                await self._refuse_row_turn(inbound, hand_over, None, sender_only=False)
             if reraise:
                 raise
             return
@@ -1948,16 +3214,16 @@ class TeamsApp:
         # Committed before the post so a lost response still leaves a record. An
         # unprompted turn posts no card up front, so there is none to sweep.
         intent_id: uuid.UUID | None = None
-        if not inbound.unprompted:
+        rows = self._writes and self._is_row(inbound)
+        # This turn's own reply: a slow post must not name a later one's card.
+        reply = self._processing.reply(inbound.conversation_id) if rows else None
+        if hand_over is not None:
+            intent_id = await self._hand_to_card(inbound, tenant_id, hand_over)
+            if intent_id is None:
+                return
+        elif not inbound.unprompted:
             async with self.runtime.sessionmaker.begin() as session:
-                intent = await create_turn_card_intent(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="teams",
-                    thread_id=inbound.conversation_id,
-                    turn_token=uuid.uuid4(),
-                    channel_id=inbound.conversation_id,
-                )
+                intent = await self._create_intent(session, inbound, tenant_id)
             intent_id = intent.id
         cancel_key = (intent_id or uuid.uuid4()).hex
         # Every attempt's lifecycle; dead-session recovery adds one, the last is current.
@@ -2002,6 +3268,7 @@ class TeamsApp:
                 hold_controls=True,
                 ma_agent_id=admission.agent.id,
                 turn_card_intent_id=intent_id,
+                close_posted=rows,
             )
             holder.append(attempt)
             self._cancel_registry[cancel_key] = _CancelEntry(cancel, inbound.user_id, attempt)
@@ -2024,6 +3291,10 @@ class TeamsApp:
                         )
                     if not recorded:
                         raise DaimonError("Teams card intent could not record its message id")
+                    if hand_over is not None:
+                        hand_over.phase = "recorded"
+                    if reply is not None:
+                        self._recorded_cards[reply] = intent_id
                 # Over the cap the turn waits here, behind its ordinary card:
                 # the queue is never shown.
                 slot = await wait_for_slot(
@@ -2032,6 +3303,7 @@ class TeamsApp:
                     tenant_id=tenant_id,
                     default_cap=self._teams.max_concurrent_turns_per_tenant,
                 )
+                self._require_start(inbound)
                 if slot != "started":
                     notice = {
                         "cancelled": CANCELLED_NOTICE,
@@ -2098,7 +3370,7 @@ class TeamsApp:
                         attended=continuation is None or continuation_attended(continuation),
                         continuation=continuation,
                     )
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, _LeftToTheSweep):
                 raise
             except Exception as exc:
                 # A refusal the dispatcher settles is no failure of ours.
@@ -2119,15 +3391,53 @@ class TeamsApp:
                     finish_with_error(exc)
                 # The card exists: collapse it rather than post a second message. A no-op on
                 # one that already told the person.
-                await holder[-1].close_with_notice(failure_notice(exc))
+                if hand_over is not None and hand_over.in_doubt:
+                    self._card_failed(inbound, hand_over, exc, holder[-1])
+                    if hand_over.failure is not None:
+                        await asyncio.shield(hand_over.failure)
+                else:
+                    await holder[-1].close_with_notice(failure_notice(exc))
                 await holder[-1].release_controls()  # An answer that landed keeps its own.
                 if reraise:
                     raise
+        except _LeftToTheSweep:
+            if reraise:
+                raise TurnNotStarted("timed_out") from None
+        except BaseException as exc:
+            # Before the bookkeeping below, which waits for the database.
+            if hand_over is not None:
+                self._card_failed(inbound, hand_over, exc, holder[-1])
+            raise
         finally:
             self._cancel_registry.pop(cancel_key, None)
             closed = any(each.card_closed for each in holder)
             turn_finished = any(each.turn_finished for each in holder)
             await self._settle(intent_id, lifecycle.message_id, closed, turn_finished, marker)
+
+    def _require_start(self, inbound: TeamsInbound) -> None:
+        """Before a turn that waited behind its card starts its work: whether this process still
+        may. Its message is decided, so nobody else can run it: an ordinary stop lets it start
+        in the time that running turns have, a loss or the end of that time does not. The next
+        process closes the card, as it does for a turn that was cut."""
+        over = self._cut_off or (
+            self._starts_end is not None and time.monotonic() >= self._starts_end
+        )
+        live = self._messages.handlers_live() and not over
+        if self._writes and self._is_row(inbound) and not live:
+            log.info("teams.turn.not_started", conversation_id=inbound.conversation_id)
+            raise _LeftToTheSweep
+
+    async def _create_intent(
+        self, session: AsyncSession, inbound: TeamsInbound, tenant_id: uuid.UUID
+    ) -> TurnCardIntentRow:
+        return await create_turn_card_intent(
+            session,
+            tenant_id=tenant_id,
+            platform="teams",
+            thread_id=inbound.conversation_id,
+            turn_token=uuid.uuid4(),
+            channel_id=inbound.conversation_id,
+        )
 
     async def _refusal(
         self,
@@ -2307,6 +3617,11 @@ class TeamsApp:
                 )
                 return render(history=read[-1])
 
+            try:
+                self._require_start(inbound)
+            except _LeftToTheSweep:  # what `run_prepared_turn` ends with, had it run
+                await finalize(prepared._finalize)  # pyright: ignore[reportPrivateUsage]
+                raise
             outcome = await run_prepared_turn(
                 deps,
                 prepared,
@@ -2491,12 +3806,20 @@ class TeamsApp:
     async def dispatch_after_input(
         self, tenant_id: uuid.UUID, thread_id: str, service_url: str | None, *, capped: bool = False
     ) -> None:
+        with self.awaited_at_stop():
+            await self._dispatch_input(tenant_id, thread_id, service_url, capped=capped)
+
+    async def _dispatch_input(
+        self, tenant_id: uuid.UUID, thread_id: str, service_url: str | None, *, capped: bool
+    ) -> None:
         if self.draining:
             return
         if self._recovery is not None:
             await asyncio.shield(self._recovery)
         conversation_id = conversation_of(thread_id)
         cap = await self._turn_cap(tenant_id) if capped else 0
+        if self._writes and not self._messages.may_act():
+            return  # its stored work waits for the next process
 
         def merge(
             previous: tuple[uuid.UUID, str | None, bool] | None,
@@ -2532,6 +3855,16 @@ class TeamsApp:
             or ticket is None
         ):
             return
+        if self._writes and not is_personal_chat(conversation_id):
+            async with self._leased(conversation_id, ticket) as lease:
+                if lease is not None:
+                    await dispatch_and_drain(
+                        lambda: self._dispatch_continuations(
+                            thread_id, tenant_id, service_url, start_turn=lease.start_turn
+                        ),
+                        lambda: self._drain_rows(lease, tenant_id),
+                    )
+            return
         async with self._holding(conversation_id, ticket):
 
             async def drain() -> None:
@@ -2546,9 +3879,18 @@ class TeamsApp:
             )
 
     async def _dispatch_continuations(
-        self, thread_id: str, tenant_id: uuid.UUID, service_url: str | None
+        self,
+        thread_id: str,
+        tenant_id: uuid.UUID,
+        service_url: str | None,
+        *,
+        start_turn: Callable[[], bool] | None = None,
     ) -> None:
-        """Run what a handoff, saved input or wake queued in a thread. The caller holds its chat."""
+        """Run what a handoff, saved input or wake queued in a thread. The caller holds its chat.
+
+        `start_turn` begins the reply of each of them, which can then take follow-ups. Where it
+        says that nothing may start any more, the stored work goes back for the next process.
+        """
         key = conversation_of(thread_id)
 
         async def notify(text: str) -> None:
@@ -2564,6 +3906,8 @@ class TeamsApp:
             )
 
         async def run(row: TaskContinuationRow, seed: str) -> None:
+            if start_turn is not None and not start_turn():
+                raise TurnNotStarted("timed_out")
             await self._run_continuation(row, seed, tenant_id, service_url)
 
         try:
@@ -2748,3 +4092,25 @@ class TeamsApp:
         # The clicker sees the card stopping at once; the card in the chat is
         # only ever edited by the turn's own lifecycle.
         return replace_card(stopping)
+
+
+class _Forms:
+    """`wizard.FormRows` over a writer's rows."""
+
+    def __init__(self, app: TeamsApp) -> None:
+        self._app = app
+
+    def entered(self) -> contextlib.AbstractContextManager[None]:
+        return self._app.awaited_at_stop()
+
+    def hold(self, inbound: TeamsInbound) -> Grip | None:
+        return self._app.hold_form(inbound)
+
+    async def admit(self, session: AsyncSession, inbound: TeamsInbound) -> Claim:
+        return await self._app.admit_form(session, inbound)
+
+    async def standing(self, inbound: TeamsInbound) -> Literal["mine", "other", "none"]:
+        return await self._app.form_standing(inbound)
+
+    def start(self, inbound: TeamsInbound, grip: Grip) -> None:
+        self._app.start_form_turn(inbound, grip)

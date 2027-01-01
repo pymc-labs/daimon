@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from types import FrameType
@@ -28,6 +29,10 @@ from microsoft_teams.common import Client
 from sentry_sdk.integrations.asyncio import AsyncioIntegration
 
 log = structlog.get_logger()
+
+
+# How long a writer waits for open requests, inside the minute its turns have from the signal.
+HTTP_GRACE_S = 5
 
 
 class _Server(uvicorn.Server):
@@ -73,8 +78,13 @@ async def main(
     async with build(settings) as runtime:
         service = create_teams_http_service(settings=settings.teams, runtime=runtime, client=client)
 
+        loop = asyncio.get_running_loop()
+
         def end_taking_over() -> None:
+            # From this instant nothing new starts. The rest waits for the loop's next step: a
+            # signal can interrupt the queue half-way through a change.
             service.turns.taking_over_ended = True
+            loop.call_soon_threadsafe(service.turns.begin_stop, time.monotonic())
 
         server = _Server(
             uvicorn.Config(
@@ -82,6 +92,7 @@ async def main(
                 host="0.0.0.0",
                 port=settings.teams.port,
                 log_config=None,  # JSON chain already configured; uvicorn uses structlog.
+                timeout_graceful_shutdown=HTTP_GRACE_S if runtime.writes_messages else None,
             ),
             on_stop=end_taking_over,
         )
@@ -92,7 +103,8 @@ async def main(
 
         def stop() -> None:
             # Intake ends here: what arrives until the socket closes is held, not run.
-            end_taking_over()
+            service.turns.taking_over_ended = True
+            service.turns.begin_stop(time.monotonic())
             service.turns.draining = True
             server.should_exit = True
 
@@ -100,9 +112,12 @@ async def main(
         try:
             await server.serve()
         finally:
+            # Whatever ended the serving: first, before anything is cancelled or waited for.
+            service.turns.begin_stop(time.monotonic())
             stopper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await stopper
+            await service.turns.end_without_drain()
     if lost.is_set():
         sys.exit(1)
 

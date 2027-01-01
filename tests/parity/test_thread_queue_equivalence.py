@@ -72,6 +72,8 @@ class Replay:
         self.obj._finish = self.finish
         self.obj._hold = self.hold
         self.obj._may_start_turn = MethodType(teams.TeamsApp._may_start_turn, self.obj)
+        # Teams without `teams_message_lifecycle`.
+        self.obj._writes = False
         # Teams asks this before it offers a follow-up: here the process keeps its messages.
         self.obj._may_offer = lambda: True
         names = {
@@ -92,10 +94,12 @@ class Replay:
                 "_run_turns",
                 "_release",
                 "dispatch_after_input",
+                "_dispatch_input",
                 "_answer_burst",
                 "_burst_mark",
                 "_load",
                 "_remember_message",
+                "awaited_at_stop",
             ],
         }[platform]
         if platform == "discord":

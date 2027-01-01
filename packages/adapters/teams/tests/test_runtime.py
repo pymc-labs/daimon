@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,9 +13,14 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from daimon.adapters.teams.runtime import build_runtime
+from daimon.adapters.teams.app import TeamsApp
+from daimon.adapters.teams.runtime import (
+    _Shares,  # pyright: ignore[reportPrivateUsage]
+    build_runtime,
+)
 from daimon.core.channel_budget_notice import spawn_budget_notice
 from daimon.core.config import load_settings
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.process_owner import hold_owner_key
 from daimon.core.scope import DeploymentDefault
@@ -27,6 +34,8 @@ from daimon.testing.ma import make_agent_env_echo_handler
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
+
+from .conftest import FakeSender, bot_token
 
 
 @pytest.fixture(autouse=True)
@@ -162,3 +171,62 @@ async def test_a_teams_process_gives_up_after_140_seconds_without_a_beat(
         else:
             async with hang_limit("the loss"):
                 await runtime.heartbeat.lost.wait()
+
+
+async def test_a_writers_cleanup_gives_every_step_time() -> None:
+    """The first step hangs, and then the first client: each of the rest still runs."""
+    ran: list[str] = []
+
+    async def hangs() -> None:
+        ran.append("hangs")
+        await asyncio.Event().wait()
+
+    async def runs() -> None:
+        ran.append("runs")
+
+    begun = time.monotonic()
+    for step in _Shares(0.1, (hangs, runs, runs)):
+        await step()
+    assert ran == ["hangs", "runs", "runs"]
+    assert time.monotonic() - begun < 1
+
+    @asynccontextmanager
+    async def client(name: str) -> AsyncIterator[str]:
+        try:
+            yield name
+        finally:
+            ran.append(f"left {name}")
+            if name == "one":
+                await asyncio.Event().wait()
+
+    exits = _Shares(0.1, (None, None))
+    async with exits.bounded(client("two")) as two, exits.bounded(client("one")) as one:
+        ran = [one, two]
+    assert ran == ["one", "two", "left one", "left two"]
+
+
+@pytest.mark.parametrize(("value", "on"), [("on", True), ("off", False), (None, False)])
+async def test_the_setting_is_read_once_at_the_start(
+    teams_process_env: None,
+    db_clean: None,
+    db_nullpool_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+    on: bool,
+) -> None:
+    setting = "DAIMON_FEATURES__TEAMS_MESSAGE_LIFECYCLE"
+    if value is not None:
+        monkeypatch.setenv(setting, value)
+    async with build_runtime(
+        load_settings(_env_file=None),
+        make_engine=lambda *_, **__: sibling_nullpool_engine(db_nullpool_engine),
+    ) as runtime:
+        monkeypatch.setenv(setting, "off" if on else "on")
+        changed = load_settings(_env_file=None)
+        assert deployment_on(changed, "teams_message_lifecycle", "teams") is not on
+        mode = "writer" if on else "reader"
+        teams = TeamsApp(runtime=runtime, sender=FakeSender(), commands={}, bot_token=bot_token)
+        assert (teams._writes, teams._admissions.mode) == (on, mode)
+        assert runtime.writes_messages is on
+        registry = _Registry(db_nullpool_engine, runtime.owner_key)
+        assert await registry.row() == ("teams", mode, False)

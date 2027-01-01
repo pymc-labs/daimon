@@ -50,7 +50,7 @@ async def _claim(
     message_id: str = "1",
     *,
     payload: bool = True,
-    user_id: str | None = None,
+    user_id: str = "u-9",
     conversation: str | None = None,
 ) -> bool:
     """A claim by a process that registers with its first one and lives until `_exits`."""
@@ -63,7 +63,7 @@ async def _claim(
         conversation_id=conversation or f"{CHANNEL};messageid={message_id}",
         owner_key=owner,
         sent_at=NOW,
-        user_id=user_id,
+        user_id=user_id if payload else None,
         message={"text": "hi"} if payload else None,
     )
 
@@ -406,7 +406,7 @@ async def test_only_a_process_that_counts_as_alive_claims(
 
     claimed = await _claim_as_is(db_session, tenant.id)
 
-    assert claimed is expected_claim, "a recent heartbeat is enough, without the lock"
+    assert bool(claimed) is expected_claim, "a recent heartbeat is enough, without the lock"
     assert await _owner(db_session) == (owner_after_takeover_attempt if taken else (ME, False))
 
 

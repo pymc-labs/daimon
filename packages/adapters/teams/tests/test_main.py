@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import logging
 import os
 import signal
 import socket
 import sys
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import uvicorn
 from daimon.adapters.teams import __main__ as entrypoint
 from daimon.adapters.teams import app as app_module
+from daimon.adapters.teams import runtime as runtime_module
 from daimon.adapters.teams.__main__ import (
     _Server,  # pyright: ignore[reportPrivateUsage]
     main,
 )
 from daimon.adapters.teams.http_service import TeamsHttpService, create_teams_http_service
+from daimon.adapters.teams.lifecycle import TimedSender
 from daimon.adapters.teams.runtime import build_runtime
 from daimon.core import observability
 from daimon.core.defaults.provisioning import provision_tenant
@@ -45,6 +48,8 @@ from .conftest import (
     patched_turns,
     post_activity,
 )
+from .message_rows import Row, ask, change, left_by
+from .message_rows import rows as message_rows
 
 
 @pytest.fixture(autouse=True)
@@ -55,6 +60,11 @@ def teams_apps_register() -> None:
 @pytest.fixture(autouse=True)
 def no_admission_reclaimer() -> None:
     """Not here: each process has its own connections, so the real loop runs."""
+
+
+@pytest.fixture(autouse=True)
+def no_message_pass() -> None:
+    """Not here, for the same reason."""
 
 
 @pytest.fixture
@@ -205,6 +215,7 @@ async def test_a_process_that_lost_its_owner_key_stops_and_exits_with_an_error(
         assert exits == []
 
 
+@pytest.mark.parametrize("writes", [False, True])
 async def test_a_stop_signal_ends_the_reclaims_while_a_request_is_still_open(
     process_logging_restored: None,
     teams_process_env: None,
@@ -214,10 +225,14 @@ async def test_a_stop_signal_ends_the_reclaims_while_a_request_is_still_open(
     tmp_path: Path,
     stub_bot_token: None,
     teams_api_fake: TeamsApiFake,
+    writes: bool,
 ) -> None:
     """uvicorn waits for the open request before the lifespan ends, and what this process
-    took over meanwhile would only wait for the next one again."""
+    took over meanwhile would only wait for the next one again. A process that records how
+    messages end has a limit for it, and ends by itself."""
     monkeypatch.chdir(tmp_path)  # no .env
+    if writes:
+        monkeypatch.setenv("DAIMON_FEATURES__TEAMS_MESSAGE_LIFECYCLE", "on")
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     await provision_tenant(sessions, platform="teams", workspace_id=ENTRA_TENANT_ID)
     servers: list[uvicorn.Server] = []
@@ -267,6 +282,7 @@ async def test_a_stop_signal_ends_the_reclaims_while_a_request_is_still_open(
     with (
         socket.create_server(("127.0.0.1", 0)) as listening,
         patch.object(app_module, "RECLAIM_INTERVAL_S", 0.01),
+        patch.object(entrypoint, "HTTP_GRACE_S", 1),
     ):
         running = asyncio.create_task(main(build=build, client=build_teams_client(teams_api_fake)))
         client: asyncio.StreamWriter | None = None
@@ -279,10 +295,15 @@ async def test_a_stop_signal_ends_the_reclaims_while_a_request_is_still_open(
             os.kill(os.getpid(), signal.SIGTERM)
             assert await eventually(told)
             await insert("left", handled=False, age=timedelta(0))
-            for _ in range(2):  # each pass reclaims, then prunes: the second saw the row
-                await insert("expired", handled=True, age=timedelta(hours=25))
-                assert await eventually(pruned)
-            assert not running.done(), "the request is still open"
+            if writes:
+                async with hang_limit("the open request to be cut"):
+                    await running
+            else:
+                assert servers[0].config.timeout_graceful_shutdown is None
+                for _ in range(2):  # each pass reclaims, then prunes: the second saw the row
+                    await insert("expired", handled=True, age=timedelta(hours=25))
+                    assert await eventually(pruned)
+                assert not running.done(), "the request is still open"
             assert await rows() == {"left": (1, False)}, "left for the next process"
         finally:
             if client is not None:
@@ -292,3 +313,133 @@ async def test_a_stop_signal_ends_the_reclaims_while_a_request_is_still_open(
             async with hang_limit("the process to end"):
                 await running
     assert await rows() == {"left": (1, False)}
+
+
+@pytest.mark.parametrize("writes", [False, True])
+async def test_an_exit_that_skips_the_drain_ends_a_writers_work_before_its_clients_close(
+    process_logging_restored: None,
+    teams_process_env: None,
+    db_clean: None,
+    db_nullpool_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stub_bot_token: None,
+    teams_api_fake: TeamsApiFake,
+    writes: bool,
+) -> None:
+    """uvicorn leaves the lifespan out after a second Ctrl+C, and raises when it can't serve."""
+    monkeypatch.chdir(tmp_path)  # no .env
+    if writes:
+        monkeypatch.setenv("DAIMON_FEATURES__TEAMS_MESSAGE_LIFECYCLE", "on")
+    steps: list[str] = []
+    drain, cleanup = app_module.TeamsApp.drain, runtime_module.finish_cleanup
+
+    async def drained(self: app_module.TeamsApp, timeout: float) -> None:
+        await drain(self, timeout)
+        steps.append(f"drained in {timeout}")
+
+    async def closing(*given: Callable[[], Awaitable[None]]) -> None:
+        steps.append("closing")
+        await cleanup(*given)
+
+    monkeypatch.setattr(app_module.TeamsApp, "drain", drained)
+    monkeypatch.setattr(runtime_module, "finish_cleanup", closing)
+    monkeypatch.setattr(uvicorn.Server, "serve", AsyncMock(side_effect=OSError("port taken")))
+    build = functools.partial(
+        build_runtime,
+        make_engine=lambda *_, **__: sibling_nullpool_engine(db_nullpool_engine),
+    )
+    with pytest.raises(OSError, match="port taken"):
+        await main(build=build, client=build_teams_client(teams_api_fake))
+    assert steps == (["drained in 0", "closing"] if writes else ["closing"])
+
+
+@pytest.mark.parametrize("writes", [False, True])
+@pytest.mark.parametrize("how", ["second Ctrl+C", "serving error"])
+async def test_an_exit_without_a_drain_closes_the_pass_before_the_owner_key_goes(
+    process_logging_restored: None,
+    teams_process_env: None,
+    db_clean: None,
+    db_nullpool_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stub_bot_token: None,
+    teams_api_fake: TeamsApiFake,
+    how: str,
+    writes: bool,
+) -> None:
+    """It is telling somebody about a message right then. Given up after the key, the notice
+    could still go out while the next process sends its own."""
+    monkeypatch.chdir(tmp_path)  # no .env
+    if writes:
+        monkeypatch.setenv("DAIMON_FEATURES__TEAMS_MESSAGE_LIFECYCLE", "on")
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    await provision_tenant(sessions, platform="teams", workspace_id=ENTRA_TENANT_ID)
+    owed = ask()
+    await left_by(sessions, owed)
+    await change(sessions, "ending = 'failed', handled = true", owed)
+    steps: list[str] = []
+    services: list[TeamsHttpService] = []
+    sending = asyncio.Event()
+    serve, cleanup = uvicorn.Server.serve, runtime_module.finish_cleanup
+
+    def created(**given: Any) -> TeamsHttpService:
+        services.append(create_teams_http_service(**given))
+        return services[-1]
+
+    async def send(*_: Any, **__: Any) -> Any:
+        sending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            steps.append("send given up")
+
+    async def watch_owner(*_: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:  # the first thing that the exit cancels
+            turns = services[0].turns
+            ending = turns.runtime.turn_deps.running_turns._shutting_down
+            steps.append(f"cancelling {turns._pass._frozen} {ending}")
+
+    async def closing(*given: Callable[[], Awaitable[None]]) -> None:
+        turns = services[0].turns
+        assert turns._pass_loop is not None and turns._pass_loop.done()
+        steps.append(f"closing {turns._pass.closed}")
+        await cleanup(*given)
+
+    async def main_loop(server: uvicorn.Server) -> None:
+        async with hang_limit("the notice"):
+            await sending.wait()
+        if how == "serving error":
+            for each in server.servers:
+                each.close()
+            raise OSError("the socket is gone")
+        for _ in range(2):
+            server.handle_exit(signal.SIGINT, None)
+
+    async def on_loopback(server: uvicorn.Server) -> None:
+        await serve(server, sockets=[listening])
+
+    monkeypatch.setattr(entrypoint, "create_teams_http_service", created)
+    monkeypatch.setattr(entrypoint, "stop_on_owner_loss", watch_owner)
+    monkeypatch.setattr(TimedSender, "send", send)
+    monkeypatch.setattr(runtime_module, "finish_cleanup", closing)
+    monkeypatch.setattr(uvicorn.Server, "serve", on_loopback)
+    monkeypatch.setattr(uvicorn.Server, "main_loop", main_loop)
+    build = functools.partial(
+        build_runtime,
+        make_engine=lambda *_, **__: sibling_nullpool_engine(db_nullpool_engine),
+    )
+    fails = pytest.raises(OSError) if how == "serving error" else contextlib.nullcontext()
+    with (
+        patch.object(app_module, "PASS_CLOSE_S", 0.2),
+        socket.create_server(("127.0.0.1", 0)) as listening,
+        fails,
+    ):
+        async with hang_limit("the process to end"):
+            await main(build=build, client=build_teams_client(teams_api_fake))
+    assert steps == ["cancelling True True", "send given up", "closing True"]
+    assert await message_rows(sessions) == {owed.activity_id: Row("failed", False, True)}, (
+        "still owed, to the next process"
+    )

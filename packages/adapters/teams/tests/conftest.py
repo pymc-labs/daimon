@@ -494,6 +494,7 @@ def build_teams_runtime(
     private_channel_messages: bool = False,
     admins: tuple[str, ...] = (),
     allowed_workspaces: AllowedWorkspacesSettings | None = None,
+    writes_messages: bool = False,
 ) -> TeamsRuntime:
     """A runtime over the test DB and a fake MA transport, with real turn deps.
 
@@ -543,6 +544,7 @@ def build_teams_runtime(
         deployment_default=deployment_default,
         team_owners=admin_team(admins) if admins else None,
         heartbeat=OwnerHeartbeat(confirmed_at=math.inf),  # alive until the test ends it
+        writes_messages=writes_messages,
     )
 
 
@@ -722,6 +724,13 @@ def no_channel_listing() -> Iterator[AsyncMock]:
 def no_admission_reclaimer() -> Iterator[AsyncMock]:
     """The periodic reclaim would share the test connection too; boot's pass still runs."""
     with patch("daimon.adapters.teams.app.TeamsApp._reclaim_loop", new_callable=AsyncMock) as loop:
+        yield loop
+
+
+@pytest.fixture(autouse=True)
+def no_message_pass() -> Iterator[AsyncMock]:
+    """The pass would share the test connection too; its own tests run a round by hand."""
+    with patch("daimon.adapters.teams.app.TeamsApp._run_passes", new_callable=AsyncMock) as loop:
         yield loop
 
 
