@@ -1,8 +1,10 @@
 """An agent that answers a saved Space's name is not archived.
 
 A Space whose name reaches no agent gives its people no answer, and an archive can't be
-undone. Every archive asks here, through the lookup a turn uses, as its last wait. A person
-is refused; Daimon's own clean-up keeps the agent and says why.
+undone. An archive a person asks for, the defaults sweep and the duplicate clean-up ask here,
+through the lookup a turn uses, as their last wait. A person is refused; the two clean-ups keep
+the agent and say why. The archives that do not ask yet are owed rows of
+`packages/core/tests/who_asks_inventory.tsv`.
 """
 
 from __future__ import annotations

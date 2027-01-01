@@ -32,6 +32,7 @@ from daimon.core.defaults.report import (
     ResourceOutcome,
     classify_verification,
 )
+from daimon.core.errors import DefaultsError
 from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_tenant
@@ -571,6 +572,28 @@ async def test_reconcile_agent_dry_run_does_not_archive_duplicates(
     outcome = await _reconcile_agent(client, spec, dry_run=True, sessions=db_session_factory)
     assert outcome.action is Action.UPDATED
     assert archived == [], "dry_run must not archive duplicates"
+
+
+async def test_reconcile_agent_without_a_database_stops_before_it_clears_a_duplicate() -> None:
+    """Whether a duplicate answers for a Space can't be asked then, so nothing is sent."""
+    agents = [
+        _tagged_agent(id_=id_, name="daimon", tenant_id=TENANT_ID, created_at=created_at)
+        for id_, created_at in (
+            ("ag_canonical", "2026-05-20T17:58:05Z"),
+            ("ag_dup", "2026-05-17T22:39:01Z"),
+        )
+    ]
+    sent: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return list_response(agents)
+
+    with pytest.raises(DefaultsError) as stopped:
+        await _reconcile_agent(build_fake_anthropic_http(respond), _agent_spec())
+
+    assert str(stopped.value) == "duplicate agents need a database to be cleaned up"
+    assert sent == [("GET", "/v1/agents")], "no archive and no update"
 
 
 async def test_reconcile_agent_returns_skipped_when_spec_hash_matches() -> None:
