@@ -5909,6 +5909,40 @@ class GeminiPendingDelete(Base):
     left_to_retention_at: Mapped[datetime | None]
 
 
+class ContainedSession(Base):
+    """A provider session made for one contained run, and its first request.
+
+    It goes with the account, as the run's grant on `mcp_tokens` does: a conversation the
+    run made must stay known as one for as long as a turn could still find it.
+    """
+
+    __tablename__ = "contained_sessions"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "session_id"),
+        # One first session in a run, and one after each.
+        Index(
+            "uq_contained_sessions_run",
+            "tenant_id",
+            "run_id",
+            "replaces",
+            unique=True,
+            postgresql_nulls_not_distinct=True,
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = _tenant_fk()
+    session_id: Mapped[str]
+    account_id: Mapped[AccountFK]
+    kind: Mapped[str]
+    run_id: Mapped[uuid.UUID]
+    # The session of the same run that was made before this one.
+    replaces: Mapped[str | None]
+    created_at: Mapped[TsNow]
+    request_posted_at: Mapped[datetime | None]
+    # The tools offered with that request: a list of [server name, [tool names]].
+    surface: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+
+
 class Watch(Base):
     """Owner-registered source and immutable conversation binding."""
 
