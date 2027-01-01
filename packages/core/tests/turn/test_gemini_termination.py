@@ -278,6 +278,7 @@ async def native_host(
                             provider="gemini",
                             model=FLASH_PRIMARY,
                             checked_on=date(2026, 10, 10),
+                            admitted_on=date(2026, 10, 10),
                             input=Decimal("0.75"),
                             output=Decimal("3.75"),
                             cache_read=Decimal("0.075"),

@@ -281,6 +281,7 @@ async def context(request, db_preflight, db_session_factory, db_clean, monkeypat
                 provider=provider,
                 model=model,
                 checked_on=datetime.now(UTC).date(),
+                admitted_on=datetime.now(UTC).date(),
                 input=Decimal(100),
                 output=Decimal(100),
                 cache_read=Decimal(100),

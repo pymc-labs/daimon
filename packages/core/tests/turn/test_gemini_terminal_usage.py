@@ -8,7 +8,7 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -20,7 +20,7 @@ from anthropic.types.beta.sessions import BetaManagedAgentsEventParams
 from daimon.core._models import Account
 from daimon.core.errors import TurnError
 from daimon.core.mux_backend import TurnBackendRequest
-from daimon.core.pricing import provider_cost_of
+from daimon.core.pricing import provider_cost_of, provider_price_on
 from daimon.core.stores import gemini_pending_deletes, tenant_ledger, turn_outcomes, usage_events
 from daimon.core.turn import driver
 from daimon.core.turn.gemini import (
@@ -286,6 +286,58 @@ async def test_single_429_followed_by_measured_get_charges_once(native_host: Nat
         rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
         assert len(rows) == 1
         assert await db.scalar(text("SELECT count(*) FROM tenant_ledger")) == 1
+
+
+async def test_a_correction_after_a_price_change_keeps_the_first_days_price(
+    native_host: NativeHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flash doubled on 2027-01-01. Seen at 23:59 with half its output and at 00:01 with all
+    of it, a reply costs 0.99."""
+    clock = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
+    monkeypatch.setattr("mux.drivers.gemini.core.now", lambda: clock)  # patch-ok: only the time
+    runtime = native_host.deps.turn_runtimes[PROFILE]
+    assert isinstance(runtime.usage_store, GeminiUsageRuntime)
+
+    def meter(output: int) -> dict[str, object]:
+        return {
+            "total_input_tokens": 1_000_000,
+            "total_cached_tokens": 200_000,
+            "total_output_tokens": output,
+            "total_thought_tokens": 0,
+        }
+
+    async def open_on(day: date) -> tuple[GeminiTurnIO, ObservationBilled]:
+        price = provider_price_on(FLASH_PRIMARY, day)
+        assert price is not None
+        prices = replace(runtime.usage_store, prices={FLASH_PRIMARY: price})
+        runtimes = {PROFILE: replace(runtime, usage_store=prices)}
+        native_host.deps = replace(native_host.deps, turn_runtimes=runtimes)
+        return await codec(native_host)
+
+    native_host.wire.status = "in_progress"
+    native_host.wire.usage = meter(50_000)
+    io, billing = await open_on(date(2026, 12, 31))
+    await io.send(
+        [{"type": "user.message", "content": [{"type": "text", "text": "offline question"}]}]
+    )
+    await driver._replay_usage(io, billing, [TurnState()], set())  # pyright: ignore[reportPrivateUsage]
+    assert await balance(native_host) == Decimal("-0.802500")
+
+    clock = datetime(2027, 1, 1, 0, 1, tzinfo=UTC)
+    raw = native_host.wire.saved["offline-interaction-1"]
+    raw["status"], raw["usage"] = "completed", meter(100_000)
+    raw["updated"] = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+    io, billing = await open_on(date(2027, 1, 1))
+    await driver._replay_usage(io, billing, [TurnState()], set())  # pyright: ignore[reportPrivateUsage]
+
+    assert await balance(native_host) == Decimal("-0.990000")
+    async with native_host.deps.sessionmaker() as db:
+        spend = await usage_events.cost_for_tenant_since(
+            db, tenant_id=TENANT, since=datetime(2026, 12, 1, tzinfo=UTC)
+        )
+        dated = (await db.scalars(text("SELECT DISTINCT occurred_at FROM tenant_ledger"))).all()
+    assert spend == pytest.approx(0.99)
+    assert dated == [datetime(2026, 12, 31, 23, 59, tzinfo=UTC)]
 
 
 async def test_known_charge_unknown_final_retains_charge_then_native_revision_settles_delta(

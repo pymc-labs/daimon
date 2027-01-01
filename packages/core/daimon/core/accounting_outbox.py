@@ -10,14 +10,18 @@ a transaction.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from decimal import Decimal, localcontext
 from typing import Literal
 
 from daimon.core.pricing import (
     ModelRates,
     ProviderPrice,
+    awaits_cache_write_rate,
+    dated_by_list,
     provider_cost_of,
     provider_usage_tokens,
+    tariff_at,
     uncached_input_tokens,
     unreported_cache_writes,
     usage_tokens,
@@ -155,6 +159,25 @@ async def apply_usage_outbox(
             "usage requires the caller's configured billing grain or explicit coverage"
         )
     current = _effective(revisions.current)
+    # Usage at a listed, dated tariff is priced and dated at one time (`usage_date`) and charged
+    # to one person and channel (`billed_to`), whenever and by whom it is settled; the caller's
+    # price only says which model. Any other price stands as given, for the caller's person and
+    # channel: its entry has its first reading's time, and its usage row the time it is stored.
+    priced = observation
+    listed_at: datetime | None = None
+    if provider_price is not None and dated_by_list(provider_price):
+        listed_at = await accounting_outbox.usage_date(
+            session, row, first_read=revisions.occurred_at, tenant_id=tenant_id
+        )
+        provider_price = tariff_at(provider_price.model, listed_at)
+        priced = observation.model_copy(update={"observed_at": listed_at})
+        platform_user_id, channel_id = await accounting_outbox.billed_to(
+            session,
+            row,
+            tenant_id=tenant_id,
+            platform_user_id=platform_user_id,
+            channel_id=channel_id,
+        )
     actual: Decimal | None = None
     settled = Decimal(0)
     exact_amount: Decimal | None = None
@@ -166,7 +189,7 @@ async def apply_usage_outbox(
         not observation.covers
         and accounting_mode_for(observation.session.provider).settles_natively
     ):
-        if provider_price is None:
+        if provider_price is None or awaits_cache_write_rate(observation, provider_price):
             return False  # persist unknown pricing for post-run reconciliation
         latest, settled = await accounting_outbox.settled_amount(
             session, row, tenant_id=tenant_id, channel_id=channel_id
@@ -176,7 +199,7 @@ async def apply_usage_outbox(
             return await mux_state.mark_outbox_applied(session, row)
         # Searches are priced once the claim below says which were free.
         actual = provider_cost_of(
-            observation, provider_price, infrastructure_usd=infrastructure_usd, paid_web_searches=0
+            priced, provider_price, infrastructure_usd=infrastructure_usd, paid_web_searches=0
         )
         if actual is None or (
             # The usage row holds the search tally, and is written only with its counts.
@@ -194,7 +217,7 @@ async def apply_usage_outbox(
         searches = await _search_tally(session, observation, provider_price)
         # Priced whole: a reported cost already includes the searches it caps.
         billed = provider_cost_of(
-            observation,
+            priced,
             provider_price,
             infrastructure_usd=infrastructure_usd,
             paid_web_searches=searches.paid,
@@ -234,6 +257,7 @@ async def apply_usage_outbox(
         workflow_run_id=work[0] if work else None,
         workflow_step_id=work[1] if work else None,
         settled_usd=settled_usd,
+        occurred_at=listed_at,
     )
     amount = (
         exact_amount
@@ -266,7 +290,7 @@ async def apply_usage_outbox(
             reason=reason,
             idempotency_key=key,
             channel_id=channel_id,
-            occurred_at=revisions.occurred_at,
+            occurred_at=listed_at or revisions.occurred_at,
             estimate="cache_writes_unreported"
             if exact_amount is not None
             and provider_price is not None

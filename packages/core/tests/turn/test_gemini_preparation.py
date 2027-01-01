@@ -118,6 +118,7 @@ async def host(db_session_factory: async_sessionmaker[AsyncSession]) -> AsyncIte
         provider="gemini",
         model=FLASH_PRIMARY,
         checked_on=date(2026, 10, 10),
+        admitted_on=date(2026, 10, 10),  # this rate, whatever day the test runs
         input=Decimal("0.75"),
         output=Decimal("3.75"),
         cache_read=Decimal("0.075"),

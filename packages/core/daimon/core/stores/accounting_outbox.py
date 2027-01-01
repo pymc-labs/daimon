@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
-from daimon.core._models import AccountingOutbox, TenantLedger, UsageObservation
+from daimon.core._models import AccountingOutbox, TenantLedger, UsageEvent, UsageObservation
+from daimon.core.pricing import utc_time
 from daimon.core.stores import selfhosted_usage as billing_contexts
 from daimon.core.usage_aggregation import disjoint_observations, replace_observation
 from mux.contracts.usage import UsageObservation as UsageDTO
@@ -166,6 +167,94 @@ async def load_revisions(
     )
 
 
+def _ledger_key(row: OutboxRow, revision: int) -> str:
+    """The ledger entry of one settled revision of `row`'s observation."""
+    if revision == 1:
+        return f"turn:{row.observation.session.id}:{row.observation_id}"
+    return f"adjust:{row.binding_id}:{row.observation_id}:{revision}"
+
+
+async def _first_entry(
+    session: AsyncSession, row: OutboxRow, *, tenant_id: uuid.UUID
+) -> TenantLedger | None:
+    """The earliest ledger entry of `row`'s observation, whichever revision wrote it."""
+    revisions = await session.scalars(
+        select(UsageObservation.revision).where(
+            UsageObservation.binding_id == row.binding_id,
+            UsageObservation.observation_id == row.observation_id,
+            UsageObservation.tenant_id == tenant_id,
+        )
+    )
+    return await session.scalar(
+        select(TenantLedger)
+        .where(
+            TenantLedger.idempotency_key.in_([_ledger_key(row, each) for each in revisions]),
+            TenantLedger.tenant_id == tenant_id,
+        )
+        .order_by(TenantLedger.occurred_at, TenantLedger.id)
+        .limit(1)
+    )
+
+
+async def usage_date(
+    session: AsyncSession, row: OutboxRow, *, first_read: datetime, tenant_id: uuid.UUID
+) -> datetime:
+    """What dates usage at a listed tariff, in UTC: its debits, its usage row and its tariff.
+
+    The date of the observation's earliest ledger entry, whoever wrote it, so a date never
+    moves once money is booked. Until then `first_read`, the own time of the first reading
+    stored (`UsageRevisions.occurred_at`), which every ledger entry of it is dated by. Runs
+    under `load_revisions`' observation lock.
+    """
+    booked = await _first_entry(session, row, tenant_id=tenant_id)
+    return utc_time(first_read if booked is None else booked.occurred_at)
+
+
+async def billed_to(
+    session: AsyncSession,
+    row: OutboxRow,
+    *,
+    tenant_id: uuid.UUID,
+    platform_user_id: str | None,
+    channel_id: str | None,
+) -> tuple[str | None, str | None]:
+    """The person and budget channel usage at a listed tariff is charged to, whoever settles it.
+
+    The ones already booked: the person of its usage row, the channel of its earliest ledger
+    entry. What is booked with no person or channel keeps none. Until then the ones its first
+    reading was kept with; only a reading kept with none, as older rows are, takes the caller's.
+    Runs under `load_revisions`' observation lock.
+    """
+    kept = (
+        await session.execute(
+            select(AccountingOutbox.platform_user_id, AccountingOutbox.channel_id)
+            .where(
+                AccountingOutbox.binding_id == row.binding_id,
+                AccountingOutbox.observation_id == row.observation_id,
+                AccountingOutbox.tenant_id == tenant_id,
+            )
+            .order_by(AccountingOutbox.revision)
+            .limit(1)
+        )
+    ).one()
+    counted = (
+        await session.execute(
+            select(UsageEvent.platform_user_id).where(
+                UsageEvent.managed_session_id == row.observation.session.id,
+                UsageEvent.event_id == row.observation_id,
+                UsageEvent.tenant_id == tenant_id,
+            )
+        )
+    ).one_or_none()
+    booked = await _first_entry(session, row, tenant_id=tenant_id)
+    return (
+        (kept.platform_user_id or platform_user_id)
+        if counted is None
+        else counted.platform_user_id,
+        (kept.channel_id or channel_id) if booked is None else booked.channel_id,
+    )
+
+
 async def check_ledger_key(
     session: AsyncSession,
     *,
@@ -276,12 +365,7 @@ async def settled_amount(
     )
     if not revisions:
         return 0, Decimal("0.000000")
-    keys = [
-        f"turn:{row.observation.session.id}:{row.observation_id}"
-        if revision == 1
-        else f"adjust:{row.binding_id}:{row.observation_id}:{revision}"
-        for revision in revisions
-    ]
+    keys = [_ledger_key(row, revision) for revision in revisions]
     contexts = (
         await session.execute(
             select(TenantLedger.tenant_id, TenantLedger.channel_id).where(
