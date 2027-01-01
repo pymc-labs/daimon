@@ -42,6 +42,9 @@ CONNECTION_USE_TOOLS: Final = frozenset(
 ISOLATED_AGENT_TOOLS: Final = CONNECTION_USE_TOOLS | {"use_my_connections"}
 """All of Daimon's own tools an isolated agent gets: those, and the card that asks its person."""
 
+#: What a conversation whose skills are not attached reads them through (`skill_loading`).
+SKILL_LOADER_TOOLS: Final = frozenset({"list_loadable_skills", "load_skill"})
+
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "watches": frozenset(
         {

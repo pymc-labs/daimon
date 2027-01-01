@@ -135,8 +135,8 @@ _ABOUT_CHARS = 120
 _SKILLS_OPEN, _SKILLS_CLOSE = "<daimon_skills>", "</daimon_skills>"
 _SKILLS_HEAD = (
     "From Daimon: this conversation loads these skills only when needed, instead of having "
-    "them attached. Before a task one of them fits, load it with the `load_skill` tool "
-    "(find it with `search_tools`) and follow it. `list_loadable_skills` lists them again "
+    "them attached. Before a task one of them fits, load it with the `load_skill` tool"
+    "{found} and follow it. `list_loadable_skills` lists them again "
     "and searches them by words."
 )
 
@@ -146,15 +146,17 @@ def _about(description: str) -> str:
     return escape(flat if len(flat) <= _ABOUT_CHARS else flat[: _ABOUT_CHARS - 1] + "\u2026")
 
 
-def loadable_skills_notice(skills: Sequence[tuple[str, str]] | int) -> str:
+def loadable_skills_notice(skills: Sequence[tuple[str, str]] | int, *, listed: bool = False) -> str:
     """The block naming the skills (name, description) this conversation loads instead of
-    having attached, for the front of its first message; a count when they can't be named."""
+    having attached, for the front of its first message; a count when they can't be named. With
+    `listed` its loader is among its own tools, and it has none to search others with."""
+    head = _SKILLS_HEAD.format(found="" if listed else " (find it with `search_tools`)")
     if isinstance(skills, int):
         lines = [f"- {skills} skills, listed by `list_loadable_skills`."]
     else:
         names = [f"- `{_server(name)}`" for name, _ in skills]
         abouts = [f": {_about(about)}" if about.strip() else "" for _, about in skills]
-        fixed = len(f"{_SKILLS_OPEN}\n{_SKILLS_HEAD}\n{_SKILLS_CLOSE}".encode())
+        fixed = len(f"{_SKILLS_OPEN}\n{head}\n{_SKILLS_CLOSE}".encode())
         size = fixed + sum(len(f"{n}{a}\n".encode()) for n, a in zip(names, abouts, strict=True))
         for index in reversed(range(len(abouts))):
             if size <= SKILLS_NOTICE_BYTES:
@@ -162,9 +164,9 @@ def loadable_skills_notice(skills: Sequence[tuple[str, str]] | int) -> str:
             size -= len(abouts[index].encode())
             abouts[index] = ""
         if size > SKILLS_NOTICE_BYTES:
-            return loadable_skills_notice(len(skills))
+            return loadable_skills_notice(len(skills), listed=listed)
         lines = [name + about for name, about in zip(names, abouts, strict=True)]
-    return "\n".join((_SKILLS_OPEN, _SKILLS_HEAD, *lines, _SKILLS_CLOSE))
+    return "\n".join((_SKILLS_OPEN, head, *lines, _SKILLS_CLOSE))
 
 
 def render_agent_notices(notices: Sequence[str]) -> str:

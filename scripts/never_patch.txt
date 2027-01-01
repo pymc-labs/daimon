@@ -34,6 +34,10 @@ daimon.core.signed_server_access.list_refusal
 daimon.adapters.mcp.connector_relay.run_credential
 daimon.core.contained_run.prove_checked
 daimon.core.private_job.is_private_surface
+daimon.core.private_job.private_run_names
+daimon.core.private_job.private_tool_names
+daimon.core.private_run.private_run_policy
+daimon.core.features.model_input.may_read_skills
 daimon.core.routine_approval.note_private_tools
 daimon.core.stores.execution_grants.record_tools_digest
 daimon.adapters.mcp.contained_access.decide_contained

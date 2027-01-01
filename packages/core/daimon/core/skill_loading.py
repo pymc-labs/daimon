@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol
 import anthropic
 import jwt
 import structlog
+from daimon.core.capability_tools import SKILL_LOADER_TOOLS as SKILL_LOADER_TOOLS
 from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.features.registry import DYNAMIC, SKILL_FEATURES
 from daimon.core.features.session_identity import SessionIdentity
@@ -36,6 +37,7 @@ from daimon.core.stores.mux_state import get_binding
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.ids import ChannelRef, Scope, SkillRef, ThreadRef
+from mux.drivers.anthropic import names_skill_version
 from mux.errors import MuxError
 from mux.state.lease import Slot
 
@@ -54,8 +56,7 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-SKILL_LOADER_TOOLS: Final = frozenset({"list_loadable_skills", "load_skill"})
-_LANES: Final = 4  # skill reads in flight at once
+READ_LANES: Final = 4  # skill reads in flight at once
 SKILL_FILES_TTL: Final = timedelta(minutes=15)
 NOTICE_WAIT_S: Final = 3.0
 """How long a new conversation's first reply waits to describe its skills; past it the
@@ -296,7 +297,8 @@ async def fetch_loadable_skill(
             return found
         rows = list_skill_versions(client, skill_id, scope=scope)
         async with aclosing(rows):
-            row = await anext((row async for row in rows if row.version == version), None)
+            named = (row async for row in rows if names_skill_version(version, row.version, row.id))
+            row = await anext(named, None)
     except (*_UNREADABLE, ValueError) as exc:
         raise SkillUnreadable(skill_id) from exc
     if row is None:
@@ -313,7 +315,7 @@ async def fetch_loadable_skills(
 ) -> tuple[LoadableSkill, ...]:
     """`fetch_loadable_skill` for each; one that cannot be read keeps its id as its name."""
 
-    lanes = asyncio.Semaphore(_LANES)
+    lanes = asyncio.Semaphore(READ_LANES)
 
     async def one(skill_id: str, version: str) -> LoadableSkill:
         try:

@@ -14,6 +14,7 @@ from daimon.adapters.mcp.auth.verifier import ended_row
 from daimon.adapters.mcp.middleware.listing_mark import mark_undecided
 from daimon.core.agent_record_facts import agent_facts
 from daimon.core.agent_record_ids import is_record
+from daimon.core.capability_tools import SKILL_LOADER_TOOLS
 from daimon.core.connections.model import Reach, Refused
 from daimon.core.connector_relay import Connector, connectors_of, finds_agent_by_id
 from daimon.core.contained_run import (
@@ -35,7 +36,7 @@ from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mux_compat import read_agent_source
 from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores.mcp_tokens import get_mcp_token
-from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall, ToolVerdict
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolVerdict
 from fastmcp.exceptions import AuthorizationError, ToolError
 from mux.contracts.resources import Agent, AgentSpec
 from mux.errors import ProviderError
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._live_asker import Asking
     from daimon.core.connections.calls import CallDeps
+    from daimon.core.features.snapshot import FeaturePlace
     from daimon.core.stores.domain import TurnOriginRow
 
 type Runs = Callable[[ToolCall], Awaitable[bool]]
@@ -244,40 +246,24 @@ async def _live_skills(
     *,
     call: ToolCall | None = None,
 ) -> frozenset[tuple[str, str]]:
-    """Use the caller's live loadable list, then keep only pins still held here."""
+    """The granted skills its conversation still lists, as an ordinary one's loader serves them.
+    They were selected once, by admission: a session keeps the skills it was made with. Only
+    its read tool set to ask, and the rules, close them while it runs."""
     from daimon.adapters.mcp.tools.skill_loading import session_skills_with_origin
     from daimon.core.anthropic_guard import anthropic_configured
-    from daimon.core.authz import build_agent_ref
-    from daimon.core.channel_skills import applicable_skills
-    from daimon.core.stores.channel_skills import list_channel_skills
+    from daimon.core.features.model_input import may_read_skills
 
-    binding = grant.binding
-    if binding is None or not grant.skills or not anthropic_configured(runtime.client):
+    if (
+        grant.binding is None
+        or not grant.skills
+        or not anthropic_configured(runtime.client)
+        or not may_read_skills(agent)
+    ):
         return frozenset()
     caller, origin = await session_skills_with_origin(runtime, identity)
     if origin is None or (asking.origin is not None and origin.id != asking.origin.id):
         return frozenset()
-    async with runtime.session_factory() as session:
-        rows = await list_channel_skills(
-            session,
-            tenant_id=binding.tenant_id,
-            platform=origin.platform,
-            channel_id=origin.parent_channel_id,
-        )
-    here = applicable_skills(
-        rows,
-        agent=agent,
-        agent_names=build_agent_ref(agent.name, agent.metadata, origin.responder_name).names,
-        bodies=None,
-    )
-    # An unpinned skill was granted at the version it had when the run was prepared.
-    held = {
-        pin
-        for pin in grant.skills
-        for skill in agent.skills
-        if skill.skill_id == pin[0] and skill.version in (pin[1], "latest")
-    } | {(skill.skill_id, skill.version) for skill in here}
-    live = frozenset(grant.skills) & frozenset(caller.skills) & held
+    live = frozenset(grant.skills) & frozenset(caller.skills)
 
     async def loads(asked: ToolCall) -> bool:
         return any(skill_id == asked.tool_name for skill_id, _ in live)
@@ -303,15 +289,13 @@ async def _live_own(
     asking: Asking,
     grant: ContainedGrant,
     agent: BetaManagedAgentsAgent,
-    provider: str,
+    features: FeaturePlace,
     unread: _Unread,
 ) -> _Own:
-    """The saved allowlist cuts the live place toolset, as it does for a session."""
-    from daimon.adapters.mcp.search_transform import private_names_for, run_tools
+    """What a session of the agent would be made with here now cuts the grant."""
     from daimon.core.features.model_input import is_isolated
-    from daimon.core.features.snapshot import FeaturePlace
     from daimon.core.features.toolset import place_toolset
-    from daimon.core.own_tools import has_new_own_tools
+    from daimon.core.private_job import private_tool_names
     from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
     from daimon.core.turn.approvals import channel_for_tool_rules
     from daimon.core.turn.unattended import unattended_agent_decider
@@ -320,15 +304,6 @@ async def _live_own(
     if binding is None:
         return _Own(frozenset(), _never, False)
     place = asking.turn.place
-    features = FeaturePlace.of(
-        binding.tenant_id,
-        place.platform,
-        place.room_id,
-        place.thread_id,
-        agent_id=grant.agent_id,
-        backend=provider,
-        routine_id=place.routine_id,
-    )
     toolset = await place_toolset(runtime.session_factory, runtime.settings, features, agent)
     async with runtime.session_factory() as session:
         saved = await get_enabled_daimon_tools(
@@ -336,24 +311,18 @@ async def _live_own(
             tenant_id=binding.tenant_id,
             agent_id=derive_agent_uuid(tenant_id=binding.tenant_id, ma_agent_id=grant.agent_id),
         )
-    offered = saved if saved is not None else grant.daimon_tools
-    effective_identity = replace(
-        identity, daimon_tools=saved, new_own_tools=has_new_own_tools(saved)
+    names = grant.daimon_tools & private_tool_names(
+        agent,
+        runtime.settings.tool_safety,
+        public_url=grant.own_url or "",
+        toolset=toolset,
+        loads_skills=bool(grant.skills),
+        saved=saved,
     )
-    names: frozenset[str] = grant.daimon_tools & (
-        # A private job keeps its own tools whatever the saved list names, in any run.
-        private_names_for(effective_identity) or frozenset()
-        if asking.turn.place.private_job
-        else offered | run_tools(effective_identity)
-    )
-    if grant.kind == "watch_report":
+    if grant.kind != "private_job":  # A watch's run has none of Daimon's own.
         names = frozenset[str]()
-    names -= APPROVAL_TOOLS  # Nobody is there to press a card.
-    if toolset.hidden_daimon_tools:
-        names -= toolset.hidden_daimon_tools
-    isolated = is_isolated(agent)
-    if isolated or not toolset.daimon_tools:
-        names &= toolset.isolated_tools
+    if not grant.skills:
+        names -= SKILL_LOADER_TOOLS
     public_url = runtime.settings.mcp.public_url
     decide = unattended_agent_decider(
         runtime.settings.tool_safety,
@@ -376,7 +345,7 @@ async def _live_own(
         unread.said(decided.verdict)
         return decided.allow and await opens(asked)
 
-    return _Own(names, runs, not isolated or toolset.connections)
+    return _Own(names, runs, not is_isolated(agent) or toolset.connections)
 
 
 def _own_opens(
@@ -593,6 +562,7 @@ async def decide_contained(
     if grant is None or grant.binding is None:
         return ContainedDecision({}, frozenset(), undecided="grant")
     from daimon.adapters.mcp.tools._live_asker import live_asker
+    from daimon.core.features.snapshot import FeaturePlace
 
     try:
         if grant.kind == "private_job" and (
@@ -625,13 +595,24 @@ async def decide_contained(
             if record is not None:
                 facts = agent_facts(record, tenant_id=str(grant.binding.tenant_id))
                 read = record, facts, dict(grant.servers)
-        if read is None or read[1].archived_at is not None:
+        if read is None:
             return ContainedDecision({}, frozenset(), undecided="agent")
+        if read[1].archived_at is not None:
+            # A call is told that the run is over. An empty list would let the run begin.
+            return ContainedDecision({}, frozenset(), undecided="agent" if call is None else None)
         definition, agent, found = read[0].spec, read[1], read[2]
         unread = _Unread()
-        own = await _live_own(
-            runtime, identity, asking, grant, agent, definition.model.provider, unread
+        place = asking.turn.place
+        features = FeaturePlace.of(
+            grant.binding.tenant_id,
+            place.platform,
+            place.room_id,
+            place.thread_id,
+            agent_id=grant.agent_id,
+            backend=definition.model.provider,
+            routine_id=place.routine_id,
         )
+        own = await _live_own(runtime, identity, asking, grant, agent, features, unread)
         declared, connections = await _live_connections(
             runtime,
             identity,
@@ -654,7 +635,9 @@ async def decide_contained(
         own_tools = await _let_through(route, DAIMON_SERVER_NAME, names, call)
     except (*AUTHORITY_UNREAD, AuthorizationError):
         return ContainedDecision({}, frozenset(), undecided="read")
-    if unread.any and call is None:  # A list says what the run may use, or that it can't say.
+    # A list says what the run may use, or that it can't say; a call, of its own tool alone.
+    own_call = call if call is not None and call.server_name == DAIMON_SERVER_NAME else None
+    if unread.any and (call is None or (own_call and own_call.tool_name not in own_tools)):
         return ContainedDecision({}, frozenset(), undecided="read")
     return ContainedDecision(
         {DAIMON_SERVER_NAME: own_tools},
@@ -689,8 +672,9 @@ async def admitted_identity(
     *,
     tool: str,
     arguments: Mapping[str, object] | None = None,
-) -> AuthIdentity | None:
-    """The caller of one own tool, carrying the call's only decision; None when refused."""
+) -> AuthIdentity:
+    """The caller of one own tool, carrying the call's only decision, which its caller obeys
+    (`ContainedDecision.permits`); an ordinary caller as it is."""
     decision = await decide_contained(
         runtime,
         identity,
@@ -703,8 +687,6 @@ async def admitted_identity(
     )
     if decision is None:
         return identity
-    if not decision.permits(DAIMON_SERVER_NAME, tool):
-        return None
     return replace(identity, contained_decision=decision)
 
 

@@ -159,6 +159,8 @@ CALLERS = {
     "adapters/mcp/tools/connection_forms.py",
     # Containment asks the same turn gate, then cuts its answer by the grant.
     "adapters/mcp/contained_access.py",
+    # What a private job's contained run is granted, `turn/test_private_run.py`.
+    "core/private_run.py",
 }
 
 

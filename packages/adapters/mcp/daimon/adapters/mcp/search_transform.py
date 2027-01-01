@@ -59,7 +59,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
-from daimon.core.private_job import private_tools
+from daimon.core.private_job import private_run_names
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -107,12 +107,13 @@ def run_tools(auth: AuthIdentity) -> frozenset[str]:
     return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
 
 
-def private_names_for(auth: AuthIdentity) -> frozenset[str] | None:
-    """The same effective private-job tool list for listing and live containment."""
-    offered = auth.daimon_tools
-    if offered is not None:
-        offered |= run_tools(auth)
-    return step_daimon_names(private_tools(builtins=False), recorded_offers(offered))
+def private_names_for(auth: AuthIdentity) -> frozenset[str]:
+    """Daimon's tools listed to an ordinary private job's session. A contained run's are its
+    grant's, decided live (`private_tool_names`)."""
+    return private_run_names(
+        recorded_offers(auth.daimon_tools),
+        windows=frozenset(name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)),
+    )
 
 
 class ProxiedApprovalRefused(ToolError):

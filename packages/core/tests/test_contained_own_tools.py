@@ -2,7 +2,7 @@
 
 This is the matrix of what containment promises: every granted target that an ordinary credential
 of the same job can use with success stays reachable for the contained one. It has 22 tools
-(`CALLS`) in ten states (`_LACKS`), less one recorded exception: `_EMPTY`. The ordinary credential
+(`CALLS`) in eleven states (`_LACKS`), less one recorded exception: `_EMPTY`. The ordinary credential
 is a provider turn's, minted beside the contained one by `private_run`. A scan of the source cannot
 show this, since a tool also checks in its own body: here each is really called."""
 
@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Any, cast
 
@@ -150,6 +151,8 @@ _LACKS: dict[str, frozenset[str]] = {
     "a readable access policy": _DISCORD | _SESSIONS | {"use_tool"},
     # The process has no key to sign a request to the connection's server with.
     "a signing key": frozenset({"use_tool"}),
+    # Off leaves a job that runs to be read: nothing is lost.
+    "the long jobs feature": frozenset(),
 }
 # What an ordinary credential of the job is told by those tools.
 _ORDINARY = {
@@ -329,6 +332,8 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
             await run.change("connection_paused")
         if lacks == "the connections feature":
             await _switch(run, "connections", "off")
+        if lacks == "the long jobs feature":
+            await _switch(run, "long_jobs", "off")
         if lacks == "a skill":
             config = run.setup.snapshot.model_copy(update={"loadable_skills": ()})
             await run.setup.change_mapping(effective_config=config.model_dump(mode="json"))
@@ -453,16 +458,59 @@ async def test_a_private_job_keeps_its_own_tools_whatever_the_agents_saved_list_
         listed, done = await seen(run.ordinary)
         assert {"get_long_job", "now", "parse_link"} <= listed and done
         assert await seen(run.contained) == ({"get_long_job", "now", "parse_link"}, True)
-        async with read_setup.sessions.begin() as session:
-            session.add(
-                AgentDaimonToolAllowlist(
-                    tenant_id=read_setup.room.tenant_id,
-                    agent_id=run.access.claims["chat_agent_id"],
-                    tool_names=["list_agents"],
+        for names, left in (
+            (["list_agents"], {"get_long_job"}),  # nothing a private job may use
+            (["now"], {"get_long_job", "now"}),
+            (["create_routine", "now"], {"get_long_job", "now"}),  # the older set
+            (["now", "schedule"], {"get_long_job", "now"}),  # the newer
+        ):
+            async with read_setup.sessions.begin() as session:
+                await session.merge(
+                    AgentDaimonToolAllowlist(
+                        tenant_id=read_setup.room.tenant_id,
+                        agent_id=run.access.claims["chat_agent_id"],
+                        tool_names=names,
+                    )
                 )
-            )
-        assert await seen(run.ordinary) == ({"get_long_job"}, True)
-        assert await seen(run.contained) == ({"get_long_job"}, True)
+            assert await seen(run.ordinary) == (left, True), names
+            assert await seen(run.contained) == (left, True), names
+            gone = await run.text(run.contained, "parse_link", {"url": _HERE})
+            assert gone == (False, "parse_link isn't available here. Nothing was done."), names
+        # Who calls was read, and then the grant's own look at the list fails. Not known is not
+        # the same as no list, which would open every tool again.
+        with _unreadable(run, "FROM agent_daimon_tool_allowlists", after=1):
+            answer = await mcp_session(run.app, token=run.contained, method="tools/list")
+        assert answer["result"] == {"tools": [], "_meta": {LISTING_UNDECIDED: "read"}}
+        with _unreadable(run, "FROM agent_daimon_tool_allowlists", after=1):
+            assert await run.text(run.contained, "now", {}) == (False, _UNCHECKED)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_an_agent_isolated_while_its_private_job_runs_leaves_it_the_isolated_tools(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """At the next list and the next call, though the server took the agent for an ordinary one
+    less than a minute ago, and still does for an ordinary credential."""
+    held = ("get_long_job", "now", "use_tool", "what_can_i_use")
+    async with private_run(read_setup, signed_call, wire, call_log, own_tools=held) as run:
+        await _long_job(run)
+        relay, whole = run.app, create_mcp_app(
+            settings=run.settings, sessionmaker=read_setup.sessions, anthropic=run.live.client
+        )  # fmt: skip
+        job = "get_long_job", {"job_id": _JOB}
+        run.app = whole
+        for bearer in (run.ordinary, run.contained):
+            assert (await run.text(bearer, *job))[0]
+        # The whole app has no signing key, so it lists no `use_tool`.
+        assert await _listed(whole, run.contained) == {*held} - {"use_tool"}
+        await run.change("isolated_on")
+        assert await _listed(whole, run.contained) == {"what_can_i_use"}
+        assert await run.text(run.contained, *job) == (
+            False,
+            "get_long_job isn't available here. Nothing was done.",
+        )
+        assert (await run.text(run.ordinary, *job))[0]  # For up to a minute, as on Claude.
+        assert await _listed(relay, run.contained) == {"use_tool", "what_can_i_use"}
 
 
 # What is stored of the server's read, and how the server lists it when it is asked | whether its
@@ -532,11 +580,13 @@ async def test_the_first_use_of_a_granted_read_asks_the_server_and_goes_by_its_a
 
 
 @contextmanager
-def _unreadable(run: PrivateRun, *words: str) -> Iterator[None]:
-    """The database fails every statement that has all of `words`, its values included."""
+def _unreadable(run: PrivateRun, *words: str, after: int = 0) -> Iterator[None]:
+    """The database fails every statement that has all of `words`, its values included, but the
+    first `after` of them."""
+    seen = count()
 
     def fail(_conn: object, _cursor: object, statement: str, values: object, *_: object) -> None:
-        if all(word in f"{statement} {values}" for word in words):
+        if all(word in f"{statement} {values}" for word in words) and next(seen) >= after:
             raise OperationalError(statement, {}, Exception("gone"))
 
     engine = run.setup.engine.sync_engine
@@ -553,7 +603,8 @@ _Told = tuple[bool, str | None, tuple[bool, str], bool]
 _OUTSIDE = (
     "This tool is outside this private job's read list. Ask its owner to use it in their own chat."
 )
-_GONE = "This routine run is no longer available. Ask its owner to start it again."
+_ABSENT = "use_tool isn't available here. Nothing was done."
+_UNCHECKED = "Couldn't check whether this tool is turned on here. Nothing was done. Try again."
 _OPEN: _Told = (True, None, (True, "28"), False)
 
 
@@ -896,11 +947,12 @@ async def test_a_connection_is_undecided_only_where_a_read_failed(
         role = "UPDATE tenant_access_policies SET policy = jsonb_set(policy, "
         role += "'{spaces,north,member_roles}', '[\"%s\"]')"
         await write(role % "710000000000000099")  # fresh, and the owner is not in the Space
-        await both((True, None, (False, _OUTSIDE), False), (False, None, (False, _GONE), False))
+        # The run goes on, with one tool less.
+        await both((True, None, (False, _OUTSIDE), False), (False, None, (False, _ABSENT), False))
         await write(role % TEAM)
         await both(_OPEN, _OPEN)
 
-        lapsed = (True, None, (False, _OUTSIDE), True), (False, None, (False, _GONE), True)
+        lapsed = (True, None, (False, _OUTSIDE), True), (False, None, (False, _ABSENT), True)
         state = "UPDATE discord_audience_state SET fresh_until = fresh_until"
         await write(f"{state} - interval '1 hour'")
         await both(*lapsed)

@@ -72,6 +72,8 @@ def test_the_skills_block_stays_bounded_and_degrades_one_entry_at_a_time() -> No
     assert all(len(line) < 140 for line in lines), "descriptions are cut short"
     described = [": " in line for line in lines]
     assert described == sorted(described, reverse=True) and any(described) and not all(described)
+    assert "`search_tools`" in block
+    assert "search_tools" not in loadable_skills_notice(skills, listed=True)
     many = loadable_skills_notice([(f"a-long-skill-name-{i}", "") for i in range(400)])
     assert "400 skills" in many and len(many.encode()) <= SKILLS_NOTICE_BYTES
     prefix = "\n\n".join(("<daimon_notices>\nother\n</daimon_notices>", block, "Hi"))

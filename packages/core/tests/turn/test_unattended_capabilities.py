@@ -18,9 +18,10 @@ import pytest
 from anthropic._models import construct_type  # pyright: ignore[reportPrivateImportUsage]
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
-from daimon.core.features.model_input import builtin_enabled
+from daimon.core.features.model_input import SessionToolset, builtin_enabled
 from daimon.core.mux_backend import platform_scope
-from daimon.core.private_job import private_tools
+from daimon.core.private_job import private_tool_names, private_tools
+from daimon.core.session_snapshot import session_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     ToolCall,
@@ -51,6 +52,7 @@ from daimon.testing.ma_sessions import (
     make_fake_sessions_handler,
     session_turn_sse,
 )
+from daimon.testing.private_job_grid import TOOL_ROWS, ToolRow
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon.testing.turn_leg import LEG_SCOPE
 from mux.contracts.ids import Scope
@@ -2063,3 +2065,50 @@ async def test_the_agents_rules_are_read_only_after_the_tools_are_filtered(
         assert rule_reads() == 1
     finally:
         event.remove(connection, "before_cursor_execute", record)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["rules-off", "rules-on"])
+@pytest.mark.parametrize("row", TOOL_ROWS.values(), ids=list(TOOL_ROWS))
+async def test_a_private_jobs_tools_are_decided_once_with_and_without_a_session(
+    row: ToolRow, enabled: bool
+) -> None:
+    """A session's stand as its constraint leaves them. A run whose provider makes no session
+    first is named the same ones from its agent alone."""
+    policy, own = ToolSafetyPolicy(enabled=enabled), "https://daimon.example/mcp"
+    server = {"name": "daimon-mcp", "type": "url", "url": own}
+    agent = ma_agent(
+        id="agent_one", tools=[*_tools(), row.tools], mcp_servers=[*SERVERS, server], skills=[]
+    )
+    off = frozenset(key for key, value in row.features.items() if value == "off")
+    place = SessionToolset(
+        daimon_tools=not row.isolated, connections=row.isolated, off_capabilities=off
+    )
+    made = session_tools(
+        agent, frozenset(), tool_safety=policy, public_url=own, toolset=place, has_skills=False
+    )
+    session = _root_session(
+        tools=[tool.model_dump(mode="json", exclude_none=True) for tool in made],
+        mcp_servers=[*SERVERS, server],
+    )
+    step = private_tools(builtins=False)
+    constrained = await constrain_capabilities(
+        session, policy, public_url=own, session_factory=None, tenant_id=None, step_tools=step,
+        reads_windows=True,
+    )  # fmt: skip
+    config = caps.SessionToolConfig.of(session)
+    assert constrained.send == caps.unattended_tools(
+        config, policy, public_url=own, step_tools=step, reads_windows=True
+    )
+    sent = {
+        tool["name"]
+        for toolset in constrained.send.tools
+        if toolset["type"] == "mcp_toolset"
+        for tool in toolset["configs"]
+        if tool["enabled"]
+    }
+    denied = {row.denied} if row.denied else set[str]()
+    assert sent == row.used | denied
+    run = private_tool_names(
+        agent, policy, public_url=own, toolset=place, loads_skills=True, saved=None
+    )
+    assert run == row.named | denied

@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
+from daimon.core.capability_tools import SKILL_LOADER_TOOLS
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import declared_door_choice, routine_read_receivers
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS
 from daimon.core.private_job_words import (
     ONLY_TO_OWNER,
     PRIVATE_DESTINATION_REFUSAL,
@@ -25,14 +27,23 @@ from daimon.core.private_job_words import (
     SHARED_JOB_HINT,
     private_destination_refusal,
 )
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.turn.unattended_capabilities import (
+    ServerTool,
+    SessionToolConfig,
+    StepTools,
+    recorded_offers,
+    step_daimon_names,
+    unattended_tools,
+)
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import Settings
     from daimon.core.connections.agent_use import AgentUse
     from daimon.core.connections.model import Reach
     from daimon.core.contained_run import ContainedGrant
+    from daimon.core.features.model_input import SessionToolset
 
 #: Daimon's own tools it keeps. None sends, writes, or runs another tool by name, and
 #: `use_tool` reaches only `attached_reads`.
@@ -63,6 +74,68 @@ def private_tools(*, builtins: bool) -> StepTools:
         tool_allowlist=frozenset(ServerTool(DAIMON_SERVER_NAME, t) for t in PRIVATE_DAIMON_TOOLS),
         refusal=ONLY_TO_OWNER,
     )
+
+
+def private_run_names(offers: Callable[[str], bool], *, windows: frozenset[str]) -> frozenset[str]:
+    """Daimon's tools that its server lists by name to a private job's session, from what its
+    agent `offers`. `windows` are the tools that read a whole period of a room, which a
+    routine's run is given beside a reader."""
+    return step_daimon_names(private_tools(builtins=False), offers, windows=windows) or frozenset()
+
+
+def private_tool_names(
+    agent: BetaManagedAgentsAgent,
+    policy: ToolSafetyPolicy,
+    *,
+    public_url: str,
+    toolset: SessionToolset,
+    loads_skills: bool,
+    saved: frozenset[str] | None,
+) -> frozenset[str]:
+    """Daimon's tools a contained private run of `agent` has, asked when it is prepared and at
+    each call: those its session would be made with here (`session_tools`), cut as a job's
+    session is (`unattended_tools`). Each call is still decided by the rules, so none of them
+    is a promise. A server hidden from a person is another than Daimon's own.
+
+    `saved` is the agent's recorded list (`stores.agent_daimon_tools`), which cuts them as it
+    does an ordinary job's (`private_run_names`): None where its tools are all on, and while the
+    run is prepared, which records the list anew from this same `agent`. An isolated agent's are
+    its place's, whatever it names itself, so its list does not count.
+
+    A run that `loads_skills` has their loader too, whatever its agent names: none is attached,
+    and a session that has them attached needs no loader."""
+    from daimon.core.session_snapshot import session_tools
+
+    made = session_tools(
+        agent,
+        frozenset(),
+        tool_safety=policy,
+        public_url=public_url,
+        toolset=toolset,
+        has_skills=False,  # None is attached.
+    )
+    held = unattended_tools(
+        SessionToolConfig(
+            tools=[tool.model_dump(mode="json", exclude_none=True) for tool in made],
+            mcp_servers=[{"type": "url", "name": DAIMON_SERVER_NAME, "url": public_url}],
+        ),
+        policy,
+        public_url=public_url,
+        step_tools=private_tools(builtins=False),
+        reads_windows=True,
+    )
+    names = {
+        str(config["name"])
+        for tool in held.tools
+        if tool.get("mcp_server_name") == DAIMON_SERVER_NAME
+        for config in tool["configs"]
+        if config["enabled"]
+    }
+    if toolset.daimon_tools:
+        names &= private_run_names(recorded_offers(saved), windows=ROOM_WINDOW_TOOLS)
+    else:
+        names &= toolset.isolated_tools
+    return frozenset(names) | (SKILL_LOADER_TOOLS if loads_skills else frozenset[str]())
 
 
 def attached_reads(
@@ -130,6 +203,8 @@ __all__ = [
     "private_destination_refusal",
     "attached_reads",
     "is_private_surface",
+    "private_run_names",
+    "private_tool_names",
     "private_tools",
     "private_use",
     "tools_digest",

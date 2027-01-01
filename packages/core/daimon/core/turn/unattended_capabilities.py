@@ -57,7 +57,12 @@ from daimon.core.context_prompt import TurnContext
 from daimon.core.execution_grant import current_routine_fire
 from daimon.core.features.model_input import builtin_enabled, with_read_kept
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
-from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms, reads_room_windows
+from daimon.core.own_tools import (
+    ROOM_WINDOW_TOOLS,
+    list_reads_rooms,
+    offers_room_reads,
+    reads_room_windows,
+)
 from daimon.core.session_ports_compat import update_session_record
 from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
@@ -698,7 +703,10 @@ def recorded_offers(enabled: frozenset[str] | None) -> Callable[[str], bool]:
 
 
 def step_daimon_names(
-    step_tools: StepTools, offers: Callable[[str], bool]
+    step_tools: StepTools,
+    offers: Callable[[str], bool],
+    *,
+    windows: frozenset[str] = frozenset(),
 ) -> frozenset[str] | None:
     """Daimon's tools a workflow step's session enables on Daimon's own endpoint, by name;
     None for a step that keeps its agent's own toolset (`tools: inherit`).
@@ -707,12 +715,17 @@ def step_daimon_names(
     it lists that. Never a carded tool: no card can be shown. `constrain_capabilities`
     enables these on Daimon's verified endpoint, and Daimon's server lists them to a
     Managed Agents step's credential (`search_transform`) with the offers it recorded
-    (`recorded_offers`).
+    (`recorded_offers`). An agent that reads rooms is offered `windows` too: those of
+    `ROOM_WINDOW_TOOLS` that `_with_windows` adds to a routine's session.
     """
     allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     if allowlist is None:
         return None
-    kept = {"get_long_job", *step_tools.daimon_tools(DAIMON_SERVER_NAME, offers)}
+    shown = windows if offers_room_reads(offers) else frozenset[str]()
+    kept = {
+        "get_long_job",
+        *step_tools.daimon_tools(DAIMON_SERVER_NAME, lambda name: name in shown or offers(name)),
+    }
     named = {t.tool for t in allowlist if t.server == DAIMON_SERVER_NAME}
     return frozenset(named & kept) - CARDED_TOOLS.keys()
 

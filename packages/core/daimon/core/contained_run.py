@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 
 from daimon.core.agent_record_ids import is_record
+from daimon.core.capability_tools import SKILL_LOADER_TOOLS
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.contained_run import (
@@ -121,6 +122,8 @@ class ContainedRun:
     definition_urls: tuple[tuple[str, str], ...] = ()
     connection_servers: tuple[str, ...] = ()
     agent_name: str | None = None
+    skills_left_out: tuple[str, ...] = ()
+    """The skills its agent has and the run goes without, which it is told of."""
 
     def __post_init__(self) -> None:
         _check_servers(self)
@@ -159,8 +162,14 @@ class ContainedRun:
             if (kept := mounted[name] or (tools if name in by_use_tool else frozenset[str]()))
         )
         kept_names = {name for name, _ in reads}
+        # The loader serves the agent's own versions, and the target holds only what the
+        # provider would install: with both of its tools, the run's pins stand as they are.
         target_skills = {(skill.id, skill.version) for skill in target.skills or ()}
-        granted_skills = tuple(pin for pin in self.skills if pin in target_skills)
+        granted_skills = (
+            self.skills
+            if own >= SKILL_LOADER_TOOLS
+            else tuple(pin for pin in self.skills if pin in target_skills)
+        )
         target_builtins = {
             tool.name
             for tool in target.tools or ()

@@ -80,6 +80,10 @@ async def test_a_described_version_is_read_once(monkeypatch: pytest.MonkeyPatch)
     assert len(hits) == 2, f"one lookup and one description: {hits}"
     assert (await fetch_loadable_skill(client, scope, "s0", "2")).name == "s0 2"
     assert len(hits) == 3, "another version is read once"
+    # An agent can name a version by its id, under either prefix.
+    for named in ("v-s0-2", "skver_v-s0-2"):
+        by_id = await fetch_loadable_skill(client, scope, "s0", named)
+        assert (by_id.version, by_id.name) == ("2", "s0 2"), named
 
 
 async def test_the_first_message_waits_only_so_long(monkeypatch: pytest.MonkeyPatch) -> None:
