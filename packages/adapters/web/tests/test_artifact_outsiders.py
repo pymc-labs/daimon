@@ -1,5 +1,5 @@
-"""An outsider (a Discord member with no internal role while `audience_hold` is on) opens
-pages as a visitor does, on every web path."""
+"""An outsider (a Discord member with no internal role while `audience_hold` is on, or one
+Slack places in another workspace) opens pages as a visitor does, on every web path."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ import pytest
 from daimon.core.artifact_pages.events import event_matches
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores.domain import CollectionRule, WebPersonRow
+from daimon.core.stores.identity import create_platform_principal
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.factories import mark_principal_foreign
 from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience, link_discord_member
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -241,3 +243,54 @@ async def test_an_owner_or_editor_turned_outsider_manages_nothing_until_a_member
     assert [r.status_code for r in back] == [200, 200], "the stored role comes back"
     assert picker.status_code == 200
     assert [r.json()["role"] for r in back] == ["owner", "editor"]
+
+
+async def test_a_member_slack_places_in_another_workspace_is_a_visitor_to_pages(
+    db_session_factory: Factory,
+) -> None:
+    """Whatever `audience_hold` says; here it was never turned on."""
+    factory = db_session_factory
+    t = await team(factory, platform="slack")
+    async with factory.begin() as db:
+        for person, user in ((t.owner, "U1"), (t.member, "U2")):
+            await create_platform_principal(
+                db,
+                tenant_id=t.tenant_id,
+                platform="slack",
+                external_id=user,
+                account_id=person.account_id,
+            )
+    bea = t.member.account_id
+    plain = await publish(factory, t.owner, slug="plain")
+    named = await publish(factory, t.owner, slug="named", access="people", people=(bea,))
+    edited = await publish(factory, t.owner, slug="edited", access="people", editors=(bea,))
+    mine = await publish(factory, t.member, slug="mine", access="people")
+
+    async def answers() -> tuple[dict[str, int], list[str]]:
+        async with page_client(factory, t.member) as client:
+            codes = {
+                "plain": (await client.get(_path(plain))).status_code,
+                "named": (await client.get(_path(named))).status_code,
+                "people": (await client.get("/api/artifacts/people")).status_code,
+            }
+            for page in (edited, mine):
+                change = await client.patch(
+                    f"/api/artifacts/{page.id}", json={"title": "New"}, headers=OWN
+                )
+                codes[f"change {page.slug}"] = change.status_code
+            listed = [page["slug"] for page in (await client.get("/api/artifacts")).json()]
+        return codes, sorted(listed)
+
+    before = await answers()
+    async with factory.begin() as db:
+        await mark_principal_foreign(db, account_id=bea)
+    after = await answers()
+
+    assert before == (
+        {"plain": 200, "named": 200, "people": 200, "change edited": 200, "change mine": 200},
+        ["edited", "mine", "named", "plain"],
+    )
+    assert after == (
+        {"plain": 404, "named": 200, "people": 403, "change edited": 403, "change mine": 403},
+        ["edited", "mine", "named"],
+    )

@@ -12,6 +12,7 @@ from typing import Annotated
 from daimon.adapters.web.cookies import session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.stream import StreamViewer
+from daimon.core.authz import Subject
 from daimon.core.config import WebModuleKey
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -23,13 +24,15 @@ from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_sessions as sessions_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.domain import WebIdentityRow, WebPersonRow, WebSessionRow
-from daimon.core.web_identity import WebPrincipal, principal_of
+from daimon.core.web_identity import TeamStanding, WebPrincipal, principal_of, team_standing
 from daimon.core.web_roles_rules import (
+    OUTSIDE_CAPABILITIES,
     Capability,
     Role,
     capabilities_for,
     chat_standings,
     has_left,
+    is_admin,
     modules_for,
     person_still_here,
     roles_of,
@@ -60,6 +63,9 @@ class WebCaller:
     modules: tuple[WebModuleKey, ...]
     capabilities: frozenset[Capability]
     identities: tuple[WebIdentityRow, ...]
+    # Whether they set Daimon up with the team. Only `team` holds more than
+    # `OUTSIDE_CAPABILITIES`, and only `team` is no client to `authz`.
+    standing: TeamStanding
     # The person's chat account is gone from the workspace (only through the dependencies
     # that let them in to move elsewhere).
     left: bool = False
@@ -73,6 +79,25 @@ class WebCaller:
             groups = frozenset(g for identity in self.identities for g in identity.groups)
             self._principals.append(await principal_of(db, self.person, self.role, groups=groups))
         return self._principals[0]
+
+    def subject(self, platform_user_id: str | None = None) -> Subject:
+        """The person as the rules for agents, channels and settings judge them: the one
+        place a route gets a `Subject` for them. (A chat turn's is `WebPrincipal.subject`.)"""
+        return Subject(
+            is_admin=is_admin(self.role),
+            platform_user_id=platform_user_id,
+            client=self.standing != "team",
+            membership_lookup_failed=self.standing == "unknown",
+        )
+
+    @property
+    def not_allowed(self) -> str:
+        """What the person reads when they lack the right to something."""
+        if self.standing == "unknown":
+            return UNKNOWN_STANDING
+        if self.standing == "outside" and self.role != "visitor":
+            return TEAM_ONLY
+        return NOT_ALLOWED
 
 
 def groups_of(caller: WebCaller) -> frozenset[str]:
@@ -106,8 +131,15 @@ async def signin_allowed_in(db: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
     return tenant is not None and tenant.archived_at is None
 
 
-#: What every refused capability reads as, whoever asks and whatever they asked for.
+#: What a refused capability reads as to the team and to invited visitors.
 NOT_ALLOWED = "Ask an admin or an owner."
+#: The same to a member from outside the team.
+TEAM_ONLY = "Only this workspace's team can do this. Ask an admin."
+#: The same when the member list says nothing of the member's roles.
+UNKNOWN_STANDING = (
+    "I couldn't check your Discord roles.\n"
+    "Reload the page. If this keeps happening, ask an admin to check the member list."
+)
 #: What a visitor whose invite leaves files off reads when they try to attach one.
 FILES_OFF = "Files are off for your account."
 
@@ -120,7 +152,7 @@ def requires(capability: Capability) -> Callable[[WebCaller], Awaitable[WebCalle
 
     async def dependency(caller: Annotated[WebCaller, Depends(current_caller)]) -> WebCaller:
         if capability not in caller.capabilities:
-            raise HTTPException(status_code=403, detail=NOT_ALLOWED)
+            raise HTTPException(status_code=403, detail=caller.not_allowed)
         return caller
 
     return dependency
@@ -240,6 +272,9 @@ async def build_caller(
     # Not tied to a module: a member has no Integrations section, only this tab of it.
     if role != "visitor" and await connections_on(runtime, db, person.tenant_id):
         capabilities = capabilities | frozenset[Capability](("connections.use",))
+    standing = await team_standing(db, person, role, standings.get(person.id))
+    if standing != "team":
+        capabilities = capabilities & OUTSIDE_CAPABILITIES
     return WebCaller(
         session=web_session,
         person=person,
@@ -247,5 +282,6 @@ async def build_caller(
         modules=modules,
         capabilities=capabilities,
         identities=tuple(identities),
+        standing=standing,
         left=has_left(standings, person),
     )

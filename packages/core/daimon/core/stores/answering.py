@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
 
+from daimon.core.access_policy import standing_of
 from daimon.core.features.staged import switch_on
 from daimon.core.scope import (
     ChannelConfigRow,
@@ -154,10 +155,11 @@ def person_of(
     """Make the answer rule's person from one observation of their roles."""
     if platform != "discord" or mode != "on":
         return Person(True, frozenset(roles or ()))
-    if roles is None:
-        return Person(None, None)
-    role_set = frozenset(roles)
-    return Person(bool(role_set & set(internal_role_ids)), role_set)
+    standing = standing_of(roles, internal_role_ids)
+    return Person(
+        None if standing == "unknown" else standing == "internal",
+        None if roles is None else frozenset(roles),
+    )
 
 
 class RequesterFields(TypedDict):

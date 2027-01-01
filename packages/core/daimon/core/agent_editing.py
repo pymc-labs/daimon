@@ -102,6 +102,8 @@ BuiltinToolName = Literal[
     "bash", "edit", "read", "write", "glob", "grep", "web_fetch", "web_search"
 ]
 BUILTIN_NAMES: Final[tuple[str, ...]] = get_args(BuiltinToolName)
+#: What a person from outside the team reads, also for an agent they own.
+OUTSIDE_PERSON_REFUSAL: Final = "Only team members can change this agent. Ask an admin for help."
 WEB_CHAT_BARRED: Final = "The web chat can't run a channel's own agent. Nothing was saved."
 
 AgentEditRefusal = Literal[
@@ -734,6 +736,8 @@ async def check_may_edit(
             if rejection is not None
             else SEALED_REFUSAL
             if decision.reason == "sealed_channel"
+            else OUTSIDE_PERSON_REFUSAL
+            if decision.reason == "client_requester"
             else f"Changing '{agent.name}' needs its owner or an admin."
         )
         raise AgentEditError(message, kind="forbidden")

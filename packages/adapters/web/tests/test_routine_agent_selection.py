@@ -45,6 +45,8 @@ HELD = (
     "this conversation is held to the channel it runs in, so it can't use routines. "
     "Tell the caller. Do not retry."
 )
+#: What the web tells a member from outside the team; an owner gets as far as `HELD`.
+TEAM_ONLY = "Only this workspace's team can do this. Ask an admin."
 BODY: dict[str, Any] = {"cron": "0 9 * * *", "timezone": "UTC", "message": "post the numbers"}
 IN_ROOM, IN_DM = {"destination": ROOM}, {"dm": True}
 _VIEW_AND_SEND = (1 << 10) | (1 << 11)
@@ -340,10 +342,10 @@ async def test_a_routine_a_member_may_not_see_stays_missing(office: Any, agent_i
     [
         (INTERNAL_ROLE, True, IN_ROOM, (200, "ag_x")),
         (INTERNAL_ROLE, False, IN_ROOM, (422, PLACE_AGENT)),
-        ("9002", True, IN_ROOM, (422, HELD)),
-        ("9002", False, IN_ROOM, (422, HELD)),
-        ("9002", True, IN_DM, (422, HELD)),
-        ("9002", True, {}, (422, HELD)),
+        ("9002", True, IN_ROOM, (403, TEAM_ONLY)),
+        ("9002", False, IN_ROOM, (403, TEAM_ONLY)),
+        ("9002", True, IN_DM, (403, TEAM_ONLY)),
+        ("9002", True, {}, (403, TEAM_ONLY)),
     ],
     ids=[
         "internal",
@@ -370,14 +372,16 @@ async def test_a_member_with_no_internal_role_saves_no_routine(
     assert saved == (["ag_x"] if answer[0] == 200 else [])
 
 
-@pytest.mark.parametrize("who", ["member", "owner"])
-async def test_a_held_person_learns_nothing_from_the_agent_they_name(office: Any, who: str) -> None:
+@pytest.mark.parametrize(
+    ("who", "answer"),
+    [("member", (403, TEAM_ONLY)), ("owner", (422, HELD))],
+    ids=["member", "owner"],
+)
+async def test_a_held_person_learns_nothing_from_the_agent_they_name(
+    office: Any, who: str, answer: tuple[int, str]
+) -> None:
     """DMs go to D, so naming D, naming another, naming one that does not exist and naming
     none must read the same. An owner on the web can be held on Discord like anyone."""
-    held = (
-        "this conversation is held to the channel it runs in, so it can't use routines. "
-        "Tell the caller. Do not retry."
-    )
     async with office(who) as here:
         await here.hold("9002")
         named = [
@@ -390,12 +394,18 @@ async def test_a_held_person_learns_nothing_from_the_agent_they_name(office: Any
         edits = [
             await here.client.patch(path, json={"agent_id": agent}) for agent in (W, X, "ag_none")
         ]
-    assert [refused(res) for res in named] == [(422, held)] * 4
-    assert [refused(res) for res in edits] == [(422, held)] * 3
+    assert [refused(res) for res in named] == [answer] * 4
+    assert [refused(res) for res in edits] == [answer] * 3
 
 
-@pytest.mark.parametrize("who", ["member", "owner"])
-async def test_a_held_person_is_refused_before_any_agent_is_listed(office: Any, who: str) -> None:
+@pytest.mark.parametrize(
+    ("who", "answer"),
+    [("member", (403, TEAM_ONLY)), ("owner", (422, HELD))],
+    ids=["member", "owner"],
+)
+async def test_a_held_person_is_refused_before_any_agent_is_listed(
+    office: Any, who: str, answer: tuple[int, str]
+) -> None:
     """So the refusal is the same when the agents cannot be listed just now."""
     asked: list[str] = []
 
@@ -410,7 +420,7 @@ async def test_a_held_person_is_refused_before_any_agent_is_listed(office: Any, 
         here.router.add("GET", r"/v1/agents", down)
         made = await here.create(**IN_DM, agent_id=W)
         changed = await here.client.patch(f"/api/routines/{row.id}", json={"agent_id": X})
-    assert [refused(made), refused(changed)] == [(422, HELD)] * 2
+    assert [refused(made), refused(changed)] == [answer] * 2
     assert asked == []
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from daimon.adapters.web.caller import NOT_ALLOWED, WebCaller, current_caller, requires
+from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.connections import asker_of, settled
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.connections import messages
@@ -23,7 +23,7 @@ async def _member(caller: Annotated[WebCaller, Depends(current_caller)]) -> WebC
     """Anyone who has Connections or Workflows here: publish requests are messaged where
     Connections is off."""
     if not {"connections.use", "workflows.view"} & caller.capabilities:
-        raise HTTPException(status_code=403, detail=NOT_ALLOWED)
+        raise HTTPException(status_code=403, detail=caller.not_allowed)
     return caller
 
 

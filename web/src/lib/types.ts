@@ -32,6 +32,8 @@ export type Me = {
   credit: CreditMeter | null
   /** Visitors: who invited them, named when credit runs out. */
   invited_by?: string
+  /** Why the team's sections are missing, while the server cannot tell whether the person is on the team. */
+  access_note?: string
 }
 
 export type AgentRef = { id: string; name: string; avatar: string; model: string; description: string; starters?: string[] }

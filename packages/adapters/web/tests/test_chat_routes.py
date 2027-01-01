@@ -24,10 +24,11 @@ from daimon.core.stores.domain import WebMessageBlocks, WebPersonRow
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.factories import make_tenant_config
 from daimon.testing.hang_limit import hang_limit
-from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, build_turn_router
+from daimon.testing.outsiders import hold_audience, link_discord_member
+from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
 from daimon.testing.watch_fixtures import make_readable, make_unreadable
 from mux.contracts.ids import Scope
-from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
+from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_session
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -443,6 +444,44 @@ async def test_an_upload_is_kept_for_a_later_message(
     async with db_session_factory() as db:
         row = await file_uploads.get_upload(db, tenant_id=ws.tenant_id, handle_id=body["id"])
     assert row is not None and row.content == b"hello"
+
+
+async def test_a_person_from_outside_chats_attaches_a_file_and_sees_their_credit(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A Discord member with no internal role while `audience_hold` is on."""
+    ws = await funded_workspace(db_session_factory)
+    async with db_session_factory.begin() as db:
+        await hold_audience(db, ws.tenant_id)
+        await link_discord_member(
+            db, tenant_id=ws.tenant_id, account_id=ws.person.account_id, internal=False
+        )
+    router = build_turn_router(str(ws.tenant_id))
+    made = ma_session(id="ses_mine", agent_id=AGENT_ID, environment_id=ENV_ID)
+    router.add_session(made)
+    body = made.model_dump(mode="json")
+    router.add("POST", r"/v1/sessions$", lambda _r, _m: httpx.Response(200, json=body))
+    turns = build_turns(db_session_factory, router, tmp_path)
+    token = await signed_in(db_session_factory, ws.person)
+
+    async with await _client(web_client, db_session_factory, ws, turns) as client:
+        _sign(client, token)
+        upload = await client.post(
+            "/api/chat/uploads", files={"file": ("notes.txt", b"hello", "text/plain")}
+        )
+        opened = await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})
+        file = {"id": upload.json()["id"], "name": "notes.txt", "size": 5}
+        sent = await client.post(
+            f"/api/chat/sessions/{opened.json()['id']}/messages",
+            json={"id": str(uuid.uuid4()), "content": "Read it", "attachments": [file]},
+        )
+        await turns.drain(10)
+        credit = await client.get("/api/credits/mine")
+        agents = await client.get("/api/agents")
+    assert sse_frames(sent.text)[-1][1]["message"]["content"] == AGENT_TEXT, sent.text
+    assert (upload.status_code, credit.status_code, agents.status_code) == (200, 200, 403)
 
 
 async def test_a_long_chat_is_read_from_its_end_and_paged_back(

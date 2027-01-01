@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.access import ROLE_WORDS as ROLE_WORDS
 from daimon.adapters.web.access import Capability, Role
-from daimon.adapters.web.caller import NOT_ALLOWED, WebCaller, current_caller, requires
+from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.me import Identity
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.stores import web_people as people_store
@@ -28,7 +28,7 @@ _PICKING = frozenset[Capability]({"people.manage", "credits.manage", "workspace.
 
 async def _picker(caller: Annotated[WebCaller, Depends(current_caller)]) -> WebCaller:
     if not caller.capabilities & _PICKING:
-        raise HTTPException(status_code=403, detail=NOT_ALLOWED)
+        raise HTTPException(status_code=403, detail=caller.not_allowed)
     return caller
 
 

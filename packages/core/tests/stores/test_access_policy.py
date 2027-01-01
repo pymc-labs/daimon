@@ -36,6 +36,7 @@ from daimon.core.stores.access_policy import (
     PolicyBusyError,
     PolicyMovedOn,
     clear_access_policy,
+    internal_role_ids,
     load_access_policy,
     load_access_policy_and_revision,
     lock_access_policy,
@@ -90,8 +91,9 @@ async def test_unreadable_row_raises_instead_of_falling_open(
         {"t": tenant.id, "p": stored},
     )
 
-    with pytest.raises(AccessPolicyUnreadable):
-        await load_access_policy(db_session, tenant_id=tenant.id)
+    for read in (load_access_policy, internal_role_ids):
+        with pytest.raises(AccessPolicyUnreadable):
+            await read(db_session, tenant_id=tenant.id)
 
 
 async def test_clear_removes_the_row_and_reports_whether_one_existed(
@@ -303,8 +305,9 @@ async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_
             ),
             {"t": unreadable.id, "p": json.dumps({"spaces": {"north": space}})},
         )
-        with pytest.raises(AccessPolicyUnreadable):
-            await load_access_policy(db_session, tenant_id=unreadable.id)
+        for read in (load_access_policy, internal_role_ids):
+            with pytest.raises(AccessPolicyUnreadable):
+                await read(db_session, tenant_id=unreadable.id)
     with pytest.raises(ValueError, match="numeric"):
         TenantAccessPolicy(excluded_room_ids=("general",))
 
@@ -552,8 +555,9 @@ async def test_other_platforms_reject_role_writes_and_invalid_rows(
         ),
         {"t": tenant.id, "p": '{"' + field + '": ["222"]}'},
     )
-    with pytest.raises(AccessPolicyUnreadable):
-        await load_access_policy(db_session, tenant_id=tenant.id)
+    for read in (load_access_policy, internal_role_ids):
+        with pytest.raises(AccessPolicyUnreadable):
+            await read(db_session, tenant_id=tenant.id)
 
 
 async def test_admin_bypass_old_row_and_durable_switch(db_session: AsyncSession) -> None:

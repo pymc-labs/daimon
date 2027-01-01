@@ -14,14 +14,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from daimon.adapters.web.access import is_admin
 from daimon.adapters.web.admin_common import WorkspaceAdmin, listed_agents
 from daimon.adapters.web.audit import audit
 from daimon.adapters.web.caller import WebCaller
 from daimon.adapters.web.channel_visibility import request_channel_check
 from daimon.adapters.web.channels import channel_refusals, one_row
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor, ChannelChangeRefused, Expected
 from daimon.core.channel_directory import WEB_ROW_ID, load_channel_directory
 from daimon.core.stores import support as store
@@ -400,7 +398,7 @@ def _actor(caller: WebCaller, *, action: str, target: str, detail: str) -> Chann
     return ChannelActor(
         tenant_id=tenant_id,
         account_id=caller.person.account_id,
-        subject=Subject(is_admin=is_admin(caller.role)),
+        subject=caller.subject(),
         surface="web",
         on_write=audited,
     )

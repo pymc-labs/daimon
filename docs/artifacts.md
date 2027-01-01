@@ -42,11 +42,11 @@ Where a conversation asks before sharing beyond the team, the requester gets an 
 | `people` | Only the listed people. They may be visitors, invited by an admin or by email from the Share dialog. |
 | `public` | Anyone with the secret link in the address, signed in or not. |
 
-People are named by their id in the web app, a chat user id or an @mention, even one who never opened the app. In the Share dialog of a people page, or through the agent where Google sign-in is on, anyone who may share can add an email address. That adds its person, or else a new visitor with no agents, shown a one-time link to the page (none with [Google sign-in](web.md#google-sign-in-for-guests)). A public page has a secret link; the agent can replace it with `new_link` when it leaks.
+People are named by their id in the web app, a chat user id or an @mention, even one who never opened the app. In the Share dialog of a people page, or through the agent where Google sign-in is on, anyone who may share can add an email. That adds its person, or else a new visitor with no agents, shown a one-time link to the page (none with [Google sign-in](web.md#google-sign-in-for-guests)). A public page has a secret link; the agent can replace it with `new_link` when it leaks.
 
-Where `audience_hold` is `on`, a Discord member with no internal role is an outsider and counts as a visitor for pages. They open a `workspace` page only if it names them, and their events carry `sender` `visitor`. They cannot be an editor or owner, or use the page tools. A page that names one is visible outside the workspace.
+Where `audience_hold` is `on`, a Discord member with no internal role counts as a visitor for pages. So does anyone Slack places in another workspace. They open a `workspace` page only if it names them, and their events carry `sender` `visitor`. They cannot edit or own a page, or use the page tools. A page that names one is visible outside the workspace.
 
-A page going public expires after 30 days unless the owner sets another expiry; `expires_in_days=0` or Never keeps it for good. Other pages never expire unless asked to. An expired page is hidden and is deleted 30 days later.
+A page going public expires after 30 days unless the owner sets another expiry; `expires_in_days=0` or Never keeps it. Other pages expire only if asked to. An expired page is hidden, then deleted 30 days later.
 
 ### Roles
 

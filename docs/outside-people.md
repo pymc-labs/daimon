@@ -65,6 +65,22 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
+<!-- knowledge: web -->
+## The web app
+
+With Rooms with outside people on, Discord members without an internal role keep
+their chats, files, credit and shared pages. They cannot create or change
+agents, even ones they own. If Daimon cannot check their roles, the web app
+explains how to get help.
+
+Their agents keep answering, and existing coding keys keep working. An admin can
+change an agent or give its owner an internal role on Discord. An admin without an
+internal role still manages agents, channels and workspace settings.
+
+The same setup restriction applies when Slack records someone as belonging to
+another workspace, even with this setting off.
+<!-- /knowledge -->
+
 ## Signed servers on other providers
 
 An agent on OpenAI, Gemini or a self-hosted model uses a

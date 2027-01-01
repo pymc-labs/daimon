@@ -11,7 +11,7 @@ object and conversation ids) for the tenant's own platform. Channels are named b
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from functools import cached_property
 from typing import Any, Final, Literal, Self, cast
 
@@ -130,6 +130,22 @@ def _from_lists(data: dict[str, Any]) -> dict[str, Any]:
         name: {"runs_in": pin} for name, pin in cast("dict[object, object]", pins).items()
     }
     return data
+
+
+Standing = Literal["internal", "not_internal", "unknown"]
+"""Whether a person holds an internal role now. `unknown`: no source could say."""
+
+
+def standing_of(roles: Collection[str] | None, internal_role_ids: Collection[str]) -> Standing:
+    """The one decision on whether a Discord person is on the team, for chat, panels, the web
+    and pages alike. `roles` is what was observed, by whoever read it; None when nothing could
+    say, which is never the same as holding none. Where no internal role is set nobody is
+    internal, whatever their roles."""
+    if not internal_role_ids:
+        return "not_internal"
+    if roles is None:
+        return "unknown"
+    return "not_internal" if set(roles).isdisjoint(internal_role_ids) else "internal"
 
 
 def tells_people_apart(policy: TenantAccessPolicy, *, spaces_on: bool) -> bool:

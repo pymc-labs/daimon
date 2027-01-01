@@ -337,6 +337,25 @@ async def load_access_policy(
     )
 
 
+async def internal_role_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> tuple[str, ...]:
+    """The roles that make a Discord member internal, in one read: for a caller that asks
+    about a person and needs none of the rules `load_access_policy` computes for rooms. It
+    refuses every stored policy that one refuses."""
+    found = (
+        await session.execute(
+            select(TenantAccessPolicyRecord, Tenant)
+            .join(Tenant, Tenant.id == TenantAccessPolicyRecord.tenant_id)
+            .where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+            .execution_options(populate_existing=True)
+        )
+    ).one_or_none()
+    if found is None:
+        return ()
+    # Holding the tenant keeps it in the session, where the check of the roles finds it.
+    record, _tenant = found
+    return (await _stored_policy_of(session, tenant_id, record)).internal_role_ids
+
+
 async def configured_providers(
     session: AsyncSession, *, tenant_id: uuid.UUID
 ) -> tuple[Provider, ...]:

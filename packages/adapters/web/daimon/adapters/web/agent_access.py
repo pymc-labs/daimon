@@ -14,7 +14,7 @@ from daimon.core import backend_capture
 from daimon.core.agent_changes import AgentChangeDeps
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentViewDeps, AgentViewer, OwnMcpServer
-from daimon.core.authz import Subject, Surface
+from daimon.core.authz import Surface
 from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 from daimon.core.connections.calls import CallDeps
 from fastapi import Depends, HTTPException
@@ -99,7 +99,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
             else backend_capture.for_agent(
                 None if runtime.turns is None else runtime.turns.deps,
                 account_id=caller.person.account_id,
-                subject=Subject(is_admin=is_admin(caller.role), platform_user_id=None),
+                subject=caller.subject(),
                 external_user_id=str(caller.person.id),
             ),
             deployment=runtime.settings,
@@ -120,6 +120,6 @@ def actor_of(caller: WebCaller) -> AgentActor:
     return AgentActor(
         tenant_id=caller.person.tenant_id,
         account_id=account,
-        subject=Subject(is_admin=is_admin(caller.role), platform_user_id=str(account)),
+        subject=caller.subject(str(account)),
         surface=Surface.WEB,
     )

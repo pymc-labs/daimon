@@ -18,7 +18,7 @@ from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_people
-from daimon.core.stores.domain import ArtifactRow, WebPersonRow
+from daimon.core.stores.domain import ArtifactRow, Platform, WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.turn_router import AGENT_ID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -69,8 +69,10 @@ async def member_of(
         )
 
 
-async def team(factory: async_sessionmaker[AsyncSession]) -> Team:
-    ws = await funded_workspace(factory)
+async def team(
+    factory: async_sessionmaker[AsyncSession], *, platform: Platform = "discord"
+) -> Team:
+    ws = await funded_workspace(factory, platform=platform)
     member = await member_of(factory, ws.tenant_id, "Bea")
     return Team(ws.tenant_id, ws.person, member, await visitor_of(factory, ws))
 
