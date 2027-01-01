@@ -547,6 +547,7 @@ async def _answer_burst(
         return
     seconds = await debounce_seconds(runtime.sessionmaker, runtime.settings, tenant_id, "slack")
     react = partial(_react, client, channel_id)
+    starts = conversation is None
     if conversation is None:
         role = await _live_role(client, user_id=user_id, team_id=team_id)
         decision, groups = await _decide_cold(
@@ -581,7 +582,7 @@ async def _answer_burst(
             if isinstance(route, DmStart):
                 await _tell_lost_cold_start(runtime, client, key, burst=burst, thread=thread)
             return  # a pick that ended already told the person
-    answer = _answerer(runtime, client, conversation, key, thread=thread, burst=burst)
+    answer = _answerer(runtime, client, conversation, key, thread=thread, burst=burst, fresh=starts)
     await burst.answer(seconds, react, answer)
 
 
@@ -633,11 +634,15 @@ def _answerer(
     thread: dict[str, Any],
     continues: TaskContinuationRow | None = None,
     burst: DmBurst[dict[str, Any]] | None = None,
+    fresh: bool = False,
 ) -> Callable[[list[dict[str, Any]]], Awaitable[None]]:
     """One turn per group of messages in `conversation`; its failure is told, not raised.
 
     `continues` is the queued work the turn carries on, its key and text as the group. Its
-    failure is raised too, and told unless that is the queue's to do."""
+    failure is raised too, and told unless that is the queue's to do.
+
+    `fresh` asks Slack for the person's groups, not the cache: for queued work, which may have
+    waited, and for a conversation that starts here, which was decided on a fresh answer."""
     team_id, channel_id, user_id = key
     identity: AgentIdentity | None = None
 
@@ -706,7 +711,7 @@ def _answerer(
                 runtime.sessionmaker,
                 tenant_id=conversation.tenant_id,
                 user_id=user_id,
-                groups=user_group_lookup(runtime, client, team_id=team_id),
+                groups=user_group_lookup(runtime, client, team_id=team_id, fresh=fresh),
             )
 
         try:
@@ -814,7 +819,7 @@ async def go_on_in_private(
         if row.reason == "github_access_ready":
             await as_notice(lambda: show_ready(row.idempotency_key), call="slack.ready_card")
         key = (team_id, chat.channel_id, chat.external_user_id)
-        answer = _answerer(runtime, client, chat, key, thread={}, continues=row)
+        answer = _answerer(runtime, client, chat, key, thread={}, continues=row, fresh=True)
         prefix = (
             wake_prefix(
                 runtime.sessionmaker,

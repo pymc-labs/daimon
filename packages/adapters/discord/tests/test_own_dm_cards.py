@@ -526,23 +526,25 @@ async def test_the_agent_goes_on_in_the_dm_once_with_what_waited(
     assert await dm.poll() == [] and len(dm.rooms.asked()) == 1, "and only once"
 
 
+@pytest.mark.parametrize("newest", ["live", "dead"])
 async def test_an_approved_call_starts_in_a_conversation_from_before_sessions_kept_their_place(
-    dm: Dm,
+    dm: Dm, newest: str
 ) -> None:
     await talked(dm)
     async with dm.sessions.begin() as session:
         await session.execute(
             text(
                 "UPDATE thread_sessions SET origin_platform = NULL, origin_channel_id = NULL, "
-                "origin_thread_id = NULL"
-            )
+                "origin_thread_id = NULL, status = :newest"
+            ),
+            {"newest": newest},
         )
         connection = await session.connection()
         await connection.run_sync(_say_where_private_sessions_run)
         repaired = await session.execute(
             text(
                 "SELECT origin_platform, origin_channel_id, origin_thread_id, public_thread "
-                "FROM thread_sessions WHERE status = 'live'"
+                "FROM thread_sessions"
             )
         )
         assert tuple(repaired.one()) == ("discord", str(CHANNEL), dm.chat.scope_id, False)

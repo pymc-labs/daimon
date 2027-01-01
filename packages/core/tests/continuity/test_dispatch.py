@@ -30,6 +30,7 @@ from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
     DirectMessageMembershipUnknown,
 )
+from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
@@ -567,6 +568,14 @@ def _after_a_send() -> AdmissionDenied:
             False,
         ),
         (ProviderError("overloaded", retryable=True), False),
+        # The server went away after the turn was prepared: told once, not tried again.
+        (
+            TurnError(
+                kind="upstream",
+                cause=ProviderError("upstream", retryable=True, native_code="harness_unreachable"),
+            ),
+            False,
+        ),
     ],
     ids=lambda value: type(value).__name__ if isinstance(value, Exception) else str(value),
 )

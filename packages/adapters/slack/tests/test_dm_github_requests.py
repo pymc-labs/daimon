@@ -220,6 +220,15 @@ async def only_staff(chat: _Private, members: Callable[[], Awaitable[list[str] |
     scene.runtime = chat.app.runtime = replace(scene.runtime, http_client=http, group_members=cache)
 
 
+async def cache_says(chat: _Private, members: list[str]) -> None:
+    """An earlier lookup left this in the cache, which keeps it for a minute."""
+
+    async def earlier() -> frozenset[str]:
+        return frozenset(members)
+
+    await chat.scene.runtime.group_members.members(("slack", _TEAM, "S_STAFF"), earlier)
+
+
 async def due_again(chat: _Private) -> None:
     """The wait of the work that went back to the queue is over."""
     async with chat.scene.runtime.sessionmaker.begin() as session:
@@ -983,10 +992,57 @@ async def test_a_person_who_leaves_the_group_while_their_turn_waits_gets_none(
             "Ask an admin if you think you should have access."
         ]
     else:
+        await cache_says(chat, [MEMBER])
         await queued(chat, "github_access_ready")
         assert await chat.rooms.while_it_waits("member", chat.poll, leaves) == []
         assert await ended(chat) == [("skipped", "dispatch_failed")]
     assert chat.rooms.asked() == [], "the agent is not asked"
+
+
+async def test_queued_work_of_a_person_who_just_joined_the_group_runs(scene: Scene) -> None:
+    chat = await _Private.of(scene)
+
+    async def members() -> list[str]:
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [])
+    await queued(chat, "github_access_ready")
+    assert await chat.poll() == [ANSWER]
+    assert await ended(chat) == [("delivered", None)]
+
+
+async def test_a_first_message_is_answered_on_the_fresh_look_that_let_it_start(
+    scene: Scene,
+) -> None:
+    """The cache still says the person is not in the group."""
+    chat = await _Private.of(scene)
+
+    async def members() -> list[str]:
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [])
+    async with scene.runtime.sessionmaker.begin() as session:
+        await session.execute(text("DELETE FROM direct_message_conversations"))
+    assert await writes(chat) == [ANSWER]
+
+
+async def test_a_message_in_an_open_conversation_reads_the_group_from_the_cache(
+    scene: Scene,
+) -> None:
+    chat = await _Private.of(scene)
+    lookups: list[str] = []
+
+    async def members() -> list[str]:
+        lookups.append("S_STAFF")
+        return [MEMBER]
+
+    await only_staff(chat, members)
+    await cache_says(chat, [MEMBER])
+    slack_says_of_the_person(scene, lambda: lookups.append("the person"))
+    assert await writes(chat) == [ANSWER]
+    assert lookups == ["the person"]
 
 
 def slack_says_of_the_person(scene: Scene, answer: Callable[[], Any]) -> None:

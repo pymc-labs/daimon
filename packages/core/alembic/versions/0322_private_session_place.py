@@ -1,10 +1,11 @@
-"""Say where the live session of an open private chat runs, where it was made before that was kept.
+"""Say where the sessions of an open private chat run, if made before that was kept.
 
 Such a session names only the channel it is billed to, which for a chat opened from a channel is
 another one than the direct message it runs in, so nothing queued for the chat could start. Each
-gets what a new session of the chat stores. One without an open conversation of the same account
-stays as it is. `contract` only because it writes rows: the previous release runs on it too. A
-downgrade restores nothing: the place is true, and that release stores it for its own sessions.
+gets what a new session of the chat stores, an ended one too: the newest counts, whatever its
+status. One without an open conversation of the same account stays as it is. `contract` only because
+it writes rows: the previous release runs on it too. A downgrade restores nothing: the place is
+true, and that release stores it for its own sessions.
 
 downgrade: safe
 schema: contract
@@ -29,8 +30,7 @@ def upgrade() -> None:
             origin_channel_id = c.channel_id,
             origin_thread_id = s.thread_id
         FROM direct_message_conversations c
-        WHERE s.status = 'live'
-          AND s.origin_platform IS NULL
+        WHERE s.origin_platform IS NULL
           AND s.origin_channel_id IS NULL
           AND c.tenant_id = s.tenant_id
           AND c.platform = s.platform

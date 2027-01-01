@@ -1,4 +1,4 @@
-"""Migration 0322 says where the live session of an open private chat runs."""
+"""Migration 0322 says where the sessions of an open private chat run."""
 
 import pytest
 from alembic.migration import MigrationContext
@@ -22,7 +22,7 @@ async def _run(db: AsyncSession, step: str) -> None:
 
 
 @pytest.mark.fresh_schema
-async def test_only_a_live_session_of_an_open_private_chat_learns_where_it_runs(
+async def test_only_the_sessions_of_an_open_private_chat_learn_where_they_run(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -39,8 +39,10 @@ async def test_only_a_live_session_of_an_open_private_chat_learns_where_it_runs(
             ),
         )  # fmt: skip
     rows = {
+        "open, ended": (maya, "dm:open", None),
         "open": (maya, "dm:open", None),
         "told already": (maya, "dm:told", "D_TOLD"),
+        "closed, ended": (maya, "dm:closed", None),
         "closed": (maya, "dm:closed", None),
         "another account": (other, "dm:open", None),
         "ordinary thread": (maya, "777", None),
@@ -55,9 +57,14 @@ async def test_only_a_live_session_of_an_open_private_chat_learns_where_it_runs(
         await db_session.execute(
             text(
                 "UPDATE thread_sessions SET origin_channel_id = :origin, "
-                "origin_platform = :platform WHERE id = :id"
+                "origin_platform = :platform, status = :status WHERE id = :id"
             ),
-            {"origin": origin, "platform": "discord" if origin else None, "id": row.id},
+            {
+                "origin": origin,
+                "platform": "discord" if origin else None,
+                "id": row.id,
+                "status": "dead" if "ended" in name else "live",
+            },
         )
 
     async def places() -> dict[str, tuple[str | None, ...]]:
@@ -72,12 +79,15 @@ async def test_only_a_live_session_of_an_open_private_chat_learns_where_it_runs(
     nowhere = (None, None, None, False, "C1")
     before = {
         "open": nowhere,
+        "open, ended": nowhere,
         "told already": ("discord", "D_TOLD", None, False, "C1"),
         "closed": nowhere,
+        "closed, ended": nowhere,
         "another account": nowhere,
         "ordinary thread": nowhere,
     }
-    after = {**before, "open": ("discord", "D9", "dm:open", False, "C1")}
+    there = ("discord", "D9", "dm:open", False, "C1")
+    after = {**before, "open": there, "open, ended": there}
     assert await places() == before
     for step in ("upgrade", "upgrade", "downgrade"):  # only the first changes anything
         await _run(db_session, step)
