@@ -367,6 +367,9 @@ async def provider_refusals(
         if any(tool in (company or {}) for tool in named) or (self_hosted and signed_tools(inner)):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))
+        elif refused := signed_tools_refusal(inner, provider=provider):
+            message = f"Step {node_id}: {refused.message}"
+            found.append(replace(refused, message=message, node=node_id))
         elif isinstance(inner, AgentNode) and (
             refused := _step_refusal(node_id, inner, provider, place, offer)
         ):
@@ -385,6 +388,19 @@ def lookup_provider_refusal(node: object, *, provider: str | None) -> Refusal | 
         "lookup_path_unsupported",
         "This lookup step cannot run on its agent's current model provider. Ask an admin to"
         " choose a provider that can run a lookup step. Nothing was read.",
+    )
+
+
+def signed_tools_refusal(node: object, *, provider: str | None) -> Refusal | None:
+    """Why a contained step that lists company data tools may not run on `provider` (None for
+    the default one): only the default provider's session can be held to them. The one place
+    that says so, for publish, a run's start and each step's own start."""
+    if not signed_tools(node) or provider in (None, DEFAULT_BACKEND):
+        return None
+    return Refusal(
+        "backend_unsupported",
+        "This step uses company data, which it can't on its agent's current model provider."
+        " Ask an admin to choose a provider that can. Nothing was read.",
     )
 
 

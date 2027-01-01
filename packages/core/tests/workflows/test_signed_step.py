@@ -7,14 +7,17 @@ import uuid
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.agent_servers import reached_by, usable_by
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import DoorServer, DoorSettings, McpIdentitySettings
 from daimon.core.connections.declared import declared_policy, step_listing
 from daimon.core.door_registration import registration_digest
 from daimon.core.door_selection import CallWhere, tool_fit
 from daimon.core.door_write_face import ThreadApproval, render_stored_approval
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import connection_moves, connections
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.workflow_run_events import list_events
@@ -31,6 +34,8 @@ from daimon.core.workflows.taint import Catalog, StepTools, catalog_of, tainted_
 from daimon.core.workflows.validate import contained_step_problems, validate_spec
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import World, make_world
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import Provider
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -556,3 +561,48 @@ async def test_its_session_calls_no_tool_by_the_servers_own_name() -> None:
             tool_use_id="1", server_name="records", tool_name=name, input={"step": str(attempt)}
         )
         assert not (await decide(call)).allow
+
+
+@pytest.mark.parametrize(
+    ("provider", "profile", "model"),
+    [
+        ("gemini", "gemini.inline_reuse", "gemini-3.8-flash"),
+        ("openai", "openai.persistent_workspace", "gpt-6-luna"),
+    ],
+)
+async def test_a_signed_step_on_another_hosted_provider_neither_publishes_nor_starts(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Provider,
+    profile: str,
+    model: str,
+) -> None:
+    """Published while its agent ran on the default provider, and then the place moved."""
+    monkeypatch.setenv(DEFAULT_KEY_ENV[provider], "test")
+    world, env, _ = await _named(db_session, monkeypatch, "the workspace's own")
+    draft = await service.get_draft(env, world.workflow_id)
+    each: dict[str, Any] = {
+        "kind": "for_each", "items": "${{ ['item_1'] }}", "do": STEP, "next": "f",
+    }  # fmt: skip
+    spec = draft.spec | {"nodes": draft.spec["nodes"] | {"a": each}}
+    await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=spec)
+    await service.publish(env, world.workflow_id, "")
+    # An agent made on that provider: Daimon keeps its record.
+    agent = ma_agent(id="dm_agent_reader", name="reader", tenant_id=world.tenant_id)
+    made = agent.model.model_copy(update={"provider": provider})
+    env = replace(env, agents=AsyncMock(return_value=[agent.model_copy(update={"model": made})]))
+    backend = BackendConfig(backend=provider, profile=profile, model=model)
+    await set_channel_backend(
+        db_session, channel_ref(world.tenant_id, "discord", data._ROOM), backend  # pyright: ignore[reportPrivateUsage]
+    )  # fmt: skip
+    await db_session.commit()
+    said = (
+        "Step a: This step uses company data, which it can't on its agent's current model"
+        " provider. Ask an admin to choose a provider that can. Nothing was read."
+    )
+    found = await service.validate(env, world.workflow_id, spec)
+    assert [(each.code, each.message) for each in found.errors] == [("backend_unsupported", said)]
+    with pytest.raises(service.Invalid, match="choose a provider that can"):
+        await service.publish(env, world.workflow_id, "")
+    with pytest.raises(service.WorkflowError, match="choose a provider that can"):
+        await service.start(env, world.workflow_id, {})
