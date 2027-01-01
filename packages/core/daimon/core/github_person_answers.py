@@ -399,7 +399,10 @@ async def ensure(
     http: httpx.AsyncClient | None = None,
     now: datetime | None = None,
 ) -> FillMeasurement | None:
-    """Join one fill per person and agent; let it finish after a caller's wait expires."""
+    """Join one fill per person and agent; let it finish after a caller's wait expires.
+
+    A fill that fails is an incomplete one, for the callers that joined it as for later ones.
+    """
     del fernet
     if mode == "off" or sessions is None or config is None:
         return
@@ -457,6 +460,19 @@ async def ensure(
                         answers_refreshed=answers_refreshed,
                         complete=complete,
                     )
+                except Exception as error:
+                    _log.exception(
+                        "github_person.fill_failed",
+                        tenant_id=str(tenant_id),
+                        agent_id=str(agent_id),
+                        error_type=type(error).__name__,
+                    )
+                    return FillMeasurement(
+                        elapsed_seconds=asyncio.get_running_loop().time() - started,
+                        answers_fetched=0,
+                        answers_refreshed=0,
+                        complete=False,
+                    )
                 finally:
                     async with pair_lock:
                         if _active.get(pair) == current:
@@ -469,12 +485,6 @@ async def ensure(
 
             task = asyncio.create_task(run_fill())
             _fills[key] = task
-
-            def finished(done: asyncio.Task[FillMeasurement]) -> None:
-                if not done.cancelled() and (error := done.exception()) is not None:
-                    _log.warning("github_person.fill_failed", error=str(error))
-
-            task.add_done_callback(finished)
     try:
         if wait is None:
             result = await asyncio.shield(task)
