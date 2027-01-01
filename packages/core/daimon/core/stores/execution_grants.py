@@ -17,7 +17,7 @@ from daimon.core.execution_grant import (
     current_routine_start_private,
     lane_grant,
 )
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -174,18 +174,28 @@ async def read_routine_execution(
 async def record_tools_digest(
     session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID, digest: str
 ) -> bool:
-    """Note the tool list this fire's session took; False when the fire's grant is gone."""
-    noted = await session.execute(
-        update(ExecutionGrant)
+    """Note the tool list this live fire's session took, once for the fire. False when the fire
+    ended or already took another list: a later session cannot replace what an earlier one
+    was held to. Both are asked once the row is held, so a wait for it cannot outlast the fire."""
+    fire = await session.scalar(
+        select(ExecutionGrant)
         .where(
             ExecutionGrant.tenant_id == tenant_id,
             ExecutionGrant.routine_id == routine_id,
             ExecutionGrant.id == execution_id,
         )
-        .values(tools_digest=digest)
-        .returning(ExecutionGrant.id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     )
-    return noted.scalar_one_or_none() is not None
+    if (
+        fire is None
+        or fire.expires_at <= datetime.now(UTC)
+        or fire.tools_digest not in (None, digest)
+    ):
+        return False
+    fire.tools_digest = digest
+    await session.flush()
+    return True
 
 
 async def execution_is_active(

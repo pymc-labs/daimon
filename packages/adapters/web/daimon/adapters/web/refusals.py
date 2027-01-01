@@ -23,7 +23,12 @@ _OUT_OF_CREDIT = frozenset(
     {"balance_depleted", "cap_exceeded", "channel_budget_exceeded", "allowance_exhausted"}
 )
 _SHARED_COPY = frozenset(
-    {"provider_daily_cap_reached", "provider_daily_ceiling_reached", "membership_unavailable"}
+    {
+        "provider_daily_cap_reached",
+        "provider_daily_ceiling_reached",
+        "membership_unavailable",
+        "private_job_unconfirmed",
+    }
 )
 
 

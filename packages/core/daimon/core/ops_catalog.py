@@ -171,6 +171,7 @@ _REASON_WORDS: Final[Mapping[str, str]] = {
     "fly_job": "Model run",
     "private_job_reports_elsewhere": "Private job reports to another room",
     "private_job_agent_elsewhere": "Private job needs a different agent",
+    "private_job_unconfirmed": "Private job could not be confirmed",
 }
 
 
