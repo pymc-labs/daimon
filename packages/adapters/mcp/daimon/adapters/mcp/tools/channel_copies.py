@@ -24,6 +24,7 @@ from daimon.core.authz import Action
 from daimon.core.channel_copies import ChannelCopyArchiveRefused, archive_channel_copy
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
 from daimon.core.security_audit import record_authz_denial
+from daimon.core.space_agents import AgentNamedBySpace
 from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -82,6 +83,8 @@ async def _archive_channel_copy_impl(
         raise ToolError(POLICY_UNREADABLE_REFUSAL) from exc
     except anthropic.APIError as exc:
         raise ToolError("Archiving failed upstream. Nothing was changed; try again later.") from exc
+    except AgentNamedBySpace as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
     except ChannelCopyArchiveRefused as exc:
         if exc.reason == "admin_required":
             record_authz_denial(Action.ARCHIVE_CHANNEL_COPY, exc.reason)
@@ -111,7 +114,9 @@ def register_channel_copy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         for, to drop its rule and default there with it; while its rule or a default
         names anywhere else, the call is refused. The channel keeps its rule, so nothing
         answers there afterwards. ``expected_ma_agent_id`` guards against a namesake
-        made since the agent was listed.
+        made since the agent was listed. While the agent answers for a saved Space, the
+        call is refused: whoever runs Daimon must change the Space's agent first. If the
+        access settings can't be read, ask an admin to check them.
         """
         return await _archive_channel_copy_impl(
             runtime,

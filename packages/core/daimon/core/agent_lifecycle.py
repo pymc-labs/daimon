@@ -26,6 +26,7 @@ import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_names import normalize_agent_name
 from daimon.core.agent_ownership import (
     agent_name_lock,
     agent_records_in_transaction,
@@ -47,6 +48,7 @@ from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
+from daimon.core.space_agents import load_saved_spaces, refuse_archive_of_a_spaces_agent
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import (
     connection_consents,
@@ -64,7 +66,6 @@ from daimon.core.stores.access_policy import (
     lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
-from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.scoped_config_read import list_channels_picking_agent
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from mux.contracts.ids import Scope
@@ -411,12 +412,16 @@ async def archive_agent_and_cleanup(
     agent: BetaManagedAgentsAgent,
     scope: Scope,
 ) -> None:
-    """Archive an authorized agent, release its names and revoke its keys."""
+    """Archive an authorized agent, release its names and revoke its keys.
+
+    Refused with `AgentNamedBySpace` while it answers for a saved Space, and with
+    `AccessPolicyUnreadable` when that can't be told."""
     names = own_agent_names(name, agent)
     async with agent_name_lock(
         sessionmaker, tenant_id=tenant_id, name=name, aliases=names
     ) as session:
         records = await agent_records_in_transaction(session)
+        spaces = await load_saved_spaces(records, tenant_id=tenant_id)
         active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
         live = next((other for other in active if other.id == agent.id), None)
         if live is None or not set(own_agent_names("", live)).issubset(names):
@@ -427,6 +432,9 @@ async def archive_agent_and_cleanup(
             if other.id != agent.id
             for alias in own_agent_names("", other)
         }
+        await refuse_archive_of_a_spaces_agent(
+            client, spaces, live.id, tenant_id=tenant_id, records=records
+        )
         await archive_agent(client, live.id, scope=scope, records=records)
         await _forget_archived_agent(
             session,
