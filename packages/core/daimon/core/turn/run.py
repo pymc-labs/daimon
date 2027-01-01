@@ -1878,6 +1878,7 @@ async def run_prepared_turn(
     operation_key: str | None = None,
     marker: TurnMarker | None = None,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    before_start: Callable[[], None] | None = None,
     turn_card_intent_id: uuid.UUID | None = None,
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
@@ -1898,7 +1899,9 @@ async def run_prepared_turn(
     when the agent is monitored. `continues` is the queued work this turn carries
     on: its answer is kept with the question that was open when it was queued.
     `steerable` lets an unattended turn whose caller offers messages to it (an agent
-    chat's) take them, as a person's chat reply does.
+    chat's) take them, as a person's chat reply does. `before_start` is asked last before the
+    message goes to the provider, and again when a lost session is replaced; what it raises
+    ends the turn with nothing sent, and is raised to the caller.
     """
     # Imported here: `daimon.core.helpers` runs helper turns through this module.
     from daimon.core.helpers import serve_helpers
@@ -2120,6 +2123,7 @@ async def run_prepared_turn(
                     operation_key=operation_key,
                     marker=marker,
                     before_send=before_send,
+                    before_start=before_start,
                     turn_card_intent_id=turn_card_intent_id,
                     watch_row=watch_row,
                     job_row=job_row,
@@ -2354,6 +2358,7 @@ async def run_prepared_turn_impl(
     operation_key: str | None = None,
     marker: TurnMarker | None = None,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    before_start: Callable[[], None] | None = None,
     turn_card_intent_id: uuid.UUID | None = None,
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
@@ -3544,6 +3549,16 @@ async def run_prepared_turn_impl(
                 with persistence.activate():
                     yield posture
 
+    def starting(check: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[None]]:
+        """`check`, then the caller's own last word."""
+
+        async def run() -> None:
+            await check()
+            if before_start is not None:
+                before_start()
+
+        return run
+
     async def checked_send() -> None:
         await decide_before_send(deps, prepared.admission, attended=not unattended)()
         if before_send is not None:
@@ -3862,10 +3877,12 @@ async def run_prepared_turn_impl(
                             context_hook=context_hook_for(
                                 prepared.admission, prepared.session_model_id
                             ),
-                            before_send=checked_send
-                            if before_send is not None
-                            else decide_before_send(
-                                deps, prepared.admission, attended=not unattended
+                            before_send=starting(
+                                checked_send
+                                if before_send is not None
+                                else decide_before_send(
+                                    deps, prepared.admission, attended=not unattended
+                                )
                             ),
                             send_guard=lambda: session_mutation_fence(
                                 deps.sessionmaker, ma_session_id
@@ -4204,10 +4221,12 @@ async def run_prepared_turn_impl(
                             ),
                             # Reseeding and opening the stream await platform and MA
                             # calls after recovery's last decision.
-                            before_send=decide_before_send(
-                                deps,
-                                recovery.admission or prepared.admission,
-                                attended=not unattended,
+                            before_send=starting(
+                                decide_before_send(
+                                    deps,
+                                    recovery.admission or prepared.admission,
+                                    attended=not unattended,
+                                )
                             ),
                             send_guard=lambda: session_mutation_fence(
                                 deps.sessionmaker, recovery.ma_session_id

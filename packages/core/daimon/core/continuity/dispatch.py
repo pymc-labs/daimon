@@ -88,6 +88,11 @@ Notice = Callable[[TaskContinuationRow, str, str], Awaitable[None]]
 RunDecision = Callable[[TaskContinuationRow, ContinuationDecision], Awaitable[None]]
 
 
+def _again_at(row: TaskContinuationRow, now: datetime) -> datetime | None:
+    """When a row that was not used is offered again: a wake at once, a handoff as before."""
+    return None if row.available_at is None else now
+
+
 async def _settle(
     sessionmaker: async_sessionmaker[AsyncSession],
     claim: WakeClaim,
@@ -128,6 +133,7 @@ async def dispatch_pending_continuations(
     only: Collection[ContinuationReason] | None = None,
     billed_here: bool = False,
     tells_provider_denials: bool = False,
+    may_start: Callable[[], bool] | None = None,
 ) -> None:
     """Claim and settle every continuation or due wake this thread may run now, oldest first.
 
@@ -151,6 +157,11 @@ async def dispatch_pending_continuations(
     rows keep waiting (`provider_at_fire` says why).
     With `tells_provider_denials`, a provider that stayed busy, cooling or out of reach until the
     retries ended is told here. Threads leave it out: the turn's card may have told each try.
+    `may_start` says whether this process may still take and run work. It is asked under the
+    lock of each claim and of each start; after a no nothing more is claimed, and a claim
+    that was not used goes back for another process.
+    A notice port that may not tell any more raises `TurnNotStarted("owner_lost")`, which ends
+    this. Where the row is settled after its notice, it goes back too: its turn did not run.
     Worker completion uses the injected host decision, never the legacy agent
     lookup or human-message supersession rule. An absent/unready decision defers
     the existing row; it cannot authorize a turn by falling back to that lookup.
@@ -164,7 +175,14 @@ async def dispatch_pending_continuations(
     if decision_context is None and latest_user_message_at is None:
         raise ValueError("A history port is required")
 
-    async def notify(row: TaskContinuationRow, text: str, *, reason: str) -> None:
+    async def notify(row: TaskContinuationRow, claim: WakeClaim, text: str, *, reason: str) -> None:
+        try:
+            await say(row, text, reason=reason)
+        except TurnNotStarted:  # Not its to tell any more, and the turn did not run.
+            await release_wake(sessionmaker, claim, retry_at=_again_at(row, now()))
+            raise
+
+    async def say(row: TaskContinuationRow, text: str, *, reason: str) -> None:
         if row.reason == "job_finished":
             # Completion delivery is read-and-report only after native owner
             # access proof. Refusal/target-change notices must not bypass it.
@@ -193,7 +211,7 @@ async def dispatch_pending_continuations(
         log.warning("continuation.provider_guard_denied", row_id=str(row.id))
         if settle_before_notice:
             await _settle(sessionmaker, claim, "provider_guard_denied", now, row=row)
-        await notify(row, PROVIDER_REFUSED, reason="provider_guard_denied")
+        await notify(row, claim, PROVIDER_REFUSED, reason="provider_guard_denied")
         if not settle_before_notice:
             await _settle(sessionmaker, claim, "provider_guard_denied", now, row=row)
 
@@ -221,8 +239,12 @@ async def dispatch_pending_continuations(
                 billed_here=billed_here,
             ),
         ):
-            claim = await claim_wake(sessionmaker, idempotency_key=row.idempotency_key, now=now())
+            claim = await claim_wake(
+                sessionmaker, idempotency_key=row.idempotency_key, now=now(), may_start=may_start
+            )
             if claim is None:
+                if may_start is not None and not may_start():
+                    return
                 continue
             request = ContinuationRequest(
                 tenant_id=row.tenant_id,
@@ -282,6 +304,10 @@ async def dispatch_pending_continuations(
                 log.warning("continuation.context_unavailable", row_id=str(row.id), reason=str(exc))
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
                 continue
+            if may_start is not None and not may_start():
+                # Said before anything is settled or told: whoever runs it decides again.
+                await release_wake(sessionmaker, claim, retry_at=_again_at(row, now()))
+                return
             if decision.action == "skip_turn_running" and row.available_at is not None:
                 # A wake has nobody waiting to be told; it runs after the turn in progress.
                 await release_wake(sessionmaker, claim, retry_at=now() + WAKE_RETRY_DELAY)
@@ -294,11 +320,14 @@ async def dispatch_pending_continuations(
                 if decision.message is not None and (
                     reason != "missing_seed" or notify_missing_seed
                 ):
-                    await notify(row, decision.message, reason=reason)
+                    await notify(row, claim, decision.message, reason=reason)
                 if not settle_before_notice:
                     await _settle(sessionmaker, claim, reason, now, row=row)
                 continue
-            if not await start_wake(sessionmaker, claim, now=now()):
+            if not await start_wake(sessionmaker, claim, now=now(), may_start=may_start):
+                if may_start is not None and not may_start():
+                    await release_wake(sessionmaker, claim, retry_at=_again_at(row, now()))
+                    return
                 continue  # Another dispatcher took the row over while this one decided.
             try:
                 async with keep_wake(
@@ -324,7 +353,7 @@ async def dispatch_pending_continuations(
                 # A wake whose thread another agent answers now; the turn never started.
                 if settle_before_notice:
                     await _settle(sessionmaker, claim, "skip_target_changed", now, row=row)
-                await notify(row, exc.message, reason="skip_target_changed")
+                await notify(row, claim, exc.message, reason="skip_target_changed")
                 if not settle_before_notice:
                     await _settle(sessionmaker, claim, "skip_target_changed", now, row=row)
             except TurnNotStarted as exc:
@@ -346,6 +375,7 @@ async def dispatch_pending_continuations(
                         await _settle(sessionmaker, claim, reason, now, row=row)
                     await notify(
                         row,
+                        claim,
                         admission_refusal_text(
                             exc.reason,
                             RefusalNouns.for_caller(platform),

@@ -66,6 +66,7 @@ from daimon.adapters.slack.blockkit import (
 from daimon.adapters.slack.errors import bound_request_id
 from daimon.adapters.slack.feedback import build_feedback_actions_block
 from daimon.adapters.slack.names import look_up_user_names
+from daimon.adapters.slack.repeats import only_while, still_wanted
 from daimon.adapters.slack.split import split_for_slack_safe
 from daimon.adapters.slack.support_escalation import build_ask_human_button
 from daimon.adapters.slack.tables import render_slack_tables
@@ -124,6 +125,10 @@ _SEALED_RESPONSE_MIN_CHARS = 500  # Same substantive-answer threshold as Discord
 # catch or suppress around a send must cover all three or the transport case
 # escapes.
 _SLACK_SEND_ERRORS = (SlackApiError, aiohttp.ClientError, asyncio.TimeoutError)
+
+
+class _NotOurs(Exception):
+    """This process may not turn the card into a failure any more."""
 
 
 def _map_sse_event(event: RawMessageStreamEvent) -> EmbedEvent | None:
@@ -190,7 +195,11 @@ class SlackTurnLifecycle(OutputGate):
         identity: AgentIdentity | None = None,
         ma_agent_id: str | None = None,
         reply_people_cap: int | None = DEFAULT_MAX_PEOPLE,
+        still_ours: Callable[[], bool] = lambda: True,
     ) -> None:
+        # Asked before the card is turned into a failure, and before that is repeated: a
+        # process that lost its messages leaves the card to the next start.
+        self._still_ours = still_ours
         # Other people the answer may ping, besides the author (`DAIMON_FEATURES__OUTBOUND_PEOPLE`);
         # None for unattended turns or with the budget off.
         self._reply_people_cap = reply_people_cap
@@ -258,6 +267,8 @@ class SlackTurnLifecycle(OutputGate):
         self._terminal: bool = False
         self._notice_shown = False
         self._provider_finished = False
+        # This process may not show anything more about the turn (`leave`).
+        self._left = False
         # A repair that could not update the card: it still shows the live card.
         self._unrepaired = False
         # Opt-out answers per mentioned person, so a streamed card asks once per
@@ -279,7 +290,7 @@ class SlackTurnLifecycle(OutputGate):
         )
 
     async def _clear_acknowledgment(self) -> None:
-        if self._trigger_ts is None:
+        if self._trigger_ts is None or self._left:
             return
         with contextlib.suppress(*_SLACK_SEND_ERRORS):
             await self._client.reactions_remove(  # pyright: ignore[reportUnknownMemberType]
@@ -349,11 +360,13 @@ class SlackTurnLifecycle(OutputGate):
         blocks: list[dict[str, Any]] | None = None,
         error: bool = False,
         neutral: bool = False,
+        before_again: Callable[[], None] | None = None,
     ) -> str:
         """Post a turn notice with the same header and ownership as its answer.
 
         ``error`` posts it as a red-barred system notice instead of plain text;
         ``neutral`` as a blurple-barred one, for information that is not a failure.
+        `before_again` is asked before the post is repeated as the bot (`post_as_agent`).
         """
         kwargs: dict[str, Any] = {"channel": self._channel, "thread_ts": self._thread_ts}
         if error or neutral:
@@ -362,12 +375,19 @@ class SlackTurnLifecycle(OutputGate):
             kwargs["text"] = text
             if blocks is not None:
                 kwargs["blocks"] = blocks
-        resp = await self._post_as_agent(self._client, self._identity, **kwargs)
+        resp = await self._post_as_agent(
+            self._client, self._identity, before_again=before_again, **kwargs
+        )
         ts = cast(str, resp["ts"])
         await self.record_post(ts, "notice")
         return ts
 
-    async def post_initial(self) -> None:
+    def leave(self) -> None:
+        """Show nothing more: the turn did not begin, and this process may not say so. The
+        card stays as it is, and the next start finds it and marks it interrupted."""
+        self._left = self._terminal = True
+
+    async def post_initial(self, *, before_again: Callable[[], None] | None = None) -> None:
         """Post the initial status card immediately, before session setup.
 
         Called before session binding so the user gets instant feedback and
@@ -380,8 +400,10 @@ class SlackTurnLifecycle(OutputGate):
         chat.postMessage, so a click is routable as soon as Slack exposes the
         card, before its response supplies the message ts. Once the response
         returns, the ts is registered as a recovery and legacy lookup key.
+
+        `before_again` is asked before the post is repeated as the bot (`post_as_agent`).
         """
-        await self._maybe_flush()
+        await self._maybe_flush(before_again=before_again)
 
     async def on_sse_event(self, event: RawMessageStreamEvent) -> None:
         # Cheap local tap per the hardened TurnLifecycle contract:
@@ -416,7 +438,7 @@ class SlackTurnLifecycle(OutputGate):
                 else dataclasses.replace(self._state, text_preview=None)
             )
 
-    async def _maybe_flush(self) -> None:
+    async def _maybe_flush(self, *, before_again: Callable[[], None] | None = None) -> None:
         """Post or update the status message, subject to debounce. No-op after terminal."""
         if self._terminal:
             return
@@ -446,6 +468,7 @@ class SlackTurnLifecycle(OutputGate):
                     self._client,
                     self._identity,
                     on_customized=self._set_header_customized,
+                    before_again=before_again,
                     channel=self._channel,
                     thread_ts=self._thread_ts,
                     blocks=blocks,
@@ -527,6 +550,8 @@ class SlackTurnLifecycle(OutputGate):
                 post for post in self._summary_posts if post[0] != self._status_ts
             ]
             await self.check_output()
+            if not still_wanted():
+                raise _NotOurs
             await self._client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                 channel=self._channel,
                 ts=self._status_ts,
@@ -797,11 +822,17 @@ class SlackTurnLifecycle(OutputGate):
         """End a card whose turn never started: Stop while it waited for a slot
         (the stopped turn's words), or `text` (the ordinary error after the
         queue's max wait, or a refusal)."""
-        if stopped:
-            await self._flush_cancelled()
-        else:
-            self._terminal = True
-            await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        try:
+            with only_while(self._still_ours):
+                if stopped:
+                    await self._flush_cancelled()
+                else:
+                    self._terminal = True
+                    blocks = error_blocks_from_text(text)
+                    await self._post_or_update(blocks, text.replace("\n", " "))
+        except _NotOurs:
+            self.leave()
+            return
         self._unrepaired = False
         self._notice_shown = True
 
@@ -822,7 +853,10 @@ class SlackTurnLifecycle(OutputGate):
         self._terminal = True
         try:
             # The status_ts guard above pins _post_or_update to its update branch.
-            await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+            with only_while(self._still_ours):
+                await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        except _NotOurs:
+            self.leave()
         except _SLACK_SEND_ERRORS:
             # Not final: the card still shows the live card, so the turn's starter may
             # still end it in place (`end_unstarted`).
@@ -1040,6 +1074,10 @@ class SlackTurnLifecycle(OutputGate):
 
         Does not re-raise — the lifecycle boundary absorbs all failures.
         """
+        if self._left:
+            if self._status_ts is not None:
+                self._deregister(self._status_ts)
+            return
         if (limit := spend_limit_error(err)) is not None:
             log.error(
                 "anthropic.spend_limit_reached",
@@ -1097,8 +1135,11 @@ class SlackTurnLifecycle(OutputGate):
             self._state = dataclasses.replace(self._state, notice=body, notice_title=label)
             self._apply_usage(state)
             await self._apply_balance()
-            await self._flush_terminal(fallback_text)
+            with only_while(self._still_ours):
+                await self._flush_terminal(fallback_text)
             self.final_ts = self._status_ts
+        except _NotOurs:
+            self.leave()
         except Exception:
             log.warning("turn.terminal_failure.flush_failed", exc_info=True)
             await self._repair_terminal_flush(f"Something went wrong.\n\n{self._ask_again}")

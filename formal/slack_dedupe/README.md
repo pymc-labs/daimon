@@ -46,6 +46,23 @@ redelivered, and committed dedupe rows survive.
 | `Prune`, `Retention` | [`slack_event_dedup_sweep.py`](../../packages/core/daimon/core/slack_event_dedup_sweep.py) (`_RETENTION = 7 days`), [`delete_event_dedup_older_than`](../../packages/core/daimon/core/stores/slack_event_dedup.py) |
 | `StartDrain`, `Exit` | `drain_and_close` in [`app.py`](../../packages/adapters/slack/daimon/adapters/slack/app.py) waits for tracked app-mention handlers as well as `_processing`, [`__main__.py`](../../packages/adapters/slack/daimon/adapters/slack/__main__.py) |
 
+The model describes the process that does not record how messages end, which is the
+default. With `slack_message_lifecycle` on, the code differs here, and the model does not
+cover it:
+
+| Model item | With messages recorded |
+| --- | --- |
+| `CheckDraining` | `_arrived` and `_claim_row` in [`app.py`](../../packages/adapters/slack/daimon/adapters/slack/app.py): a mention that arrives during a stop is stored and starts nothing |
+| `Dedupe` | [`slack_event_dedup.claim_event`](../../packages/core/daimon/core/stores/slack_event_dedup.py): the same insert, with the process that has to finish the message |
+| `Orchestrate`, `PopQueue`, `DrainTurn`, `Release` | `_orchestrate_row`, `_run_rows` and `_let_go` in [`app.py`](../../packages/adapters/slack/daimon/adapters/slack/app.py); [`message_queue.py`](../../packages/core/daimon/core/turn/message_queue.py) |
+| `Prune` | a row that still owes a notice is kept (`prunable` in [`message_endings.py`](../../packages/core/daimon/core/stores/message_endings.py)) |
+| `StartDrain`, `Exit` | `begin_stop` and `_drain_recorded` in [`app.py`](../../packages/adapters/slack/daimon/adapters/slack/app.py) |
+
+A crash after the ack then loses a mention in silence in three places: before its row is
+committed; between the commit that gives it to its card and the card's post; and, when the
+claim failed, between the receipt that counts as told and its one notice. After any other
+crash the next process tries to tell the sender.
+
 Invariants:
 
 - `AtMostOneTurn`: each delivered mention appears in at most one turn.

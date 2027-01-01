@@ -132,6 +132,7 @@ _NARROWED: dict[str, str] = {
     "support_feedback": "set where credits apply: the workspace, an agent or a channel",
     "support_own_channel": "operator-only: whether a workspace may pick its own channel",
     "private_channel_messages": "operator-only: read once at startup",
+    "slack_message_lifecycle": "operator-only: read once at startup",
     "teams_message_lifecycle": "operator-only: read once at startup",
     "direct_messages": "a workspace or agent policy for DMs, which have no channel or thread to choose",
     "dm_memory_read_only": "a workspace policy for DMs, which have no agent or thread to choose",

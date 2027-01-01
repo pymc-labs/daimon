@@ -760,6 +760,32 @@ async def chat_triggers_at(
     return [TriggerRow.model_validate(r) for r in rows]
 
 
+async def chat_message_taken(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    message_id: str,
+) -> bool:
+    """Whether a mention trigger took this chat message: it started a run, will start one, or
+    was refused, which its sender was told. Read by a handler that did not ask the triggers."""
+    channel = WorkflowTriggerEvent.payload["thread"]["channel"].astext
+    found = await session.scalar(
+        select(WorkflowTriggerEvent.id)
+        .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerEvent.trigger_id)
+        .where(
+            WorkflowTrigger.tenant_id == tenant_id,
+            WorkflowTriggerEvent.delivery_id == f"{platform}:{message_id}",
+            WorkflowTriggerEvent.status.in_(("accepted", "started", "rejected")),
+            # The payload goes with its retention; the message may be this one then.
+            or_(channel.is_(None), channel == channel_id),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 # --- spend cap ---
 
 

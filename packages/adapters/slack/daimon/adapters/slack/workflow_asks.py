@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from collections.abc import Callable
 from typing import Any, Final, cast
 
 import aiohttp
@@ -138,8 +139,17 @@ def message_text(event: dict[str, Any]) -> str:
     return " ".join(_MENTION.sub(" ", str(event.get("text") or "")).split())
 
 
-async def claim_event(runtime: SlackRuntime, event: dict[str, Any], *, team_id: str) -> bool:
-    """Answer an ask with a message in a thread under it. True when no turn should follow."""
+async def claim_event(
+    runtime: SlackRuntime,
+    event: dict[str, Any],
+    *,
+    team_id: str,
+    on_taken: Callable[[], None] | None = None,
+) -> bool:
+    """Answer an ask with a message in a thread under it. True when no turn should follow.
+
+    `on_taken` is called once the message counts as the answer, before the steps that may fail.
+    """
     thread_ts, channel = event.get("thread_ts"), str(event.get("channel") or "")
     if not thread_ts or not channel or event.get("bot_id") or not team_id:
         return False
@@ -158,6 +168,8 @@ async def claim_event(runtime: SlackRuntime, event: dict[str, Any], *, team_id: 
     )
     if claimed is None:
         return False
+    if on_taken is not None:
+        on_taken()
     if claimed.update is not None:
         await _settle(runtime, team_id, claimed.update)
     fields = _notice(claimed)

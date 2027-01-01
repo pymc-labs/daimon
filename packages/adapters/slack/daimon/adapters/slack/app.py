@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 
 import aiohttp
 import anthropic
@@ -71,6 +72,7 @@ from daimon.adapters.slack.billing_panel.redeem import (
 )
 from daimon.adapters.slack.billing_panel.views import PANEL_ACTION_IDS, REDEEM_OPEN_ACTION_ID
 from daimon.adapters.slack.blockkit import (
+    INTERRUPTED_NOTICE,
     error_blocks_from_text,
     notice_fields,
     notice_update_fields,
@@ -158,6 +160,20 @@ from daimon.adapters.slack.interactions import build_retry_handlers, resolve_web
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.adapters.slack.member_sync import SlackMemberSync
 from daimon.adapters.slack.memory import handle_memory_command
+from daimon.adapters.slack.message_lifecycle import (
+    CLOSE_PASS_S,
+    CLOSE_QUEUE_S,
+    STORE_S,
+    HandOver,
+    MessagesLost,
+    NotStarted,
+    QueuedMention,
+    Send,
+    SlackMessages,
+    Stage,
+    ThreadKey,
+    event_address,
+)
 from daimon.adapters.slack.model_search import option_groups
 from daimon.adapters.slack.names import (
     event_channel,
@@ -176,6 +192,7 @@ from daimon.adapters.slack.privacy_panel.submit import (
 )
 from daimon.adapters.slack.provider_actions import ACTION_PREFIX as PROVIDER_ACTION_PREFIX
 from daimon.adapters.slack.provider_actions import SlackProviderActions, provider_action_options
+from daimon.adapters.slack.repeats import only_while
 from daimon.adapters.slack.requester_org import decide_requester_org
 from daimon.adapters.slack.routine_delivery import make_slack_owner_dm, make_slack_poster
 from daimon.adapters.slack.routines_panel.actions import (
@@ -318,11 +335,19 @@ from daimon.core.routine_delivery import run_delivery_poller
 from daimon.core.stores.answering import current_answer_name
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.direct_messages import get_conversation_in_scope
-from daimon.core.stores.domain import Role, TaskContinuationRow
+from daimon.core.stores.domain import Role, TaskContinuationRow, TurnCardIntentRow
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
+from daimon.core.stores.message_endings import Key, decide_at_card
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
-from daimon.core.stores.slack_event_dedup import insert_if_new
+from daimon.core.stores.slack_event_dedup import (
+    SLACK_ROWS,
+    claim_event,
+    event_recorded,
+    insert_if_new,
+    record_receipt,
+    slack_key,
+)
 from daimon.core.stores.slack_turn_contexts import (
     create_slack_turn_context,
     delete_slack_turn_context,
@@ -339,6 +364,7 @@ from daimon.core.stores.turn_card_intents import (
     retire_turn_card_intent,
 )
 from daimon.core.stores.turn_origins import get_active_origin
+from daimon.core.stores.workflow_triggers import chat_message_taken
 from daimon.core.turn import turn_deadline
 from daimon.core.turn.admission import (
     Admission,
@@ -352,9 +378,13 @@ from daimon.core.turn.errors import (
     SessionAgentMismatch,
     SessionBusyError,
     SessionPreparationFailed,
+    TurnNotStarted,
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.message_endings import Say, end, start_live_failure, within
+from daimon.core.turn.message_queue import Ended, Lease
 from daimon.core.turn.mutation_gate import send_prefix
+from daimon.core.turn.notices import FAILED_NOTICE, UNSURE_NOTICE
 from daimon.core.turn.outcomes import observe_turn, record_refusal
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.protection import protection_state, turn_target_protected
@@ -367,7 +397,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
-from daimon.core.turn.steering import Attached
+from daimon.core.turn.steering import Attached, Load, Reply
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -393,6 +423,7 @@ from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 TENANT_CAP_NOTICE = (
@@ -404,11 +435,23 @@ TENANT_CAP_NOTICE = (
 # cancelled turns, client.close() and the health-server cleanup all follow it.
 _DRAIN_GRACE_S: float = 50.0
 _DRAIN_CLEANUP_S: float = 5.0
+_DRAIN_POLL_S: float = 0.5
+# For the cancel of each of the two boot recovery tasks, inside `_DRAIN_CLEANUP_S`.
+_DRAIN_RECOVERY_S: float = 1.0
+# What a process that records its messages keeps of a stop for the end of its queue and its pass.
+_DRAIN_RECORD_S: float = CLOSE_QUEUE_S + 1.0 + CLOSE_PASS_S
+
+# All the files of a follow-up, before it is offered to the running reply. Past it the message
+# waits for its own turn.
+_OFFER_LOAD_S: float = 30.0
 
 # Recovery gates turn admission, so retry transient failures with a capped
 # delay instead of leaving the process permanently unable to turn.
 _ORPHAN_RECOVERY_RETRY_DELAY_S: float = 1.0
 _ORPHAN_RECOVERY_MAX_RETRY_DELAY_S: float = 30.0
+
+# What a press of the Hand over button, or a follow-up, is told when nothing better is known.
+_TRY_AGAIN = "Something went wrong handling that.\n\nTry again."
 
 # Marks a request queued behind the thread's active turn.
 _PENDING_REACTION = "hourglass_flowing_sand"
@@ -436,6 +479,34 @@ _HOST_CHECK_TIMEOUT_S = 1.5
 type HostCheck = Literal["member", "not_member", "unavailable"]
 
 
+def _at_most(limit_s: float, load: Load) -> Load:
+    """`load`, which fails once it takes longer. Nothing was offered by then. The files that it
+    only prepares have the same end: one that is not read by then is left out."""
+
+    def in_time(
+        read: Callable[[], Awaitable[bytes | None]], end: float
+    ) -> Callable[[], Awaitable[bytes | None]]:
+        async def timed_read() -> bytes | None:
+            if asyncio.get_running_loop().time() >= end:
+                raise TimeoutError
+            async with asyncio.timeout_at(end):
+                return await read()
+
+        return timed_read
+
+    async def timed() -> Attached:
+        end = asyncio.get_running_loop().time() + limit_s
+        async with asyncio.timeout_at(end):
+            attached = await load()
+        return dataclasses.replace(
+            attached,
+            videos=[dataclasses.replace(v, read=in_time(v.read, end)) for v in attached.videos],
+            files=[dataclasses.replace(f, read=in_time(f.read, end)) for f in attached.files],
+        )
+
+    return timed
+
+
 def _payload_team_id(payload: dict[str, Any]) -> str:
     """The workspace an interactive payload is addressed to (the host)."""
     team: dict[str, Any] = payload.get("team") or {}
@@ -451,6 +522,20 @@ def _payload_ids(payload: dict[str, Any]) -> tuple[str, str]:
 def _view_metadata(payload: dict[str, Any]) -> dict[str, Any]:
     view: dict[str, Any] = payload.get("view") or {}
     return decode_private_metadata(str(view.get("private_metadata") or ""))
+
+
+class _OnTaken(TypedDict, total=False):
+    """What a recorded event hands to a workflow gate."""
+
+    on_taken: Callable[[], None]
+
+
+class _RowKey(TypedDict):
+    """The key of an event's row, as the store's arguments."""
+
+    team_id: str
+    channel: str
+    event_ts: str
 
 
 type _SubmissionJob = Callable[[], Coroutine[Any, Any, None]]
@@ -602,6 +687,21 @@ class SlackApp:
         self.draining: bool = False
         self._orphan_recovery_task: asyncio.Task[None] | None = None
         self._card_recovery_task: asyncio.Task[None] | None = None
+        # The record of how messages end. Its `queue` is None where nothing is recorded, and
+        # the four below are used only where something is.
+        self._messages = SlackMessages(
+            self.runtime,
+            threads=self._processing,
+            accepts=self._accepts,
+            ended=self._left_queue,
+            release=self._release_recorded,
+        )
+        # The reply of each thread whose card is up, with the intent of that card.
+        self._accepting: dict[ThreadKey, tuple[Reply, uuid.UUID]] = {}
+        # The handlers, continuations and hand-over presses a stop waits for, then cancels.
+        self._row_tasks: set[asyncio.Task[Any]] = set()
+        # The last cut of a stop: no event is recorded and no press is followed any more.
+        self._intake_closed: bool = False
 
     @property
     def _view_submissions(self) -> dict[str, _SubmissionHandler]:
@@ -901,6 +1001,17 @@ class SlackApp:
             self._orphan_recovery_task = self._spawn(self._recover_orphaned_turns())
         return self._orphan_recovery_task
 
+    def start_message_pass(self) -> None:
+        """Look for messages nobody has, from before Socket Mode connects until a stop."""
+        self._messages.start_pass()
+
+    def _track_row_task(self, task: asyncio.Task[Any] | None = None) -> None:
+        """Have a stop wait for a task that works on recorded messages."""
+        task = task or asyncio.current_task()
+        if self._messages.queue is not None and task is not None:
+            self._row_tasks.add(task)
+            task.add_done_callback(self._row_tasks.discard)
+
     def start_wake_poller(self) -> asyncio.Task[None]:
         """Poll the wake queue for Slack threads with due work until draining."""
         return self._spawn(
@@ -1111,13 +1222,14 @@ class SlackApp:
 
     async def _recover_orphaned_turns(self) -> None:
         delay_s = _ORPHAN_RECOVERY_RETRY_DELAY_S
+        records = self._messages.queue is not None
         while True:
             try:
                 unstopped = await retire_orphaned_turns(self.runtime, now=datetime.now(UTC))
-                if unstopped:
+                if unstopped and not (records and self._intake_closed):
                     self._spawn(stop_orphan_sessions(self.runtime, unstopped))
                 intents = await snapshot_slack_card_intents(self.runtime.sessionmaker)
-                if intents:
+                if intents and not (records and self._intake_closed):  # Cut, and not waited out.
                     self._card_recovery_task = self._spawn(
                         recover_slack_card_intents(self.runtime, intents)
                     )
@@ -1128,8 +1240,13 @@ class SlackApp:
                 delay_s = min(delay_s * 2, _ORPHAN_RECOVERY_MAX_RETRY_DELAY_S)
 
     async def _wait_for_orphan_recovery(self) -> None:
-        if self._orphan_recovery_task is not None:
-            await self._orphan_recovery_task
+        if self._orphan_recovery_task is None:
+            return
+        if self._messages.queue is not None:
+            # A stop cancels the handlers that wait here, and must not cancel the recovery.
+            await asyncio.shield(self._orphan_recovery_task)
+            return
+        await self._orphan_recovery_task
 
     def _forget_output_sweep(self, session_id: str, task: asyncio.Task[None]) -> None:
         """Done-callback: drop the chain entry only if it still points at ``task``."""
@@ -1543,7 +1660,12 @@ class SlackApp:
                 else:
                     # Slack did not say whose workspace the clicker is in:
                     # users.info decides before anything runs.
-                    self._spawn(self._verify_then_route_block_action(payload, action_id))
+                    if action_id == HAND_OVER_ACTION_ID and self._intake_closed:
+                        log.info("slack.hand_over.dropped_stopping")
+                        return
+                    check = self._spawn(self._verify_then_route_block_action(payload, action_id))
+                    if action_id == HAND_OVER_ACTION_ID:
+                        self._track_row_task(check)
             elif (
                 payload.get("type") == "message_action"
                 and payload.get("callback_id") == THREAD_MODEL_SHORTCUT_ID
@@ -1754,7 +1876,16 @@ class SlackApp:
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:
-            self._spawn(handle_hand_over_click(self.runtime, payload, app=self))
+            if self._intake_closed:
+                log.info("slack.hand_over.dropped_stopping")  # nothing is switched
+                return
+            self._track_row_task(
+                self._spawn(
+                    handle_hand_over_click(
+                        self.runtime, payload, app=self, still_ours=self._messages.still_ours
+                    )
+                )
+            )
 
     async def _lookup_host_member(self, team_id: str, user_id: str) -> bool:
         """Ask users.info whether `user_id` is a host member; cache a positive answer only."""
@@ -1942,6 +2073,279 @@ class SlackApp:
             log.debug("slack.event_dropped.duplicate", team_id=team_id, event_ts=event_ts)
         return is_new
 
+    # --- A process that records how its messages end (`message_lifecycle`) ---
+
+    def _arrived(self, event: dict[str, Any], *, team_id: str) -> Key | None:
+        """Begin to handle an event: its key, or None when it must be dropped."""
+        if self._intake_closed:
+            log.info("slack.event_dropped.stopping", team_id=team_id)
+            return None
+        self._track_row_task()
+        address = event_address(event)
+        if address is None:
+            log.warning("slack.event_dropped.no_ts", team_id=team_id, channel=event.get("channel"))
+            return None
+        return slack_key(team_id, str(event["channel"]), address[0])
+
+    def _asks_workflows(self, key: Key | None) -> bool:
+        """Whether an event may start something: a recorded one only while this process may
+        act. After that it is stored, and the next process tells its sender."""
+        return key is None or self._messages.may_act()
+
+    async def _already_recorded(self, key: Key) -> bool:
+        """Whether the event was taken as chat before, by whichever process. Nothing is asked
+        or claimed again then: whoever has its row finishes it. A look that fails proves
+        nothing: the event goes on, and its claim, whose key decides, tells a repeat."""
+        team_id, channel, event_ts = key
+        try:
+            return await self._messages.write(
+                lambda session: event_recorded(
+                    session, team_id=team_id, channel=channel, event_ts=event_ts
+                )
+            )
+        except Exception as exc:
+            log.warning(
+                "slack.admission.look_failed", event_ts=event_ts, error_type=type(exc).__name__
+            )
+            return False
+
+    def _mention_of(
+        self, key: Key, event: dict[str, Any], client: AsyncWebClient, tenant_id: uuid.UUID
+    ) -> QueuedMention:
+        address = event_address(event)
+        assert address is not None  # `_arrived` asked.
+        return QueuedMention(
+            key=key,
+            event=event,
+            team_id=str(key[0]),
+            channel=str(key[1]),
+            thread_ts=address[1],
+            tenant_id=tenant_id,
+            web_client=client,
+        )
+
+    async def _claim_row(
+        self, mention: QueuedMention, failure: TurnFailure
+    ) -> QueuedMention | None:
+        """Record the event as this process's to finish; None when its turn does not follow.
+
+        One that comes too late for a turn is recorded all the same, unless a workflow took
+        its message, so that the next process can tell its sender.
+        """
+        if self._intake_closed:
+            log.info("slack.event_dropped.stopping", team_id=mention.team_id)
+            return None
+        if self._messages.may_act():
+            if not await self._claim(mention, failure):
+                return None
+            if self._messages.may_act():
+                return mention
+            await self._leave_to_next(mention)
+            return None
+        if mention.click:
+            # It gets no row, and nobody else could tell of it: its turn would start too late.
+            await self._tell(mention, self._post(mention, notice_fields(_TRY_AGAIN)))
+        elif await self._messages.gates.taken(mention.key) or await self._workflow_took(mention):
+            log.info("slack.event_dropped.late", event_ts=mention.event_ts)
+        elif not self._intake_closed:
+            await self._claim(mention, failure)
+        return None
+
+    async def _workflow_took(self, mention: QueuedMention) -> bool:
+        """Whether a workflow was started by this message. Not knowing counts as yes: the
+        event is then dropped, as every late one is where nothing is recorded."""
+        try:
+            return await self._messages.write(
+                lambda session: chat_message_taken(
+                    session,
+                    tenant_id=mention.tenant_id,
+                    platform="slack",
+                    channel_id=mention.channel,
+                    message_id=str(mention.event.get("ts") or mention.event_ts),
+                )
+            )
+        except Exception as exc:
+            log.warning("slack.late_event.workflow_unknown", error_type=type(exc).__name__)
+            return True
+
+    async def _claim(self, mention: QueuedMention, failure: TurnFailure) -> bool:
+        answers: list[Literal["new", "duplicate", "fenced"]] = []  # Kept if the commit fails.
+        sent: list[bool] = []  # Filled when the commit goes out; without it nothing is written.
+
+        async def claim(session: AsyncSession) -> None:
+            answers.append(
+                await claim_event(
+                    session,
+                    **self._row_of(mention),
+                    thread_ts=mention.thread_ts,
+                    visible=not mention.click,
+                    owner_key=self.runtime.owner_key,
+                )
+            )
+
+        try:
+            await self._messages.write(claim, committing=lambda: sent.append(True))
+        except Exception as exc:
+            log.error(
+                "slack.admission.claim_failed",
+                team_id=mention.team_id,
+                event_ts=mention.event_ts,
+                request_id=failure.request_id,
+                exc_info=exc,
+            )
+            capture_exception_with_scope(exc)
+            failure.shown = True
+            if "duplicate" not in answers:  # A conflict: another delivery's, whatever failed.
+                await self._settle_claim(mention, exc, failure, inserted=bool(sent))
+            return False
+        answer = answers[0]
+        if answer == "duplicate":
+            log.debug(
+                "slack.event_dropped.duplicate", team_id=mention.team_id, event_ts=mention.event_ts
+            )
+        elif answer == "fenced":
+            log.warning("slack.admission.fenced", team_id=mention.team_id)
+            if mention.click:
+                await self._tell(mention, self._post(mention, notice_fields(_TRY_AGAIN)))
+        return answer == "new"
+
+    @staticmethod
+    def _row_of(mention: QueuedMention) -> _RowKey:
+        return {
+            "team_id": mention.team_id,
+            "channel": mention.channel,
+            "event_ts": mention.event_ts,
+        }
+
+    async def _settle_claim(
+        self, mention: QueuedMention, exc: Exception, failure: TurnFailure, *, inserted: bool
+    ) -> None:
+        """End an event whose claim gave no answer, and tell its sender once.
+
+        Its commit may still be on its way, so a look for the row would prove nothing. An
+        insert under the same key waits for it instead, and only one of the two gets the row.
+        An event whose receipt is known to be written is this task's alone: whoever else still
+        holds it finds it taken and says nothing, so the one notice waits for nobody.
+        `inserted`: the claim's own insert was sent to be committed; without that, a row that
+        is there belongs to another delivery of the event. So it does when another task of
+        this process has the message.
+        """
+        if not self._messages.owns():
+            return  # It sends nothing any more, and must not record that it told.
+        answers: list[bool] = []  # Whether the receipt got the row, also if its commit fails.
+
+        async def receipt(session: AsyncSession) -> None:
+            answers.append(
+                await record_receipt(
+                    session,
+                    **self._row_of(mention),
+                    thread_ts=mention.thread_ts,
+                    visible=not mention.click,
+                    owner_key=self.runtime.owner_key,
+                )
+            )
+
+        def alone() -> bool:
+            return not self._messages.held.held_by_others(mention.key)
+
+        send = self._post(mention, render_error_notice(exc, request_id=failure.request_id))
+        written = False
+        try:
+            await self._messages.write(receipt)
+            written = True
+        except Exception as error:
+            log.warning("slack.admission.receipt_failed", error_type=type(error).__name__)
+        if False not in answers:  # Ours, or nobody can say: the person is told either way.
+            await self._tell(mention, send, still=None if written else alone)
+        elif inserted and alone():
+            await self._end_rows([mention.key], mention, "failed", send, still=alone)
+
+    def _post(self, mention: QueuedMention, fields: dict[str, Any]) -> Send:
+        """A message in the mention's thread, to be sent by `_tell`."""
+        return functools.partial(
+            mention.web_client.chat_postMessage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # slack_sdk kwargs
+            channel=mention.channel,
+            thread_ts=mention.thread_ts,
+            **fields,
+        )
+
+    async def _tell(
+        self, mention: QueuedMention, send: Send, *, still: Callable[[], bool] | None = None
+    ) -> bool:
+        """Tell a message's sender something; True when they are owed nothing more.
+
+        A notice that Slack refused is repeated by the pass, but not for a hand-over press,
+        which no later notice can be about. So that gets the refusal as its error, once, in
+        what is left of its time.
+        """
+        now = asyncio.get_running_loop().time
+        until = now() + self._messages.say_s(mention)
+        telling = await self._messages.told(mention, send, still=still)
+        mention.told = mention.told or telling.how != "withheld"
+        if telling.error is None or not mention.click:
+            return telling.over
+        if (left_s := until - now()) <= 0:
+            return False
+        error = self._post(
+            mention, render_error_notice(telling.error, request_id=bound_request_id())
+        )
+        again = await self._messages.told(mention, error, still=still, limit_s=left_s)
+        return again.over
+
+    async def _end_rows(
+        self,
+        keys: Collection[Key],
+        mention: QueuedMention,
+        ending: Literal["failed", "refused"],
+        send: Send | None,
+        *,
+        still: Callable[[], bool] = lambda: True,
+    ) -> None:
+        """End messages this process claimed, then tell their sender: with `send`, or nothing.
+
+        When the decision cannot be written, or somebody else made it, nothing is said and the
+        pass has the messages. A hand-over press is told all the same: nobody else will.
+        """
+
+        def live() -> bool:
+            return still() and self._messages.may_end()
+
+        async def say() -> bool:
+            return send is not None and await self._tell(mention, send, still=live)
+
+        try:
+            await end(
+                self._messages,
+                keys,
+                ending,
+                say=None if send is None else say,
+                joined_by=self._messages.message_pass,
+                live=live,
+            )
+        except Exception as exc:  # The pass has them once the caller lets go.
+            log.warning("slack.message.end_failed", error_type=type(exc).__name__)
+        if send is not None and mention.click and not mention.told:
+            await self._tell(mention, send, still=still)
+
+    async def _handler_failed(
+        self,
+        recorded: QueuedMention | None,
+        mention: QueuedMention,
+        exc: Exception,
+        failure: TurnFailure,
+    ) -> None:
+        """A failure before the queue had the message: end its row, if it has one, and tell.
+
+        One without a row that came too late is dropped in silence, as where nothing is
+        recorded: a workflow may have its message.
+        """
+        send = self._post(mention, render_error_notice(exc, request_id=failure.request_id))
+        if recorded is None:
+            if self._messages.may_act():
+                await self._tell(mention, send)
+        else:
+            await self._end_rows([recorded.key], recorded, "failed", send)
+
     async def _plain_text_mentions_on(self, tenant_id: uuid.UUID, channel_id: str) -> bool:
         """Read the typed-mention setting for a message that already names the bot as text.
         A failed read leaves the message unaddressed, as with the setting off."""
@@ -1968,7 +2372,10 @@ class SlackApp:
         ``app_mention`` event runs the turn, so it runs once.
 
         The cap is fetched before these gates so no await splits the queue
-        check from its thread claim. Gate order (strict):
+        check from its thread claim. Gate order where nothing is recorded; a
+        process that records its messages stores one that comes during a stop
+        (``_arrived``), asks first whether it is known already, and claims it
+        at step 5 with the process that has to finish it (``_claim_row``):
         1. Draining check (fast path — no I/O).
         1a. BY NAME: the plain-text switch; off or unreadable drops silently.
         1b. MAY POST: the access-policy protection state; anything but
@@ -1988,26 +2395,45 @@ class SlackApp:
         (``TURN_ERRORS``).  Core helpers
         are try/except-free — exceptions propagate to this boundary.
         """
-        if self.draining and not received_before_drain:
+        key: Key | None = None  # only of an event that is recorded
+        if self._messages.queue is not None:
+            key = self._arrived(event, team_id=team_id)
+            if key is None:
+                return
+        elif self.draining and not received_before_drain:
             # Mentions that arrive during the drain window are acked by on_request
             # (ack-first is unconditional) but dropped here before the dedup insert.
             # Slack considers them delivered; they will not be redelivered to the
             # replacement instance — this is inherent to ack-first + drain.
             return
-        if await workflow_asks.claim_event(self.runtime, event, team_id=team_id):
-            return  # a workflow ask's answer, not a turn
-
         tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+        gates = self._messages.gates
+        # Told at once, since a gate can fail after the workflow has the message.
+        taken: _OnTaken = {} if key is None else {"on_taken": functools.partial(gates.took, key)}
+        if key is not None and await self._already_recorded(key):
+            return
+        if self._asks_workflows(key):
+            with gates.asking(key):
+                if await workflow_asks.claim_event(self.runtime, event, team_id=team_id, **taken):
+                    return  # a workflow ask's answer, not a turn
+
         # Most named messages meet a switch that is off: one read, then nothing.
         # It posts nothing, so the may-post rule below still holds.
-        if by_name and not await self._plain_text_mentions_on(
-            tenant_id, str(event.get("channel") or "")
+        if (
+            by_name
+            and not await self._plain_text_mentions_on(tenant_id, str(event.get("channel") or ""))
+            and not gates.stands_alone(key)
         ):
             return
-        if await workflow_cards.claim_mention(self.runtime, event, team_id=team_id):
-            return  # a workflow's mention trigger started a run, not a turn
+        if self._asks_workflows(key):
+            with gates.asking(key):
+                if await workflow_cards.claim_mention(
+                    self.runtime, event, team_id=team_id, **taken
+                ):
+                    return  # a workflow's mention trigger started a run, not a turn
 
-        await self._wait_for_orphan_recovery()
+        if self._asks_workflows(key):  # A recorded event that came too late starts nothing.
+            await self._wait_for_orphan_recovery()
 
         channel: str = event.get("channel") or ""
         event_ts: str = event.get("event_ts") or event.get("ts") or ""
@@ -2033,6 +2459,8 @@ class SlackApp:
             return
 
         failure = TurnFailure()
+        mention: QueuedMention | None = None  # once this process has recorded the event
+        token_held = self._messages.held.bag()
         try:
             # (2) TOKEN RESOLVE — token-existence = tenant liveness.
             async with self.runtime.sessionmaker() as s:
@@ -2073,7 +2501,7 @@ class SlackApp:
             mentioned = bool(event.get("_handover_agent_id")) or mentions_bot(
                 event, bot_user_id=bot_user_id
             )
-            if by_name and mentioned:
+            if by_name and mentioned and not gates.stands_alone(key):
                 return  # its app_mention event runs the turn
             if not by_name and not mentioned:
                 log.info(
@@ -2100,8 +2528,16 @@ class SlackApp:
             # (4b) DEDUP — only once the event addresses the bot: an app_mention
             # without <@bot> claiming the ts would drop the same message's
             # by-name event.
-            if not await self._claim_event(team_id, channel, event_ts):
-                return
+            if key is None:
+                if not await self._claim_event(team_id, channel, event_ts):
+                    return
+            else:
+                token_held.put(key, None)  # From before the claim until the queue has it.
+                arrived = self._mention_of(key, event, client, tenant_id)
+                arrived.let_go = token_held.clear
+                mention = await self._claim_row(arrived, failure)
+                if mention is None:
+                    return
             if by_name:
                 log.info(
                     "plain_text_mention.accepted",
@@ -2125,6 +2561,7 @@ class SlackApp:
                 web_client=client,
                 tenant_id=tenant_id,
                 failure=failure,
+                **({} if mention is None else {"mention": mention}),
             )
 
         except TURN_ERRORS as exc:
@@ -2141,13 +2578,20 @@ class SlackApp:
             # Before the per-event client exists there is no token to post
             # with, so the log line is all that can be done. (post_state is
             # always may-post here: anything else returned above.)
-            if client is not None and post_state.may_post and not failure.shown:
+            if client is not None and key is not None:
+                if not failure.shown:
+                    await self._handler_failed(
+                        mention, self._mention_of(key, event, client, tenant_id), exc, failure
+                    )
+            elif client is not None and post_state.may_post and not failure.shown:
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                         channel=channel,
                         thread_ts=event.get("thread_ts") or event_ts,
                         **render_error_notice(exc, request_id=failure.request_id),
                     )
+        finally:
+            token_held.clear()
 
     async def _channel_shared(
         self, client: AsyncWebClient, *, team_id: str, channel: str, envelope_flag: bool = False
@@ -2229,6 +2673,7 @@ class SlackApp:
         web_client: AsyncWebClient,
         tenant_id: uuid.UUID,
         failure: TurnFailure | None = None,
+        mention: QueuedMention | None = None,
     ) -> None:
         """Per-thread queue + ⌛ reaction + coalesce drain + per-tenant cap + turn.
 
@@ -2241,8 +2686,12 @@ class SlackApp:
         3. Turn body via ``_run_thread_turn``.
         4. Drain loop: pending events coalesced into one follow-up turn.
         5. Finally: release thread slot + in-flight slot.
+
+        With `mention`, the event's record, 1 and 3 to 5 are `_orchestrate_row`'s.
         """
         thread_id: str = event.get("thread_ts") or event.get("ts") or ""
+        if mention is not None:
+            thread_id = mention.thread_ts
         if not thread_id:
             log.warning("slack.event_dropped.no_ts", team_id=team_id, channel=channel)
             return
@@ -2259,11 +2708,13 @@ class SlackApp:
                     parent_channel_id=channel,
                     thread_id=thread_id,
                 )
-            if setup_root is not None:
-                if str(event.get("ts") or "") == thread_id:
-                    return
-                if event.get("user") == await self._bot_user_id(team_id, web_client):
-                    return
+            if setup_root is not None and (
+                str(event.get("ts") or "") == thread_id
+                or event.get("user") == await self._bot_user_id(team_id, web_client)
+            ):
+                if mention is not None:
+                    await self._end_rows([mention.key], mention, "refused", None)
+                return
 
         assert self.runtime.settings.slack is not None, (
             "SlackApp._orchestrate requires slack settings (entrypoint validates at boot)"
@@ -2273,6 +2724,10 @@ class SlackApp:
             tenant_id=tenant_id,
             default=self.runtime.settings.slack.max_concurrent_turns_per_tenant,
         )
+
+        if mention is not None:
+            await self._orchestrate_row(mention, cap=cap, failure=failure or TurnFailure())
+            return
 
         # (1) Per-thread queue check — queued mentions don't consume a slot.
         if thread_key in self._processing:
@@ -2328,27 +2783,8 @@ class SlackApp:
         # (`wait_for_slot` in _run_thread_turn). Only a full queue refuses.
         ticket = self.turn_queue.admit(tenant_id, cap=cap, team_id=team_id, channel_id=channel)
         if ticket is None:
-            count = self.turn_queue.in_flight(tenant_id)
-            # The rejection below is an ephemeral — it appears in no channel
-            # history and no API read. The structured log and outcome row are the server-side
-            # trace a shed turn leaves; without it a shed mention is
-            # indistinguishable from a dropped event.
-            record_refusal(
-                self.runtime.sessionmaker,
-                tenant_id=tenant_id,
-                platform="slack",
-                channel_id=channel,
-                thread_id=thread_id,
-            )
-            log.info(
-                "turn.skipped.concurrency_shed",
-                tenant_id=str(tenant_id),
-                team_id=team_id,
-                channel_id=channel,
-                thread_id=thread_id,
-                in_flight=count,
-                cap=cap,
-                reason="queue_full",
+            self._record_shed(
+                tenant_id, team_id=team_id, channel=channel, thread_id=thread_id, cap=cap
             )
             # Even an ephemeral notice stays out of a protected channel. This
             # branch always returns, so awaiting here can't race the queue check.
@@ -2432,6 +2868,626 @@ class SlackApp:
                     thread_id=thread_id,
                     error=error,
                 )
+
+    def _record_shed(
+        self, tenant_id: uuid.UUID, *, team_id: str, channel: str, thread_id: str, cap: int
+    ) -> None:
+        """Log a mention refused because the turn queue is full.
+
+        Its notice is an ephemeral — it appears in no channel history and no API read. The
+        structured log and outcome row are the server-side trace a shed turn leaves; without
+        it a shed mention is indistinguishable from a dropped event.
+        """
+        count = self.turn_queue.in_flight(tenant_id)
+        record_refusal(
+            self.runtime.sessionmaker,
+            tenant_id=tenant_id,
+            platform="slack",
+            channel_id=channel,
+            thread_id=thread_id,
+        )
+        log.info(
+            "turn.skipped.concurrency_shed",
+            tenant_id=str(tenant_id),
+            team_id=team_id,
+            channel_id=channel,
+            thread_id=thread_id,
+            in_flight=count,
+            cap=cap,
+            reason="queue_full",
+        )
+
+    async def _orchestrate_row(
+        self, mention: QueuedMention, *, cap: int, failure: TurnFailure
+    ) -> None:
+        """`_orchestrate` for a recorded mention: queue it behind its thread's turn, or claim
+        the thread and run it and what follows."""
+        queue = self._messages.queue
+        assert queue is not None  # Only a process with a queue records a mention.
+        thread_key = mention.thread_key
+        if not self._messages.may_act():
+            await self._leave_to_next(mention)
+            return
+        if thread_key in self._processing:
+            await self._queue_follow_up(mention, failure)
+            return
+        # No await from the check above to the claim, as in `_orchestrate`.
+        ticket = self.turn_queue.admit(
+            mention.tenant_id, cap=cap, team_id=mention.team_id, channel_id=mention.channel
+        )
+        if ticket is None:
+            self._record_shed(
+                mention.tenant_id,
+                team_id=mention.team_id,
+                channel=mention.channel,
+                thread_id=mention.thread_ts,
+                cap=cap,
+            )
+            rule = await self._messages.channel_rule(mention)
+            if rule == "unknown":
+                return  # The pass asks again, and tells the sender once it knows.
+            refusal: Send = functools.partial(
+                mention.web_client.chat_postEphemeral,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+                channel=mention.channel,
+                user=_author_id(mention.event),
+                # Real thread only — a shed root mention has no thread yet.
+                thread_ts=mention.event.get("thread_ts"),
+                **notice_fields(TENANT_CAP_NOTICE),
+            )
+            await self._end_rows(
+                [mention.key], mention, "refused", None if rule == "no" else refusal
+            )
+            return
+        with holding(ticket):
+            self._processing.add(thread_key)
+            lease = queue.own(thread_key)
+            if lease is None:
+                self._release_thread(thread_key)
+                await self._leave_to_next(mention)
+                return
+            mention.first = True
+            added = queue.add(thread_key, mention)
+            if added != "added":
+                self._let_go(lease, None)
+                await self._not_queued(mention, added)
+                return
+            mention.let_go()
+            failure.shown = True  # The lease answers for the message from here on.
+            await self._drain_rows(lease)
+
+    async def _not_queued(
+        self, mention: QueuedMention, why: Literal["stopping", "duplicate", "unowned"]
+    ) -> None:
+        """The queue did not take a mention. A duplicate is in it already."""
+        if why == "stopping":
+            await self._leave_to_next(mention)
+        elif why == "unowned":  # Every claim of a thread takes its lease in that step.
+            log.error("slack.queue.unowned", thread_id=mention.thread_ts)
+
+    async def _leave_to_next(self, mention: QueuedMention) -> None:
+        """This process starts nothing any more. The row stays, and the next process tells the
+        sender; a hand-over press is told at once, since nobody else would."""
+        if mention.click:
+            send = self._post(mention, notice_fields(_TRY_AGAIN))
+            await self._end_rows([mention.key], mention, "failed", send)
+
+    async def _queue_follow_up(self, mention: QueuedMention, failure: TurnFailure) -> None:
+        """Queue a mention behind its thread's turn, offer it to the running reply, and show
+        that it waits."""
+        queue = self._messages.queue
+        assert queue is not None
+        thread_key = mention.thread_key
+        added = queue.add(thread_key, mention)
+        if added != "added":
+            await self._not_queued(mention, added)
+            return
+        mention.let_go()
+        failure.shown = True
+        generation = self._processing.generation(thread_key)
+        notify = self._processing.should_notify(thread_key)
+
+        def waits() -> bool:
+            return not mention.settled and self._messages.may_act()
+
+        try:
+            offered = "queued"
+            if not mention.click:
+                offered = await self._offer(mention)
+            if offered in ("taken", "offered"):
+                # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
+                await self._mark(mention, "eyes", lambda: self._messages.may_tell())
+                return
+            await self._mark(mention, _PENDING_REACTION, waits)
+            if notify:
+                await self._tell_waiting(mention, thread_key, generation, waits)
+        except Exception as exc:  # The queue has the message, and its lease answers for it.
+            log.warning("slack.queue.after_add_failed", error_type=type(exc).__name__)
+
+    async def _offer(
+        self, mention: QueuedMention
+    ) -> Literal["taken", "offered", "queued", "stopping"]:
+        queue = self._messages.queue
+        assert queue is not None
+        event = mention.event
+
+        async def answer_name() -> str | None:
+            return await current_answer_name(
+                self.runtime.sessionmaker,
+                tenant_id=mention.tenant_id,
+                platform="slack",
+                channel_id=mention.channel,
+                thread_id=mention.thread_ts,
+                user_id=_author_id(event),
+                default=self.runtime.deployment_default,
+            )
+
+        return await queue.offer_for_answer(
+            mention.thread_key,
+            _author_id(event),
+            str(event.get("text") or ""),
+            _steer_key(event),
+            answer=answer_name,
+            load=_at_most(
+                _OFFER_LOAD_S,
+                functools.partial(self._attached, event, mention.team_id, mention.web_client),
+            )
+            if event.get("files")
+            else None,
+        )
+
+    async def _tell_waiting(
+        self,
+        mention: QueuedMention,
+        thread_key: ThreadKey,
+        generation: object | None,
+        waits: Callable[[], bool],
+    ) -> None:
+        send: Send = functools.partial(
+            mention.web_client.chat_postMessage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+            channel=mention.channel,
+            thread_ts=mention.thread_ts,
+            text=QUEUE_NOTICE,
+        )
+        await self._messages.told(
+            mention,
+            send,
+            still=lambda: waits() and self._processing.is_current(thread_key, generation),
+        )
+
+    async def _mark(self, mention: QueuedMention, name: str, may: Callable[[], bool]) -> None:
+        """Show with a reaction that a mention waits, or that the reply has it. Nothing once
+        it has left the queue, also while Slack was being asked."""
+
+        def wanted() -> bool:
+            return not mention.settled and may()
+
+        if not wanted():
+            return
+        try:
+            with only_while(wanted):
+                await mention.web_client.reactions_add(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+                    channel=mention.channel,
+                    timestamp=mention.event.get("_reaction_ts") or mention.event_ts,
+                    name=name,
+                )
+        except SlackApiError:
+            return
+        except (aiohttp.ClientError, TimeoutError):
+            pass  # It may be there all the same.
+        mention.mark = name
+        if mention.settled:
+            self._unmark(mention)
+
+    def _unmark(self, mention: QueuedMention) -> None:
+        """Take the reaction off in the background; best effort, a stale one is cosmetic."""
+        name, mention.mark = mention.mark, None
+        if name is None:
+            return
+
+        async def remove() -> None:
+            if not self._messages.still_ours():
+                return
+            try:
+                await mention.web_client.reactions_remove(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+                    channel=mention.channel,
+                    timestamp=mention.event.get("_reaction_ts") or mention.event_ts,
+                    name=name,
+                )
+            except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
+                log.info(
+                    "slack.pending_reaction.remove_failed",
+                    channel_id=mention.channel,
+                    message_ts=mention.event_ts,
+                    error=str(exc),
+                )
+
+        self._messages.in_background(remove())
+
+    async def _drain_rows(
+        self,
+        lease: Lease[ThreadKey, QueuedMention],
+        *,
+        before: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        """Run what waits in a thread, turn by turn, then let go of it. What is left is told
+        why in the background. When `before` fails, none of it runs."""
+        error: Exception | None = None
+        try:
+            if before is not None:
+                await before()
+            await lease.drain(compose=self._compose_rows, run=self._run_rows)
+        except NotStarted:
+            pass  # A stop or a loss: letting go tells whoever may still be told.
+        except TURN_ERRORS as exc:
+            error = exc
+            raise
+        finally:
+            self._let_go(lease, error)
+
+    def _let_go(self, lease: Lease[ThreadKey, QueuedMention], error: Exception | None) -> None:
+        leaving = lease.release(say=self._say_not_handled)
+        # Before its worker first runs: there is no await since.
+        for bag in (leaving.owed, leaving.offered):
+            for _, entry in bag.items():
+                entry.message.leaving, entry.message.left_by = leaving, error
+
+    async def _say_not_handled(self, mention: QueuedMention) -> bool:
+        """Tell the sender of a mention whose turn never came why: the error, when the turn
+        before it ended in a known one."""
+        leaving = mention.leaving
+        return await self._tell(
+            mention,
+            self._not_handled(mention),
+            still=lambda: leaving is not None and leaving.live,
+        )
+
+    def _not_handled(self, mention: QueuedMention) -> Send:
+        if mention.left_by is not None:
+            fields = render_error_notice(mention.left_by, request_id=bound_request_id())
+        else:
+            fields = notice_fields(_TRY_AGAIN if mention.click else FAILED_NOTICE)
+        return self._post(mention, fields)
+
+    def _left_queue(self, mention: QueuedMention, how: Ended) -> None:
+        """A mention left the queue other than into a turn."""
+        mention.settled = True
+        self._unmark(mention)
+        leaving = mention.leaving
+        if (
+            mention.click
+            and how in ("left", "lost")
+            and not mention.told
+            and leaving is not None
+            and leaving.live
+        ):
+            # Neither the channel's rule nor the decision could be had, so nothing was sent,
+            # and no later notice can be about a press: one try now, which needs neither.
+            self._messages.in_background(
+                self._tell(mention, self._not_handled(mention)),
+                limit_s=self._messages.say_s(mention),
+            )
+
+    def _accepts(self, thread_key: ThreadKey, reply: Reply) -> uuid.UUID | None:
+        """The card intent of the turn whose reply that is, once its card is up."""
+        running, intent_id = self._accepting.get(thread_key, (None, None))
+        return intent_id if running is reply else None
+
+    def _release_recorded(self, thread_key: ThreadKey) -> None:
+        self._accepting.pop(thread_key, None)
+        self._release_thread(thread_key)
+
+    def _compose_rows(self, mentions: list[QueuedMention]) -> list[list[QueuedMention]]:
+        if len(mentions) == 1 and mentions[0].first:
+            return [mentions]  # Also without an author: its refusal says so.
+
+        def author(mention: QueuedMention) -> str | None:
+            if user := _author_id(mention.event):
+                return user
+            log.warning(
+                "slack.drain.skipped_authorless_event",
+                thread_id=mention.thread_ts,
+                team_id=mention.team_id,
+            )
+            return None
+
+        return group_by_author(mentions, author, separate=lambda mention: mention.click)
+
+    async def _run_rows(
+        self, mentions: list[QueuedMention], handed: Callable[[Collection[Key]], None]
+    ) -> Collection[Key]:
+        """Run one turn for the mentions of one person; the keys that turned out to be somebody
+        else's, and then nothing ran. Any other way out has said what becomes of them."""
+        first = mentions[0]
+        self._accepting.pop(first.thread_key, None)
+        for mention in mentions:
+            mention.settled = True
+        hand = HandOver(first, tuple(mention.key for mention in mentions), handed)
+        self._messages.pending.add(hand)
+        failure = TurnFailure()
+        try:
+            await self._run_row_turn(mentions, hand, failure)
+            if hand.left:
+                raise NotStarted
+            if hand.lost:
+                hand.finish()
+                if first.click:
+                    await self._tell(first, self._post(first, notice_fields(_TRY_AGAIN)))
+            elif hand.stage == "before":  # Every way out of a turn ends or hands over.
+                log.error("slack.turn.unsettled", thread_id=first.thread_ts)
+                hand.finish()
+                hand.give()
+        except BaseException as exc:
+            await self._settle_failure(hand, exc, failure)
+            if first.first or not isinstance(exc, TURN_ERRORS):
+                raise
+            log.exception(
+                "slack.drain.turn_failed",
+                thread_id=first.thread_ts,
+                team_id=first.team_id,
+                request_id=failure.request_id,
+                exc_info=exc,
+                causes=backend_refusal_causes(exc),
+            )
+        finally:
+            self._messages.pending.discard(hand)
+            for mention in mentions:
+                self._unmark(mention)
+        return hand.lost
+
+    async def _run_row_turn(
+        self, mentions: list[QueuedMention], hand: HandOver, failure: TurnFailure
+    ) -> None:
+        first = mentions[0]
+        content: str | None = None
+        if first.first:
+            # As in `_orchestrate`: a protected channel hears nothing, and the thread is
+            # claimed by now.
+            rule = await self._messages.channel_rule(first)
+            if rule == "no":
+                log.info(
+                    "turn.skipped.writers_none",
+                    tenant_id=str(first.tenant_id),
+                    team_id=first.team_id,
+                    channel_id=first.channel,
+                    thread_id=first.thread_ts,
+                )
+                await self._refuse_turn(hand, None)
+                return
+            if rule == "unknown" and self._messages.may_act():
+                hand.finish()  # Nothing is said or run until the rule can be read.
+                hand.give()
+                return
+            self._check_may_start(hand)
+            with (
+                contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError),
+                only_while(self._messages.may_act),
+            ):
+                await first.web_client.reactions_add(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+                    channel=first.channel,
+                    timestamp=first.event.get("_reaction_ts") or first.event_ts,
+                    name="eyes",
+                )
+            self._check_may_start(hand)
+        else:
+            content = _compose_queued_content([mention.event for mention in mentions])
+        await self._run_thread_turn(
+            first.event,
+            channel=first.channel,
+            web_client=first.web_client,
+            tenant_id=first.tenant_id,
+            thread_id=first.thread_ts,
+            team_id=first.team_id,
+            content_override=content,
+            files=_collect_files([mention.event for mention in mentions]),
+            failure=failure,
+            hand=hand,
+        )
+
+    def _check_may_start(self, hand: HandOver | None) -> None:
+        """Asked after the waits of a turn that is about to begin something. A recorded turn
+        of a process that stops or lost its messages goes no further."""
+        if hand is not None and not self._messages.may_act():
+            raise NotStarted
+
+    async def _refuse_turn(self, hand: HandOver | None, send: Send | None) -> None:
+        """Answer a turn that was turned away before its card; None when nothing may be said."""
+        if hand is None:
+            if send is not None:
+                await send()
+            return
+        await self._end_rows(
+            hand.keys, hand.mention, "refused", send, still=lambda: hand.stage == "before"
+        )
+        if hand.finish() is not None:
+            hand.give()
+
+    async def _settle_failure(
+        self, hand: HandOver, exc: BaseException, failure: TurnFailure
+    ) -> None:
+        """Say what becomes of the messages of a turn that failed, by how far it was.
+
+        Every `Exception` is told until the card's id is saved: no recovery does it later. A
+        cancel comes from a stop. Then the lease ends what has no card yet, and the next
+        process tells of a card that never went up.
+        """
+        mention, cancelled = hand.mention, not isinstance(exc, Exception)
+        if hand.stage == "before":
+            if cancelled or isinstance(exc, NotStarted):
+                hand.finish()
+                return
+            assert isinstance(exc, Exception)
+            send = self._post(mention, render_error_notice(exc, request_id=failure.request_id))
+            await self._end_rows(
+                hand.keys, mention, "failed", send, still=lambda: hand.stage == "before"
+            )
+            if hand.finish() is not None:
+                hand.give()
+            return
+        stage = hand.finish()
+        if stage is None:
+            return  # A stop ended it, and recorded that.
+        if stage == "carded":
+            if isinstance(exc, TURN_ERRORS) and not failure.shown:
+                error = render_error_notice(exc, request_id=failure.request_id)
+                await self._tell(mention, self._post(mention, error))
+            return
+        card = hand.lifecycle if hand.lifecycle and hand.lifecycle.status_ts else None
+        if cancelled and card is not None:
+            self._keep_card(hand, card)
+            return
+
+        async def say(wording: Literal["failed", "uncertain"]) -> bool:
+            if not isinstance(exc, Exception) or not self._messages.may_end():
+                return False  # Recorded as not told: the next process tells.
+            notice = render_error_notice(exc, request_id=failure.request_id)
+            text = render_error(exc, request_id=failure.request_id)
+            if wording == "uncertain" and not mention.click:
+                notice, text = notice_fields(UNSURE_NOTICE), UNSURE_NOTICE
+            if card is not None:
+                try:
+                    await card.end_unstarted(stopped=False, text=text)
+                    return card.told
+                except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+                    log.warning("slack.card.edit_failed", error_type=type(error).__name__)
+                    if not mention.click:
+                        return False
+            return await self._tell(
+                mention, self._post(mention, notice), still=self._messages.may_end
+            )
+
+        work = self._record_failure(hand, stage, say)
+        if not cancelled:
+            await asyncio.shield(work)
+
+    def _keep_card(self, hand: HandOver, card: SlackTurnLifecycle) -> None:
+        """A stop cut off a turn whose card is up, before its id was saved: save it in a task
+        that the pass's close waits for. The next start marks the card interrupted; when this
+        fails too it finds the card by its button, and may miss it in a very busy thread."""
+        messages, intent_id = self._messages, hand.intent_id
+        assert intent_id is not None  # A card that is up has one.
+
+        async def save() -> None:
+            try:
+                await messages.write(
+                    lambda session: record_turn_card_message(
+                        session, id=intent_id, message_id=card.status_ts or ""
+                    ),
+                    last=True,
+                )
+            except Exception as error:
+                log.warning("slack.card.save_failed", error_type=type(error).__name__)
+
+        messages.message_pass.join_at_close(asyncio.create_task(save()))
+
+    def _record_failure(self, hand: HandOver, stage: Stage, say: Say) -> asyncio.Future[None]:
+        """Record that a turn failed between its hand-over and its card, in a task with tokens
+        of its own. Also in a process that lost its messages: nobody else knows of it."""
+        work = start_live_failure(
+            self._messages,
+            self._messages.message_pass,
+            hand.keys,
+            say=say,
+            commit_raised=stage == "committing",
+            say_s=self._messages.say_s(hand.mention),
+        )
+        hand.give()
+        return work
+
+    async def _hand_to_card(self, hand: HandOver, *, turn_token: uuid.UUID) -> TurnCardIntentRow:
+        """Create the card's intent and decide the turn's messages for it, in one transaction.
+
+        A commit that was not sent when the time is up, or when the caller is cancelled, is
+        never sent. One that lands late marks nothing: the failure's record, which waits for
+        the rows, ends them.
+        """
+        mention, messages = hand.mention, self._messages
+
+        async def decide(session: AsyncSession) -> TurnCardIntentRow:
+            card_intent = await create_turn_card_intent(
+                session,
+                tenant_id=mention.tenant_id,
+                platform="slack",
+                thread_id=mention.thread_ts,
+                turn_token=turn_token,
+                channel_id=mention.channel,
+            )
+            lost = await decide_at_card(
+                session,
+                SLACK_ROWS,
+                hand.keys,
+                me=self.runtime.owner_key,
+                intent_id=card_intent.id,
+                proceed=messages.may_act,
+            )
+            # First: a stop makes the write match nothing, which would read as lost. It can
+            # also begin after the write, which then goes back with the intent.
+            self._check_may_start(hand)
+            if lost:
+                hand.lost = frozenset(lost)
+                raise MessagesLost
+            if not hand.advance("before", "committing"):  # No await from here to the commit.
+                raise MessagesLost
+            return card_intent
+
+        async def run() -> TurnCardIntentRow:
+            async with messages.runtime.sessionmaker() as session:
+                card_intent = await decide(session)
+                await session.commit()
+                if hand.advance("committing", "committed"):  # No await since the commit.
+                    hand.give()
+            return card_intent
+
+        try:
+            return await within(STORE_S, messages.start(run()))
+        except BaseException:
+            hand.revoke()  # Before anything else can run.
+            raise
+
+    async def _post_recorded_card(
+        self, hand: HandOver, lifecycle: SlackTurnLifecycle, intent_id: uuid.UUID
+    ) -> None:
+        """Post the card of a turn whose messages it has, and save its id. Until that is
+        saved, a failure is the messages' and not the card's."""
+        thread_key = hand.mention.thread_key
+        reply = self._processing.reply(thread_key)
+
+        def check_committed() -> None:
+            if hand.stage != "committed":
+                raise MessagesLost
+
+        def check_may_post() -> None:
+            check_committed()
+            if not self._messages.may_tell():
+                raise NotStarted
+
+        def may_post() -> bool:
+            return hand.stage == "committed" and self._messages.may_tell()
+
+        check_may_post()
+        hand.lifecycle, hand.intent_id = lifecycle, intent_id
+        try:
+            with only_while(may_post):
+                await lifecycle.post_initial(before_again=check_may_post)
+            check_committed()
+            async with self.runtime.sessionmaker() as session:
+                recorded = await record_turn_card_message(
+                    session, id=intent_id, message_id=lifecycle.status_ts or ""
+                )
+                check_committed()
+                await session.commit()
+            if not recorded:
+                raise RuntimeError("Slack initial card intent could not record its message ID")
+            if not hand.advance("committed", "carded"):
+                raise MessagesLost
+        except BaseException:
+            if lifecycle.status_ts is not None:
+                self._deregister_cancel(
+                    lifecycle.status_ts, team_id=hand.mention.team_id, channel=hand.mention.channel
+                )
+            raise
+        self._messages.pending.discard(hand)
+        if reply is not None:
+            self._accepting[thread_key] = (reply, intent_id)
 
     @property
     def _thread_queue(self) -> ThreadQueue[tuple[str, str, str], dict[str, Any]]:
@@ -2566,7 +3622,7 @@ class SlackApp:
         Best-effort: posting failures are ignored.
         """
         notice = (
-            notice_fields("Something went wrong handling that.\n\nTry again.")
+            notice_fields(_TRY_AGAIN)
             if error is None or not events
             else render_error_notice(error, request_id=bound_request_id())
         )
@@ -2592,6 +3648,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        hand: HandOver | None = None,
     ) -> None:
         try:
             with observe_turn(
@@ -2601,17 +3658,23 @@ class SlackApp:
                 channel_id=channel,
                 thread_id=thread_id,
             ):
-                return await self._run_thread_turn_observed(
-                    event,
-                    channel=channel,
-                    web_client=web_client,
-                    tenant_id=tenant_id,
-                    thread_id=thread_id,
-                    team_id=team_id,
-                    content_override=content_override,
-                    files=files,
-                    failure=failure,
-                )
+                try:
+                    return await self._run_thread_turn_observed(
+                        event,
+                        channel=channel,
+                        web_client=web_client,
+                        tenant_id=tenant_id,
+                        thread_id=thread_id,
+                        team_id=team_id,
+                        content_override=content_override,
+                        files=files,
+                        failure=failure,
+                        hand=hand,
+                    )
+                except (MessagesLost, NotStarted) as exc:  # Only of a turn with a hand-over.
+                    # Caught in here, since neither is a turn that failed.
+                    if hand is not None:
+                        hand.left = isinstance(exc, NotStarted)
         finally:
             # One slot per turn: a drained follow-up re-enters admission
             # instead of keeping the slot (wait_for_slot).
@@ -2629,6 +3692,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        hand: HandOver | None = None,
     ) -> None:
         async with guard_selfhosted_channel(
             self.runtime.sessionmaker,
@@ -2650,6 +3714,7 @@ class SlackApp:
                 content_override=content_override,
                 files=files,
                 failure=failure,
+                hand=hand,
             )
 
     async def _run_thread_turn_observed_guarded(
@@ -2664,6 +3729,7 @@ class SlackApp:
         content_override: str | None = None,
         files: list[SlackFile] | None = None,
         failure: TurnFailure | None = None,
+        hand: HandOver | None = None,
     ) -> None:
         """Turn body: admission → card+Cancel → bind_session → marker → context → turn → watermark.
 
@@ -2689,7 +3755,20 @@ class SlackApp:
         Errors propagate to whoever started the turn (``_handle_app_mention`` or
         the drain). One raised while the status card is still up is shown on that
         card first, and ``failure`` says so.
+
+        With ``hand`` the turn is for recorded messages: a refusal ends them, and the card's
+        intent takes them over in the transaction that creates it.
         """
+
+        async def refuse(text: str) -> None:
+            send: Send = functools.partial(
+                web_client.chat_postMessage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # SDK kwargs
+                channel=channel,
+                thread_ts=thread_id,
+                **notice_fields(text),
+            )
+            await self._refuse_turn(hand, send)
+
         # The bot account the mention names, resolved before anything is
         # posted. The mention gate has cached it, so this is normally no Slack
         # call.
@@ -2708,13 +3787,7 @@ class SlackApp:
             allow_bot=bool(event.get("bot_id")),
         )
         if requester is None:
-            await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
-                channel=channel,
-                thread_ts=thread_id,
-                **notice_fields(
-                    "Couldn't check your workspace role, so there is no reply.\n\nTry again."
-                ),
-            )
+            await refuse("Couldn't check your workspace role, so there is no reply.\n\nTry again.")
             return
         # users.info places the requester; the event's own team fields can only
         # add `OTHER`. A member of another workspace runs as a plain user held
@@ -2729,6 +3802,7 @@ class SlackApp:
             envelope_flag=bool(event.get(ENVELOPE_EXT_SHARED_KEY)),
         )
 
+        self._check_may_start(hand)
         # --- Stage one: admission (identity, config cascade, missing-config
         # bail, MA resolve/retrieve, balance gate, cap gate) -- admit(). ---
         try:
@@ -2754,11 +3828,7 @@ class SlackApp:
                 channel_id=channel,
                 missing=list(err.missing),
             )
-            await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                channel=channel,
-                thread_ts=thread_id,
-                **notice_fields(not_set_up_notice(foreign=standing.foreign)),
-            )
+            await refuse(not_set_up_notice(foreign=standing.foreign))
             return
         except MAResolverMissError as err:
             log.warning(
@@ -2767,11 +3837,7 @@ class SlackApp:
                 daimon_tag=err.daimon_tag,
                 tenant_id=str(err.tenant_id),
             )
-            await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                channel=channel,
-                thread_ts=thread_id,
-                **notice_fields(setup_out_of_date_notice(foreign=standing.foreign)),
-            )
+            await refuse(setup_out_of_date_notice(foreign=standing.foreign))
             return
         except AdmissionDenied as err:
             if err.reason == "writers_none":
@@ -2862,19 +3928,17 @@ class SlackApp:
                     provider=err.provider,
                     site=err.site,
                 )
-            if err.reason != "writers_none":
-                await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel,
-                    thread_ts=thread_id,
-                    **notice_fields(
-                        admission_refusal_message(
-                            err.reason,
-                            self.runtime.settings,
-                            foreign=standing.foreign,
-                            cause=err.cause,
-                            provider=err.provider,
-                        )
-                    ),
+            if err.reason == "writers_none":
+                await self._refuse_turn(hand, None)
+            else:
+                await refuse(
+                    admission_refusal_message(
+                        err.reason,
+                        self.runtime.settings,
+                        foreign=standing.foreign,
+                        cause=err.cause,
+                        provider=err.provider,
+                    )
                 )
             return
         is_admin = admission.is_admin
@@ -2914,16 +3978,19 @@ class SlackApp:
         # Commit the intent before Slack can accept the initial card. If the
         # response is lost or this task is cancelled during the request, a
         # restart can still discover the prepared intent.
-        async with self.runtime.sessionmaker() as intent_session:
-            card_intent = await create_turn_card_intent(
-                intent_session,
-                tenant_id=tenant_id,
-                platform="slack",
-                thread_id=thread_id,
-                turn_token=uuid.uuid4(),
-                channel_id=channel,
-            )
-            await intent_session.commit()
+        if hand is not None:
+            card_intent = await self._hand_to_card(hand, turn_token=uuid.uuid4())
+        else:
+            async with self.runtime.sessionmaker() as intent_session:
+                card_intent = await create_turn_card_intent(
+                    intent_session,
+                    tenant_id=tenant_id,
+                    platform="slack",
+                    thread_id=thread_id,
+                    turn_token=uuid.uuid4(),
+                    channel_id=channel,
+                )
+                await intent_session.commit()
 
         # lifecycle_holder tracks whichever SlackTurnLifecycle actually
         # completed the turn -- recovery_lifecycle rebuilds a fresh one against
@@ -2963,32 +4030,43 @@ class SlackApp:
             intent_id=card_intent.id,
             identity=turn_identity,
             ma_agent_id=str(agent.id),
+            still_ours=self._messages.still_ours,
         )
         lifecycle_holder: list[SlackTurnLifecycle] = [lifecycle]
+
+        def check_ours() -> None:
+            """After a wait, before the provider starts or the card is changed: a process that
+            lost its messages does neither, and leaves the card to the next start."""
+            if not self._messages.still_ours():
+                lifecycle_holder[0].leave()
+                raise NotStarted
 
         # Post the status card and register Cancel BEFORE bind_session --
         # MA sessions.create plus the history replay and image download below
         # can hold for minutes, and the card must exist before all of that,
         # not merely before run_prepared_turn.
-        await lifecycle.post_initial()
+        if hand is not None:
+            await self._post_recorded_card(hand, lifecycle, card_intent.id)
+        else:
+            await lifecycle.post_initial()
 
-        # Make response timestamp persistence a gate before session or turn
-        # work. A failure here leaves the visible card's prepared intent for
-        # restart lookup and must not run an untracked turn.
-        try:
-            async with self.runtime.sessionmaker() as intent_session:
-                recorded = await record_turn_card_message(
-                    intent_session,
-                    id=card_intent.id,
-                    message_id=lifecycle.status_ts or "",
-                )
-                await intent_session.commit()
-            if not recorded:
-                raise RuntimeError("Slack initial card intent could not record its message ID")
-        except BaseException:
-            if lifecycle.status_ts is not None:
-                self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
-            raise
+            # Make response timestamp persistence a gate before session or turn
+            # work. A failure here leaves the visible card's prepared intent for
+            # restart lookup and must not run an untracked turn.
+            try:
+                async with self.runtime.sessionmaker() as intent_session:
+                    recorded = await record_turn_card_message(
+                        intent_session,
+                        id=card_intent.id,
+                        message_id=lifecycle.status_ts or "",
+                    )
+                    await intent_session.commit()
+                if not recorded:
+                    raise RuntimeError("Slack initial card intent could not record its message ID")
+            except BaseException:
+                if lifecycle.status_ts is not None:
+                    self._deregister_cancel(lifecycle.status_ts, team_id=team_id, channel=channel)
+                raise
 
         # Created once the session is bound, and bound here because the `finally`
         # below also runs when the bind itself fails.
@@ -3026,6 +4104,8 @@ class SlackApp:
                 default_cap=self.runtime.settings.slack.max_concurrent_turns_per_tenant,
             )
             if slot != "started":
+                if not self._messages.still_ours():
+                    return  # The next start finds the card, as it is.
                 await lifecycle.end_unstarted(
                     stopped=slot == "cancelled",
                     text={
@@ -3041,7 +4121,14 @@ class SlackApp:
                         "queue_full": TENANT_CAP_NOTICE,
                     }.get(slot, QUEUE_TIMED_OUT_TEXT),
                 )
-                intent_terminal = True
+                intent_terminal = lifecycle.told
+                return
+            if hand is not None and not self._messages.may_act():
+                # A stop or a loss came while the turn waited. Without its messages this
+                # process leaves the card too; the next start marks it with the same words.
+                if self._messages.owns():
+                    await lifecycle.end_unstarted(stopped=False, text=INTERRUPTED_NOTICE)
+                    intent_terminal = lifecycle.told
                 return
 
             # One shared ceiling deadline for THIS turn, computed once the clock
@@ -3091,13 +4178,15 @@ class SlackApp:
                 # generic path -- the person is told plainly that the change
                 # will be retried at their next message and no turn ran.
                 explanation = render_preparation_failed(admission.agent.name)
+                check_ours()
                 if lifecycle.status_ts is not None:
-                    await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
-                        channel=channel,
-                        ts=lifecycle.status_ts,
-                        text=explanation,
-                        blocks=error_blocks_from_text(explanation),
-                    )
+                    with only_while(self._messages.still_ours):
+                        await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
+                            channel=channel,
+                            ts=lifecycle.status_ts,
+                            text=explanation,
+                            blocks=error_blocks_from_text(explanation),
+                        )
                     intent_terminal = True
                 else:
                     await lifecycle.post_notice(explanation, error=True)
@@ -3116,12 +4205,14 @@ class SlackApp:
                     if access_changed(busy.pending_reasons)
                     else render_current_work_must_finish(admission.agent.name, handoff=True)
                 )
+                check_ours()
                 if lifecycle.status_ts is not None:
-                    await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
-                        channel=channel,
-                        ts=lifecycle.status_ts,
-                        **notice_update_fields(busy_text, neutral=True),
-                    )
+                    with only_while(self._messages.still_ours):
+                        await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
+                            channel=channel,
+                            ts=lifecycle.status_ts,
+                            **notice_update_fields(busy_text, neutral=True),
+                        )
                     intent_terminal = True
                 else:
                     await lifecycle.post_notice(busy_text, neutral=True)
@@ -3153,12 +4244,15 @@ class SlackApp:
                     agent_id=admission.agent.id,
                     agent_name=admission.agent.name,
                 )
+                check_ours()
                 if lifecycle.status_ts is not None:
-                    await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
-                        channel=channel,
-                        ts=lifecycle.status_ts,
-                        **notice_update_fields(explanation, neutral=True, blocks=hand_over or None),
+                    fields = notice_update_fields(
+                        explanation, neutral=True, blocks=hand_over or None
                     )
+                    with only_while(self._messages.still_ours):
+                        await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
+                            channel=channel, ts=lifecycle.status_ts, **fields
+                        )
                     intent_terminal = True
                 else:
                     await lifecycle.post_notice(explanation, blocks=hand_over or None, neutral=True)
@@ -3385,6 +4479,7 @@ class SlackApp:
                     intent_id=card_intent.id,
                     identity=turn_identity,
                     ma_agent_id=str(agent.id),
+                    still_ours=self._messages.still_ours,
                 )
                 lifecycle_holder[0] = new_lifecycle
                 # An adopting lifecycle never posts, so it never re-registers
@@ -3454,6 +4549,7 @@ class SlackApp:
                             + user_message
                         ),
                         request_text=user_text,
+                        before_start=check_ours,
                         lifecycle=lifecycle,
                         cancel=cancel_event,
                         reseed_user_message=_reseed_user_message,
@@ -3533,11 +4629,13 @@ class SlackApp:
             # already running when the change landed), so the person is told
             # the change is saved and will apply at their NEXT message here,
             # not this one -- the answer they just got used the old config.
-            if prepared.continuity.pending:
-                await final_lifecycle.post_notice(
-                    render_current_work_must_finish(admission.agent.name, handoff=False),
-                    neutral=True,
-                )
+            if prepared.continuity.pending and self._messages.still_ours():
+                with only_while(self._messages.still_ours):
+                    await final_lifecycle.post_notice(
+                        render_current_work_must_finish(admission.agent.name, handoff=False),
+                        neutral=True,
+                        before_again=check_ours,
+                    )
 
             # This turn's own marker is cleared BEFORE anything is dispatched.
             # A continuation's `bind_session` treats a marker on the thread's
@@ -3562,14 +4660,16 @@ class SlackApp:
             # `_orchestrate` for the whole turn, so the unguarded entry is the
             # right one here -- `dispatch_continuations_in_thread` takes the
             # guard and is for callers outside a turn.
-            await self._dispatch_continuations(
-                web_client=web_client,
-                tenant_id=tenant_id,
-                channel=channel,
-                thread_id=thread_id,
-                account_id=admission.account_id,
-                team_id=team_id,
-            )
+            # A process that stops leaves the rows to a later turn, if it records its messages.
+            if hand is None or self._messages.may_act():
+                await self._dispatch_continuations(
+                    web_client=web_client,
+                    tenant_id=tenant_id,
+                    channel=channel,
+                    thread_id=thread_id,
+                    account_id=admission.account_id,
+                    team_id=team_id,
+                )
 
             self._schedule_output_sweep(
                 outcome,
@@ -3585,12 +4685,12 @@ class SlackApp:
                 # Once the person has the answer or a notice, whoever started the turn only
                 # logs this. A card that ended without either still gets the notice.
                 failure.shown = lifecycle_holder[0].told
-            else:
+            elif self._messages.still_ours():
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await lifecycle_holder[0].end_unstarted(
                         stopped=False, text=render_error(exc, request_id=failure.request_id)
                     )
-                    failure.shown = intent_terminal = True
+                    failure.shown = intent_terminal = lifecycle_holder[0].told
             raise
         finally:
             # Bookkeeping only -- see the comment above the try.
@@ -3791,6 +4891,7 @@ class SlackApp:
             admitted_name=follow_admission.agent.name,
             asking_ma_agent_id=asking_ma_agent_id,
         )
+        self._check_wake_ours()
         follow_deadline = turn_deadline(
             now=datetime.now(UTC), ceiling_s=follow_admission.turn_ceiling_s
         )
@@ -3816,8 +4917,12 @@ class SlackApp:
                 channel_id=channel,
                 thread_id=thread_id,
             )
+            self._check_wake_ours()
             if state.may_post:
-                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                with (
+                    contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError),
+                    only_while(self._messages.still_ours),
+                ):
                     await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=channel,
                         thread_ts=thread_ts,
@@ -3902,9 +5007,24 @@ class SlackApp:
             intent_id=card_intent.id,
             identity=follow_identity,
             ma_agent_id=str(follow_admission.agent.id),
+            still_ours=self._messages.still_ours,
         )
         lifecycle_holder: list[SlackTurnLifecycle] = [follow_lifecycle]
-        await follow_lifecycle.post_initial()
+        self._check_wake_ours()
+        try:
+            with only_while(self._messages.still_ours):
+                await follow_lifecycle.post_initial(before_again=self._check_wake_ours)
+        except SlackApiError:
+            self._check_wake_ours()  # Slack put it off, and then it was not ours any more.
+            raise
+
+        def check_ours() -> None:
+            try:
+                self._check_wake_ours()
+            except TurnNotStarted:
+                lifecycle_holder[0].leave()
+                raise
+
         try:
             async with self.runtime.sessionmaker() as intent_session:
                 recorded = await record_turn_card_message(
@@ -4001,6 +5121,7 @@ class SlackApp:
                 intent_id=card_intent.id,
                 identity=follow_identity,
                 ma_agent_id=str(follow_admission.agent.id),
+                still_ours=self._messages.still_ours,
             )
             lifecycle_holder[0] = new_lifecycle
             if follow_lifecycle.status_ts is not None:
@@ -4071,6 +5192,7 @@ class SlackApp:
                     external_user_id=row.requester_external_user_id,
                     watch_row=row if row.reason == "watch_fired" else None,
                     continues=row,
+                    before_start=check_ours,
                     origin="handoff" if handoff_notice is not None else "chat",
                     attended=False if row.reason == "watch_fired" else continuation_attended(row),
                     user_message=(
@@ -4118,7 +5240,7 @@ class SlackApp:
                 )
         except TURN_ERRORS as exc:
             # The dispatcher settles the row; the card this turn posted is ours to end.
-            if not lifecycle_holder[0].ended:
+            if not lifecycle_holder[0].ended and self._messages.still_ours():
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await lifecycle_holder[0].end_unstarted(
                         stopped=False, text=render_error(exc, request_id=bound_request_id())
@@ -4154,6 +5276,12 @@ class SlackApp:
                         turn_finished=lifecycle_holder[0].turn_finished,
                     )
 
+    def _check_wake_ours(self) -> None:
+        """Asked after the waits of a continuation, before it begins something or shows it. The
+        dispatcher gives its row back, and another process runs it."""
+        if not self._messages.still_ours():
+            raise TurnNotStarted("owner_lost")
+
     async def _dispatch_continuations(
         self,
         *,
@@ -4177,15 +5305,26 @@ class SlackApp:
         that landed on a mapping row the caller never tracked, both leave the
         marker standing).
         """
-        if thread_id.startswith(DM_SCOPE_PREFIX):
-            await go_on_in_private(
-                self.runtime,
-                web_client,
-                tenant_id=tenant_id,
-                team_id=team_id,
-                scope_id=thread_id,
-                workspace_name=functools.partial(self._workspace_name, team_id, web_client),
-            )
+        records = self._messages.queue is not None
+        in_private = thread_id.startswith(DM_SCOPE_PREFIX)  # No stop holds these back.
+        may_start = self._messages.still_ours if in_private else self._messages.may_act
+        if in_private:
+            try:
+                await go_on_in_private(
+                    self.runtime,
+                    web_client,
+                    tenant_id=tenant_id,
+                    team_id=team_id,
+                    scope_id=thread_id,
+                    workspace_name=functools.partial(self._workspace_name, team_id, web_client),
+                    may_start=may_start if records else None,
+                    before_notice=self._check_wake_ours if records else None,
+                    still_ours=self._messages.still_ours if records else lambda: True,
+                )
+            except TurnNotStarted:  # Only of `before_notice`: the row went back.
+                log.info("slack.continuation.left", thread_id=thread_id)
+            if records and not self._messages.still_ours():
+                return
             async with self.runtime.sessionmaker() as session:
                 over = await private_chat_over(
                     session,
@@ -4218,7 +5357,8 @@ class SlackApp:
                 thread_id=thread_id,
                 account_id=account_id,
             )
-        await dispatch_pending_continuations(
+        dispatch = functools.partial(
+            dispatch_pending_continuations,
             self.runtime.sessionmaker,
             self.runtime.anthropic,
             web_client,
@@ -4227,7 +5367,7 @@ class SlackApp:
             thread_id=thread_id,
             active_turn=live_row is not None and live_row.active_turn_message_id is not None,
             page_limit=self._history_page_limit(),
-            only=LEFT_IN_PRIVATE if thread_id.startswith(DM_SCOPE_PREFIX) else None,
+            only=LEFT_IN_PRIVATE if in_private else None,
             run_follow_up=lambda row, seed: self._run_continuation_turn(
                 row,
                 seed,
@@ -4238,6 +5378,17 @@ class SlackApp:
                 team_id=team_id,
             ),
         )
+        if not records:
+            await dispatch()
+            return
+        try:
+            await dispatch(
+                may_start=may_start,
+                before_notice=self._check_wake_ours,
+                still_ours=self._messages.still_ours,
+            )
+        except TurnNotStarted:  # Only of `before_notice`: the row went back.
+            log.info("slack.continuation.left", thread_id=thread_id)
 
     async def dispatch_continuations_in_thread(
         self,
@@ -4249,7 +5400,14 @@ class SlackApp:
         account_id: uuid.UUID,
         team_id: str,
     ) -> None:
+        queue = self._messages.queue
+        if thread_id.startswith(DM_SCOPE_PREFIX):
+            queue = None  # No mention waits in a personal chat.
+        if queue is not None:
+            self._track_row_task()
         await self._wait_for_orphan_recovery()
+        if queue is not None and not self._messages.may_act():
+            return  # The continuations' own rows stay for a later turn.
         request = dict(
             web_client=web_client,
             tenant_id=tenant_id,
@@ -4267,17 +5425,26 @@ class SlackApp:
             request,
         ):
             return
+        dispatch = functools.partial(
+            self._dispatch_continuations,
+            web_client=web_client,
+            tenant_id=tenant_id,
+            channel=channel,
+            thread_id=thread_id,
+            account_id=account_id,
+            team_id=team_id,
+        )
+        if queue is not None:
+            lease = queue.own(thread_key)
+            if lease is None:
+                self._release_thread(thread_key)
+                return
+            await self._drain_rows(lease, before=dispatch)
+            return
         error: Exception | None = None
         try:
             await dispatch_and_drain(
-                lambda: self._dispatch_continuations(
-                    web_client=web_client,
-                    tenant_id=tenant_id,
-                    channel=channel,
-                    thread_id=thread_id,
-                    account_id=account_id,
-                    team_id=team_id,
-                ),
+                dispatch,
                 lambda: self._drain_pending_mentions(
                     channel=channel,
                     web_client=web_client,
@@ -4311,6 +5478,25 @@ class SlackApp:
             ),
         )
 
+    def begin_stop(self) -> None:
+        """Take nothing new from this step on. Cancels no turn and is safe to repeat."""
+        # First: from here on a cancelled turn leaves its session to the next process.
+        self.runtime.turn_deps.running_turns.begin_shutdown()
+        self.draining = True
+        self._messages.stop()
+
+    def give_up(self) -> None:
+        """The drain is over, or was abandoned: nothing is told from this step on, and only
+        what the messages' close has left is still written. Cards that are not up go to it
+        first, since an abandoned drain may not have come to that."""
+        self._intake_closed = True
+        self._transfer_pending()
+        self._messages.give_up()
+
+    async def messages_ended(self) -> None:
+        """Wait until the pass has closed, in a moment after `give_up`."""
+        await self._messages.close()
+
     async def drain_and_close(self, client: AsyncBaseSocketModeClient) -> None:
         """Graceful shutdown drain.
 
@@ -4320,9 +5506,14 @@ class SlackApp:
         elapse), then closes the WebSocket client. Cancels what still runs
         and waits for it to unwind, all within the deployment's 90s stop grace.
         """
+        # First of all, as on each platform; `begin_stop` says it for the signal.
         self.runtime.turn_deps.running_turns.begin_shutdown()
-        self.draining = True
+        self.begin_stop()
         self.runtime.dm_bursts.stop()
+        recorded = self._messages.queue is not None
+        await (self._drain_recorded(client) if recorded else self._drain(client))
+
+    async def _drain(self, client: AsyncBaseSocketModeClient) -> None:
         log.info(
             "slack.draining",
             inflight_threads=len(self._processing),
@@ -4344,15 +5535,110 @@ class SlackApp:
         # interrupt its session while it unwinds. Closing it first would turn
         # that into a connection error and let a thread turn clear its marker.
         self.turn_queue.stop_dispatch()
-        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
-            timeout=_DRAIN_CLEANUP_S
+        ending: asyncio.Task[None] | None = None
+        try:
+            cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+                timeout=_DRAIN_CLEANUP_S
+            )
+            if cancelled:
+                log.info("slack.drain_cancelled", turns=cancelled)
+            if pending:
+                log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
+            if self._card_recovery_task is not None and not self._card_recovery_task.done():
+                self._card_recovery_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._card_recovery_task
+            # Beside the socket, which has no limit of its own; it changes nothing of its close.
+            ending = asyncio.create_task(self._messages.close())
+            await client.close()
+        finally:
+            # What comes from now on, while the pass still closes, came too late in earlier
+            # releases too: the process had ended.
+            self._intake_closed = True
+            await (ending if ending is not None else self._messages.close())
+
+    async def _drain_recorded(self, client: AsyncBaseSocketModeClient) -> None:
+        """`drain_and_close` of a process that records how its messages end.
+
+        Intake stays open while the turns get their time: what arrives is stored. Then
+        everything is cut at once, and the time that is kept back from the turns goes to the
+        messages that are left. A cancel of the drain itself goes straight to the cut.
+        """
+        log.info("slack.draining", **self._in_flight())
+        kept_back = _DRAIN_CLEANUP_S + _DRAIN_RECORD_S
+        grace_s = min(_DRAIN_GRACE_S, self.runtime.stop_clock.left_to_drain() - kept_back)
+        now = asyncio.get_running_loop().time
+        deadline = now() + grace_s
+        try:
+            while now() < deadline:
+                if not any(self._in_flight().values()):
+                    await asyncio.sleep(0)  # A press that just ended may have started its turn.
+                    if not any(self._in_flight().values()):
+                        break
+                await asyncio.sleep(min(_DRAIN_POLL_S, max(0.0, deadline - now())))
+        finally:
+            log.info("slack.drain_complete", **self._in_flight())
+            self._intake_closed = True
+            self.turn_queue.stop_dispatch()
+            try:
+                await self._cut_recorded(client)
+            finally:
+                self._transfer_pending()
+                await self._messages.close()
+
+    async def _end_recovery(self) -> None:
+        """Cancel the boot recovery, and then the task it starts for the cards."""
+        for which in ("_orphan_recovery_task", "_card_recovery_task"):
+            task: asyncio.Task[None] | None = getattr(self, which)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=_DRAIN_RECOVERY_S)
+
+    def _in_flight(self) -> dict[str, int]:
+        return {
+            "threads": len(self._processing),
+            "mentions": len(self._mention_tasks) + self._mention_acks_pending,
+            "recorded": len(self._row_tasks),
+        }
+
+    async def _cut_recorded(self, client: AsyncBaseSocketModeClient) -> None:
+        """Cancel what still runs, with the provider client still open, and close the socket
+        beside it: one `_DRAIN_CLEANUP_S` for all of it."""
+        turns, socket, _ = await asyncio.gather(
+            self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+                self._row_tasks, timeout=_DRAIN_CLEANUP_S
+            ),
+            within(_DRAIN_CLEANUP_S, client.close()),
+            self._end_recovery(),
+            return_exceptions=True,
         )
-        if cancelled:
-            log.info("slack.drain_cancelled", turns=cancelled)
-        if pending:
-            log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
-        if self._card_recovery_task is not None and not self._card_recovery_task.done():
-            self._card_recovery_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._card_recovery_task
-        await client.close()
+        if isinstance(turns, BaseException):
+            log.warning("slack.drain_cancel_failed", error_type=type(turns).__name__)
+        else:
+            cancelled, pending = turns
+            if cancelled:
+                log.info("slack.drain_cancelled", turns=cancelled)
+            if pending:
+                log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
+        if isinstance(socket, BaseException):
+            log.warning("slack.socket_close_failed", error_type=type(socket).__name__)
+
+    def _transfer_pending(self) -> None:
+        """Take every turn that still gets its card away from its task, in one step.
+
+        One before its hand-over keeps its messages in the lease, which the queue's close lets
+        go of. One whose card is up is the card recovery's. The rest failed: that is recorded
+        here, and the next process tells the sender.
+        """
+
+        async def say(_: Literal["failed", "uncertain"]) -> bool:
+            return False
+
+        for hand in list(self._messages.pending):
+            stage = hand.finish()
+            card = hand.lifecycle if hand.lifecycle and hand.lifecycle.status_ts else None
+            if stage == "committed" and card is not None:
+                self._keep_card(hand, card)
+            elif stage in ("committing", "committed"):
+                self._record_failure(hand, stage, say)
+        self._messages.pending.clear()

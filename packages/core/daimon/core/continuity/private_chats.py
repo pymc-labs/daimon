@@ -120,6 +120,8 @@ async def dispatch_private_continuations(
     tell: Callable[[TaskContinuationRow, str], Awaitable[None]],
     dispatch_errors: tuple[type[Exception], ...] = (),
     reasons: Collection[ContinuationReason] = ("private_input_applied",),
+    may_start: Callable[[], bool] | None = None,
+    before_notice: Callable[[], None] | None = None,
 ) -> None:
     """Run the work queued for the private chat `scope_id`, once.
 
@@ -128,7 +130,9 @@ async def dispatch_private_continuations(
     message: a person who wrote since the card was answered is answered there instead. `tell`
     posts why the work could not go on. Without `reasons` only an answered request card goes on,
     and the caller runs the rest itself. `run_turn` raises whatever kept its answer from the
-    person, after telling them unless `queue_has_the_word`.
+    person, after telling them unless `queue_has_the_word`. `may_start` is the shared
+    dispatcher's. `before_notice` is asked right before each `tell`, and the work is then
+    settled after it: its `TurnNotStarted` gives the row back, for another process.
     """
 
     async def still_open(row: TaskContinuationRow) -> DirectMessageRow | None:
@@ -152,6 +156,8 @@ async def dispatch_private_continuations(
         if chat is None:
             raise AdmissionDenied(reason="invoker_not_allowed")
         if row.reason in WATCH_REASONS:
+            if before_notice is not None:
+                before_notice()
             await tell(row, _WATCH_ELSEWHERE)
             raise AdmissionDenied(reason="runs_elsewhere")
         try:
@@ -161,6 +167,8 @@ async def dispatch_private_continuations(
 
     async def notice(row: TaskContinuationRow, text: str, reason: str) -> None:
         if await still_open(row) is not None:
+            if before_notice is not None:
+                before_notice()
             await tell(row, text)
 
     await dispatch_pending_continuations(
@@ -172,7 +180,9 @@ async def dispatch_private_continuations(
         run_follow_up=run,
         decision_context=context,
         notice=notice,
+        settle_before_notice=before_notice is None,
         dispatch_errors=dispatch_errors,
         only=reasons,
         tells_provider_denials=True,
+        may_start=may_start,
     )

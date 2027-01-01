@@ -1,1 +1,1 @@
-0324_teams_message_open_idx
+0326_slack_open_messages_idx

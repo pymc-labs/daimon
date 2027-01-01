@@ -21,6 +21,7 @@ from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_e
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.output_delivery import deliver_session_outputs
+from daimon.adapters.slack.repeats import only_while
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
 from daimon.adapters.slack.vision import (
@@ -794,10 +795,15 @@ async def go_on_in_private(
     team_id: str,
     scope_id: str,
     workspace_name: Callable[[], Awaitable[str | None]],
+    may_start: Callable[[], bool] | None = None,
+    before_notice: Callable[[], None] | None = None,
+    still_ours: Callable[[], bool] = lambda: True,
 ) -> None:
     """Run the queued work of the private chat `scope_id` that is its next turn.
 
-    `workspace_name` is asked only for a card that names the workspace."""
+    `workspace_name` is asked only for a card that names the workspace. `may_start` and
+    `before_notice` are the shared dispatcher's, and `still_ours` is asked before Slack's client
+    repeats a notice."""
 
     async def show_ready(request_id: uuid.UUID) -> None:
         async with runtime.sessionmaker() as session:
@@ -838,9 +844,15 @@ async def go_on_in_private(
             await answer([{"ts": f"{row.idempotency_key}:{uuid.uuid4()}", "text": seed}])
 
     async def tell(row: TaskContinuationRow, text: str) -> None:
-        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-            channel=row.parent_channel_id, **notice_fields(text)
-        )
+        try:
+            with only_while(still_ours):
+                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                    channel=row.parent_channel_id, **notice_fields(text)
+                )
+        except SlackApiError:
+            if before_notice is not None:
+                before_notice()  # Slack put it off, and then it was not ours any more.
+            raise
 
     await dispatch_private_continuations(
         runtime.sessionmaker,
@@ -853,6 +865,8 @@ async def go_on_in_private(
         tell=tell,
         dispatch_errors=TURN_ERRORS,
         reasons=_NEXT_TURN,
+        may_start=may_start,
+        before_notice=before_notice,
     )
 
 
