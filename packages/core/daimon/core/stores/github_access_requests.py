@@ -515,14 +515,16 @@ async def decline_admin_request(
     expected: RequestStatus,
     now: datetime | None = None,
 ) -> bool:
-    """Decline only an admin wait, after checking the locked row's kind."""
+    """Decline only an admin wait, after checking the locked row's kind.
+
+    A request that is over stays as it is, whatever the presser saw."""
     locked = await acquire_github_locks(
         session,
         tenant_id=tenant_id,
         request_query=select(GitHubAccessRequest).where(GitHubAccessRequest.id == request_id),
     )
     row = locked.requests[0] if locked.requests else None
-    if row is None or row.tenant_id != tenant_id:
+    if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
     require_admin_wait(row)
     return await set_status(
