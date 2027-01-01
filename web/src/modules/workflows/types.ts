@@ -37,6 +37,8 @@ export type Node = {
   /** Agent: what a call to a tool outside `tools` does (the workflow's default, else `refuse`). */
   other_tools?: OtherTools
   builtins?: "none" | "read" | "all"; session?: string; can_ask?: boolean; can_finish_early?: boolean; untrusted_waiver?: string
+  /** Agent: a contained step holds its listed tools alone, under this profile. */
+  contained?: { profile: "closed" | "lookup" }
   /** Agent, action: writes that go out unattended. Agent: skills from the library. */
   writes_to?: WriteScope[]; skills?: string[]
   // branch

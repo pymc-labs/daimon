@@ -56,7 +56,6 @@ from daimon.core.features.tool_gate import (
     second_gate,
     server_gate_key,
 )
-from daimon.core.lead_intake_execution import DECIDE_ONLY, DECIDE_STEP_TOOLS
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.personal_tools import COMPANY_DATA_TOOLS
@@ -85,6 +84,7 @@ from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
 from daimon.core.workflows.runs import running_action_tool
 from daimon.core.workflows.step_calls import NOT_RUN
+from daimon.core.workflows.tool_declarations import CLOSED_TOOLS
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
@@ -372,14 +372,15 @@ async def step_refusal(
     Managed Agents decides in the session, so only a provider turn's credential (its registry
     row's surface) or a self-hosted harness's is decided here. An Action step's own-tool
     credential (`auth.action_step`) calls only its running step's own tool: one of Daimon's by
-    name, or a read of a company data server through `use_tool`. A mail-deciding step's marked
-    credential calls only the two mail tools, whatever runs; they make their own checks."""
+    name, or a read of a company data server through `use_tool`. A closed step's marked
+    credential calls only tools a closed step may list, whatever runs; they make their own
+    checks."""
     if auth.content_free:
         call = ToolCall(
             tool_use_id="", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=dict(args or {})
         )
-        if unwrap_daimon_call(call, frozenset({DAIMON_SERVER_NAME})).key not in DECIDE_STEP_TOOLS:
-            return f"{DECIDE_ONLY} {NOT_RUN}"
+        if unwrap_daimon_call(call, frozenset({DAIMON_SERVER_NAME})).key not in CLOSED_TOOLS:
+            return f"This step only uses its listed tools. {NOT_RUN}"
     if auth.action_step:
         if auth.workflow_run_id is None or auth.execution_id is None:
             return _NO_STEP

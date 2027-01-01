@@ -1626,7 +1626,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
             )
         assert ended is not None and (ended.result, ended.kind) == ("fail", "missing_data")
-        assert ended.reason == "Mail decision failed."
+        assert ended.reason == "Closed step failed."
 
     # Still listed, but deleted in Gmail: reading says so, and deciding ends the step as
     # failed, so the run goes on and the mail is tried again next time.
@@ -2376,7 +2376,7 @@ async def test_a_mail_decision_gets_one_model_message(
     assert (item.status, item.error_class, item.error_message) == (
         "failed",
         "contract",
-        "Mail decision failed.",
+        "Closed step failed.",
     ), repr([(event.type, event.data) for event in events])
     assert [
         event.data.get("reason")
@@ -2481,7 +2481,7 @@ async def test_a_lost_deciding_session_response_is_posted_once_and_leaves_the_ma
         step = await workflow_runs.get_step(session, claimed.step.id)
         [ended] = await workflow_runs.list_attempts(session, claimed.step.id)
     assert step is not None
-    assert (step.status, step.error_message) == ("failed", "Mail decision failed.")
+    assert (step.status, step.error_message) == ("failed", "Closed step failed.")
     assert (ended.id, ended.status, ended.error_class) == (attempt.id, "failed", "fatal")
     assert ended.session_id is None
     assert await world.store.is_discovered(config, "m-own")
@@ -2664,7 +2664,7 @@ async def test_undecided_mail_waits_for_the_next_workflow_run(
         assert (item.status, item.error_class, item.error_message) == (
             "failed",
             "contract",
-            "Mail decision failed.",
+            "Closed step failed.",
         )
         assert [
             event.data.get("reason")
@@ -3172,7 +3172,7 @@ async def test_named_mail_decision_paths(
                         assert (ended.result, ended.kind, ended.reason) == (
                             "fail",
                             "missing_data",
-                            "Mail decision failed.",
+                            "Closed step failed.",
                         )
                     else:
                         assert (ended.result, ended.output, ended.summary, ended.reason) == (
@@ -3479,7 +3479,7 @@ async def test_a_failed_private_capture_refuses_a_decision_already_waiting(
             (event.data["result"], event.data["reason"])
             for event in events
             if event.data.get("attempt") == str(attempt.id)
-        ] == [("fail", "Mail decision failed.")]
+        ] == [("fail", "Closed step failed.")]
 
 
 @pytest.mark.parametrize("entry", ["step", "attended"])
@@ -3779,7 +3779,7 @@ async def test_unreadable_settled_mail_has_one_workflow_refusal(
             assert (ended.result, ended.kind, ended.reason) == (
                 "fail",
                 "missing_data",
-                "Mail decision failed.",
+                "Closed step failed.",
             )
 
 
@@ -3910,7 +3910,7 @@ async def test_a_step_gets_another_decision_only_when_it_may_read_that_record(
         assert (ended.result, ended.kind, ended.reason) == (
             "fail",
             "missing_data",
-            "Mail decision failed.",
+            "Closed step failed.",
         )
 
 

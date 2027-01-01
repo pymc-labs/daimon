@@ -22,7 +22,7 @@ Keep credentials out of chat and the agent vault. The command stores them locall
 
 Gmail needs profile, message, list and modify access. Intake never sends mail. Give the CRM company, contact and deal access. Create unique identity properties. Writes require verified uniqueness and portal.
 
-Policy can keep sender mail unread, mark deals from posts, or route enquiries to another private channel:
+Policy can keep sender mail unread without notices, mark deals from posts, or route enquiries to another private channel:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
@@ -30,8 +30,6 @@ daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
 
 A routed enquiry is recorded with its route name and posted in that channel. Its email is archived; no CRM record is created. The owner and destination must access the private thread.
-
-Use `--inbox-sender` to keep that sender's mail unread without notices.
 
 ## Modes and cutover
 
@@ -58,7 +56,9 @@ Pause the routine and let its last run finish. The workflow decides each message
      --routine ROUTINE_UUID --apply
    ```
 
-2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep the template indentation, then update the workflow:
+2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep indentation and [`contained` lines](workflows-advanced.md#contained-steps).
+
+   The previous release cannot read a workflow or run with them. Save, test and publish only after this release's rollback window:
 
    ```bash
    daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
@@ -97,7 +97,7 @@ A routine can be restored only from its own published workflow shape. Resume del
 
 ## Review and delivery
 
-The routine reads discovered mail with `lead_intake_read_source` and submits its decision with `lead_intake_submit` using the immutable message ID. The workflow decides each mail in its own step. Both paths see mail text and attachment names and kinds. Attachment contents remain unread.
+The routine reads discovered mail with `lead_intake_read_source` and submits its decision with `lead_intake_submit` using the immutable message ID. Both paths see mail text and attachment names and kinds. Attachment contents remain unread.
 
 The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Daimon verifies the source, mailbox and quoted evidence. If the sender or company is unclear, the mail waits for a person without posting or archiving.
 
@@ -107,9 +107,9 @@ Mail classified as `other` is held unread when it contains a part the deciding s
 
 A contract sent as a photo with plain mail headers is judged from the text alone. The hold protects ordinary mail from unread archiving. Crafted mail can bypass it. A part without a declared type counts if the deciding text omitted it. Intake marks other non-lead mail read and archives it unless policy keeps the sender's mail in the inbox. Mail already classified as `other` and waiting to be archived follows its recorded decision.
 
-A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a human selection.
+A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively; conflicts wait for a person.
 
-When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
+When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon never blindly reposts it.
 
 `lead_intake_submit` records work, `lead_intake_resume` recovers it, and `lead_intake_resolve` records an authorized person's evidence and CRM choices. `lead_intake_get` and `lead_intake_list` show readable records; paginate with `after_id`. `lead_intake_health` shows totals. Submissions that store nothing return a reason code.
 
@@ -117,7 +117,7 @@ When `--deals-from-posts` is on, intake waits for the deal associated with the D
 
 The step runs on Managed Agents. Other providers, self-hosted harnesses, channels limited to themselves and isolated agents refuse before reading mail. A step whose worker was lost never continues its session: it finishes from its recorded decision or starts anew. Mail tools return fixed argument errors.
 
-Research stores up to five dossier lines.
+Research too runs there and stores up to five dossier lines.
 
 ## When intake needs a person
 

@@ -3,7 +3,7 @@ import { usd } from "@/lib/format"
 import { titleOf } from "./spec"
 import { mappingText } from "./mapping"
 import { approverLabel } from "./kinds"
-import { ANSWER, BUILTINS, labelOf, NETWORK, OTHER_TOOLS, OUTCOME, placeOptions, RULES, SESSION, WHERE, WRITES, type Choices } from "./options"
+import { ANSWER, BUILTINS, CONTAINED, labelOf, NETWORK, OTHER_TOOLS, OUTCOME, placeOptions, RULES, SESSION, WHERE, WRITES, type Choices } from "./options"
 import type { Catalog, Kind, Node, Spec, Trigger, TriggerKind } from "./types"
 
 export type Effect = "added" | "changed" | "removed"
@@ -46,6 +46,8 @@ type Ctx = { spec: Spec; catalog?: Catalog }
 const agentName = (c: Ctx, key: unknown) => c.catalog?.agents.find((a) => a.key === key)?.name ?? text(key)
 const placeName = (c: Ctx, v: unknown, people: boolean) => placeOptions(c.catalog, text(v), people).find((o) => o.value === v)?.label ?? text(v)
 const choice = (choices: Choices) => (_: Ctx, v: unknown) => labelOf(choices, text(v))
+// A draft mid-edit may hold any shape here, such as `{}` or a bare word.
+const containedName = (v: unknown) => (typeof v === "object" && v !== null && "profile" in v ? labelOf(CONTAINED, text(v.profile)) : text(v))
 const yesNo = (_: Ctx, v: unknown) => (v ? "Yes" : "No")
 
 /** Fields the inspector words differently from the spec: its label and the value as it shows it. */
@@ -62,6 +64,7 @@ const FIELDS: Record<string, [string, (c: Ctx, v: unknown, n: Node) => string]> 
   review: ["Approvers", (c, v) => (v === "auto" ? "Sends unreviewed" : [v].flat().map((a) => approverLabel(text(a), c.catalog)).join(", "))],
   ask_in: ["Ask in", choice(WHERE)],
   builtins: ["Built-ins", choice(BUILTINS)],
+  contained: ["Contained", (_, v) => containedName(v)],
   tools: ["Tools", (_, v) => (Array.isArray(v) ? text(v) : "Inherit")],
   network: ["Network", choice(NETWORK)],
   outcome: ["Outcome", choice(OUTCOME)],
@@ -106,7 +109,7 @@ function flat(spec: Spec, n: Node | undefined, catalog?: Catalog): Record<string
     else if (k === "deliver") out.Where = labelOf(WHERE, text(v))
     else if (k === "event" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "source" ? "Source" : "Match"] = text(d)
     else if (k === "poll" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "tool" ? "Tool" : f === "every" ? "Every" : f === "until" ? "Until" : `Poll ${f}`] = text(d)
-    else if (k === "do" && typeof v === "object") for (const [f, d] of Object.entries(v as Node)) { if (f !== "kind" && d != null) out[`Each item ${f.replace(/_/g, " ")}`] = f === "agent" ? agentName(c, d) : text(d) }
+    else if (k === "do" && typeof v === "object") for (const [f, d] of Object.entries(v as Node)) { if (f !== "kind" && d != null) out[`Each item ${f.replace(/_/g, " ")}`] = f === "agent" ? agentName(c, d) : f === "contained" ? containedName(d) : text(d) }
     else if (FIELDS[k]) out[FIELDS[k][0]] = FIELDS[k][1](c, v, n)
     else if (k === "title") out.Title = text(v)
     else out[k.charAt(0).toUpperCase() + k.slice(1).replace(/_/g, " ")] = text(v)
