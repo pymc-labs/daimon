@@ -1292,21 +1292,22 @@ class AgentStepExecutor:
         only = None if listed is None else {tool.server for tool in listed}
         return await connections_line(self.sm, self.settings, turn, only=only)
 
-    async def _company(self, work: StepWork, node: AgentNode) -> CompanyTools | engine.Failed:
-        """What a contained step may use of its company server now, as the connections gate says it:
-        asked once for each start, and for no other step. What may pass by itself is retried."""
+    async def _company(
+        self, work: StepWork, node: AgentNode, agent_id: str
+    ) -> CompanyTools | engine.Failed:
+        """What a contained step may use of its company server now, as the connections gate says it
+        for the agent that admission gave: asked once for each start, and for no other step. What
+        may pass by itself is retried."""
         if not signed_tools(node):
             return {}
         found: CompanyTools | Refused = Refused("This process reaches no connections.")
-        if self.connections is not None and self.targets is not None:
-            agent_id = (await self.targets(work))[0]
+        if self.connections is not None:
             limits = await limits_of(self.sm, self.settings, work)
             found = await tools_now(
                 self.connections, work, agent_id, limits.policy, limits.approved
             )
         if not isinstance(found, Refused):
             return found
-        log.warning("workflow.step.tools_refused", why=found.text, again=found.again)
         if found.again:
             return engine.Failed(
                 "retryable", mail_step_storage.TOOLS_UNREAD, mail_step_storage.TOOLS_UNREAD_REASON
@@ -1350,17 +1351,6 @@ class AgentStepExecutor:
             return engine.Failed("retryable", DECIDING_ATTEMPT_LEFT, "restarted")
         if refusal := _contained_refusal(work, stored):
             return engine.Failed("fatal", refusal)
-        # After the refusals: terms are never issued for tools the profile does not allow.
-        company = await self._company(work, stored)
-        if isinstance(company, engine.Failed):
-            return company
-        terms = for_step(
-            stored,
-            company,
-            run_id=work.run.id,
-            step_id=work.step.id,
-            execution_id=lane_grant(work.run.id, lane),
-        )
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -1376,6 +1366,17 @@ class AgentStepExecutor:
         native = place.admitted.native if place.admitted is not None else None
         if refusal := lookup_provider_refusal(stored, provider=native):
             return engine.Failed("gate", refusal.message, refusal.reason)
+        # After every refusal: terms are never issued for tools the profile does not allow.
+        company = await self._company(work, stored, place.agent_id)
+        if isinstance(company, engine.Failed):
+            return company
+        terms = for_step(
+            stored,
+            company,
+            run_id=work.run.id,
+            step_id=work.step.id,
+            execution_id=lane_grant(work.run.id, lane),
+        )
         # As stored: a step from before `contained` loads only what it could then.
         skills = await self._skills(work, stored)
         if isinstance(skills, engine.Failed):

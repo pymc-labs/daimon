@@ -26,6 +26,7 @@ from daimon.core.workflows import runs, service
 from daimon.core.workflows.agent_step import AgentStepExecutor, step_decider
 from daimon.core.workflows.catalog import agent_tool_ids
 from daimon.core.workflows.connected import turn_of_run
+from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.signed_step import item_id, tools_problem
 from daimon.core.workflows.spec import AgentNode, ForEachNode, held_tools, node_hash, parse_spec
@@ -462,7 +463,7 @@ async def test_a_step_is_given_what_it_may_use_everywhere_alike(
         async with world.sm() as session:
             turns.append((await turn_of_run(session, work, "agent_reader")).step_tools)
 
-    lane = Lane(world, [play, play])
+    lane = Lane(world, [play, play], place=StepPlace(agent_id="agent_reader"))
     targets = AsyncMock(return_value=("agent_reader", None))  # as the scheduler gives them
     gate = build(sessions=world.sm, client=AsyncMock(), fernet=None, settings=env.settings)
     agent = AgentStepExecutor(

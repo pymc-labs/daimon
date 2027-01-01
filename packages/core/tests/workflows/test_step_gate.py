@@ -18,9 +18,9 @@ from daimon.core.authz import Subject
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.connections import declared
 from daimon.core.connections.agent_safety import step_verdict
-from daimon.core.connections.calls import ByAgent, CallDeps, call
+from daimon.core.connections.calls import ByAgent, CallDeps, call, step_let_through
 from daimon.core.connections.deps import build
-from daimon.core.connections.model import Refused
+from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.execution_grant import lane_grant
 from daimon.core.stores import agent_tool_rules, connection_moves, connections, workflow_runs
 from daimon.core.stores.access_policy import set_access_policy
@@ -29,6 +29,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.workflows import runs, service
 from daimon.core.workflows.agent_step import AgentStepExecutor, running_step_limits
 from daimon.core.workflows.connected import step_server, turn_of_run
+from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.tool_declarations import LEGACY_STEPS
 from daimon.testing.workflows import NOW, World, make_world
@@ -123,7 +124,7 @@ class Scene:
     async def connection(self, key: str) -> ConnectionRow:
         async with self.world.sm() as session:
             rows = await connections.list_connections(session, tenant_id=self.world.tenant_id)
-        return next(row for row in rows if row.key == key)
+        return next(row for row in rows if key in (row.key, row.signed_server))
 
     async def level(self, tool: str, level: connections.Level) -> None:
         conn = await self.connection("records")
@@ -146,12 +147,13 @@ class Scene:
                 own_connection_id=None, moved_at=data.NOW,
             ))  # fmt: skip
 
-    async def rule(self, tool: str, rule: Any) -> None:
+    async def rule(self, tool: str, rule: Any, agent: str = "reader") -> None:
         conn = await self.connection("records")
         async with self.world.sm.begin() as session:
             await agent_tool_rules.set_rule(
-                session, tenant_id=self.world.tenant_id, agent_id="agent_reader",
-                agent_name="reader", tool_key=f"records/{tool}", server_url=conn.url, rule=rule,
+                session, tenant_id=self.world.tenant_id, agent_id=f"agent_{agent}",
+                agent_name=agent, tool_key=f"records/{tool}", server_url=conn.url, rule=rule,
+                scope="chat_and_routines" if rule == "allow" else "chat",
                 set_by="U1", actor=Subject(platform_user_id="U1", is_admin=True),
             )  # fmt: skip
 
@@ -183,15 +185,18 @@ class Scene:
                 event.remove(of, "before_cursor_execute", refuse)
 
     async def execute(
-        self, run: uuid.UUID, claimed: runs.Claimed, lane: Lane, now: datetime = data.NOW
-    ) -> workflow_runs.StepRow:
-        """Start the claimed step with the real executor; the item as that left it."""
+        self, run: uuid.UUID, claimed: runs.Claimed, lane: Lane, now: datetime = data.NOW,
+        *, agent: str = "reader",
+    ) -> workflow_runs.StepRow:  # fmt: skip
+        """Start the claimed step with the real executor; the item as that left it. Admission
+        gives it `agent`, and the name would mean another one by now."""
         world, settings = self.world, self.env.settings
-        targets = AsyncMock(return_value=("agent_reader", "env"))
-        agent = AgentStepExecutor(
+        lane.place = StepPlace(agent_id=f"agent_{agent}")
+        targets = AsyncMock(return_value=("agent_later", "env"))
+        start = AgentStepExecutor(
             world.sm, settings, lane, targets=targets, connections=self.deps(), clock=lambda: now
         )
-        await runs.execute(world.sm, settings, {"agent": agent}, claimed, clock=lambda: now)
+        await runs.execute(world.sm, settings, {"agent": start}, claimed, clock=lambda: now)
         self.looked_up = targets.await_count
         return (await world.items(run))["a[0]"]
 
@@ -229,10 +234,9 @@ async def _start(scene: Scene, name: str, **step: Any) -> tuple[uuid.UUID, runs.
     return run, await world.claim(run, "a[0]", data.NOW)
 
 
-async def _calls(scene: Scene, run: uuid.UUID) -> dict[str, object]:
-    """What a call of each tool that the step lists gets while it runs, decided as Daimon's server
-    decides it."""
-    world, deps = scene.world, scene.deps()
+async def _caller(scene: Scene, run: uuid.UUID) -> ByAgent:
+    """The running step as Daimon's server decides its calls."""
+    world = scene.world
     grant = lane_grant(run, (await world.items(run))["a[0]"].lane or "")
     limits = await running_step_limits(
         world.sm, scene.env.settings, tenant_id=world.tenant_id, run_id=run, execution_id=grant
@@ -240,12 +244,15 @@ async def _calls(scene: Scene, run: uuid.UUID) -> dict[str, object]:
     assert limits is not None
     async with world.sm() as session:
         turn = await turn_of_run(session, limits.work, "agent_reader")
-    verdict = step_verdict(world.sm, limits.policy, turn, limits.approved)
-    caller = ByAgent(turn, verdict)
-    reach = await step_server(deps, caller)
-    if isinstance(reach, Refused):
-        return dict.fromkeys(STEP_TOOLS, reach)
-    return {tool: await call(deps, caller, reach, tool, {}, via="use_tool") for tool in STEP_TOOLS}
+    return ByAgent(turn, step_verdict(world.sm, limits.policy, turn, limits.approved))
+
+
+async def _calls(scene: Scene, caller: ByAgent, where: Reach | Refused | str) -> dict[str, object]:
+    """What a call of each tool that the step lists gets, at the connection or by its name."""
+    if isinstance(where, Refused):
+        return dict.fromkeys(STEP_TOOLS, where)
+    deps = scene.deps()
+    return {tool: await call(deps, caller, where, tool, {}, via="use_tool") for tool in STEP_TOOLS}
 
 
 async def _as_published(_: Scene) -> None: ...
@@ -265,6 +272,11 @@ async def _declared_name_denied(scene: Scene) -> None:
 
 async def _pinned(scene: Scene) -> None:
     scene.operator(effects={"records/read_item": "write"})
+
+
+async def _pinned_and_allowed(scene: Scene) -> None:
+    scene.operator(effects={"records/read_item": "write"}, agent_rules=True)
+    await scene.rule("read_item", "allow")
 
 
 async def _key_of_its_own(scene: Scene) -> None:
@@ -341,37 +353,44 @@ def _level(tool: str, level: Any) -> Change:
     return lambda scene: scene.level(tool, level)
 
 
-#: The name the step has for `records`, what was so before publishing, what changed after it, and
-#: what becomes of the step: a right that went ends it, what may come back by itself does not.
-SITUATIONS: dict[str, tuple[str, Change, Change, Literal["starts", "ends", "waits"]]] = {
-    "as published": ("records", _as_published, _as_published, "starts"),
-    "a numbered name": ("records-2", _numbered, _as_published, "starts"),
-    "its numbered name is denied": ("records-2", _numbered, _numbered_denied, "ends"),
-    "its key is denied": ("records-2", _numbered, _declared_name_denied, "ends"),
-    "a key of its own": ("desk", _key_of_its_own, _as_published, "starts"),
-    "denied by its declared name": ("desk", _key_of_its_own, _declared_name_denied, "ends"),
-    "a read pinned by its declared name": ("desk", _key_of_its_own, _pinned, "ends"),
-    "one of two with the name is reached": ("records", _reaches_one, _as_published, "starts"),
-    "another agent has the name": ("records", _others_name, _as_published, "starts"),
-    "nobody reaches it now": ("records", _as_published, _not_reached, "ends"),
-    "paused": ("records", _as_published, _paused, "ends"),
-    "moved away": ("records", _as_published, _moved_away, "ends"),
-    "an ordinary one took the name": ("records", _as_published, _ordinary_took_it, "ends"),
-    "one that moved away had the name": ("records", _as_published, _moved_had_it, "starts"),
-    "the read became a change": ("records", _as_published, _pinned, "ends"),
-    "the read is denied": ("records", _as_published, _rule("read_item", "deny"), "ends"),
-    "the read asks": ("records", _as_published, _rule("read_item", "ask"), "ends"),
-    "the change is denied": ("records", _as_published, _rule("record_result", "deny"), "ends"),
-    "the change asks": ("records", _as_published, _rule("record_result", "ask"), "starts"),
-    "the change has full access": ("records", _as_published, _level("record_result", "full"), "starts"),
-    "the change asks first": ("records", _as_published, _level("record_result", "ask"), "ends"),
-    "the read has no access": ("records", _as_published, _level("read_item", "none"), "ends"),
-    "a deploy": ("records", _as_published, _deploying, "waits"),
-    "a deploy, by another's name": ("records", _as_published, _moving_took_it, "waits"),
-    "being set up": ("records", _as_published, _setting_up, "waits"),
-    "a busy database": ("records", _as_published, _busy, "waits"),
-    "its rules are unread": ("records", _as_published, _rules_unread, "waits"),
-    "its names are unread": ("records", _as_published, _names_unread, "waits"),
+READS, ENDS = "read_item", "record_result"
+BOTH = [READS, ENDS]
+#: The name the step has for `records`, what was so before publishing, what changed after it, the
+#: tools that a call runs then, and what becomes of the step: it gets both or none. A right that
+#: went ends it, what may come back by itself does not.
+SITUATIONS: dict[
+    str, tuple[str, Change, Change, list[str], Literal["starts", "ends", "waits"]]
+] = {
+    "as published": ("records", _as_published, _as_published, BOTH, "starts"),
+    "a numbered name": ("records-2", _numbered, _as_published, BOTH, "starts"),
+    "its numbered name is denied": ("records-2", _numbered, _numbered_denied, [READS], "ends"),
+    "its key is denied": ("records-2", _numbered, _declared_name_denied, [READS], "ends"),
+    "a key of its own": ("desk", _key_of_its_own, _as_published, BOTH, "starts"),
+    "denied by its declared name": ("desk", _key_of_its_own, _declared_name_denied, [READS], "ends"),
+    "a read pinned by its declared name": ("desk", _key_of_its_own, _pinned, [ENDS], "ends"),
+    "one of two with the name is reached": ("records", _reaches_one, _as_published, BOTH, "starts"),
+    "another agent has the name": ("records", _others_name, _as_published, BOTH, "starts"),
+    "nobody reaches it now": ("records", _as_published, _not_reached, [], "ends"),
+    "paused": ("records", _as_published, _paused, [], "ends"),
+    "moved away": ("records", _as_published, _moved_away, [], "ends"),
+    "an ordinary one took the name": ("records", _as_published, _ordinary_took_it, [], "ends"),
+    "one that moved away had the name": ("records", _as_published, _moved_had_it, BOTH, "starts"),
+    "the read became a change": ("records", _as_published, _pinned, [ENDS], "ends"),
+    "one that the agent may always use": ("records", _as_published, _pinned_and_allowed, [ENDS], "ends"),
+    "the same by its declared name": ("desk", _key_of_its_own, _pinned_and_allowed, [ENDS], "ends"),
+    "the read is denied": ("records", _as_published, _rule("read_item", "deny"), [ENDS], "ends"),
+    "the read asks": ("records", _as_published, _rule("read_item", "ask"), [ENDS], "ends"),
+    "the change is denied": ("records", _as_published, _rule("record_result", "deny"), [READS], "ends"),
+    "the change asks": ("records", _as_published, _rule("record_result", "ask"), BOTH, "starts"),
+    "the change has full access": ("records", _as_published, _level("record_result", "full"), BOTH, "starts"),
+    "the change asks first": ("records", _as_published, _level("record_result", "ask"), [READS], "ends"),
+    "the read has no access": ("records", _as_published, _level("read_item", "none"), [ENDS], "ends"),
+    "a deploy": ("records", _as_published, _deploying, [], "waits"),
+    "a deploy, by another's name": ("records", _as_published, _moving_took_it, [], "waits"),
+    "being set up": ("records", _as_published, _setting_up, [], "waits"),
+    "a busy database": ("records", _as_published, _busy, [], "waits"),
+    "its rules are unread": ("records", _as_published, _rules_unread, [], "waits"),
+    "its names are unread": ("records", _as_published, _names_unread, [], "waits"),
 }  # fmt: skip
 
 
@@ -381,19 +400,22 @@ async def test_a_step_starts_with_what_its_calls_may_do(
 ) -> None:
     """The step starts only with all it lists, and then its session's terms, its tools and its brief
     name exactly the tools that a call runs, on the one server that it means. Else no model runs."""
-    name, before, after, becomes = SITUATIONS[situation]
+    name, before, after, runs_now, becomes = SITUATIONS[situation]
     scene = await _scene(db_session)
     await before(scene)
     run, claimed = await _start(scene, name)
     await after(scene)
     lane = Lane(scene.world, [idle, idle])
     with scene.busy():
-        answers = await _calls(scene, run)
-        ran = [tool for tool, answer in answers.items() if isinstance(answer, dict)]
-        assert scene.asked == [f"records/{tool}" for tool in ran], "no other server was dialled"
+        caller = await _caller(scene, run)
+        reach = await step_server(scene.deps(), caller)
+        answers = [await _calls(scene, caller, where) for where in (reach, name)]
+        for answer in answers:
+            assert [tool for tool, said in answer.items() if isinstance(said, dict)] == runs_now
+        sent = [f"records/{tool}" for tool in runs_now]
+        assert scene.asked == [*sent, *sent], "and no other server was dialled"
         item = await scene.execute(run, claimed, lane)
     if becomes == "starts":
-        assert ran == ["read_item", "record_result"]
         turn = lane.steps[0]
         assert turn.session_terms is not None
         assert turn.session_terms.tools == {f"{name}/read_item", f"{name}/record_result"}
@@ -402,13 +424,12 @@ async def test_a_step_starts_with_what_its_calls_may_do(
             f"{t.server}/{t.tool}" for t in turn.tools.tool_allowlist
         } == turn.session_terms.tools
         assert lane.messages[0].startswith("<workflow_step "), "no line on connections before it"
-        assert scene.looked_up == 1, "the gate is asked once, and that line is not looked for"
+        assert scene.looked_up == 0, "admission said which agent, and that line is not looked for"
         assert "only these tools: read_item, record_result. This step" in lane.messages[0]
         assert "one of these finishes it: record_result.\n" in lane.messages[0]
         return
     assert lane.sessions == [] and lane.messages == [], "no model runs"
-    assert ran != ["read_item", "record_result"]
-    refused = [answer for answer in answers.values() if isinstance(answer, Refused)]
+    refused = [answer for answer in answers[0].values() if isinstance(answer, Refused)]
     assert any(answer.again for answer in refused) is (becomes == "waits")
     if becomes == "ends":
         assert (item.status, item.error_message) == ("failed", GONE)
@@ -428,10 +449,15 @@ async def test_a_step_starts_with_what_its_calls_may_do(
 async def test_a_step_waits_until_it_is_known_who_reads_it(
     db_session: AsyncSession, of: str, busy: bool
 ) -> None:
-    """The room that it works in, or the Spaces of the person it runs as, could not be read. What
-    was read and shuts the server ends the step."""
+    """The room that it works in, or the Spaces of the person it runs as, could not be read, at the
+    first look or only at the second. What was read and shuts the server ends the step."""
     scene = await _scene(db_session)
     run, claimed = await _start(scene, "records", **({"at": "111"} if of == "its place" else {}))
+    caller = await _caller(scene, run)
+    alone = replace(caller.turn.place, kind="dm", room_id=None)
+    found = ByAgent(replace(caller.turn, place=alone), caller.verdict)
+    reach = await step_server(scene.deps(), found)
+    assert isinstance(reach, Reach)
     if of == "its person":
         await named_space(scene.world.sm, scene.world.tenant_id, "north")
         north = {"member_roles": ["710000000000000001"], "mcp_servers": ["records"]}
@@ -442,7 +468,11 @@ async def test_a_step_waits_until_it_is_known_who_reads_it(
     scene.down = "statement_timeout" if busy else ""
     lane = Lane(scene.world, [idle])
     with scene.busy():
+        tools, why = await step_let_through(scene.deps(), caller, reach)
+        named = await call(scene.deps(), caller, "records", "read_item", {}, via="use_tool")
         item = await scene.execute(run, claimed, lane)
+    assert (tools, why is not None and why.again) == ([], busy), "found before, and gone now"
+    assert isinstance(named, Refused) and named.again is busy, "by its name too"
     assert (item.status, item.error_message) == (("ready", UNREAD) if busy else ("failed", GONE))
     assert lane.messages == []
 
@@ -468,6 +498,42 @@ async def test_publishing_asks_the_operator_by_every_name_of_a_server(
     spec["nodes"]["a"]["do"]["instructions"] = "changed"
     found = await service.validate(scene.env, scene.world.workflow_id, spec)
     assert sorted(each.code for each in found.errors) == ["contained_tool", "data_tool"]
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_only_a_change_that_publishing_approved_runs(
+    db_session: AsyncSession, approved: bool
+) -> None:
+    """Full access for everyone and an agent's stored yes approve nothing."""
+    scene = await _scene(db_session)
+    run, _ = await _start(scene, "records")
+    await _level(ENDS, "full")(scene)
+    await _rule(ENDS, "allow")(scene)
+    turn = (await _caller(scene, run)).turn
+    yes = {"records/record_result"} if approved else frozenset[str]()
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    verdict = step_verdict(scene.world.sm, policy, turn, yes)
+    reach = await step_server(scene.deps(), ByAgent(turn, verdict))
+    assert isinstance(reach, Reach)
+    offered = Offered(ENDS, "", {}, "write", "full")
+    assert await verdict(reach, offered, {}) == ("alone" if approved else "deny")
+    await call(scene.deps(), ByAgent(turn, verdict), reach, ENDS, {}, via="use_tool")
+    assert scene.asked == (["records/record_result"] if approved else [])
+
+
+@pytest.mark.parametrize(("agent", "status"), [("reader", "running"), ("writer", "failed")])
+async def test_the_agent_that_admission_gives_is_the_one_asked_about(
+    db_session: AsyncSession, agent: str, status: str
+) -> None:
+    """Its rules decide, whichever agent has the name by now: that one's session is opened."""
+    scene = await _scene(db_session)
+    run, claimed = await _start(scene, "records")
+    await scene.rule("read_item", "deny", agent="writer")
+    lane = Lane(scene.world, [idle])
+    item = await scene.execute(run, claimed, lane, agent=agent)
+    assert (len(lane.messages), item.error_message == GONE) == (
+        (1, False) if status == "running" else (0, True)
+    )
 
 
 async def test_a_step_whose_change_became_a_read_does_not_start(db_session: AsyncSession) -> None:

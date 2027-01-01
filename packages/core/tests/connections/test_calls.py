@@ -809,6 +809,31 @@ async def test_an_admins_level_holds_for_a_running_steps_tool(
     assert records.asked == ([tool] if runs else [])
 
 
+@pytest.mark.parametrize("by", ["target", "name"])
+@pytest.mark.parametrize("taken", ["the tool", "the connection"])
+async def test_a_steps_call_is_decided_again_after_the_last_wait(
+    scene: Scene, taken: str, by: str
+) -> None:
+    """While its connection opened, an admin took the right away."""
+    await scene.build()
+    await scene.for_agent()
+    records = Records(scene)
+    exact, step = await records.reach(), records.closed("docs/read_item", "docs/finish")
+
+    async def take() -> None:
+        async with scene.sessions.begin() as session:
+            ids = {"tenant_id": scene.conn.tenant_id, "connection_id": scene.conn.id}
+            if taken == "the connection":
+                await store.set_paused(session, **ids, paused=True, by=None)
+                return
+            await review.note_listing(session, scene.conn, [{"name": "finish"}])
+            await store.set_level(session, **ids, name="finish", level="none")
+
+    where = exact if by == "target" else "docs"
+    found = await call(records.deps, step, where, "finish", {}, via="use_tool", sending=take)
+    assert isinstance(found, Refused) and records.asked == [], found
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack"])
 async def test_a_closed_step_has_nothing_on_an_ordinary_connection(
     scene: Scene, platform: str

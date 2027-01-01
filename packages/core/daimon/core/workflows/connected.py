@@ -153,7 +153,7 @@ async def step_server(deps: CallDeps, caller: ByAgent) -> Reach | Refused:
     found = use.find(next(iter(turn.step_tools), "").partition("/")[0])
     if isinstance(found, Reach):
         return found
-    return replace(found, again=use.room.kind == "unreadable" or use.spaces_unread)
+    return replace(found, again=use.unread)
 
 
 async def tools_now(

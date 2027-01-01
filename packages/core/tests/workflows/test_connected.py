@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -43,6 +44,8 @@ from daimon.testing.shared_connections import (
 )
 from daimon.testing.workflows import NOW, World, make_world
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_agent_step import Lane, completes
@@ -109,6 +112,35 @@ async def test_an_action_calls_a_connection_of_its_person_and_it_is_recorded(
     assert docs.server.calls == [("post", {"text": "hi"})]
     assert docs.server.keys == {"Bearer shared-key"}, "with the connection's own key"
     assert await docs.records() == [("docs/post", "ran")]
+
+
+async def test_an_action_whose_connections_could_not_be_read_is_tried_again(
+    db_session: AsyncSession,
+) -> None:
+    """Nothing was sent the first time, so a change may be tried again too."""
+    node = _action("docs/post", {"text": "hi"})["a"] | {"retry": {"attempts": 2}}
+    world, docs, tools = await _scene(db_session, {"a": node}, changes="full")
+    run, busy = await world.run(), [True]
+
+    def refuse(_conn: Any, _cursor: Any, statement: str, *_: object) -> None:
+        if "connection_moves.agent_id = " in statement and busy:
+            busy.clear()
+            raise OperationalError(statement, None, Exception("busy"))
+
+    async def act(now: datetime) -> tuple[str, int]:
+        action = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: now)
+        claimed = await world.claim(run.id, "a", now)
+        await runs.execute(world.sm, world.settings, {"action": action}, claimed, clock=lambda: now)
+        return (await world.steps(run.id))["a"].status, len(docs.server.calls)
+
+    connection = world.sm.kw["bind"].sync_connection
+    event.listen(connection, "before_cursor_execute", refuse)
+    try:
+        assert await act(NOW) == ("ready", 0)
+        assert busy == [], "the look-up failed"
+        assert await act(NOW + timedelta(minutes=5)) == ("succeeded", 1)
+    finally:
+        event.remove(connection, "before_cursor_execute", refuse)
 
 
 @pytest.mark.parametrize("rule", [None, "deny"])

@@ -36,6 +36,7 @@ from daimon.core.connections.agent_use import (
     LIVE_STEP,
     PRIVATE_ONLY,
     SPACES_UNREAD,
+    UNCHECKED,
     AgentTurn,
     AgentUse,
     agent_use,
@@ -572,7 +573,7 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
         return mine
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
     if isinstance(use, Refused):
-        raise Stop("not_here", use.text)
+        raise Stop("not_here", use.text, again=use.again)
     if caller.private:
         use = private_use(
             use, attached_reads(deps.settings, proven_private_run=caller.turn.place.private_run)
@@ -582,7 +583,8 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
         found = await find_here(sessions, caller.turn, use, key)
     if isinstance(found, Refused):
         waits = isinstance(use.named(key), Reach)
-        raise Stop("needs_yes" if waits else "not_here", found.text)
+        again = use.unread and not waits
+        raise Stop("needs_yes" if waits else "not_here", found.text, again=again)
     return found
 
 
@@ -601,7 +603,7 @@ async def find_here(
 async def _same_target(deps: CallDeps, caller: Caller, target: Reach) -> Reach:
     """Recheck a resolved target without looking up its name or switching destinations."""
     row = target.connection
-    sessions, now = deps.upstream.sessions, deps.upstream.clock()
+    sessions, now, unread = deps.upstream.sessions, deps.upstream.clock(), False
     if isinstance(caller, Person):
         candidates = (await reached(sessions, caller, now=now)).reaches
     else:
@@ -612,19 +614,20 @@ async def _same_target(deps: CallDeps, caller: Caller, target: Reach) -> Reach:
             use = private_use(
                 use, attached_reads(deps.settings, proven_private_run=caller.turn.place.private_run)
             )
-        candidates = (*use.usable, *use.by_name)
-    return let_in(
-        next(
-            (
-                reach
-                for reach in candidates
-                if (reach.connection.id, reach.connection.url, reach.connection.signed_server)
-                == (row.id, row.url, row.signed_server)
-                and not reach.needs_yes
-            ),
-            None,
-        )
+        candidates, unread = (*use.usable, *use.by_name), use.unread
+    found = next(
+        (
+            reach
+            for reach in candidates
+            if (reach.connection.id, reach.connection.url, reach.connection.signed_server)
+            == (row.id, row.url, row.signed_server)
+            and not reach.needs_yes
+        ),
+        None,
     )
+    if found is None and unread:
+        raise Stop("not_here", UNCHECKED, again=True)
+    return let_in(found)
 
 
 async def _note_run(sessions: Sessions, turn: AgentTurn, waits: Reach | None, wanted: str) -> None:
@@ -1016,23 +1019,25 @@ async def call(
     ends the use with nothing sent or recorded.
 
     An exact `Reach` only reads, for every caller but one: a contained step that runs, which may
-    end with a tool of its own list (`_steps_own`)."""
+    end with a tool of its own list (`_steps_own`). Its call, by name too, is decided again after
+    the last wait, as an exact one is."""
 
     if (via == "direct") is isinstance(caller, ByAgent) and via not in ("use_tool", "make_change"):
         raise ValueError("an agent calls with use_tool or make_change, a coding tool by name")
 
     async def work(reach: Reach) -> Result:
-        conn = reach.connection
-        exact = isinstance(connection_key, Reach)
+        target, closed = connection_key, _steps_own(deps, caller, reach) is not None
+        if closed and not isinstance(target, Reach):
+            target = reach
         listed, as_called = None, via
-        if exact and _steps_own(deps, caller, reach) is None:
+        if isinstance(target, Reach) and not closed:
             listed, as_called = await _listed(deps, caller, reach, patient=True), "read"
         standing = await _ready(
             deps, caller, reach, tool, as_called, arguments=arguments, listed=listed
         )
-        if isinstance(connection_key, Reach):
-            reach = await _same_target(deps, caller, connection_key)
-            conn = reach.connection
+        if isinstance(target, Reach):
+            reach = await _same_target(deps, caller, target)
+        conn = reach.connection
         sent = False
         limits = AGENT_LIMITS if isinstance(caller, ByAgent) else INTERACTIVE_LIMITS
         try:
@@ -1050,8 +1055,8 @@ async def call(
                     raise unreached(opened)
                 if sending is not None:
                     await sending()
-                if isinstance(connection_key, Reach):
-                    current = await _same_target(deps, caller, connection_key)
+                if isinstance(target, Reach):
+                    current = await _same_target(deps, caller, target)
                     await _ready(
                         deps, caller, current, tool, as_called, arguments=arguments, listed=listed
                     )

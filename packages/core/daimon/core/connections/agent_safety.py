@@ -186,10 +186,10 @@ def step_verdict(
     sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn, approved: Collection[str]
 ) -> Verdict:
     """Tool safety for a contained step's own tools. Nobody is there to ask, and publishing answered
-    once for the changes it `approved`: a rule that asks stops a read and not those. What refuses
-    wins over that yes, and the operator's lists count with tool safety off too, and under the
-    name the server is declared by, as publishing reads them. A rule that cannot be read is no
-    answer: a later try may have one."""
+    once for the changes it `approved`: a rule that asks stops a read and not those, and no other
+    change runs. What refuses wins over that yes, and the operator's lists count with tool safety
+    off too, and under the name the server is declared by, as publishing reads them. The agent's
+    rules only refuse. One that cannot be read is no answer: a later try may have one."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         call = ToolCall(
@@ -199,7 +199,8 @@ def step_verdict(
             input=dict(arguments),
         )
         yes = not tool.reads and f"{reach.handle}/{tool.name}" in approved
-        mine = {"enabled": True, "unattended_writes": ("*",) if yes else ()}
+        writes = ("*",) if yes else ()
+        mine = {"enabled": True, "agent_rules": False, "unattended_writes": writes}
         found, unread = await _each(
             sessions, policy.model_copy(update=mine), turn, reach, call, tool.reads,
             declared=reach.connection.signed_server,
@@ -208,7 +209,8 @@ def step_verdict(
             raise Stop("rule_denied", UNCHECKED, again=True)
         if yes and all(e.outcome == "allow" or e.reason == "agent_rule_ask" for e in found):
             return "alone"
-        return "allow" if all(each.outcome == "allow" for each in found) else "deny"
+        runs = tool.reads and all(each.outcome == "allow" for each in found)
+        return "allow" if runs else "deny"
 
     return verdict
 

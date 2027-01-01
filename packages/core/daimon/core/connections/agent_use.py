@@ -581,6 +581,12 @@ class AgentUse:
         return Refused(f"{WAITING.format(names=found.handle)} {self.how}")
 
     @property
+    def unread(self) -> bool:
+        """Whether what the room or the person's Spaces open could not be read, so that a
+        connection which is not here may be here later."""
+        return self.room.kind == "unreadable" or self.spaces_unread
+
+    @property
     def missing(self) -> str:
         """The answer to a name that opens nothing here: the same for a connection hidden here and
         for one that does not exist."""
