@@ -30,7 +30,7 @@ from daimon.core.contained_run import (
     RunIdentity,
     verified_grant,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     CONTAINED_CLAIM,
@@ -369,7 +369,7 @@ async def test_mint_agent_mcp_token_claim_set_is_exactly_sub_agent_id_jti_exp(
 async def test_mint_agent_mcp_token_marks_only_an_issued_workflow_execution(
     db_session: AsyncSession,
 ) -> None:
-    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.execution_grant import WorkflowExecution
 
     tenant_id, account_id = await _seed_tenant_and_account(db_session)
     secret = b"a" * 32
@@ -1635,13 +1635,10 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
         other_row, signed({**other, start_kind: False}), now=now, chat_execution=True
     )
 
-    from daimon.core.lead_intake_execution import (
-        current_intake_execution,
-        current_routine_start_private,
-    )
+    from daimon.core.execution_grant import current_execution, current_routine_start_private
 
     for private in (False, True):
-        fire_token = current_intake_execution.set(fire)
+        fire_token = current_execution.set(fire)
         kind_token = current_routine_start_private.set(private)
         try:
             provider = await mint(surface="provider_turn", routine_fire=fire)
@@ -1651,7 +1648,7 @@ async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
             )  # fmt: skip
         finally:
             current_routine_start_private.reset(kind_token)
-            current_intake_execution.reset(fire_token)
+            current_execution.reset(fire_token)
         vault = pyjwt.decode(vault_token, secret, algorithms=["HS256"], options=_NO_EXP)
         assert provider[start_kind] is private
         assert vault[start_kind] is private

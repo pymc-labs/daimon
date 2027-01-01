@@ -13,13 +13,13 @@ from typing import Final
 
 import structlog
 from daimon.core.config import Settings
+from daimon.core.execution_grant import WorkflowExecution, current_execution
 from daimon.core.fire.failure import record_fire_error, report_failure
 from daimon.core.fire.run import Dispatch, UnconfirmedWrite
 from daimon.core.fire.run import fire as fire_guarded
 from daimon.core.fire.store import SLOT_GIVEN_BACK, Fence, FireResult, FireStatus
 from daimon.core.fire.subject import routine_subject
 from daimon.core.ids import generate_request_id
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.routine_delivery import (
@@ -30,13 +30,13 @@ from daimon.core.routine_delivery import (
 from daimon.core.routine_owner_notice import problem_of, problem_reason
 from daimon.core.routine_sandbox import RoutineSandbox, routine_sandbox
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.lead_intake import (
+from daimon.core.stores.execution_grants import (
     RevisionReader,
     bind_routine_execution,
-    configured_routines,
     retire_routine_execution,
     routine_execution,
 )
+from daimon.core.stores.lead_intake import configured_routines
 from daimon.core.stores.routines import (
     INTERRUPTED_ERROR,
     advance_stale,
@@ -330,7 +330,7 @@ class RoutineFireStore:
 
     def execution_id(self) -> uuid.UUID | None:
         """The turn store is constructed inside the dispatcher's execution binding."""
-        execution = current_intake_execution.get()
+        execution = current_execution.get()
         if (
             execution is None
             or isinstance(execution, WorkflowExecution)

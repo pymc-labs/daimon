@@ -397,7 +397,7 @@ async def live_execution(fleet):
 
 
 async def assert_retired(fleet, execution):
-    from daimon.core.stores.lead_intake import execution_is_active, fire_revision
+    from daimon.core.stores.execution_grants import execution_is_active, fire_revision
 
     identity, revision = execution
     assert revision is not None
@@ -2440,7 +2440,7 @@ async def test_outcome_retires_before_settlement(fleet, case):
 
 @pytest.mark.parametrize("case", ["bind", "cleanup", "cancel"])
 async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypatch, case):
-    from daimon.core.stores import lead_intake
+    from daimon.core.stores import execution_grants
 
     primary = ValueError("controlled grant INSERT failure")
     secondary = RuntimeError("controlled grant DELETE failure")
@@ -2460,12 +2460,12 @@ async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypat
         raise secondary
 
     async def execute():
-        async with lead_intake.routine_execution(
+        async with execution_grants.routine_execution(
             unavailable, fleet.tenant_id, fleet.routine.id, lifetime_s=60, started_private=False
         ):
             assert case == "cleanup"
 
-    monkeypatch.setattr(lead_intake, "bind_routine_execution", bind)
+    monkeypatch.setattr(execution_grants, "bind_routine_execution", bind)
     with (
         capture_logs() as logs,
         pytest.raises((ValueError, RuntimeError, asyncio.CancelledError)) as caught,
@@ -2841,8 +2841,8 @@ async def test_first_interruption_write_preserves_a_winner(fleet, monkeypatch, c
 
 
 async def test_shutdown_retires_only_the_interrupted_execution(fleet):
-    from daimon.core.lead_intake_execution import current_intake_execution
-    from daimon.core.stores.lead_intake import execution_is_active, routine_execution
+    from daimon.core.execution_grant import current_execution
+    from daimon.core.stores.execution_grants import execution_is_active, routine_execution
 
     fleet.world.send_faults.append("accept_hang")
     await fleet.tick(NOW)
@@ -2852,7 +2852,7 @@ async def test_shutdown_retires_only_the_interrupted_execution(fleet):
     async with routine_execution(
         sm, fleet.tenant_id, fleet.routine.id, lifetime_s=60, started_private=False
     ):
-        peer = current_intake_execution.get()
+        peer = current_execution.get()
         assert peer is not None and peer[1] != execution[0]
         await fleet.interrupt("cancel")
         await assert_retired(fleet, execution)
@@ -2873,7 +2873,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
     observed = []
 
     def began(session, flush_context, instances):
-        if any(type(row).__name__ == "LeadIntakeExecution" for row in session.new):
+        if any(type(row).__name__ == "ExecutionGrant" for row in session.new):
             inserted.add(id(session))
 
     async def leave(transaction, *args):

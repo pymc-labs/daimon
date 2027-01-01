@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.connections import chat_cards
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.execution_grant import lane_grant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.purge import purge_account
 from daimon.core.stores import connection_approvals

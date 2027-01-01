@@ -690,7 +690,7 @@ async def test_a_room_routine_calls_its_packs_beside_a_data_server_it_does_not_m
     from daimon.core.call_place import CallPlace
     from daimon.core.headless_runner import run_turn
     from daimon.core.mcp_identity import RELAY_CLAIM, parse_relay_claim, routine_destination_key
-    from daimon.core.stores.lead_intake import bind_routine_execution
+    from daimon.core.stores.execution_grants import bind_routine_execution
     from daimon.core.tool_safety import OPEN_TOOL_SAFETY
     from mux.testing.drivers.anthropic.ma import NotHandled, sse_response
 

@@ -32,7 +32,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.own_tools import RETRY_HINT
-from daimon.core.stores.lead_intake import execution_is_active
+from daimon.core.stores.execution_grants import execution_is_active
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 

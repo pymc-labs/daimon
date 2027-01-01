@@ -82,12 +82,9 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
 from daimon.core.errors import TurnError
+from daimon.core.execution_grant import current_execution
 from daimon.core.github_app_session import AppSessionAccess, AppToken
-from daimon.core.lead_intake_execution import (
-    DECIDE_STEP_TOOLS,
-    DECIDE_TOOL,
-    current_intake_execution,
-)
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, DECIDE_TOOL
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.stores.domain import FeatureTarget
@@ -2860,7 +2857,7 @@ async def test_routine_relay_claim_names_the_fire_for_each_identity_server(
 
     monkeypatch.setattr("daimon.core.headless_runner.create_session", capture)
     routine_id, execution = uuid.uuid4(), uuid.uuid4()
-    fire = current_intake_execution.set((routine_id, execution))
+    fire = current_execution.set((routine_id, execution))
     try:
         with pytest.raises(_Stop):
             await run_turn(
@@ -2876,7 +2873,7 @@ async def test_routine_relay_claim_names_the_fire_for_each_identity_server(
                 tool_safety=OPEN_TOOL_SAFETY,
             )
     finally:
-        current_intake_execution.reset(fire)
+        current_execution.reset(fire)
     assert seen["relay_routine_id"] == routine_id
     assert seen["relay_owner"] == "42"
     assert seen["relay_destination"] == "channel:9:"

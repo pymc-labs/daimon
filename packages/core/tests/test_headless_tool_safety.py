@@ -269,7 +269,7 @@ async def test_a_routine_run_switches_read_window_on_in_its_own_session(
 ) -> None:
     """Managed Agents shows a model only the names its session's toolset enables, so the
     server listing the tool is not enough for an agent with a chosen tool list."""
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.turn_hold import TurnHold
 
     sends: list[dict[str, Any]] = []
@@ -283,9 +283,7 @@ async def test_a_routine_run_switches_read_window_on_in_its_own_session(
         agent_servers=[_DAIMON, {"name": "linear", "type": "url", "url": "https://l.example/mcp"}],
     )
     routine_id = uuid.uuid4()
-    marked = current_intake_execution.set(
-        (routine_id, uuid.uuid4()) if fire.get("marked", True) else None
-    )
+    marked = current_execution.set((routine_id, uuid.uuid4()) if fire.get("marked", True) else None)
     try:
         await _run_turn(
             anthropic=build_fake_anthropic(router.dispatch),
@@ -299,7 +297,7 @@ async def test_a_routine_run_switches_read_window_on_in_its_own_session(
             mcp_settings=McpSettings(public_url=HttpUrl(_PUBLIC_URL)),
         )
     finally:
-        current_intake_execution.reset(marked)
+        current_execution.reset(marked)
 
     turn_io_used.assert_ran()
     [sent] = updates[0]["agent"]["tools"]

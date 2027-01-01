@@ -45,6 +45,8 @@ from daimon.adapters.mcp.tools.discord._visibility import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.discord_rest import classify_discord_member_404
+from daimon.core.errors import FailedForNow
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.lead_intake import (
     LEGAL_KIND_RULE,
     HeldKind,
@@ -71,12 +73,10 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
     FIXED_SENTENCES,
     REFUSED_OTHERWISE,
-    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
@@ -99,7 +99,8 @@ from daimon.core.membership import Membership
 from daimon.core.permissions import home_of
 from daimon.core.stores.accounts import account_exists
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.lead_intake import IntakeStore, StepNotEnded, execution_is_active
+from daimon.core.stores.execution_grants import execution_is_active
+from daimon.core.stores.lead_intake import IntakeStore, StepNotEnded
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.workflows import step_tools

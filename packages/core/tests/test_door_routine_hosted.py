@@ -16,7 +16,7 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import relay_turn, run_credential
 from daimon.adapters.mcp.provider_signing import SignedRefused
 from daimon.core import door_decision, door_routine
-from daimon.core._models import LeadIntakeExecution, Routine
+from daimon.core._models import ExecutionGrant, Routine
 from daimon.core.caller import dm_routine_run
 from daimon.core.caller_proof import (
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
@@ -308,8 +308,8 @@ async def test_each_row_of_the_next_call_table_at_the_door(
         elif change == "fire_ended":
             assert credential.routine_execution is not None
             await db.execute(
-                update(LeadIntakeExecution)
-                .where(LeadIntakeExecution.id == credential.routine_execution[1])
+                update(ExecutionGrant)
+                .where(ExecutionGrant.id == credential.routine_execution[1])
                 .values(expires_at=setup.clock.now())
             )
     if opens:

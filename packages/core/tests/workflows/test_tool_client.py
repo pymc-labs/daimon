@@ -321,7 +321,7 @@ async def test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential(
 ) -> None:
     from contextlib import nullcontext
 
-    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.execution_grant import WorkflowExecution
     from pydantic import SecretStr
 
     minted: dict[str, Any] = {}

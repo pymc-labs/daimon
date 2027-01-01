@@ -18,7 +18,7 @@ from daimon.core import routine_service
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.routine_owner_notice import RoutineProblem
 from daimon.core.routines import has_private_output
-from daimon.core.stores.lead_intake import execution_is_active
+from daimon.core.stores.execution_grants import execution_is_active
 from daimon.core.stores.routines import get_routine
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError

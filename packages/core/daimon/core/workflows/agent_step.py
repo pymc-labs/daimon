@@ -37,9 +37,9 @@ from daimon.core.connections.turn_line import connections_line
 from daimon.core.content_free_logs import marked
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
+from daimon.core.execution_grant import lane_grant
 from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
-from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.mux_backend import resource_scope
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names

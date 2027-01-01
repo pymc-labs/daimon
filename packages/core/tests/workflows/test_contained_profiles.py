@@ -14,7 +14,8 @@ from typing import Any, cast
 import pytest
 import yaml
 from daimon.core._models import Workflow
-from daimon.core.lead_intake_execution import lane_grant, research_item
+from daimon.core.execution_grant import lane_grant
+from daimon.core.lead_intake_execution import research_item
 from daimon.core.lead_intake_workflow import decide_step_problems, research_step_problems
 from daimon.core.stores import accounts, tenants, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests

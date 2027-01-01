@@ -106,6 +106,7 @@ from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.signed_evidence import certified_platform_admin
 from daimon.core.stores.direct_messages import DirectMessageRow
 from daimon.core.stores.domain import RoutineRow, TurnOriginRow
+from daimon.core.stores.execution_grants import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.file_grants import (
     Attempt,
     Conversation,
@@ -114,7 +115,6 @@ from daimon.core.stores.file_grants import (
     end_for_member,
 )
 from daimon.core.stores.identity import find_platform_principal
-from daimon.core.stores.lead_intake import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.mcp_tokens import read_locked_door_token
 from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine

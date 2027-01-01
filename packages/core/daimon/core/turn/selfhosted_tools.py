@@ -47,8 +47,8 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.execution_grant import WorkflowExecution
     from daimon.core.features.session_identity import SessionIdentity
-    from daimon.core.lead_intake_execution import WorkflowExecution
     from daimon.core.turn_hold import TurnHold
 
 DAIMON_MCP_SERVER = "daimon-mcp"

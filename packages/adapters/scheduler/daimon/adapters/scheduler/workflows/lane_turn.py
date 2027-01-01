@@ -58,8 +58,8 @@ from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spend_gate import spend_person_of_account
 from daimon.core.stores import identity, tenants, workflow_runs, workflows
 from daimon.core.stores.domain import SandboxPin, pin_json
+from daimon.core.stores.execution_grants import workflow_execution
 from daimon.core.stores.file_uploads import workflow_output_title
-from daimon.core.stores.lead_intake import workflow_execution
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import Admission, AdmissionDenied

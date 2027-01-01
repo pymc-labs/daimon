@@ -16,11 +16,7 @@ import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.connector_relay import relay_url as connector_url
-from daimon.core.lead_intake_execution import (
-    WorkflowExecution,
-    current_intake_execution,
-    execution_metadata,
-)
+from daimon.core.execution_grant import WorkflowExecution, current_execution, execution_metadata
 from daimon.core.mcp_auth import ISOLATED_CLAIM, mint_chat_mcp_token
 from daimon.core.mcp_hold import (
     HOLD_CLAIM,
@@ -46,7 +42,7 @@ from daimon.core.session_seal import (
     format_seal_ids,
     parse_seal_claim,
 )
-from daimon.core.stores.lead_intake import routine_execution
+from daimon.core.stores.execution_grants import routine_execution
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_hold import TurnHold
@@ -558,7 +554,7 @@ async def test_a_routine_start_kind_survives_vault_restore_outside_its_fire(
         lifetime_s=3600,
         started_private=bool(started_private),
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         async with db_session_factory() as db, db.begin():
             payload = await chat_mcp_credential(
@@ -612,7 +608,7 @@ async def test_a_vault_refresh_checks_the_routine_kind_its_caller_started_with(
     async with routine_execution(
         db_session_factory, tenant.id, routine.id, lifetime_s=3600, started_private=True
     ):
-        grant = current_intake_execution.get()
+        grant = current_execution.get()
         assert grant is not None
         async with db_session_factory() as db, db.begin():
             payload = await chat_mcp_credential(

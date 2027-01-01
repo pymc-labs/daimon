@@ -18,7 +18,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.discord_membership import DiscordRestMembershipResolver
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_operator_mcp_token
 from daimon.core.membership import Membership
 from daimon.core.operator_tokens import OperatorScope

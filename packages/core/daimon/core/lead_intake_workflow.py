@@ -24,6 +24,8 @@ from daimon.core.authz import AgentRef, Place
 from daimon.core.config import Settings
 from daimon.core.delivery import CREATOR_ACCESS_UNAVAILABLE
 from daimon.core.discord_membership import DiscordRestMembershipResolver, discord_client
+from daimon.core.errors import FailedForNow
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.lead_intake import IntakeConfig, authorize_intake_actor
 from daimon.core.lead_intake_access import (
     LeadReadDenied,
@@ -40,7 +42,6 @@ from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
     RESEARCH_STEP_TOOLS,
     RESEARCH_SUBJECT_TOOL,
-    WorkflowExecution,
     research_item,
 )
 from daimon.core.lead_intake_ports import HttpIntakePorts
@@ -48,7 +49,6 @@ from daimon.core.lead_intake_service import (
     RESEARCH_PAGE,
     RESEARCH_PAGES,
     AuthorizeRead,
-    FailedForNow,
     IntakeAccess,
     IntakeService,
 )
@@ -57,8 +57,9 @@ from daimon.core.permissions import home_of
 from daimon.core.routine_hold import workflow_delivery_gate
 from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.execution_grants import workflow_execution_is_active
 from daimon.core.stores.identity import platform_external_ids
-from daimon.core.stores.lead_intake import IntakeStore, workflow_execution_is_active
+from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.workflows import step_tools
 from daimon.core.workflows.action_step import DEFAULT_TIMEOUT_S, ToolFailed, action_time_limit
 from daimon.core.workflows.delivery import place_refusal, speaker_refusal

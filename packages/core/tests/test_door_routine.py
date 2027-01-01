@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from daimon.core import door_private
-from daimon.core._models import LeadIntakeExecution, PlatformPrincipal, Routine
+from daimon.core._models import ExecutionGrant, PlatformPrincipal, Routine
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
 from daimon.core.caller import SessionTurn
 from daimon.core.caller_proof import (
@@ -39,8 +39,8 @@ from daimon.core.private_job_words import SHARED_JOB_HINT
 from daimon.core.routine_approval import proven_private_run, revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.execution_grants import read_routine_execution, record_tools_digest
 from daimon.core.stores.external_ids import unlink
-from daimon.core.stores.lead_intake import read_routine_execution, record_tools_digest
 from daimon.core.stores.routines import (
     PrivateRequester,
     create_routine,
@@ -357,7 +357,7 @@ async def _evidence(
         )
         revision = await revision_now(writer, routine)
         writer.add(
-            LeadIntakeExecution(
+            ExecutionGrant(
                 tenant_id=room.tenant_id,
                 id=execution_id,
                 routine_id=execution_routine_id,
@@ -964,8 +964,8 @@ async def test_private_run_read_signing(read_setup, monkeypatch, tool, case, exp
             claim = credential.routine_execution
             assert claim is not None
             await db.execute(
-                update(LeadIntakeExecution)
-                .where(LeadIntakeExecution.id == claim[1])
+                update(ExecutionGrant)
+                .where(ExecutionGrant.id == claim[1])
                 .values(routine_revision=await revision_now(db, changed))
             )
             assert await proven_private_run(

@@ -22,16 +22,12 @@ from daimon.adapters.scheduler.workflows import (
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_backend import channel_ref
+from daimon.core.execution_grant import WorkflowExecution, current_execution, lane_grant
 from daimon.core.fire import admit, run
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.store import FireStore
 from daimon.core.fire.subject import routine_subject
 from daimon.core.headless_runner import LaneFiles, StepTurn
-from daimon.core.lead_intake_execution import (
-    WorkflowExecution,
-    current_intake_execution,
-    lane_grant,
-)
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.models_catalog import priced_claude_ids
@@ -617,14 +613,14 @@ async def _provider_step(
     sessions: list[str] = []
 
     async def admit_turn(_deps: object, row: Any, **kw: Any) -> Any:
-        admitted.update(kw, row=row, execution=current_intake_execution.get())
+        admitted.update(kw, row=row, execution=current_execution.get())
         if refused is not None:
             raise refused
         # The real admission applies the step's skills before it pins (`step`).
         return kw["step"](_Admission(agent, revision))
 
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
-        ran.update(kw, admission=admission, execution=current_intake_execution.get())
+        ran.update(kw, admission=admission, execution=current_execution.get())
         await kw["on_session"]("prov_ses")
         if kw["on_outputs"] is not None:  # the lane before the turn: the same files
             await kw["on_outputs"](_Outputs())

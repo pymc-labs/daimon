@@ -1,4 +1,4 @@
-"""A workflow run's step grant (the lead-intake seam) survives the vault and signs its run,
+"""A workflow run's step grant survives the vault and signs its run,
 in place of a routine's, into the MCP credential."""
 
 import uuid
@@ -10,16 +10,16 @@ import pytest
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.core.config import DiscordSettings
 from daimon.core.discord_membership import DiscordRestMembershipResolver
-from daimon.core.lead_intake_execution import (
+from daimon.core.execution_grant import (
     WorkflowExecution,
-    current_intake_execution,
+    current_execution,
     execution_from_metadata,
     execution_metadata,
 )
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.membership import Membership
 from daimon.core.stores import identity
-from daimon.core.stores.lead_intake import workflow_execution
+from daimon.core.stores.execution_grants import workflow_execution
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.workflows import World, make_world
 from fastmcp import Context, FastMCP
@@ -67,7 +67,7 @@ async def test_a_step_credential_signs_its_run_and_grant(
     async with workflow_execution(
         world.sm, world.tenant_id, run.id, lane="main:", lifetime_s=60
     ) as grant:
-        held = current_intake_execution.get()
+        held = current_execution.get()
         async with world.sm.begin() as s:
             token, _, _ = await mint_chat_mcp_token(
                 s,

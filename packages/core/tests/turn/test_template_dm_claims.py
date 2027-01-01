@@ -12,7 +12,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsModelConfig
 from daimon.core.authz import Surface
 from daimon.core.config import McpIdentitySettings, Settings
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.mcp_auth import (
     GEMINI_PINNED_MCP_LABEL,
     OPENAI_PINNED_MCP_LABEL,
@@ -65,7 +65,7 @@ async def hosted_claims_from_prepared(prepared, *, tenant_id: uuid.UUID) -> dict
 async def hosted_template_mint_case(template, prepared, connection, case: str) -> None:
     """Mint against the existing hosted-turn counterpart and real MCP verifier."""
     from daimon.core.discord_membership import open_discord_dm
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.provider_routine import routine_scope_thread
     from daimon.core.turn.template_mcp import TemplateMCPCredential, consented_catalogue
@@ -157,11 +157,11 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             public_url=str(request.deps.mcp.public_url),
         ),
     )
-    held = current_intake_execution.set(fire)
+    held = current_execution.set(fire)
     try:
         selected, runtime = await prepared(request)
     finally:
-        current_intake_execution.reset(held)
+        current_execution.reset(held)
     target = connection(selected)
     assert selected.source is not None
     if case == "room_turn":
@@ -207,7 +207,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             ),
         )
 
-    held = current_intake_execution.set(fire)
+    held = current_execution.set(fire)
     try:
         if case in ("mismatch", "room_turn", "other_platform", "wrong_provider"):
             with pytest.raises(ValueError):
@@ -216,7 +216,7 @@ async def hosted_template_mint_case(template, prepared, connection, case: str) -
             return
         token = await mint()
     finally:
-        current_intake_execution.reset(held)
+        current_execution.reset(held)
     claims = jwt.decode(token, options={"verify_signature": False})
     if case == "room_job":
         assert claims["routine_id"] == str(routine.id)

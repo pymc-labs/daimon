@@ -22,7 +22,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
 from daimon.core.channel_backend import channel_ref, set_channel_backend
-from daimon.core.lead_intake_execution import current_routine_fire
+from daimon.core.execution_grant import current_routine_fire
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     GEMINI_PINNED_MCP_LABEL,

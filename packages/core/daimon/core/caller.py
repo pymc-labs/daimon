@@ -4,7 +4,7 @@ The identity relay (`daimon.adapters.mcp.identity_relay`) authenticates a sessio
 credential and signs who is calling. These readers say which turn, routine run or wake the
 credential's binding (`mcp_identity.RelayBinding`) names now. Each opens its own database
 sessions and only reads. Expiries are judged at the `now` the caller passes, except a
-routine fire's, which `stores.lead_intake.execution_is_active` judges at the current time
+routine fire's, which `stores.execution_grants.execution_is_active` judges at the current time
 once it has read the fire.
 """
 
@@ -59,7 +59,7 @@ from daimon.core.stores.domain import (
     TurnOriginRow,
     WatchRow,
 )
-from daimon.core.stores.lead_intake import execution_is_active
+from daimon.core.stores.execution_grants import execution_is_active
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.thread_sessions import get_thread_session_by_id

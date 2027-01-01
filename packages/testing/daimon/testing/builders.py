@@ -15,7 +15,7 @@ from typing import Any
 
 from anthropic.types.beta.file_metadata import FileMetadata
 from anthropic.types.beta.skill_list_response import SkillListResponse
-from daimon.core._models import LeadIntakeExecution, Routine, TurnOrigin
+from daimon.core._models import ExecutionGrant, Routine, TurnOrigin
 from daimon.core.config import McpSettings
 from daimon.core.defaults.provisioning import ProvisionResult, provision_tenant
 from daimon.core.ma_resolver import new_resolver_cache
@@ -28,7 +28,7 @@ from daimon.core.stores.domain import (
     TenantRow,
     ThreadSessionRow,
 )
-from daimon.core.stores.lead_intake import RevisionReader
+from daimon.core.stores.execution_grants import RevisionReader
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -70,7 +70,7 @@ async def new_routine_execution(
 ) -> uuid.UUID:
     execution_id = uuid.uuid4()
     session.add(
-        LeadIntakeExecution(
+        ExecutionGrant(
             tenant_id=tenant_id,
             id=execution_id,
             routine_id=routine_id,
@@ -99,8 +99,8 @@ async def update_routine_execution(
     revision: str | None,
 ) -> None:
     await session.execute(
-        update(LeadIntakeExecution)
-        .where(LeadIntakeExecution.tenant_id == tenant_id, LeadIntakeExecution.id == execution_id)
+        update(ExecutionGrant)
+        .where(ExecutionGrant.tenant_id == tenant_id, ExecutionGrant.id == execution_id)
         .values(expires_at=expires_at, routine_revision=revision)
     )
 

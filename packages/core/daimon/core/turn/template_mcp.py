@@ -23,11 +23,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from daimon.core.lead_intake_execution import (
-    WorkflowExecution,
-    current_intake_execution,
-    current_routine_fire,
-)
+from daimon.core.execution_grant import WorkflowExecution, current_execution, current_routine_fire
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, ROUTINE_RUN_TOOLS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
@@ -69,7 +65,7 @@ def host_builtins_allowed() -> bool:
 
 def current_workflow_step() -> WorkflowExecution | None:
     """The agent step this turn runs, so its credential names the run and lane grant."""
-    step = current_intake_execution.get()
+    step = current_execution.get()
     return step if isinstance(step, WorkflowExecution) else None
 
 

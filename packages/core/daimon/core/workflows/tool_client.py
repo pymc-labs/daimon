@@ -36,8 +36,8 @@ from daimon.core.continuity.poll_tools import (
     require_read_only_listing,
     require_schema_arguments,
 )
+from daimon.core.execution_grant import WorkflowExecution
 from daimon.core.github_credentials import build_multifernet, decrypt_token
-from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url

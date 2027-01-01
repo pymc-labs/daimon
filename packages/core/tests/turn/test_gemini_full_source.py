@@ -693,7 +693,7 @@ async def full(switched_request, source_mcp, monkeypatch, tmp_path, request):
 async def pinned_turn_labels(request, resolve):
     """The registry label of the credential `resolve` gets, for each turn a pinned file can't
     serve by itself: sealed, a routine's run and a queued turn nobody attends."""
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.execution_grant import current_execution
     from daimon.core.stores.mcp_tokens import get_mcp_token
     from daimon.core.turn.mutation_gate import unattended_execution
 
@@ -707,11 +707,11 @@ async def pinned_turn_labels(request, resolve):
         ("queued", request, True, None),
     ):
         nobody = unattended_execution.set(unattended)
-        run = current_intake_execution.set(fire)
+        run = current_execution.set(fire)
         try:
             token = await resolve(asked)
         finally:
-            current_intake_execution.reset(run)
+            current_execution.reset(run)
             unattended_execution.reset(nobody)
         async with request.deps.sessionmaker() as db:
             row = await get_mcp_token(db, jti=token_jti(token))
