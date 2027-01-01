@@ -11,6 +11,7 @@ live view instance, within the panel's ten-minute life.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Awaitable, Callable
 from typing import Any, ClassVar, Final, Self
 
@@ -115,6 +116,10 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         if self.is_finished():  # its time ran out while Done was being tried
             await self.on_timeout()
 
+    def on_screen(self) -> bool:
+        """Whether this page is still what the panel shows, for a form opened from it."""
+        return not self._is_superseded()
+
     async def _say_moved_on(self, interaction: discord.Interaction) -> None:
         if interaction.response.is_done():
             await interaction.followup.send(view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True)
@@ -189,7 +194,8 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         """Take the panel off screen and stop this view's timer."""
         try:
             await interaction.response.defer()
-            await interaction.delete_original_response()
+            with contextlib.suppress(discord.NotFound):  # the person took it away themselves
+                await interaction.delete_original_response()
         except BaseException:
             await self._stay_open()
             raise

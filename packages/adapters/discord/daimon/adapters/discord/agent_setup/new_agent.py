@@ -70,7 +70,6 @@ class NewAgentModal(SetupModal, title="New agent"):
         self.state = page.state
         self.runtime = page.runtime
         self.allowed_user_id = page.allowed_user_id
-        self._panel_render_seq = page.state.render_seq
         # The wrapping Label names each input. Discord rejects the whole modal
         # (400 "Cannot set label on a TextInput in a Label component") when
         # the TextInput carries its own `label=` too.
@@ -159,7 +158,7 @@ class NewAgentModal(SetupModal, title="New agent"):
                     viewer=(viewer := await panel_viewer(session, self.runtime, state=self.state)),
                     records=self.runtime.sessionmaker,
                 )
-            if self._panel_render_seq != self.state.render_seq:
+            if not self.page.on_screen():
                 await interaction.followup.send(
                     view=notice_card(
                         f"Created **{new_name}**. The setup panel has moved on; run "
@@ -191,7 +190,7 @@ class NewAgentModal(SetupModal, title="New agent"):
                     "The agent was created but is not listed yet. Reopen `/agent-setup` to see it."
                 )
             details = await load_details_for(self.runtime, state=self.state, agent=agent)
-            if self._panel_render_seq != self.state.render_seq:
+            if not self.page.on_screen():
                 await interaction.followup.send(
                     view=notice_card(
                         f"Created **{new_name}**. The setup panel has moved on; run "

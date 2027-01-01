@@ -148,7 +148,8 @@ async def _key_of_someone_on_the_team(
 async def test_a_session_an_old_key_started_makes_an_agent_only_for_the_team(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
-    """The session keeps its credential while its person loses the role, then leaves.
+    """The session keeps its credential while its person loses the role, Discord stops answering, and
+    they leave.
 
     One test for the whole story: a world and its servers take seconds to start."""
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
@@ -209,12 +210,17 @@ async def test_a_session_an_old_key_started_makes_an_agent_only_for_the_team(
             refused = await make(lost_the_role, credential, "second")
             w.script.add(Turn("Still here."))  # the key itself goes on
             assert "Still here." in await use(lost_the_role, key, "ask", {"message": "and now?"})
+            rest.down = True
+            unanswered = await make(server(), credential, "third")
+            rest.down = False
             rest.left.add(MEMBER)
-            refused += await make(server(), credential, "third")
+            refused += await make(server(), credential, "fourth")
         finally:
             logging.getLogger("fastmcp").removeHandler(logged)
         told = "Only the team here can create an agent. Ask someone on the team."
         assert [told in answer for answer in refused] == [True] * 4, refused
+        not_known = "I couldn't check your access just now."
+        assert [not_known in answer for answer in unanswered] == [True] * 2, unanswered
         assert made() == {"scout", "scout-copy"}
         # An expected refusal is a denial in the audit and no error in the log.
         assert [r.getMessage() for r in logged.records if r.levelno > logging.INFO] == []
@@ -223,4 +229,4 @@ async def test_a_session_an_old_key_started_makes_an_agent_only_for_the_team(
         assert [(row.tool_name, row.reason) for row in audited if row.outcome == "denied"] == [
             ("create_agent", "authz:client_requester"),
             ("fork_agent", "authz:client_requester"),
-        ] * 2
+        ] * 3

@@ -75,8 +75,11 @@ async def creator_subject(runtime: McpRuntime, auth: AuthIdentity) -> Subject:
     subject = mcp_subject(auth, is_admin=auth.is_admin)
     if auth.platform_user_id is None or auth.platform is None or subject.is_admin or subject.client:
         return subject
-    if auth.not_a_member:  # proved just now, whatever the stored member list still says
-        return replace(subject, client=True)
+    # What the platform says now, or can't say, counts before the stored member list. Teams is
+    # asked who its admins are, so no answer there says nothing about the person.
+    unknown = auth.absence == "unknown" and auth.platform != "teams"
+    if auth.absence == "not_a_member" or unknown:
+        return replace(subject, client=True, membership_lookup_failed=unknown)
     try:
         async with runtime.session_factory() as session:
             asking = await resolve_asking_person(

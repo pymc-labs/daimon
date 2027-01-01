@@ -5498,6 +5498,46 @@ async def test_who_may_create_an_agent_from_chat(
     assert refused == ([] if made else [held, held])
 
 
+@pytest.mark.parametrize(
+    ("platform", "absence", "told"),
+    [
+        (
+            "discord",
+            "not_a_member",
+            "Only the team here can create an agent. Ask someone on the team.",
+        ),
+        (
+            "slack",
+            "not_a_member",
+            "Only the team here can create an agent. Ask someone on the team.",
+        ),
+        ("discord", "unknown", "I couldn't check your access just now.\n\nTry again in a minute."),
+        ("slack", "unknown", "I couldn't check your access just now.\n\nTry again in a minute."),
+        ("teams", "unknown", None),  # Teams was asked for its admins, not for this person
+    ],
+)
+async def test_what_the_platform_says_now_decides_who_makes_an_agent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    platform: str,
+    absence: Any,
+    told: str | None,
+) -> None:
+    from mux.testing.drivers.anthropic.ma import FakeMAState, make_fake_ma_handler
+
+    _, auth = await _member(db_session_factory, platform=platform, absence=absence)
+    state = FakeMAState()
+    runtime = _runtime(
+        build_fake_anthropic(make_fake_ma_handler(state)), session_factory=db_session_factory
+    )
+    refused: list[str] = []
+    try:
+        await _create_agent_impl(runtime, auth, AgentSpec(name="scout", model="claude-sonnet-5-6"))
+    except ToolError as error:
+        refused.append(str(error))
+    assert refused == ([] if told is None else [told])
+    assert [a["name"] for a in state.agents.values()] == (["scout"] if told is None else [])
+
+
 async def test_a_standing_the_database_will_not_give_makes_no_agent(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

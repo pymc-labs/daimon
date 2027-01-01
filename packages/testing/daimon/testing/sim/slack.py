@@ -72,6 +72,8 @@ class SlackAPI(StrictFake):
         self.members: list[Args] = []
         #: Each post, edit and ephemeral as (method, arguments with the message's `ts`).
         self.posts: list[tuple[str, Args]] = []
+        #: What `users.info` says of a person beside the usual: fields of the user, or an `error`.
+        self.people: dict[str, Args] = {}
         self._ts = 1_700_000_000
         methods: dict[str, Callable[[Args], Args]] = {
             "oauth.v2.access": self._install,
@@ -122,7 +124,10 @@ class SlackAPI(StrictFake):
     def _user(self, args: Args) -> Args:
         user = {"id": args["user"], "team_id": self.team, "name": "person", "deleted": False}
         flags = ("is_bot", "is_admin", "is_owner", "is_primary_owner", "is_restricted")
-        return {"user": user | dict.fromkeys(flags, False) | {"is_ultra_restricted": False}}
+        said = self.people.get(args["user"], {})
+        if "error" in said:
+            return {"ok": False} | said
+        return {"user": user | dict.fromkeys(flags, False) | {"is_ultra_restricted": False} | said}
 
     def _post(self, method: str) -> Callable[[Args], Args]:
         def post(args: Args) -> Args:

@@ -797,14 +797,71 @@ async def test_a_done_that_fails_leaves_the_panel_working(server: Build, fails: 
     sent = here.click(staff)
     await form._scheduled_task(sent, [], {})
     assert here.made() == ["scout"]
-    assert _told(sent) == [
-        "Created **scout**. The setup panel has moved on; run `/agent-setup` again to view it."
-    ]
+    assert _told(sent) == [CREATED]
     opened = await here.press(panel, _button(panel, "➕ New agent"), staff)
     assert _told(opened) == [] and opened.response.send_modal.await_count == 1
     await panel.on_timeout()
     shown: Any = panel._render_interaction  # pyright: ignore[reportPrivateUsage]
     assert _text(_shown(shown)).splitlines()[0] == "## ⏳ Panel expired"
+
+
+async def test_a_form_shows_an_admin_their_new_agent_after_a_done_that_failed(
+    server: Build,
+) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    await here.make_daimon_admin()
+    panel = await here.open(staff)
+    form = await _new_agent_form(here, panel, staff)
+    done, failed = _button(panel, "Done"), here.click(staff)
+    failed.data["custom_id"] = done.custom_id
+    failed.delete_original_response.side_effect = discord.DiscordServerError(
+        MagicMock(status=503, reason="lost"), "lost"
+    )
+    await panel._scheduled_task(done, failed)  # pyright: ignore[reportPrivateUsage]
+
+    sent = here.click(staff)
+    await form._scheduled_task(sent, [], {})
+    assert _told(sent) == [] and _text(_shown(sent)).splitlines()[0] == "## scout"
+
+
+async def test_done_pressed_twice_closes_the_panel_once(server: Build) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    done, first = _button(panel, "Done"), here.click(staff)
+    first.data["custom_id"] = done.custom_id
+    waiting, over = asyncio.Event(), asyncio.Event()
+
+    async def taking_it_away() -> None:
+        waiting.set()
+        await over.wait()
+
+    first.delete_original_response.side_effect = taking_it_away
+    closing = asyncio.create_task(panel._scheduled_task(done, first))  # pyright: ignore[reportPrivateUsage]
+    async with hang_limit("the first Done to take the panel away"):
+        await waiting.wait()
+        second = await here.press(panel, done, staff)
+        over.set()
+        await closing
+
+    assert _told(first) == [] and first.delete_original_response.await_count == 1
+    assert _told(second) == [MOVED_ON] and second.delete_original_response.await_count == 0
+    assert panel.is_finished()
+
+
+async def test_done_ends_a_panel_that_its_person_took_away_themselves(server: Build) -> None:
+    here = await server()
+    staff = _member(TEAM_ROLE)
+    panel = await here.open(staff)
+    done, pressed = _button(panel, "Done"), here.click(staff)
+    pressed.data["custom_id"] = done.custom_id
+    pressed.delete_original_response.side_effect = discord.NotFound(
+        MagicMock(status=404, reason="Not Found"), "Unknown Message"
+    )
+    await panel._scheduled_task(done, pressed)  # pyright: ignore[reportPrivateUsage]
+    assert _told(pressed) == [] and panel.is_finished()
+    assert _told(await here.press(panel, done, staff)) == [MOVED_ON]
 
 
 async def test_done_works_the_second_time_once_the_first_failed(server: Build) -> None:

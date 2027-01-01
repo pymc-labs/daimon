@@ -7,6 +7,7 @@ import uuid
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from daimon.core.admin_authority import Absence, AdminAuthority, resolve_authority
 from daimon.core.approval_admin import approval_admin
 from daimon.core.config import (
     AnthropicSettings,
@@ -19,6 +20,8 @@ from daimon.core.config import (
 from daimon.core.stores.daimon_admins import change_grant
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.factories import make_tenant
+from daimon.testing.sim.network import ProviderNetwork
+from daimon.testing.sim.slack import SlackAPI
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -151,6 +154,40 @@ async def test_slack_does_not_trust_foreign_or_deleted_admins(
             http_client=http,
         )
     assert subject.is_admin is (signal in ("admin", "owner"))
+
+
+@pytest.mark.parametrize(
+    ("said", "absence"),
+    [
+        ({}, None),
+        ({"deleted": True}, "not_a_member"),
+        ({"team_id": "T2"}, "not_a_member"),
+        ({"is_stranger": True}, "not_a_member"),
+        ({"error": "user_not_found"}, "not_a_member"),
+        ({"error": "ratelimited"}, "unknown"),
+    ],
+)
+async def test_slack_says_who_is_no_member_and_no_answer_stays_unknown(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    said: dict[str, object],
+    absence: Absence | None,
+) -> None:
+    key = Fernet.generate_key()
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T1")
+        await upsert_slack_bot_token(
+            session, team_id="T1", encrypted_token=Fernet(key).encrypt(b"bot-token")
+        )
+    slack = SlackAPI(team="T1")
+    slack.people["U1"] = said
+    with ProviderNetwork({slack.host: slack}).installed():
+        found = await resolve_authority(
+            db_session_factory,
+            settings(crypto=CryptoSettings(keys=(SecretStr(key.decode()),))),
+            tenant_id=tenant.id,
+            platform_user_id="U1",
+        )
+    assert found == AdminAuthority(absence=absence)
 
 
 @pytest.mark.parametrize("signal", ["owner", "member", "error"])

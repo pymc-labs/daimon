@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
+from daimon.core.admin_authority import Absence
 from daimon.core.channel_audience import AudienceMode
 from daimon.core.contained_run import ContainedClaim, ContainedGrant, parse_contained_claim
 from daimon.core.ma_identity import derive_agent_uuid
@@ -81,8 +82,8 @@ class AuthIdentity:
     is_platform_admin: bool = False
     # Live membership evidence, never copied from token claims or account role ids.
     verified_role_ids: tuple[str, ...] = ()
-    # Discord said the person is no member of the server now. Read only to make an agent.
-    not_a_member: bool = False
+    # The platform says now that the person is no member, or can't say. Read only to make an agent.
+    absence: Absence | None = None
     # An empty tuple is the verifier's default and does not prove a role check ran.
     # against the token row; None for every unheld credential.
     hold: TurnHold | None = None

@@ -14,14 +14,15 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import httpx
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.native_admins import is_daimon_admin
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.slack_bot_tokens import get_slack_bot_token
-from daimon.core.stores.tenants import TenantRow, get_tenant
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.teams_graph import GRAPH_SCOPE, GraphClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,13 +30,17 @@ if TYPE_CHECKING:
     from daimon.core.config import Settings
 
 
+#: What speaks against the person being in the workspace: the platform said that they are not, or
+#: did not answer, which leaves it unknown. None where nothing does, or where nobody asked.
+type Absence = Literal["not_a_member", "unknown"]
+
+
 @dataclass(frozen=True)
 class AdminAuthority:
     platform_admin: bool = False
     daimon_admin: bool = False
     role_ids: tuple[str, ...] = ()
-    #: Discord said that the user is no member of the server; False also where nobody asked.
-    not_a_member: bool = False
+    absence: Absence | None = None
 
 
 #: How long an answered platform lookup stands in for a fresh one. A platform
@@ -153,7 +158,7 @@ async def attested_authority(
         return None
     if attestation is None or attestation.not_a_member:
         # No grant left from before outlives the membership.
-        return AdminAuthority(not_a_member=attestation is not None)
+        return AdminAuthority(absence=None if attestation is None else "not_a_member")
     async with sessionmaker() as session:
         admin = await is_daimon_admin(
             session,
@@ -186,7 +191,7 @@ async def resolve_authority(
         platform_user_id=platform_user_id,
         cache=cache,
     )
-    return AdminAuthority() if found is None else found
+    return AdminAuthority(absence="unknown") if found is None else found
 
 
 async def _attest(
@@ -223,7 +228,7 @@ async def _attest(
             data = response.json()
         if data.get("ok") is not True:
             if data.get("error") == "user_not_found":
-                return None
+                return _Attestation(not_a_member=True)
             raise LookupError(f"user lookup unavailable: {data.get('error')}")
         raw_user: object = data.get("user")
         user = cast("dict[str, object]", raw_user) if isinstance(raw_user, dict) else {}
@@ -236,10 +241,11 @@ async def _attest(
             raise LookupError("user lookup answer is malformed")
         if (
             user["team_id"] != tenant.external_id
+            or user.get("is_stranger") is True
             or user["deleted"] is not False
             or user["is_bot"] is not False
         ):
-            return None
+            return _Attestation(not_a_member=True)
         return _Attestation(
             any(user.get(key) is True for key in ("is_admin", "is_owner", "is_primary_owner"))
         )
