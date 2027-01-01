@@ -1012,10 +1012,12 @@ async def create_session(
     identity: SessionIdentity = DEFAULT_IDENTITY,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
+    with_repo_file: bool = True,
 ) -> BetaManagedAgentsSession:
     """Create an MA session. Returns the SDK session object directly.
 
     ``workflow_run_id`` and ``workflow_step_id`` stamp a workflow lane's session.
+    Without ``with_repo_file`` its prompt leaves out the working repo's own instructions.
 
     When ``mcp_settings`` has both ``public_url`` and ``jwt_secret``,
     ``ensure_agent_mcp_vault()`` runs first (refreshing its registered credential
@@ -1626,8 +1628,10 @@ async def create_session(
                         router_session_id=router_session_id,
                     )
                     own = agent.system if system_override is None else system_override
-                    repo_block = await repo_instructions(
-                        app_client, app_access.checkouts, system=own
+                    repo_block = (
+                        await repo_instructions(app_client, app_access.checkouts, system=own)
+                        if with_repo_file
+                        else ""
                     )
                 if repo_block:
                     with_block: BetaManagedAgentsAgentWithOverridesParams = (

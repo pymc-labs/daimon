@@ -82,7 +82,7 @@ from daimon.core.workflows.place import (
     step_place,
     workflow_subject,
 )
-from daimon.core.workflows.preflight import builtins_grant, spend_user_id
+from daimon.core.workflows.preflight import builtins_grant, lookup_provider_refusal, spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -143,6 +143,8 @@ class ProviderLaneTurn:
             step.session_terms is not None, provider=admitted.native
         ):
             return refused
+        if refusal := lookup_provider_refusal(node, provider=admitted.native):
+            return engine.Failed("gate", refusal.message, refusal.reason)
         if step.resume:
             raise Restart(NO_REATTACH)
         owner = subject.created_by_user_id

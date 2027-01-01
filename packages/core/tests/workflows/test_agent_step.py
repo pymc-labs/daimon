@@ -36,7 +36,6 @@ from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
     READ_SOURCE_TOOL,
-    RESEARCH_ITEM_REFUSED,
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
     lane_grant,
@@ -110,11 +109,12 @@ from daimon.core.workflows.agent_step import (
 )
 from daimon.core.workflows.engine import Failed, Unknown
 from daimon.core.workflows.place import StepPlace
-from daimon.core.workflows.preflight import Refusal
+from daimon.core.workflows.preflight import Refusal, lookup_provider_refusal
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import (
     AgentNode,
+    Containment,
     ForEachNode,
     SchemaField,
     WriteScope,
@@ -652,7 +652,7 @@ async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
 ) -> None:
     """R1: the recheck before a nudge reads the calling chain's budget, not only the run's."""
     nodes = {
-        "a": COLLECT["collect"] | {"next": "f"},
+        "a": COLLECT["collect"] | {"session": "fresh", "next": "f"},
         "f": {"kind": "finish"},
     }
     world, parent, child = await spent_caller(db_session, nodes, "a")
@@ -665,6 +665,9 @@ async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
     failed = await world.get(child)
     assert (failed.status, failed.failure_reason) == ("failed", "over_budget"), f"{failed}"
     assert lane.sessions == [None], "no nudge turn ran"
+    async with world.sm() as s:
+        left = await workflow_runs.get_lane(s, run_id=child, lane="fresh:a#1")
+    assert left == "ses_1", "a retry continues it, even for a fresh step"
 
 
 async def test_contract_errors_come_back_exact_and_are_capped(db_session: AsyncSession) -> None:
@@ -1871,7 +1874,7 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
     assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
     assert len(heard) == 1
-    assert step.error_message == "Mail decision failed."
+    assert step.error_message == "Closed step failed."
     async with world.sm() as session:
         events = await list_events(session, run.id)
     assert not any(event.type == "step.nudged" for event in events)
@@ -2312,6 +2315,49 @@ async def test_a_deciding_step_moved_to_openai_tells_its_owner_what_to_do(
     errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
     [error] = [e for e in errors if e.code == "content_free_path_unsupported"]
     assert (error.message, error.node) == (mail_step_storage.PATH_UNSUPPORTED_MESSAGE, "a")
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai", "gemini", "selfhosted"])
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "old-shape"])
+def test_a_lookup_step_is_refused_on_another_provider_only_when_declared(
+    provider: str, declared: bool
+) -> None:
+    node = AgentNode(
+        kind="agent",
+        instructions="Look up.",
+        tools=["daimon-mcp/lead_intake_research_subject", "daimon-mcp/lead_intake_set_research"],
+        contained=Containment(profile="lookup") if declared else None,
+    )
+    refused = lookup_provider_refusal(node, provider=provider)
+    assert (refused is not None) == (declared and provider != "anthropic")
+    assert lookup_provider_refusal(node, provider=None) is None
+
+
+async def test_a_declared_lookup_step_moved_to_openai_does_not_publish_or_start(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its owner is told what to do, and never to turn on built-in tools, which it can't."""
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
+    step: dict[str, Any] = {
+        "kind": "agent",
+        "instructions": "Look up.",
+        "contained": {"profile": "lookup"},
+        "tools": ["daimon-mcp/lead_intake_research_subject", "daimon-mcp/lead_intake_set_research"],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead is looked up alone.",
+    }
+    nodes = {"each": {"kind": "for_each", "items": "${{ [] }}", "do": step}}
+    world = await make_world(db_session, nodes, "each", home="c1")
+    await _move_to_openai(db_session, world)
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert refused == Refusal(
+        "lookup_path_unsupported",
+        "This lookup step cannot run on its agent's current model provider. Ask an admin to"
+        " choose a provider that can run a lookup step. Nothing was read.",
+        "each",
+    )
 
 
 async def _records_decision(lane: Lane) -> None:
@@ -2763,16 +2809,16 @@ async def _deciding_attempt_with_saved_session(
     [
         (
             "mail_step_held",
-            "This step decides mail, but its channel is limited to itself, so it can't. "
+            "This step is closed, but its channel is limited to itself, so it can't run. "
             "Move it to another channel.",
         ),
         (
             "content_free_path_unsupported",
-            "This mail-deciding step cannot run on its agent's current model provider. "
-            "Ask an admin to choose a provider that limits the step to its mail tools. "
-            "The mail remains unread.",
+            "This closed step cannot run on its agent's current model provider. "
+            "Ask an admin to choose a provider that limits the step to its listed tools. "
+            "Nothing was read.",
         ),
-        ("step_failed", "Mail decision failed."),
+        ("step_failed", "Closed step failed."),
     ],
 )
 async def test_a_mail_decision_stores_only_the_fixed_sentence_for_its_reason(
@@ -2843,7 +2889,7 @@ async def test_a_mail_decision_cuts_a_provider_error_logged_by_the_turn_driver(
     rendered = output.out + output.err
     assert marker not in rendered and marker not in transport.rendered()
     assert '"event": "turn.failed"' in rendered and transport.payloads
-    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    assert (await world.steps(run.id))["a"].error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -2898,7 +2944,7 @@ async def test_an_escaping_deciding_turn_error_is_reported_with_fixed_text(
         )
         for payload in transport.payloads
     ), "the escaping worker error must reach the error reporter"
-    assert (await world.steps(run.id))["a"].error_message == "Mail decision failed."
+    assert (await world.steps(run.id))["a"].error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -2923,11 +2969,11 @@ async def test_a_mail_decision_stores_a_fixed_brief_and_logs_no_exception_text(
     async with world.sm() as session:
         events = await list_events(session, run.id)
     briefs = [e.data for e in events if e.type == step_tools.BRIEF_SENT]
-    assert len(briefs) == 1 and briefs[0]["brief"] == "Mail decision step started."
+    assert len(briefs) == 1 and briefs[0]["brief"] == "Closed step started."
     assert marker not in str(logs)
     assert any(log["event"] == "workflow.step.errored" for log in logs)
     step = (await world.steps(run.id))["a"]
-    assert step.status == "failed" and step.error_message == "Mail decision failed."
+    assert step.status == "failed" and step.error_message == "Closed step failed."
     await world.verified(run.id)
 
 
@@ -3328,5 +3374,7 @@ async def test_a_research_step_whose_item_names_more_than_its_lead_never_starts(
     claimed = await world.claim(run.id, "each[0]", NOW)
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
     step = (await world.items(run.id))["each[0]"]
-    assert step.status == "failed" and step.error_message == RESEARCH_ITEM_REFUSED, step
+    assert step.status == "failed" and step.error_message == (
+        "A step that researches a lead takes only that lead: its item names nothing else."
+    ), step
     assert lane.sessions == [], "no session ever saw the item"
