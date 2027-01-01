@@ -221,7 +221,7 @@ class SlackTurnLifecycle(OutputGate):
         self._cancel = cancel
         self._author_id = author_id
         # Only an admin sees the request ref on a stop or failure notice.
-        self._requester_is_admin = requester_is_admin
+        self.requester_is_admin = requester_is_admin
         # A member of another workspace: their notices never name `/billing`, `/agent-setup`
         # or an admin, and they are not offered Ask a human.
         self._requester_foreign = requester_foreign
@@ -1069,7 +1069,7 @@ class SlackTurnLifecycle(OutputGate):
                 notice = render_termination_notice(
                     reason,
                     state=state,
-                    request_id=request_id if self._requester_is_admin else None,
+                    request_id=request_id if self.requester_is_admin else None,
                     error=err,
                     in_dm=in_dm,
                     setup_command="the setup panel" if foreign else nouns.setup,

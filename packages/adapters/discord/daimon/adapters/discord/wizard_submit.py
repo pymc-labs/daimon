@@ -585,7 +585,6 @@ async def run_wizard_submit_turn_observed(
                     )
                 )
             return
-        is_admin = admission.is_admin
 
         agent = admission.agent
         session_account_id = admission.account_id
@@ -673,7 +672,7 @@ async def run_wizard_submit_turn_observed(
                 alert_webhook_url=bot.runtime.settings.ops.alert_webhook_url,
                 tenant_id=row.tenant_id,
                 budget_channel_id=admission.budget_channel_id,
-                requester_is_admin=is_admin,
+                requester_is_admin=admission.is_admin,
                 render_tables=admission.shown("table_rendering"),
                 status_reactions=admission.shown("status_reactions"),
                 post_pre_tool_text=admission.shown("pre_tool_messages"),
@@ -778,6 +777,9 @@ async def run_wizard_submit_turn_observed(
             if not (isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable"):
                 await _end_card(QUEUE_TIMED_OUT_TEXT)
             raise
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
+        lifecycle.requester_is_admin = admission.is_admin
 
         _log.info(
             "wizard_submit.session_ready",
@@ -801,7 +803,7 @@ async def run_wizard_submit_turn_observed(
                 alert_webhook_url=bot.runtime.settings.ops.alert_webhook_url,
                 tenant_id=row.tenant_id,
                 budget_channel_id=admission.budget_channel_id,
-                requester_is_admin=is_admin,
+                requester_is_admin=admission.is_admin,
                 render_tables=admission.shown("table_rendering"),
                 status_reactions=admission.shown("status_reactions"),
                 post_pre_tool_text=admission.shown("pre_tool_messages"),

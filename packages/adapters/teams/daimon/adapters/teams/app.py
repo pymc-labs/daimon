@@ -220,6 +220,7 @@ from daimon.core.turn_keys import (
 from daimon.core.turn_origin import (
     HandoffNotice,
     build_handoff_notice,
+    origin_stamp,
     render_turn_origin,
     turn_origin,
 )
@@ -2219,6 +2220,8 @@ class TeamsApp:
             if reraise:
                 raise
             return
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
 
         # The messages this turn answers and its status card are not history.
         skip = frozenset(filter(None, (*inbound.message_ids, lifecycle.message_id)))
@@ -2254,20 +2257,17 @@ class TeamsApp:
         message_ref = None if inbound.from_form or continuation is not None else inbound.activity_id
         async with turn_origin(
             self.runtime.sessionmaker,
+            **origin_stamp(prepared, foreign=inbound.is_foreign),
             attended=attended,
             tenant_id=tenant_id,
-            account_id=admission.account_id,
             platform="teams",
             parent_channel_id=inbound.channel_id,
             thread_id=inbound.thread_id,
             responder_ma_agent_id=str(admission.agent.id),
             responder_name=config.agent_name or admission.agent.name,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
             configuration_target_ma_agent_id=config.configuration_target_ma_agent_id,
             configuration_target_name=config.configuration_target_name,
             is_setup=config.thread_binding_kind == "setup",
-            sender_foreign=inbound.is_foreign,
-            shared_channel=admission.shared_channel,
             platform_channel_id=inbound.conversation_id,
             platform_message_id=message_ref,
         ) as origin:
@@ -2275,17 +2275,17 @@ class TeamsApp:
             quiet = notice is not None or prepared.continuity.state == "continued"
             controls = render_turn_origin(
                 origin,
-                **backend_facts(admission),
+                **backend_facts(prepared.admission),
                 responder_handle=f"@{inbound.bot_name}" if inbound.bot_name else None,
                 session_state=None if quiet else prepared.continuity.session_state(),
                 handoff=notice,
-                effective_is_admin=admission.is_admin,
+                effective_is_admin=prepared.admission.is_admin,
             )
             render = functools.partial(
                 render_user_message,
                 controls,
                 inbound,
-                is_admin=admission.is_admin,
+                is_admin=prepared.admission.is_admin,
                 keys=render_keys_element(
                     await self._key_names(tenant_id, inbound, admission, prepared)
                 ),

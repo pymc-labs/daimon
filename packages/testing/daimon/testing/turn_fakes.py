@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Generator
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -41,16 +41,54 @@ from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn import run_turn
+from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.lifecycle import InterruptSource, ReconnectReason, TurnLifecycle
 from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import current_origin_id
 from daimon.testing.turn_leg import LEG_SCOPE, MUX_LEG, turn_leg
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def binds(prepared: PreparedTurn) -> Callable[..., Awaitable[PreparedTurn]]:
+    """A `bind_session` that returns `prepared` on the admission it is given."""
+
+    async def bind(_deps: TurnDeps, admission: Admission, **_kwargs: object) -> PreparedTurn:
+        return replace(prepared, admission=admission)
+
+    return bind
+
+
+def held_by_then(admission: Admission) -> Admission:
+    """`admission` as `reauthorize` returns it in a room that became shared since."""
+    grant = admission.grant
+    hold = TurnHold(
+        (grant and grant.platform) or "slack", admission.origin_channel_id or "room", client=False
+    )
+    grant = grant and replace(grant, hold=hold)
+    return replace(admission, hold=hold, grant=grant, shared_channel=True)
+
+
+def holds_an_admins_turn(
+    bind: Callable[..., Awaitable[PreparedTurn]],
+) -> Callable[..., Awaitable[PreparedTurn]]:
+    """An adapter's `bind_session` for a turn admitted as an admin's and found held after."""
+
+    async def bound(
+        deps: TurnDeps,
+        admission: Admission,
+        **kwargs: Any,  # noqa: ANN401  # the adapter's own arguments, passed on
+    ) -> PreparedTurn:
+        assert admission.is_admin and admission.hold is None, "an admin's ordinary turn at first"
+        prepared = await bind(deps, admission, **kwargs)
+        return replace(prepared, admission=held_by_then(prepared.admission))
+
+    return bound
 
 
 async def read_running_origin(

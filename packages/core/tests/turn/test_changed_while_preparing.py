@@ -58,6 +58,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.prepare import PreparedTurn, bind_session
 from daimon.core.turn.runtimes import build_channel_runtime
 from daimon.core.turn_hold import RequesterOrg
+from daimon.core.turn_origin import origin_stamp
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import (
     make_account,
@@ -339,7 +340,12 @@ async def _runs_as_changed(
         again = await rig.prepare()
         assert again.reused and again.ma_session_id == first.ma_session_id
     if when == "admitted":
-        await rig.turn(admitted_before=change)
+        prepared = await rig.turn(admitted_before=change)
+        stamp = origin_stamp(prepared)
+        assert stamp["shared_channel"] is (change == "shared"), "the row says what the key does"
+        assert stamp["sender_foreign"] is (change == "foreign")
+        as_admin = replace(prepared.admission, effective_is_admin=True)
+        assert as_admin.is_admin is (change == "sealed"), "a hold found here ends admin authority"
     else:
         await rig.told_to_wait(monkeypatch, change, call=1)
         await rig.turn()

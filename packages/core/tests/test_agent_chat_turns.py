@@ -32,6 +32,7 @@ from daimon.testing.factories import make_account
 from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.session_outputs import SessionOutputs
+from daimon.testing.turn_fakes import held_by_then
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -467,6 +468,54 @@ async def test_a_replys_charts_stay_with_the_conversation_until_the_next_reply(w
         row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
     )
     assert await agent_chats.charts(row) == [], "the next reply has none of the last one's"
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_connections_are_named_by_what_preparation_decided(monkeypatch, held) -> None:
+    """A conversation found held after admission names none of the person's connections."""
+    from daimon.core.connections import turn_line
+
+    admission = Admission(
+        account_id=uuid.uuid4(),
+        agent=ma_agent(),
+        environment=ma_environment(),
+        config=ResolvedConfig(),
+    )
+    decided = held_by_then(admission) if held else admission
+    sent: list[str] = []
+
+    async def bind(*_args: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(admission=decided, session_ref=None, ma_session_id="sesn_1")
+
+    async def line(*_args: Any, **_kwargs: Any) -> str:
+        return "<connections>"
+
+    async def run(*_args: Any, user_message: str, **_kwargs: Any) -> Any:
+        sent.append(user_message)
+        return SimpleNamespace(outputs=None, state=TurnState())
+
+    async def ignore(_: object) -> None:
+        return None
+
+    monkeypatch.setattr(chats, "bind_session", bind)
+    monkeypatch.setattr(chats, "run_prepared_turn", run)
+    monkeypatch.setattr(turn_line, "agent_chat_line", line)
+    await chats.drive_turn(
+        cast(TurnDeps, SimpleNamespace(settings=object(), sessionmaker=None)),
+        DriveRequest(
+            admission=admission,
+            caller=ChatCaller(tenant_id=uuid.uuid4(), platform="slack", external_user_id="U1"),
+            scope="chat",
+            message="hi",
+            operation_key="op",
+            reuse_existing=True,
+            cancel=asyncio.Event(),
+            lifecycle=cast(Any, None),
+            on_session=ignore,
+            on_outputs=ignore,
+        ),
+    )
+    assert sent == ["hi" if held else "<connections>hi"]
 
 
 async def test_a_report_bundle_rides_with_the_turns_until_one_ends(world) -> None:

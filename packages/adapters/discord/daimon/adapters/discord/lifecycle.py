@@ -536,7 +536,7 @@ class DiscordTurnLifecycle(OutputGate):
         self._stopped_for_switch = stopped_for_switch or (lambda: False)
         self._requester_id = requester_id
         # Only an admin sees the request ref on a stop or failure notice.
-        self._requester_is_admin = requester_is_admin
+        self.requester_is_admin = requester_is_admin
         self._turn_id = turn_id
         self._trigger_message = trigger_message
         if in_dm is None:
@@ -1996,7 +1996,7 @@ class DiscordTurnLifecycle(OutputGate):
             notice = render_termination_notice(
                 reason,
                 state=state,
-                request_id=request_id if self._requester_is_admin else None,
+                request_id=request_id if self.requester_is_admin else None,
                 error=err,
                 in_dm=self._in_dm,
                 setup_command=nouns.setup,

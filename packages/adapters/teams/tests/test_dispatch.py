@@ -6,12 +6,14 @@ Only the outbound Bot Framework transport and the MA turn are faked.
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.teams import app as app_module
 from daimon.adapters.teams.commands import fresh_start, parse_command
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.identity import DENIED
@@ -19,6 +21,7 @@ from daimon.core._models import ThreadSession
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.testing.turn_fakes import holds_an_admins_turn
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -130,21 +133,53 @@ async def test_new_in_a_dm_asks_for_a_fresh_session(
 
 
 @pytest.mark.usefixtures("provisioned_tenant")
-@pytest.mark.parametrize(("admins", "role"), [((), "user"), ((AAD_OBJECT_ID,), "admin")])
+@pytest.mark.parametrize(
+    ("activity", "admins", "role"),
+    [
+        (make_message_activity(), (), "user"),
+        (make_message_activity(), (AAD_OBJECT_ID,), "admin"),
+        (
+            make_channel_activity(channel_tenant_id=str(uuid.UUID(int=99))),
+            (AAD_OBJECT_ID,),
+            "admin",
+        ),
+    ],
+    ids=["member", "admin", "a guest who is an admin here"],
+)
 async def test_turn_carries_its_origin_and_the_senders_role(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
+    activity: dict[str, object],
     admins: tuple[str, ...],
     role: str,
 ) -> None:
     async with _running(db_session_factory, teams_api_fake, admins) as (service, turns):
-        await post_activity(service, make_message_activity())
+        await post_activity(service, activity)
         await finish_turns(service.turns)
 
     message = turns[0]["user_message"]
     assert '"platform":"teams"' in message.replace(" ", "")
     assert f'"current_role":"{role}"' in message.replace(" ", "")
+    assert f'"effective_role":"{role}"' in message.replace(" ", "")
     assert f'is_admin="{str(role == "admin").lower()}"' in message
+
+
+@pytest.mark.usefixtures("provisioned_tenant")
+async def test_an_admins_turn_found_held_after_admission_says_so(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app_module, "bind_session", holds_an_admins_turn(app_module.bind_session))
+    admins = (AAD_OBJECT_ID,)
+    async with _running(db_session_factory, teams_api_fake, admins) as (service, turns):
+        await post_activity(service, make_channel_activity())
+        await finish_turns(service.turns)
+
+    (turn,) = turns
+    message = turn["user_message"]
+    assert 'is_admin="false"' in message and 'is_admin="true"' not in message
+    assert '"effective_role":"user"' in message.replace(" ", "")
 
 
 @pytest.mark.usefixtures("provisioned_tenant")

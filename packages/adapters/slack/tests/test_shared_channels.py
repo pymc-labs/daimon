@@ -43,6 +43,7 @@ from daimon.adapters.slack.shared_channel import (
 )
 from daimon.adapters.slack.support_escalation import ASK_HUMAN_ACTION_ID
 from daimon.adapters.slack.tool_confirmation import SlackConfirmationCards
+from daimon.core._models import TurnOrigin
 from daimon.core.config import OutboundSettings
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationPrompt, prompt_for_tool_call
 from daimon.core.defaults.provisioning import provision_tenant
@@ -51,7 +52,7 @@ from daimon.core.posted_controls.confirmation import NOT_YOURS_MESSAGE
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import get_or_create_platform_principal
-from daimon.core.stores.shared_channels import is_channel_shared
+from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.state import TextBlock, TurnState
@@ -65,6 +66,7 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
 from slack_sdk.web.async_client import AsyncWebClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
@@ -324,6 +326,10 @@ class _Mention:
     admission: Admission | None
     account_role: Role | None
     ephemerals: list[dict[str, Any]]
+    #: The turn's origin row as its tools read it while it runs: shared, sender foreign.
+    stamped: list[tuple[bool, bool]]
+    #: What the agent was sent.
+    messages: list[str]
 
 
 async def _run_mention(
@@ -337,6 +343,7 @@ async def _run_mention(
     is_ext_shared: bool | None = None,
     channel: str = _CHANNEL,
     ts: str = "9300000001.000001",
+    shared_after_admission: bool = False,
 ) -> _Mention:
     """Run one mention through `_orchestrate` with the real `admit`, capturing its call."""
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
@@ -358,9 +365,22 @@ async def _run_mention(
     async def _spy(*args: Any, **kwargs: Any) -> Admission:
         admission = await admit(*args, **kwargs)
         seen.append((kwargs, admission))
+        if shared_after_admission:
+            async with db_session_factory.begin() as s:
+                await mark_channel_shared(
+                    s, tenant_id=tenant_id, platform="slack", channel_id=channel, source="platform"
+                )
         return admission
 
+    stamped: list[tuple[bool, bool]] = []
+
+    messages: list[str] = []
+
     async def _fake_run_turn(*, lifecycle: Any, **kwargs: Any) -> TurnState:
+        messages.append(kwargs["user_message"])
+        async with db_session_factory() as s:
+            rows = await s.scalars(select(TurnOrigin).where(TurnOrigin.tenant_id == tenant_id))
+            stamped.extend((row.shared_channel, row.sender_foreign) for row in rows)
         state = TurnState(content=[TextBlock(kind="text", text="Hello!")])
         await lifecycle.on_terminal_success(state)
         return state
@@ -411,7 +431,8 @@ async def _run_mention(
         for req in reqs
     ]
     kwargs, admission = seen[0] if seen else ({}, None)
-    return _Mention(kwargs, admission, account.role if account else None, ephemerals)
+    role = account.role if account else None
+    return _Mention(kwargs, admission, role, ephemerals, stamped, messages)
 
 
 _EXTERNAL_ADMIN = {
@@ -502,6 +523,28 @@ async def test_an_internal_member_in_an_ordinary_channel_is_not_held(
     assert result.admit_kwargs["channel_shared"] is False
     assert result.admission is not None
     assert result.admission.hold is None
+
+
+async def test_a_channel_shared_after_an_admin_was_admitted_is_shared_to_the_whole_turn(
+    db_session_factory: async_sessionmaker[AsyncSession], fake_slack_web_client: Any
+) -> None:
+    """Preparation holds the turn and its credential. The row its tools read agrees, and so
+    does the message: `is_admin` there decides what the agent may tell in this channel."""
+    result = await _run_mention(
+        db_session_factory,
+        fake_slack_web_client,
+        team_id="T_SHARED_MEANWHILE",
+        user_id="U_INTERNAL",
+        users_info={**_EXTERNAL_ADMIN, "id": "U_INTERNAL", "team_id": "T_SHARED_MEANWHILE"},
+        is_ext_shared=False,
+        shared_after_admission=True,
+    )
+    assert result.admission is not None and result.admission.hold is None
+    assert result.admission.is_admin, "an admin's ordinary turn at first"
+    assert result.stamped == [(True, False)]
+    (message,) = result.messages
+    assert 'is_admin="false"' in message and 'is_admin="true"' not in message
+    assert '"effective_role":"user"' in message.replace(" ", "")
 
 
 async def test_the_envelope_flag_marks_the_channel_shared_without_a_lookup(

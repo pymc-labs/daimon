@@ -277,12 +277,11 @@ class DriveRequest:
 type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
 
 
-async def _connections(deps: TurnDeps, request: DriveRequest) -> str:
+async def _connections(deps: TurnDeps, admission: Admission, caller: ChatCaller) -> str:
     """The line naming the person's connections the agent can use; none in a conversation
     started with a bundle or held for people from outside."""
     from daimon.core.connections.turn_line import agent_chat_line  # imports this module
 
-    admission, caller = request.admission, request.caller
     if deps.settings is None or admission.hold is not None or isolated_chat(admission):
         return ""
     channel = caller.channel_id
@@ -312,7 +311,7 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         reuse_existing=request.reuse_existing,
         deadline=deadline,
     )
-    message = await _connections(deps, request) + request.message
+    message = await _connections(deps, prepared.admission, caller) + request.message
     ref = prepared.session_ref
     await request.on_session(ref.id if ref is not None else prepared.ma_session_id)
 

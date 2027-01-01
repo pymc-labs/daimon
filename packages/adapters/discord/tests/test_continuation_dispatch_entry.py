@@ -64,6 +64,7 @@ from daimon.testing.db_faults import MARK_TURN, database_refuses
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.turn_fakes import binds
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -514,8 +515,8 @@ async def _run_continuation(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
-        bind.return_value = replace(
-            _make_prepared_turn(account_id=account.id), mapping_id=record and record.id
+        bind.side_effect = binds(
+            replace(_make_prepared_turn(account_id=account.id), mapping_id=record and record.id)
         )
 
         async def refuse_membership(*_args, send_attempted: bool = False, **_kwargs):
@@ -1208,7 +1209,7 @@ async def test_the_wake_poller_opens_the_thread_and_runs_the_wake_once(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_target"
         resolve_env.return_value = "env_test"
-        bind.return_value = _make_prepared_turn(account_id=uuid.uuid4())
+        bind.side_effect = binds(_make_prepared_turn(account_id=uuid.uuid4()))
         run_turn.return_value = RunOutcome(
             state=TurnState(), ma_session_id="sess_test", mapping_id=None, recovered=False
         )
@@ -1251,7 +1252,7 @@ async def test_a_fired_timer_resumes_the_thread_with_its_note(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_target"
         resolve_env.return_value = "env_test"
-        bind.return_value = _make_prepared_turn(account_id=uuid.uuid4())
+        bind.side_effect = binds(_make_prepared_turn(account_id=uuid.uuid4()))
         run_turn.return_value = RunOutcome(
             state=TurnState(), ma_session_id="sess_test", mapping_id=None, recovered=False
         )
@@ -1407,7 +1408,7 @@ async def test_continuation_turn_admin_cards_read_no_agent_source(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
-        bind.return_value = _make_prepared_turn(account_id=account.id)
+        bind.side_effect = binds(_make_prepared_turn(account_id=account.id))
         run_turn.return_value = RunOutcome(
             state=TurnState(), ma_session_id="sess_test", mapping_id=None, recovered=False
         )
@@ -1511,7 +1512,7 @@ async def _run_wake(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_target"
         resolve_env.return_value = "env_test"
-        bind.return_value = _make_prepared_turn(account_id=uuid.uuid4())
+        bind.side_effect = binds(_make_prepared_turn(account_id=uuid.uuid4()))
         run_turn.side_effect = run
         await poll_wakes_once(
             db_session_factory,

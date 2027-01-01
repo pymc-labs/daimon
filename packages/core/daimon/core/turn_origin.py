@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.features.tool_gate import connections_told
@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.outside_access import RoomReaders
+    from daimon.core.turn.prepare import PreparedTurn
     from daimon.core.turn_hold import TurnHold
     from daimon.core.workflows.context import WorkflowContext
 
@@ -211,6 +212,30 @@ def build_handoff_notice(
     )
 
 
+class OriginStamp(TypedDict):
+    """What an origin records of the turn's admission; tools decide access from it."""
+
+    account_id: uuid.UUID
+    role: Role
+    sender_foreign: bool
+    shared_channel: bool
+
+
+def origin_stamp(prepared: PreparedTurn, *, foreign: bool = False) -> OriginStamp:
+    """`turn_origin`'s facts about who asks and where, from the admission the turn's
+    credential was signed from. Preparation decides the first admission again, so that one
+    may lack a hold this turn carries. `foreign` is the platform's word that the sender is
+    from another organisation where admission is not told (Teams)."""
+    admission = prepared.admission
+    client = admission.hold is not None and admission.hold.client
+    return {
+        "account_id": admission.account_id,
+        "role": Role.ADMIN if admission.is_platform_admin and not client else Role.USER,
+        "sender_foreign": client or foreign,
+        "shared_channel": admission.shared_channel,
+    }
+
+
 @asynccontextmanager
 async def turn_origin(
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -246,9 +271,8 @@ async def turn_origin(
 
     `sender_foreign` marks a client turn: the sender is from another organisation (or the
     platform could not say), who has no 1:1 chat with Daimon. `shared_channel` marks an
-    origin channel shared with another organisation. Both come from the turn's admission
-    (`admission.hold`, `admission.shared_channel`), never from an adapter's own guess;
-    tools and the per-turn words read them from the origin.
+    origin channel shared with another organisation. Both come from `origin_stamp`, never
+    from an adapter's own guess; tools and the per-turn words read them from the origin.
     `message_text` is the person's own message that started this turn, as the
     adapter received it; it settles their open skill-add previews in this
     thread (`resolve_pending_skill_adds`). None for a turn no message started.

@@ -642,7 +642,10 @@ class Admission:
 
     @property
     def is_admin(self) -> bool:
-        """The effective authority admitted for this turn; absent evidence denies."""
+        """The effective authority admitted for this turn: none while it is held, also where
+        preparation found the hold after admission; absent evidence denies."""
+        if self.hold is not None or (self.grant is not None and self.grant.hold is not None):
+            return False
         if self.effective_is_admin is not None:
             return self.effective_is_admin
         return self.grant is not None and self.grant.subject.is_admin

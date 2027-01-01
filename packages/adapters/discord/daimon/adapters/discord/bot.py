@@ -347,7 +347,7 @@ from daimon.core.turn.thread_queue import (
 )
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_keys import answering_env_sha256, list_mounted_key_names
-from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
+from daimon.core.turn_origin import HandoffNotice, origin_stamp, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import chat_cards
 from daimon.core.workspace_admission import AllowedWorkspaces, WorkspaceNotAllowed
@@ -5813,25 +5813,6 @@ class DaimonBot(commands.Bot):
 
         surface.discard_card_for_retry = _discard_card_for_retry
 
-        origin_context = turn_origin(
-            self.runtime.sessionmaker,
-            tenant_id=tenant_id,
-            account_id=admission.account_id,
-            platform="discord",
-            attended=continuation_attended(row),
-            parent_channel_id=row.parent_channel_id,
-            thread_id=row.thread_id,
-            platform_channel_id=row.thread_id,
-            public_thread=is_public_thread(thread),
-            responder_ma_agent_id=str(agent.id),
-            responder_name=admission.config.agent_name or agent.name,
-            configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
-            configuration_target_name=admission.config.configuration_target_name,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
-            sender_foreign=admission.hold is not None and admission.hold.client,
-            shared_channel=admission.shared_channel,
-            is_setup=admission.config.thread_binding_kind == "setup",
-        )
         prepared_origin = None
 
         session_account_id = admission.account_id
@@ -5845,6 +5826,26 @@ class DaimonBot(commands.Bot):
             session_account_id=session_account_id,
             reuse_existing=True,
             deadline=turn_deadline_at,
+        )
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
+        lifecycle.requester_is_admin = admission.is_admin
+
+        origin_context = turn_origin(
+            self.runtime.sessionmaker,
+            **origin_stamp(prepared),
+            tenant_id=tenant_id,
+            platform="discord",
+            attended=continuation_attended(row),
+            parent_channel_id=row.parent_channel_id,
+            thread_id=row.thread_id,
+            platform_channel_id=row.thread_id,
+            public_thread=is_public_thread(thread),
+            responder_ma_agent_id=str(agent.id),
+            responder_name=admission.config.agent_name or agent.name,
+            configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
+            configuration_target_name=admission.config.configuration_target_name,
+            is_setup=admission.config.thread_binding_kind == "setup",
         )
 
         watch.session_id = prepared.ma_session_id
@@ -5898,11 +5899,11 @@ class DaimonBot(commands.Bot):
             return (
                 render_turn_origin(
                     recovery_origin,
-                    **backend_facts(admission),
+                    **backend_facts(prepared.admission),
                     responder_handle=_responder_handle(self.runtime.settings),
                     session_state=session_state,
                     handoff=handoff_notice,
-                    effective_is_admin=admission.is_admin,
+                    effective_is_admin=prepared.admission.is_admin,
                 )
                 + "\n"
                 + seed_message
@@ -5999,11 +6000,11 @@ class DaimonBot(commands.Bot):
                     user_message=(
                         render_turn_origin(
                             origin,
-                            **backend_facts(admission),
+                            **backend_facts(prepared.admission),
                             responder_handle=_responder_handle(self.runtime.settings),
                             session_state=session_state,
                             handoff=handoff_notice,
-                            effective_is_admin=admission.is_admin,
+                            effective_is_admin=prepared.admission.is_admin,
                         )
                         + "\n"
                         + seed_message
@@ -6796,8 +6797,6 @@ class DaimonBot(commands.Bot):
                     )
                 )
             return
-        is_admin = admission.is_admin
-
         agent = admission.agent
         surface.private_offer = _private_offer_for(
             newest,
@@ -7027,7 +7026,7 @@ class DaimonBot(commands.Bot):
                 tenant_id=tenant_id,
                 budget_channel_id=admission.budget_channel_id,
                 requester_id=message.author.id,
-                requester_is_admin=is_admin,
+                requester_is_admin=admission.is_admin,
                 notify_on_completion=admission.shown("completion_pings"),
                 trigger_message=message,
                 acknowledgment_managed=True,
@@ -7389,6 +7388,9 @@ class DaimonBot(commands.Bot):
                 no_post_confirmed=not lifecycle.first_post_attempted,
             )
             return
+        # From here the turn is what preparation decided, which may have held it since.
+        admission = prepared.admission
+        lifecycle.requester_is_admin = admission.is_admin
 
         log.info(
             "session.ready",
@@ -7494,7 +7496,7 @@ class DaimonBot(commands.Bot):
                         after_message_id=int(prepared.watermark),
                         bot_user_id=self.user.id if self.user else None,
                         bot_display_name=discord_settings.bot_display_name,
-                        is_admin=is_admin,
+                        is_admin=admission.is_admin,
                         unprompted=unprompted,
                         key_names=key_names,
                         excluded_message_ids=(
@@ -7518,7 +7520,7 @@ class DaimonBot(commands.Bot):
                         limit=admission.history_depth.replay,
                         bot_user_id=self.user.id if self.user else None,
                         bot_display_name=discord_settings.bot_display_name,
-                        is_admin=is_admin,
+                        is_admin=admission.is_admin,
                         unprompted=unprompted,
                         key_names=key_names,
                         query_text=content_override,
@@ -7536,7 +7538,7 @@ class DaimonBot(commands.Bot):
                         limit=admission.history_depth.backfill,
                         bot_user_id=self.user.id if self.user else None,
                         bot_display_name=discord_settings.bot_display_name,
-                        is_admin=is_admin,
+                        is_admin=admission.is_admin,
                         key_names=key_names,
                         query_text=content_override,
                         query_message_ids=tuple(int(i) for i in admitted_message_ids),
@@ -7604,7 +7606,7 @@ class DaimonBot(commands.Bot):
                     bot_user_id=self.user.id if self.user else None,
                     bot_display_name=discord_settings.bot_display_name,
                     omit_oversized_image_urls=True,
-                    is_admin=is_admin,
+                    is_admin=admission.is_admin,
                     unprompted=unprompted,
                     key_names=key_names,
                     query_text=content_override,
@@ -7633,10 +7635,10 @@ class DaimonBot(commands.Bot):
                 return (
                     render_turn_origin(
                         recovery_origin,
-                        **backend_facts(admission),
+                        **backend_facts(prepared.admission),
                         responder_handle=_responder_handle(self.runtime.settings),
                         session_state=session_state,
-                        effective_is_admin=admission.is_admin,
+                        effective_is_admin=prepared.admission.is_admin,
                     )
                     + "\n"
                     + full_message
@@ -7652,7 +7654,7 @@ class DaimonBot(commands.Bot):
                     tenant_id=tenant_id,
                     budget_channel_id=admission.budget_channel_id,
                     requester_id=request.author_id,
-                    requester_is_admin=is_admin,
+                    requester_is_admin=admission.is_admin,
                     notify_on_completion=admission.shown("completion_pings"),
                     trigger_message=message,
                     acknowledgment_managed=True,
@@ -7725,8 +7727,8 @@ class DaimonBot(commands.Bot):
             )
             origin_context = turn_origin(
                 self.runtime.sessionmaker,
+                **origin_stamp(prepared),
                 tenant_id=tenant_id,
-                account_id=admission.account_id,
                 platform="discord",
                 parent_channel_id=parent_channel_id,
                 thread_id=str(thread.id),
@@ -7735,9 +7737,6 @@ class DaimonBot(commands.Bot):
                 responder_name=admission.config.agent_name or agent.name,
                 configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
                 configuration_target_name=admission.config.configuration_target_name,
-                role=Role.ADMIN if admission.is_platform_admin else Role.USER,
-                sender_foreign=admission.hold is not None and admission.hold.client,
-                shared_channel=admission.shared_channel,
                 is_setup=admission.config.thread_binding_kind == "setup",
                 message_text=request.text,
                 queued_message=content_override is not None,
@@ -7768,10 +7767,10 @@ class DaimonBot(commands.Bot):
                     user_message=(
                         render_turn_origin(
                             origin,
-                            **backend_facts(admission),
+                            **backend_facts(prepared.admission),
                             responder_handle=_responder_handle(self.runtime.settings),
                             session_state=session_state,
-                            effective_is_admin=admission.is_admin,
+                            effective_is_admin=prepared.admission.is_admin,
                         )
                         + "\n"
                         + user_message
