@@ -19,6 +19,7 @@ import tarfile
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.prepare import CONTINUED, admitted_session_scope
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
+from daimon.testing.coordination import wait_parked
 from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import ConfigRevision
@@ -1071,6 +1073,45 @@ async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(templa
     async with request.deps.sessionmaker() as db:
         minted = [r for r in await _tokens(db, request) if r.jti not in before]
     assert minted and all(r.revoked_at is not None for r in minted), "refused credential revoked"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_an_ordinary_turns_second_caller_waits_for_no_check_and_a_cancelled_one_keeps_it(
+    template, monkeypatch
+):
+    """Only a contained run's credential is private until it is checked."""
+    request, *_ = template
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    secrets = runtime.transport_factory(
+        request.admission.backend_revision, request.scope
+    ).mcp_secrets
+    resolve = partial(secrets, request.scope, connection.credential_ref, connection.url)
+    asked, offline = asyncio.Event(), httpx.AsyncClient
+
+    async def unanswered(_call: httpx.Request) -> httpx.Response:
+        asked.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never answered")
+
+    async def live() -> int:
+        async with request.deps.sessionmaker() as db:
+            return len([row for row in await _tokens(db, request) if row.revoked_at is None])
+
+    before = await live()
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **_: offline(transport=httpx.MockTransport(unanswered))
+    )
+    first = asyncio.create_task(resolve())
+    await wait_parked(asked, first, "the listing")
+    token = await resolve()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    again = await resolve()
+    assert (again == token, await live() - before) == (True, 1)
+    await runtime.end_of_turn()
+    assert await live() == before
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -2513,15 +2554,17 @@ async def test_inline_credential_finalizer_preserves_its_callers_cancel() -> Non
             stopping.set()
             await release.wait()
 
-    credential = object.__new__(TemplateMCPCredential)
+    credential = TemplateMCPCredential(None, None, label="turn")  # type: ignore[arg-type]
     credential._renewal = asyncio.create_task(renewal())  # pyright: ignore[reportPrivateUsage]
-    credential._minted = None  # pyright: ignore[reportPrivateUsage]
     credential._running = True  # pyright: ignore[reportPrivateUsage]
     await started.wait()
     caller = asyncio.create_task(credential.finalize())
-    await stopping.wait()
-    caller.cancel()
-    release.set()
+    try:
+        await wait_parked(stopping, caller, "the end of the renewal")
+        caller.cancel()
+    finally:
+        # Also when `finalize` failed: the renewal would otherwise outlive a cancel, and the run.
+        release.set()
     with pytest.raises(asyncio.CancelledError):
         await caller
 

@@ -119,9 +119,11 @@ async def test_old_lowercase_github_row_keeps_provider_file_and_hash(
     )
 
 
-def request(*, env_file: bool = True, thread: str = "th") -> Any:
+def request(*, env_file: bool = True, thread: str = "th", contained: object = None) -> Any:
     return SimpleNamespace(
-        admission=SimpleNamespace(toolset=SimpleNamespace(env_file=env_file), request=None),
+        admission=SimpleNamespace(
+            toolset=SimpleNamespace(env_file=env_file), request=None, contained=contained
+        ),
         thread_id=thread,
         deps=SimpleNamespace(settings=object()),
         answers_on=("discord",),
@@ -131,7 +133,13 @@ def request(*, env_file: bool = True, thread: str = "th") -> Any:
 
 @pytest.mark.parametrize(
     ("case", "carried"),
-    [("on", True), ("env_file_off", False), ("self_helper", False), ("feature_off", False)],
+    [
+        ("on", True),
+        ("env_file_off", False),
+        ("self_helper", False),
+        ("feature_off", False),
+        ("contained", False),
+    ],
 )
 def test_keys_go_where_claude_mounts_them_unless_an_admin_turns_them_off(
     monkeypatch, case, carried
@@ -141,6 +149,7 @@ def test_keys_go_where_claude_mounts_them_unless_an_admin_turns_them_off(
     built = request(
         env_file=case != "env_file_off",
         thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th",
+        contained=object() if case == "contained" else None,
     )
     assert provider_env.carries_keys(built) is carried
 

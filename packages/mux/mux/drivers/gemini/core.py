@@ -772,41 +772,91 @@ def _tool_type(tool: JsonValue) -> JsonValue:
     return tool.get("type") if isinstance(tool, dict) else None
 
 
-AGENT_CONFIG_FIELDS: Final = frozenset({"type", "model"})
+def _is_text(value: JsonValue) -> bool:
+    return isinstance(value, str)
+
+
+def _is_count(value: JsonValue) -> bool:
+    return type(value) is int
+
+
+def _is_on(value: JsonValue) -> bool:
+    return value is True
+
+
+type Shapes = Mapping[str, Callable[[JsonValue], bool]]
+"""The fields of an object, each with the shape it has."""
+
+AGENT_CONFIG_FIELDS: Final[Shapes] = {"type": _is_text, "model": _is_text}
 """What `compile_agent` writes into `agent_config`."""
-INPUT_FIELDS: Final = {
-    "text": frozenset({"type", "text"}),
-    "image": frozenset({"type", "data", "mime_type"}),
-    "video": frozenset({"type", "data", "mime_type"}),
-    "function_result": frozenset({"type", "name", "call_id", "result", "is_error"}),
+GENERATION_FIELDS: Final[Shapes] = {"max_output_tokens": _is_count, "thinking_level": _is_text}
+"""What it writes into `generation_config`, for a capped model request."""
+INPUT_FIELDS: Final[Mapping[str, Shapes]] = {
+    "text": {"type": _is_text, "text": _is_text},
+    "image": {"type": _is_text, "data": _is_text, "mime_type": _is_text},
+    "video": {"type": _is_text, "data": _is_text, "mime_type": _is_text},
+    "function_result": {
+        "type": _is_text,
+        "name": _is_text,
+        "call_id": _is_text,
+        "result": _is_text,
+        "is_error": _is_on,
+    },
 }
 """What a send writes into each kind of input block (`_message_content` and a tool's result)."""
+OPTIONAL_FIELDS: Final = frozenset({"thinking_level", "is_error"})
+"""The ones of these objects that are left out where they say nothing."""
+
+
+def _is_object(value: JsonValue, fields: Shapes) -> bool:
+    """An object with all of these fields that are not optional, and with no other."""
+    return (
+        isinstance(value, dict)
+        and fields.keys() - OPTIONAL_FIELDS <= value.keys() <= fields.keys()
+        and all(fields[name](field) for name, field in value.items())
+    )
+
+
+def _is_input(value: JsonValue) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(block, dict)
+        and isinstance(kind := block.get("type"), str)
+        and kind in INPUT_FIELDS
+        and _is_object(block, INPUT_FIELDS[kind])
+        for block in value
+    )
+
+
+REQUEST_FIELDS: Final[Shapes] = {
+    "agent": _is_text,
+    "model": _is_text,
+    "agent_config": lambda value: _is_object(value, AGENT_CONFIG_FIELDS),
+    "generation_config": lambda value: _is_object(value, GENERATION_FIELDS),
+    "system_instruction": _is_text,
+    "input": _is_input,
+    "previous_interaction_id": _is_text,
+    "background": _is_on,
+    "store": _is_on,
+    # The check compares these two itself. An environment goes by its id once it is made.
+    "tools": lambda value: isinstance(value, list),
+    "environment": lambda value: isinstance(value, str | dict),
+}
+"""Every field this driver writes at the top of a request, each with the shape it writes."""
 
 
 def require_compiled_fields(request: Mapping[str, JsonValue]) -> None:
-    """Refuse a request with a nested field this driver does not write.
+    """Refuse a request with a field, or a shape of one, that this driver does not write.
 
     For a checked request only, as its check would refuse it: a check compares what it knows
-    of, and the provider may give a meaning to any other field. No value here has fields of
-    its own."""
+    of, and the provider may give a meaning to anything else."""
+    if all(
+        name in REQUEST_FIELDS and REQUEST_FIELDS[name](value) for name, value in request.items()
+    ):
+        return
     facts = dispatch_facts.get()
-    unknown = ContainmentRefused(
+    raise ContainmentRefused(
         "interaction" if facts is None else facts.session_id, "a field the driver does not write"
     )
-    config, blocks = request.get("agent_config", {}), request.get("input", [])
-    if not isinstance(config, dict) or not isinstance(blocks, list):
-        raise unknown
-    known = [(config, AGENT_CONFIG_FIELDS)]
-    for block in blocks:
-        kind = block.get("type") if isinstance(block, dict) else None
-        if not isinstance(block, dict) or not isinstance(kind, str) or kind not in INPUT_FIELDS:
-            raise unknown
-        known.append((block, INPUT_FIELDS[kind]))
-    if any(
-        set(fields) - names or any(isinstance(value, dict | list) for value in fields.values())
-        for fields, names in known
-    ):
-        raise unknown
 
 
 def compile_agent(

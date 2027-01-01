@@ -29,6 +29,9 @@ class ContainedHold:
 
     run: RunIdentity
     verified: VerifiedGrant | None = None
+    # What the server listed to the run's credential: the grant without the tools a live rule
+    # closes. It belongs to the credential, which outlives a restart of the checks.
+    listed: frozenset[str] | None = None
 
     def clear(self) -> None:
         self.verified = None

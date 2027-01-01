@@ -510,11 +510,12 @@ def _proxied_approval_refusal(
 
 def read_error_verdict(verdict: ToolVerdict, *, attended: bool) -> ToolVerdict:
     if verdict.reason == "denied_by_operator":
-        return verdict
+        return verdict.model_copy(update={"unread": True})
     return ToolVerdict(
         outcome="ask" if attended else "deny",
         effect="write",
         reason="write_needs_confirmation" if attended else "unattended_write",
+        unread=True,
     )
 
 
@@ -1030,7 +1031,9 @@ def unattended_decider(
         if verdict.outcome == "allow":
             return ToolConfirmationResult(allow=True, verdict=verdict)
         return ToolConfirmationResult(
-            allow=False, deny_message=refusal_message(call, verdict), verdict=verdict
+            allow=False,
+            deny_message=refusal_message(call, verdict),
+            verdict=verdict,
         )
 
     return _decide

@@ -47,12 +47,14 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
 )
 from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_connections import moved_row
 from daimon.testing.shared_helpers import settings as make_settings
-from sqlalchemy import update
+from sqlalchemy import event, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
@@ -654,6 +656,42 @@ async def test_a_rule_for_a_name_from_before_the_move_still_holds(
         policy = ToolSafetyPolicy(enabled=True, denied=("issues/list_issues",))
     decide = inner_verdict(asking.sessions, policy, asking.turn())
     assert await decide(_tracker(kept), READ, {}) == "deny"
+
+
+@pytest.mark.parametrize("unread", ["tracker", "issues"])
+@pytest.mark.parametrize("other", ["nothing", "rule", "operator"])
+async def test_a_rule_that_was_not_read_is_said_whichever_name_decides(
+    asking: World, unread: str, other: str
+) -> None:
+    """The rules of one of a connection's two names cannot be read; the other name's answer, as
+    strict, may be the one that counts."""
+    kept = connection().model_copy(
+        update={"id": asking.ids["tracker"], "tenant_id": asking.tenant.id}
+    )
+    async with asking.sessions.begin() as session:
+        row = moved_row(tenant_id=asking.tenant.id, name="issues", connection_id=kept.id)
+        await connection_moves.save(session, row)
+    (read,) = {"tracker", "issues"} - {unread}
+    policy = RULES_ON
+    if other == "rule":
+        await _keep(asking, f"{read}/list_issues", "deny")
+    elif other == "operator":
+        denied = (f"{read}/list_issues", f"{unread}/list_issues")
+        policy = policy.model_copy(update={"denied": denied})
+
+    def fail(_conn: object, _cursor: object, statement: str, values: object, *_: object) -> None:
+        if "FROM agent_tool_rules" in statement and f"{unread}/" in str(values):
+            raise OperationalError(statement, {}, Exception("gone"))
+
+    engine = asking.sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", fail)
+    said: list[ToolVerdict] = []
+    try:
+        decide = inner_verdict(asking.sessions, policy, _turn(asking, False), said=said.append)
+        assert await decide(_tracker(kept), READ, {}) == "deny"
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+    assert [verdict.unread for verdict in said] == [True]
 
 
 class _Down:

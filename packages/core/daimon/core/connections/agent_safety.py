@@ -11,7 +11,7 @@ read there is no card.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Final
 
@@ -71,9 +71,16 @@ _NAME_WIDTH: Final = 80
 _STRICTEST: Final = ("deny", "ask", "allow")
 
 
-def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn) -> Verdict:
+def inner_verdict(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    *,
+    said: Callable[[ToolVerdict], None] | None = None,
+) -> Verdict:
     """Tool safety for the tools behind `use_tool` and `make_change` in this turn: the
-    operator's lists and the agent's and the channel's rules, read for each call."""
+    operator's lists and the agent's and the channel's rules, read for each call. `said` is told
+    each whole verdict."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         call = ToolCall(
@@ -82,8 +89,11 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
             tool_name=tool.name,
             input=dict(arguments),
         )
-        said = (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
-        return "alone" if said == "allow" and runs_alone(policy, turn, reach, tool) else said
+        found = await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)
+        if said is not None:
+            said(found)
+        alone = found.outcome == "allow" and runs_alone(policy, turn, reach, tool)
+        return "alone" if alone else found.outcome
 
     return verdict
 
@@ -150,7 +160,10 @@ async def safety_of(
         for name in names
     ]
     verdict = min(found, key=lambda each: _STRICTEST.index(each.outcome))
-    return read_error_verdict(verdict, attended=turn.place.attended) if unread else verdict
+    if unread:
+        return read_error_verdict(verdict, attended=turn.place.attended)
+    # Whichever name's answer wins, a rule that was not read for another is not hidden by it.
+    return verdict.model_copy(update={"unread": any(each.unread for each in found)})
 
 
 async def names_of(sessions: Sessions, reach: Reach) -> list[str]:

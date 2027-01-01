@@ -527,10 +527,10 @@ class AgentUse:
     here, or waits, because only the asker has it: a team room lists it marked (`theirs`), any
     other room never tells of it, and a call finds it by its exact name. `closed` is why nothing
     more of the person's can be used here, the same whatever they have, and `how` how their yes
-    is asked for in this turn. `spaces_unread` is `Reached`'s. `elsewhere` is what they have that
-    never works here, as in the web app's chat, and `app` is the workspace's own chat app, where
-    it does. `lists_theirs` is False for a workflow step and a private job, which list nothing
-    more than they may use."""
+    is asked for in this turn. `spaces_unread` and `spaces_failed` are `Reached`'s. `elsewhere`
+    is what they have that never works here, as in the web app's chat, and `app` is the
+    workspace's own chat app, where it does. `lists_theirs` is False for a workflow step and a
+    private job, which list nothing more than they may use."""
 
     room: Room
     usable: tuple[Reach, ...]
@@ -539,6 +539,7 @@ class AgentUse:
     by_name: tuple[Reach, ...] = field(default=(), repr=False)
     how: str = ASK_THEM
     spaces_unread: bool = False
+    spaces_failed: bool = False
     elsewhere: tuple[Reach, ...] = field(default=(), repr=False)
     app: str = ""
     kept: tuple[Reach, ...] = field(default=(), repr=False)
@@ -781,6 +782,7 @@ async def _read(
         by_name=tuple(by_name),
         how=how,
         spaces_unread=have.spaces_unread,
+        spaces_failed=have.spaces_failed,
         elsewhere=tuple(elsewhere),
         app=_app(platform),
         kept=tuple(limited),

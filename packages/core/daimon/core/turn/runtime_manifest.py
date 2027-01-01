@@ -1238,6 +1238,12 @@ async def _capture_source_capabilities(
                 "routine", platform=request.platform, hold=request.admission.hold
             ) and list_reads_rooms(inputs.mcp_tools):
                 step_tools |= ROOM_WINDOW_TOOLS - hidden
+            # A contained run's credential lists its own tools by name, as a step's does, not
+            # the search pair a chat's catalogue holds.
+            if request.admission.contained is not None:
+                named = request.admission.contained.daimon_tools - hidden
+                # `hidden` takes an isolated agent's names from that catalogue alone.
+                step_tools |= named & toolset.isolated_tools if isolated else named
             connection = servers[0].model_copy(
                 update={
                     "credential_ref": reference,

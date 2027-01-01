@@ -1186,6 +1186,8 @@ class ToolVerdict(BaseModel):
     outcome: Literal["allow", "ask", "deny"]
     effect: ToolEffect
     reason: VerdictReason
+    #: A rule could not be read, so the call is refused or asked about, whatever the rule says.
+    unread: bool = False
 
 
 def _keyed(keys: dict[str, ToolEffect], *, server_name: str, tool_name: str) -> ToolEffect | None:

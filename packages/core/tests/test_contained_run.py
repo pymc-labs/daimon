@@ -537,24 +537,50 @@ def test_contained_claim_keeps_an_unknown_kind_and_refuses_malformed_shapes() ->
     assert parse_contained_claim({**claim.as_dict(), "digest": "wrong"}) is None
 
 
-def test_no_production_token_mint_sets_a_contained_claim() -> None:
+def test_only_a_turns_own_credential_sets_a_contained_claim() -> None:
     packages = Path(__file__).parents[2]
+    sites: list[tuple[str, set[str | None]]] = []
     for path in packages.rglob("*.py"):
         if "tests" in path.parts:
             continue
         source = path.read_text()
         if "mint_agent_mcp_token" not in source:
             continue
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
+        for node in ast.walk(ast.parse(source)):
             if not isinstance(node, ast.Call):
                 continue
             name = node.func.id if isinstance(node.func, ast.Name) else None
-            if name == "mint_agent_mcp_token":
-                assert all(
-                    keyword.arg not in {"contained_grant", "contained_id"}
-                    for keyword in node.keywords
-                ), path
+            passed = {k.arg for k in node.keywords} & {"contained_grant", "contained_id"}
+            if name == "mint_agent_mcp_token" and passed:
+                sites.append((path.relative_to(packages).as_posix(), passed))
+    assert sites == [("core/daimon/core/turn/template_mcp.py", {"contained_grant", "contained_id"})]
+
+
+def test_one_helper_each_says_what_is_outside_a_grant_and_whether_a_run_may_act() -> None:
+    """The turn's credential, for the server's list, and the route, for a call, ask the same
+    helpers. The request check alone wants the whole grant: that list is our own."""
+    packages = Path(__file__).parents[2]
+    uses = {
+        (path.relative_to(packages).as_posix(), function.name, name)
+        for path in packages.rglob("*.py")
+        if "tests" not in path.parts and "contained_run" in (source := path.read_text())
+        for function in ast.walk(ast.parse(source))
+        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and (name := getattr(node.func, "id", None))
+        in {"outside_grant", "contained_tool_policy", "authority"}
+    }
+    assert uses == {
+        ("core/daimon/core/contained_run.py", "outside_grant", "contained_tool_policy"),
+        ("core/daimon/core/contained_run.py", "admits", "outside_grant"),
+        ("core/daimon/core/turn/template_mcp.py", "_mint", "outside_grant"),
+        ("core/daimon/core/turn/contained_dispatch.py", "_tools", "contained_tool_policy"),
+        ("core/daimon/core/turn/template_mcp.py", "_give", "authority"),
+        ("core/daimon/core/turn/contained_dispatch.py", "_deciding", "authority"),
+        ("adapters/mcp/daimon/adapters/mcp/contained_access.py", "decide_contained", "authority"),
+        ("core/daimon/core/mcp_auth.py", "mint_agent_mcp_token", "contained_tool_policy"),
+    }
 
 
 def test_live_containment_has_no_provider_client_import() -> None:

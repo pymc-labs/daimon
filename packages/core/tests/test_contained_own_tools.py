@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import uuid
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -23,21 +25,28 @@ from aiohttp import web
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core._models import (
     AgentDaimonToolAllowlist,
+    AgentToolRuleRecord,
     LongJobRecord,
     TenantAccessPolicyRecord,
 )
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import DiscordSettings, SlackSettings
+from daimon.core.contained_run import LISTING_UNDECIDED
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
+from daimon.core.stores.audience_facts import retire_facts
 from daimon.core.stores.connections import ToolNote, forget_listed, note_tools, set_level
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from daimon.testing.asgi import mcp_session
+from daimon.testing.builders import set_routine_private
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 
 from packages.adapters.mcp.tests.test_door_relay import PrivateRun, private_run
 from packages.adapters.mcp.tests.test_door_relay import call_log as call_log
@@ -48,7 +57,7 @@ from packages.adapters.mcp.tests.tools import test_channel_tidy_discord as fake
 from .stores.test_discord_raw_facts import GENERAL, GUILD
 from .test_door_decision import AGENT, ReadSetup
 from .test_door_decision import read_setup as read_setup
-from .test_signed_evidence import ASKER
+from .test_signed_evidence import ASKER, TEAM
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -471,3 +480,153 @@ async def test_the_first_use_of_a_granted_read_asks_the_server_and_goes_by_its_a
         )
         sent = Counter(call[0]["method"] for call in run.wire.calls)
         assert (answered, sent["tools/list"], sent["tools/call"]) == (done, asked, calls)
+
+
+@contextmanager
+def _unreadable(run: PrivateRun, *words: str) -> Iterator[None]:
+    """The database fails every statement that has all of `words`, its values included."""
+
+    def fail(_conn: object, _cursor: object, statement: str, values: object, *_: object) -> None:
+        if all(word in f"{statement} {values}" for word in words):
+            raise OperationalError(statement, {}, Exception("gone"))
+
+    engine = run.setup.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", fail)
+    try:
+        yield
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+
+
+# What a run is told: `use_tool` is listed, why the list is undecided, `use_tool`'s answer, and
+# whether `what_can_i_use` says that the Spaces could not be checked.
+_Told = tuple[bool, str | None, tuple[bool, str], bool]
+_OUTSIDE = (
+    "This tool is outside this private job's read list. Ask its owner to use it in their own chat."
+)
+_GONE = "This routine run is no longer available. Ask its owner to start it again."
+_OPEN: _Told = (True, None, (True, "28"), False)
+
+
+async def _told(run: PrivateRun, token: str) -> _Told:
+    answer = (await mcp_session(run.app, token=token, method="tools/list"))["result"]
+    listed = {tool["name"] for tool in answer["tools"]}
+    read = {"connection": "tools", "tool": "read", "arguments": {}}
+    used = await run.text(token, "use_tool", read)
+    _, shown = await run.text(token, "what_can_i_use", {})
+    unchecked = shown.startswith("I couldn't check your Spaces")
+    return "use_tool" in listed, answer.get("_meta", {}).get(LISTING_UNDECIDED), used, unchecked
+
+
+async def _deny(run: PrivateRun, *tools: str) -> None:
+    """An admin's rules close Daimon's `tools` to the agent, on an install that applies them."""
+    run.settings.tool_safety = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    async with run.setup.sessions.begin() as session:
+        session.add_all(
+            AgentToolRuleRecord(
+                tenant_id=run.setup.room.tenant_id,
+                agent_id=run.agent_id,
+                agent_name=run.agent_id,
+                tool_key=f"{DAIMON_SERVER_NAME}/{tool}",
+                server_url=str(run.settings.mcp.public_url),
+                channel_id=None,
+                rule="deny",
+                scope="chat_and_routines",
+                revision=1,
+                set_by="admin",
+                set_at=datetime.now(UTC),
+            )
+            for tool in tools
+        )
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_list_holds_the_tools_or_the_reason_there_are_none(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """The whole answer in each of its states: open, not read, all closed, and no turn."""
+    async with private_run(read_setup, signed_call, wire, call_log, by_yes=True) as run:
+
+        async def listing() -> dict[str, Any]:
+            return (await mcp_session(run.app, token=run.contained, method="tools/list"))["result"]
+
+        decided = await listing()
+        assert {tool["name"] for tool in decided.pop("tools")} == {
+            "use_tool",
+            "load_skill",
+            "list_loadable_skills",
+        }
+        assert decided == {}
+        with _unreadable(run, "FROM agent_tool_rules", "tools/"):
+            assert await listing() == {"tools": [], "_meta": {LISTING_UNDECIDED: "read"}}
+        await _deny(run, "use_tool", "load_skill", "list_loadable_skills")
+        assert await listing() == {"tools": []}
+        async with run.setup.sessions.begin() as session:
+            await set_routine_private(session, run.routine_id, private=False)
+        assert await listing() == {"tools": [], "_meta": {LISTING_UNDECIDED: "turn"}}
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_connection_a_run_may_not_use_leaves_its_list_decided(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """A rule closes `use_tool`, so what could not be read of the connection is not in doubt."""
+    async with private_run(read_setup, signed_call, wire, call_log, by_yes=True) as run:
+        await _deny(run, "use_tool")
+        with _unreadable(run, "FROM connection_moves", "connection_moves.agent_id ="):
+            answer = await mcp_session(run.app, token=run.contained, method="tools/list")
+    listed = {tool["name"] for tool in answer["result"].pop("tools")}
+    assert listed == {"load_skill", "list_loadable_skills"}
+    assert answer["result"] == {}
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_connection_is_undecided_only_where_a_read_failed(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """The owner reaches the connection through their Space. An ordinary call never waits for
+    the Space facts: while they are out of date it is refused and the run goes on."""
+    own = ("use_tool", "what_can_i_use")
+    async with private_run(
+        read_setup, signed_call, wire, call_log, by_yes=True, own_tools=own
+    ) as run:
+
+        async def both(ordinary: _Told, contained: _Told) -> None:
+            assert await _told(run, run.ordinary) == ordinary
+            assert await _told(run, run.contained) == contained
+
+        async def write(sql: str) -> None:
+            async with run.setup.sessions.begin() as session:
+                await session.execute(text(sql))
+
+        await both(_OPEN, _OPEN)
+        for words in (
+            ("FROM connection_moves", "connection_moves.agent_id ="),  # what the agent has
+            ("FROM connection_moves", "own_connection_id ="),  # the names a rule may have
+            ("FROM agent_tool_rules", "tools/"),  # its rules
+            ("FROM discord_audience_state",),  # the owner's Spaces
+        ):
+            with _unreadable(run, *words):
+                listed, why, (done, _), _ = await _told(run, run.contained)
+            assert (listed, why, done) == (False, "read", False), words
+
+        role = "UPDATE tenant_access_policies SET policy = jsonb_set(policy, "
+        role += "'{spaces,north,member_roles}', '[\"%s\"]')"
+        await write(role % "710000000000000099")  # fresh, and the owner is not in the Space
+        await both((True, None, (False, _OUTSIDE), False), (False, None, (False, _GONE), False))
+        await write(role % TEAM)
+        await both(_OPEN, _OPEN)
+
+        lapsed = (True, None, (False, _OUTSIDE), True), (False, None, (False, _GONE), True)
+        state = "UPDATE discord_audience_state SET fresh_until = fresh_until"
+        await write(f"{state} - interval '1 hour'")
+        await both(*lapsed)
+        await write(f"{state} + interval '1 hour'")
+        await both(_OPEN, _OPEN)
+        async with run.setup.sessions.begin() as session:  # as the gateway's failed refresh does
+            await retire_facts(session, tenant_id=run.setup.room.tenant_id, now=datetime.now(UTC))
+        await both(*lapsed)
+
+        await run.change("connection_removed")
+        listed, why, (done, _), _ = await _told(run, run.contained)
+        assert (listed, why, done) == (False, None, False)

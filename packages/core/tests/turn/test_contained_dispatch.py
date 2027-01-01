@@ -19,11 +19,13 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import httpx
+import jwt as pyjwt
 import pytest
 from daimon.core._models import (
     Account,
     ContainedSession,
     GeminiRecord,
+    McpToken,
     PlatformPrincipal,
     ProviderBindingSlot,
     Tenant,
@@ -34,11 +36,10 @@ from daimon.core.contained_run import (
     KindRules,
     RunIdentity,
     authority,
-    kind_rules,
 )
 from daimon.core.execution_grant import current_execution, current_routine_start_private
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import mint_agent_mcp_token
+from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.membership import Membership
 from daimon.core.routine_approval import revision_now
 from daimon.core.session_mutation import session_mutation_fence
@@ -62,6 +63,7 @@ from daimon.testing.coordination import wait_parked
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.hang_limit import hang_limit
+from daimon.testing.settings_mock import bare_settings
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, Scope, SkillRef, ThreadRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ProviderBinding, SessionSpec
@@ -94,7 +96,7 @@ STAND_IN = {
     "description": "No tools are available. Never call this; answer directly.",
     "parameters": {"type": "object", "properties": {}},
 }
-DEFAULT = KindRules(dispatched=True)
+PRIVATE_JOB = KindRules(dispatched=True)
 ONE_REQUEST = KindRules(continued=False, dispatched=True)
 
 
@@ -120,16 +122,17 @@ class Rig:
 
     def check(
         self,
-        rules: KindRules = DEFAULT,
+        rules: KindRules | None = None,
         grant: ContainedGrant | None = None,
         made: type[ContainedDispatch] = ContainedDispatch,
+        listed: frozenset[str] | None = frozenset({"now", "convert"}),
     ) -> ContainedDispatch:
         """A new check object, as another worker would build for this run."""
         return made(
             self.sessions,
-            None,
+            bare_settings(),
             rules=rules,
-            hold=ContainedHold(self.run, VerifiedGrant(grant or self.grant)),
+            hold=ContainedHold(self.run, VerifiedGrant(grant or self.grant), listed),
             secret=SECRET,
             owner_gate=self.owner_gate,
             slot=self.slot,
@@ -172,7 +175,7 @@ class Rig:
         headers = {"Authorization": f"Bearer {token or self.token}"}
         return {
             "agent": "antigravity-preview-09-2026",
-            "agent_config": {"type": "antigravity"},
+            "agent_config": {"type": "antigravity", "model": FLASH_PRIMARY},
             "environment": "env-1",
             "input": [{"type": "text", "text": "private words"}],
             "tools": [
@@ -353,6 +356,59 @@ async def test_the_checked_request_is_the_one_that_leaves(rig: Rig) -> None:
     assert rig.posts == [("interactions", {**rig.body(), "background": True, "store": True})]
 
 
+@pytest.mark.parametrize(
+    ("listed", "noted"),
+    [
+        ({"now", "convert"}, ["convert", "now"]),
+        ({"convert"}, ["convert"]),
+        (set[str](), list[str]()),
+    ],
+    ids=["all", "one-closed", "all-closed"],
+)
+async def test_a_request_is_noted_with_the_tools_its_run_was_listed(
+    rig: Rig, listed: set[str], noted: list[str]
+) -> None:
+    check = rig.check(listed=frozenset(listed))
+    await rig.start(check)
+    await rig.send(check, rig.body())
+    async with rig.sessions() as db:
+        (row,) = await contained_sessions.of_run(db, rig.run)
+    assert row.surface == [("case_records", ["read"]), ("daimon_mcp", noted)]
+    assert len(rig.posts) == 1
+
+
+async def test_a_request_whose_tools_were_never_listed_is_refused(rig: Rig) -> None:
+    check = rig.check(listed=None)
+    await rig.start(check)
+    with pytest.raises(ContainmentRefused, match="private_job: credential"):
+        await rig.send(check, rig.body())
+    assert rig.posts == []
+
+
+async def test_what_a_request_rests_on_is_committed_before_it_is_posted(
+    workers: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider asks our server before it answers the create, so another connection must
+    see the run's session, its noted request and its credential's grant by then."""
+    check = workers.check()
+    await workers.start(check)
+    jti = token_jti(workers.token)
+    original, seen = httpx.MockTransport.handle_async_request, list[object]()
+
+    async def early(self: httpx.MockTransport, call: httpx.Request) -> httpx.Response:
+        async with workers.sessions() as db:
+            (row,) = await contained_sessions.of_run(db, workers.run)
+            token = await db.get(McpToken, jti)
+        assert token is not None
+        seen.append((row.session_id, row.surface, row.request_posted_at is None, token.contained))
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", early)
+    await workers.send(check, workers.body())
+    surface = [("case_records", ["read"]), ("daimon_mcp", ["convert", "now"])]
+    assert seen == [("first", surface, False, workers.grant.to_record())]
+
+
 def _tools(change: Callable[[list[Any]], object]) -> Callable[[dict[str, Any]], object]:
     return lambda body: change(body["tools"])
 
@@ -423,12 +479,22 @@ async def test_any_other_request_is_refused(rig: Rig, case: str) -> None:
     assert rig.posts == []
 
 
-async def test_a_credential_of_another_run_is_not_sent(rig: Rig) -> None:
+@pytest.mark.parametrize("wrong", ["another-run", "another-key"])
+async def test_a_credential_that_is_not_the_runs_own_is_not_sent(rig: Rig, wrong: str) -> None:
+    """The run's own claim does not help where another key signed it."""
+    token = rig.other_token
+    if wrong == "another-key":
+        claims = pyjwt.decode(rig.token, options={"verify_signature": False})
+        token = pyjwt.encode(claims, "another-key-of-the-right-length-for-hs256", algorithm="HS256")
+        assert pyjwt.decode(token, options={"verify_signature": False}) == claims
     check = rig.check()
     await rig.start(check)
     with pytest.raises(ContainmentRefused, match="private_job: credential"):
-        await rig.send(check, rig.body(rig.other_token))
+        await rig.send(check, rig.body(token))
     assert rig.posts == []
+    async with rig.sessions() as db:
+        (row,) = await contained_sessions.of_run(db, rig.run)
+    assert row.request_posted_at is None
 
 
 async def test_a_named_agent_is_the_verified_one(rig: Rig) -> None:
@@ -628,21 +694,29 @@ async def test_no_environment_is_made_after_the_run_lost_its_authority(rig: Rig)
 
 
 @pytest.mark.parametrize("asked", ["session", "environment", "request"])
-@pytest.mark.parametrize("case", ["new_thread", "thread", "own_channel", "default_rules"])
+@pytest.mark.parametrize("rules", [None, PRIVATE_JOB], ids=["its-own", "a-private-job's"])
+@pytest.mark.parametrize(
+    "case", ["new_thread", "thread", "own_channel", "unregistered", "narrowed"]
+)
 async def test_a_kind_that_is_not_sent_here_is_refused_before_anything_is_asked(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch, case: str, asked: str
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, case: str, rules: KindRules | None, asked: str
 ) -> None:
-    """A live watch report with its authority, wherever it is delivered, and a kind whose rules
-    say nothing. The watch's own change turns its one rule round."""
+    """A live watch report with its authority, wherever it is delivered; a kind without rules;
+    and a private job whose caller allows less. No rules that a caller gives open a kind: the
+    watch's own change turns its one rule round."""
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
-    run, rules = rig.run, KindRules()
+    run = rig.run
     async with rig.sessions.begin() as db:
-        if case != "default_rules":
-            run = await watch_run(db, "thread" if case == "thread" else "new_thread")
-            assert (given := kind_rules(run.kind)) is not None
-            rules, chat = given, WATCH_SESSION
+        if case == "narrowed":
+            rules = KindRules()
+        elif case == "unregistered":
+            run = replace(run, kind="other")
+        else:
+            run, chat = await watch_run(db, "thread" if case == "thread" else "new_thread"), None
             if case == "own_channel":
-                run, chat = replace(run, channel_id="4241"), None
+                run = replace(run, channel_id="4241")
+            else:
+                chat = WATCH_SESSION
             assert await authority(db, None, run, session_id=chat)
         if asked != "session":
             assert await contained_sessions.register(db, run, session_id="first")
@@ -1129,7 +1203,7 @@ async def test_a_conversation_moves_only_after_the_request_that_is_being_decided
     assert bound.native_refs == {"session": "second"}
 
 
-@pytest.mark.parametrize("change", ["cleared", "narrowed", "verified-again"])
+@pytest.mark.parametrize("change", ["cleared", "narrowed", "verified-again", "listed-again"])
 async def test_a_grant_that_changes_after_it_was_compared_sends_nothing(
     workers: Rig, change: str
 ) -> None:
@@ -1141,6 +1215,8 @@ async def test_a_grant_that_changes_after_it_was_compared_sends_nothing(
             check.hold.clear()
         elif change == "narrowed":
             check.verified(replace(workers.grant, daimon_tools=frozenset({"now"})), BASE_AGENT)
+        elif change == "listed-again":
+            check.hold.listed = frozenset({"now"})
         else:
             check.verified(workers.grant, BASE_AGENT)
 

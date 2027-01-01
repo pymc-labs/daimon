@@ -5,7 +5,7 @@ provider's sandbox at `PATH`: OpenAI mounts files only under `/workspace`. A sel
 reply sends the text with the turn and the harness writes `~/.daimon/.env`. Where a
 Claude session mounts none (`agent_env_file` Off, no keys), or an admin turned
 `provider_keys_file` off, or the reply is a self-helper's copy or a turn of an isolated
-agent chat conversation (`isolated_chat`), there is none.
+agent chat conversation (`isolated_chat`), or a contained run, there is none.
 Logs name only the hash, never a key or its value.
 """
 
@@ -53,7 +53,8 @@ def carries_keys(request: ProviderPreparationRequest) -> bool:
 
     settings = request.deps.settings
     return (
-        request.admission.toolset.env_file
+        request.admission.contained is None
+        and request.admission.toolset.env_file
         and not is_self_helper_thread(request.thread_id)
         and not isolated_chat(request.admission)
         and (

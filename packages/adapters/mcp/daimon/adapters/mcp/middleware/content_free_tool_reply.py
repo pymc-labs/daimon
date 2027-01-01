@@ -1,4 +1,5 @@
-"""Keep a marked caller's tool errors free of tool and provider prose."""
+"""What the server class changes at the wire: a marked caller's tool errors carry no tool or
+provider prose, and a list that could not be decided says so."""
 
 from __future__ import annotations
 
@@ -6,6 +7,8 @@ from typing import Any
 
 import mcp_types
 from daimon.adapters.mcp.middleware.content_free_request import REPLY_MARK_SCOPE
+from daimon.adapters.mcp.middleware.listing_mark import listing_marks
+from daimon.core.contained_run import LISTING_UNDECIDED
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_request
 from pydantic import BaseModel
@@ -29,6 +32,18 @@ class ContentFreeFastMCP(FastMCP):
     ) -> None:
         super().__init__(*args, **kwargs)
         self._fixed_replies = fixed_replies
+
+    async def _on_list_tools(
+        self,
+        ctx: ServerRequestContext,
+        params: mcp_types.PaginatedRequestParams | None,
+    ) -> mcp_types.ListToolsResult:
+        with listing_marks() as marks:
+            result = await super()._on_list_tools(ctx, params)
+        if not marks:
+            return result
+        meta = {**(result.meta or {}), LISTING_UNDECIDED: marks[0]}
+        return result.model_copy(update={"meta": meta})
 
     async def _on_call_tool(
         self,

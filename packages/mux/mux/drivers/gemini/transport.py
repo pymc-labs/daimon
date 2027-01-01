@@ -1240,6 +1240,7 @@ class SDKTransport:
     async def _create_environment[T](self, body: Object, read: Callable[[Object], T]) -> T:
         """Post one environment and `read` its reply; a check learns the id first."""
         if self.dispatch_check is not None:
+            body = copy.deepcopy(body)  # as in `create`: what was checked is what is sent
             await self.dispatch_check.environment(body)
 
         async def create() -> T:
@@ -1481,7 +1482,9 @@ class SDKTransport:
                 body: Object = {"input": [], "model": selector, "background": True, "store": True}
             else:
                 body = {"input": [], "background": True, "store": True, "agent": selector}
-            bounded = {**body, **bounded}
+            # A copy of its own: the caller still holds the request while the check waits,
+            # and what was checked is what is sent.
+            bounded = copy.deepcopy({**body, **bounded})
             try:
                 require_compiled_fields(bounded)
                 await self.dispatch_check.request(bounded)
