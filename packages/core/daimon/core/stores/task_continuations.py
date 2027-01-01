@@ -423,13 +423,22 @@ async def cancel_wake_row(
     tenant_id: _uuid.UUID,
     idempotency_key: _uuid.UUID,
     skip_reason: str = "cancelled",
+    until_started: bool = False,
 ) -> bool:
     """Withdraw a wake nobody has claimed yet; False once it is claimed or settled.
 
     A status flip, never a delete: a claim is a conditional UPDATE on
     `status = 'pending'`, so a cancelled row can never be claimed afterwards.
-    `skip_reason` says why, for the record.
+    `skip_reason` says why, for the record. With `until_started` a claimed wake is
+    withdrawn too while its turn has not started: its dispatcher's `start_wake_row` then
+    finds no claim and runs nothing.
     """
+    unstarted: ColumnElement[bool] = TaskContinuation.status == "pending"
+    if until_started:
+        unstarted = or_(
+            unstarted,
+            and_(TaskContinuation.status == "claimed", TaskContinuation.started_at.is_(None)),
+        )
     cancelled = (
         await session.execute(
             update(TaskContinuation)
@@ -437,7 +446,7 @@ async def cancel_wake_row(
                 _READABLE_REASON,
                 TaskContinuation.tenant_id == tenant_id,
                 TaskContinuation.idempotency_key == idempotency_key,
-                TaskContinuation.status == "pending",
+                unstarted,
             )
             .values(status="cancelled", skip_reason=skip_reason)
             .returning(TaskContinuation.id)

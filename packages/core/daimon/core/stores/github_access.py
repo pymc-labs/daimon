@@ -310,8 +310,11 @@ def rows_given_a_token(
     A repo whose address was refused gets none, even when another row with that address was
     accepted: two GitHub accounts can each hold a repo of one name.
     """
+    if not refused_urls:
+        return accepted
+    refused = frozenset(refused_urls)
     return tuple(
-        row for row in accepted if f"https://github.com/{row[1].repo_full_name}" not in refused_urls
+        row for row in accepted if f"https://github.com/{row[1].repo_full_name}" not in refused
     )
 
 

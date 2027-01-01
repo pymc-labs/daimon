@@ -40,7 +40,11 @@ from daimon.core.continuity.wakes import (
     start_wake,
 )
 from daimon.core.stores.domain import TaskContinuationRow
-from daimon.core.stores.task_continuations import get_continuation, list_pending_continuations
+from daimon.core.stores.task_continuations import (
+    cancel_wake_row,
+    get_continuation,
+    list_pending_continuations,
+)
 from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -390,6 +394,39 @@ async def test_a_claimed_wake_cannot_be_cancelled(
     assert not await cancel_wake(
         db_session_factory, tenant_id=tenant_id, idempotency_key=request.idempotency_key
     )
+
+
+@pytest.mark.parametrize(
+    ("reached", "after"),
+    [
+        ("pending", "cancelled"),
+        ("claimed", "cancelled"),
+        ("started", "claimed"),
+        ("delivered", "delivered"),
+    ],
+)
+async def test_a_wake_can_be_withdrawn_until_its_turn_starts(
+    db_session_factory: async_sessionmaker[AsyncSession], reached: str, after: str
+) -> None:
+    tenant_id = await _tenant(db_session_factory)
+    request = _request(tenant_id)
+    key = request.idempotency_key
+    await enqueue_wake(db_session_factory, request, available_at=_NOW)
+    if reached != "pending":
+        claim = await claim_wake(db_session_factory, idempotency_key=key, now=_NOW)
+        assert claim is not None
+        if reached != "claimed":
+            assert await start_wake(db_session_factory, claim, now=_NOW)
+        if reached == "delivered":
+            assert await settle_wake(db_session_factory, claim, status="delivered", now=_NOW)
+
+    async with db_session_factory.begin() as session:
+        withdrawn = await cancel_wake_row(
+            session, tenant_id=tenant_id, idempotency_key=key, until_started=True
+        )
+
+    assert withdrawn == (after == "cancelled")
+    assert (await _read(db_session_factory, key)).status == after
 
 
 async def test_skip_thread_wakes_settles_every_due_wake_in_the_thread(

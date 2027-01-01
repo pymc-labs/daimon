@@ -853,6 +853,9 @@ async def test_confirmed_connection_applies_one_admin_decision(
         assert await ready_and_continue(db_session, tenant_id=tenant_id, request_id=request.id)
         wake = await get_continuation(db_session, idempotency_key=request.id)
         assert wake is not None and wake.reason == "github_access_ready"
+        grant_wake = await get_continuation(db_session, idempotency_key=grant_wake_key(request.id))
+        assert grant_wake is not None
+        assert (wake.status, grant_wake.status) == ("pending", "cancelled"), "the work runs once"
 
 
 @pytest.mark.asyncio
@@ -1170,7 +1173,8 @@ async def test_an_archived_workspace_gets_no_expiry_notice_until_it_is_back(
 
 
 @pytest.mark.parametrize(
-    ("before", "ended"), [("none", "cancelled"), ("read", "cancelled"), ("hidden", "replaced")]
+    ("before", "ended"),
+    [("none", "cancelled"), ("read", "expired"), ("hidden", "replaced")],
 )
 async def test_a_direct_message_goes_on_once_its_agent_may_write(
     db_session: AsyncSession, before: str, ended: str
@@ -1235,6 +1239,11 @@ async def test_a_direct_message_goes_on_once_its_agent_may_write(
     assert await queued() == "pending", "the asker still has to link GitHub"
     if ended == "replaced":
         await ask("example/other")
+    elif ended == "expired":
+        late = request.expires_at + timedelta(seconds=1)
+        assert not await ready_and_continue(
+            db_session, tenant_id=tenant.id, request_id=request.id, now=late
+        )
     else:
         assert await cancel_request(
             db_session, tenant_id=tenant.id, request_id=request.id, account_id=asker.id

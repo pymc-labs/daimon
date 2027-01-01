@@ -453,11 +453,21 @@ def grant_wake_key(request_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(request_id, "agent-grant")
 
 
+async def _withdraw_grant_wake(session: AsyncSession, row: GitHubAccessRequest) -> None:
+    """Take back the work queued for a request that ends, unless its turn has started."""
+    await cancel_wake_row(
+        session,
+        tenant_id=row.tenant_id,
+        idempotency_key=grant_wake_key(row.id),
+        until_started=True,
+    )
+
+
 async def _cancel(session: AsyncSession, row: GitHubAccessRequest, *, now: datetime) -> None:
     """End a request, with any work queued for it that has not started."""
     row.status = "cancelled"
     row.updated_at = now
-    await cancel_wake_row(session, tenant_id=row.tenant_id, idempotency_key=grant_wake_key(row.id))
+    await _withdraw_grant_wake(session, row)
 
 
 async def cancel_request(
@@ -593,7 +603,12 @@ async def ready_and_continue(
     request_id: uuid.UUID,
     now: datetime | None = None,
 ) -> bool:
-    """Close one pending request and enqueue its remaining work atomically."""
+    """Close one pending request and enqueue its remaining work atomically.
+
+    The work an admin's approval queued is withdrawn when it has not started, so the same
+    work is not done twice. A turn that started while the asker still had to link GitHub
+    could only show them where: the work is still to do.
+    """
     current = now or datetime.now(UTC)
     locked = await acquire_github_locks(
         session,
@@ -603,6 +618,7 @@ async def ready_and_continue(
     row = locked.requests[0] if locked.requests else None
     if row is None or row.tenant_id != tenant_id or row.status not in _ACTIVE:
         return False
+    await _withdraw_grant_wake(session, row)
     if row.expires_at <= current:
         row.status = "expired"
         row.updated_at = current
