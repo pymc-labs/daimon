@@ -33,6 +33,7 @@ from daimon.adapters.mcp.resource_ports import upload_bundle_file
 from daimon.adapters.mcp.tools._provider_chat import runs_elsewhere
 from daimon.core import bundle_handle
 from daimon.core.config import McpSettings
+from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.media.files import MAX_FILE_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -68,6 +69,8 @@ def build_bundles_route(
         access: AccessToken | None = await verify_unmarked(auth, token)
         if access is None:
             return Response(status_code=401)
+        if CONTAINED_CLAIM in access.claims:
+            return Response(status_code=403)
 
         token_tenant_raw = access.claims.get("tenant_id")
         if not isinstance(token_tenant_raw, str):

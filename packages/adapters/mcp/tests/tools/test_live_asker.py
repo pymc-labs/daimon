@@ -12,6 +12,7 @@ from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.connections.manage import go_on
 from daimon.core.connections.model import Person
+from daimon.core.contained_run import ContainedClaim, ContainedGrant, RunIdentity
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -29,7 +30,7 @@ from daimon.testing.factories import make_platform_principal, make_routine
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .agent_turns import AGENT, Turns, agent_turns
+from .agent_turns import AGENT, DM, Turns, agent_turns
 
 
 @pytest.fixture
@@ -58,6 +59,22 @@ async def test_the_person_whose_turn_runs_is_the_asker(turns: Turns, where: str)
     assert asking.turn.person == _person(turns, turns.ana, "u-ana"), "their chat account, always"
     assert asking.turn.asks, "and there to answer a card"
     assert asking.turn.agent_id == AGENT, where
+
+
+async def test_a_contained_turn_uses_the_verified_agent_identity(turns: Turns) -> None:
+    origin = await turns.turn(platform_message_id="m1")
+    run = RunIdentity(
+        "private_job", uuid.uuid4(), turns.tenant.id, turns.ana.id, AGENT, DM, "discord"
+    )
+    grant = ContainedGrant(
+        "private_job", frozenset({"now"}), frozenset(), (), (), (), AGENT, binding=run
+    )
+    auth = turns.auth(contained_claim=ContainedClaim.of(grant, run), contained_grant=grant)
+    asking = await live_asker(turns.runtime, auth)
+    assert asking is not None and asking.origin == origin
+    assert asking.turn.agent_id == AGENT
+    assert await live_asker(turns.runtime, replace(auth, chat_agent_id=uuid.uuid4())) is None
+    assert await live_asker(turns.runtime, replace(auth, chat_session_id=None)) is None
 
 
 async def test_a_task_another_agent_hands_over_is_for_the_person_but_not_their_own(

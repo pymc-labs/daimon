@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import json
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -21,7 +22,9 @@ from pathlib import Path
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth import verifier as verifier_module
+from daimon.adapters.mcp.auth.resolver import contained_identity_from_claims
 from daimon.adapters.mcp.auth.verifier import (
+    CONTAINED_GRANT_KEY,
     REFUSAL_AUDIT_TOOL,
     SCOPES_CLAIM,
     TOKEN_JTI_CLAIM,
@@ -29,8 +32,12 @@ from daimon.adapters.mcp.auth.verifier import (
     DaimonJWTVerifier,
     would_coding_key_pass,
 )
+from daimon.adapters.mcp.server import create_mcp_app
+from daimon.core.config import McpSettings, Settings
+from daimon.core.contained_run import ContainedGrant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
+    CONTAINED_CLAIM,
     mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_cli_mcp_token,
@@ -51,7 +58,10 @@ from daimon.testing.factories import (
     make_platform_principal,
     make_tenant,
 )
+from daimon.testing.shared_helpers import door_settings
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import seed_server_admin, seed_tenant_and_account
@@ -61,10 +71,195 @@ SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
 
 
+def test_server_routes_classify_contained_bearers(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr(SECRET.decode()), public_url=HttpUrl("https://x/mcp")
+            )
+        }
+    )
+    app = create_mcp_app(settings=settings, sessionmaker=sessionmaker)
+    routes = {route.path for route in app.routes}
+    disposition = {
+        "/mcp": "covered: tool calls and listings",
+        "/mcp/connectors/{server_key}": "covered: connector calls and listings",
+        "/bundles": "refused: a contained claim cannot upload a bundle",
+        "/mcp-identity/{name}": "refused: its relay claim is absent from contained mints",
+        "/eval-mcp/{item}/{server}": "refused: it reads a separate item token",
+        "/coding-keys/claim": "form code, not a bearer credential",
+        "/uploads/{token}": "path token",
+        "/helper-files/{token}/{name}": "path token",
+        "/skill-files/{token}": "path token",
+        "/avatars/{token}/{sha12}.png": "path token",
+        "/web/daimon-face.png": "public asset",
+        "/web": "public assets",
+        "/healthz": "public health",
+        "/readyz": "public health",
+    }
+    assert routes == disposition.keys(), "classify each new route before it accepts a bearer"
+
+
+def test_every_server_route_declaration_classifies_its_credential() -> None:
+    source = Path(__file__).parents[1] / "daimon/adapters/mcp/server.py"
+    tree = ast.parse(source.read_text())
+    declared = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_route"
+            or isinstance(node.func, ast.Name)
+            and node.func.id == "Route"
+        ):
+            path = node.args[0]
+            declared.append(path.value if isinstance(path, ast.Constant) else ast.unparse(path))
+    bearer = {
+        "/bundles": "refuses contained claims before upload",
+        "/billing/checkout": "refuses execution-bound credentials",
+        "RELAY_ROUTE": "requires a relay claim absent from contained mints",
+        "RELAY_ROUTE + '/'": "requires a relay claim absent from contained mints",
+        "prefix + CONNECTOR_ROUTE": "connector call and listing policy entrance",
+        "EVAL_MCP_ROUTE": "requires a separate item token",
+        "GITHUB_ROUTER_ROUTE": "requires a separate router token",
+    }
+    other = {
+        "/web/daimon-face.png",
+        "/uploads/{token}",
+        "/helper-files/{token}/{name}",
+        "/skill-files/{token}",
+        "/coding-keys/claim",
+        "/healthz",
+        "/readyz",
+        "/avatars/{token}/{sha12}.png",
+        "/webhooks/stripe",
+        "/billing/success",
+        "/billing/cancel",
+        "/oauth/slack/install",
+        "/oauth/slack/callback",
+        "/oauth/slack/connect",
+        "/oauth/mcp/start",
+        "/oauth/mcp/callback",
+        "/oauth/microsoft/start",
+        "/oauth/microsoft/callback",
+        "/oauth/github/connect/{token}",
+        "/oauth/github/callback",
+        "/oauth/github/setup",
+        "/oauth/github/confirm",
+        "/oauth/github/link/platform-callback",
+        "/oauth/github/link/{token}",
+        "/webhooks/github",
+        "/slack/file/{token}",
+    }
+    assert len(declared) == len(bearer) + len(other)
+    assert set(declared) == bearer.keys() | other
+
+    # These two mount families sit outside server.py's Route declarations. A new staged
+    # pack or a changed hub mount shape must be classified before its bearer is accepted.
+    from daimon.adapters.mcp.hub.app import HUB_MCP_PATH, mount_hub_apps
+    from daimon.adapters.mcp.staged import PACKS, mount_staged_routes
+
+    assert not PACKS, "classify each staged pack's bearer routes"
+    staged = ast.parse(Path(mount_staged_routes.__code__.co_filename).read_text())
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_route"
+        for node in ast.walk(staged)
+    )
+    hub = ast.parse(Path(mount_hub_apps.__code__.co_filename).read_text())
+    mounts = [
+        node
+        for node in ast.walk(hub)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Mount"
+    ]
+    assert len(mounts) == 1 and HUB_MCP_PATH == "/mcp"
+
+
+async def test_contained_claim_requires_its_rows_exact_grant(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    now = dt.datetime.now(dt.UTC)
+    grant = ContainedGrant(
+        "future_step",
+        frozenset({"now"}),
+        frozenset(),
+        (),
+        (),
+        (),
+        "agent_one",
+        "https://example.test/mcp",
+    )
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        token = await mint_agent_mcp_token(
+            s,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=grant.agent_id),
+            label="turn",
+            secret=SECRET,
+            now=now,
+            ttl_days=120 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+            contained_grant=grant,
+            contained_id=uuid.uuid4(),
+            hold=TurnHold("discord", "room-2", True),
+            eval_item_id=uuid.uuid4(),
+        )
+    verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
+    access = await verifier.verify_token(token)
+    assert access is not None
+    verified = access.claims[CONTAINED_GRANT_KEY]
+    assert isinstance(verified, ContainedGrant)
+    assert verified.to_record() == grant.to_record()
+    assert verified.binding is not None
+    assert CONTAINED_CLAIM in access.claims
+    identity = contained_identity_from_claims(access.claims, verified)
+    assert identity is not None
+    assert identity.hold == TurnHold("discord", "room-2", True)
+    assert identity.eval_item_id is not None
+    claims = pyjwt.decode(token, SECRET, algorithms=["HS256"])
+    async with sessionmaker.begin() as s:
+        with pytest.raises(IntegrityError):
+            async with s.begin_nested():
+                await s.execute(
+                    text("UPDATE mcp_tokens SET surface = NULL WHERE jti = :jti"),
+                    {"jti": uuid.UUID(claims["jti"])},
+                )
+    other = ContainedGrant(
+        "future_step",
+        frozenset({"convert"}),
+        frozenset(),
+        (),
+        (),
+        (),
+        grant.agent_id,
+        grant.own_url,
+    )
+    async with sessionmaker.begin() as s:
+        await s.execute(
+            text("UPDATE mcp_tokens SET contained = CAST(:grant AS jsonb) WHERE jti = :jti"),
+            {"grant": json.dumps(other.to_record()), "jti": uuid.UUID(claims["jti"])},
+        )
+    assert await verifier.verify_token(token) is None
+    async with sessionmaker.begin() as s:
+        await s.execute(
+            text("UPDATE mcp_tokens SET contained = NULL WHERE jti = :jti"),
+            {"jti": uuid.UUID(claims["jti"])},
+        )
+    assert await verifier.verify_token(token) is None
+
+
 async def test_provider_dm_credential_is_refused_off_and_accepted_on(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.config import Settings
 
     now = dt.datetime.now(dt.UTC)
     agent_id = uuid.uuid4()
@@ -1458,7 +1653,6 @@ async def test_a_coding_key_minted_from_the_cli_keeps_working(
 async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
     sessionmaker: async_sessionmaker[AsyncSession], restriction: str
 ) -> None:
-    from daimon.core.config import Settings
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.mcp_auth import DoorAuthority
     from daimon.core.mcp_identity import DOOR_CLAIM, RelayBinding

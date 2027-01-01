@@ -1012,6 +1012,34 @@ async def test_dm_report_sends_only_on_the_session_its_firing_recorded(
 
 
 @pytest.mark.parametrize(
+    "delivery,thread,parent,session,allowed",
+    [
+        ("dm", "dm:scope", "dm:scope", "sess_new", True),
+        ("dm", "dm:other", "dm:scope", "sess_new", False),
+        ("new_thread", "9001", "4241", "sess_new", True),
+        ("new_thread", "9002", "4241", "sess_new", False),
+        ("thread", "4242", "4241", "sess_bound", True),
+        ("thread", "4242", "another", "sess_bound", False),
+    ],
+)
+def test_watch_delivery_place_matches_the_live_send_modes(
+    delivery: str, thread: str, parent: str, session: str, allowed: bool
+) -> None:
+    row = MagicMock(
+        thread_id="9001" if delivery == "new_thread" else "4242", parent_channel_id="4241"
+    )
+    watch = MagicMock(delivery=delivery, session_id="sess_bound")
+    firing = MagicMock(delivery_thread_id="9001", delivery_session_id="sess_new")
+    origin = MagicMock(parent_channel_id=parent, thread_id=thread)
+    assert (
+        watch_turn.watch_delivery_place(
+            row, watch, firing, origin, session_id=session, thread_id=thread
+        )
+        is allowed
+    )
+
+
+@pytest.mark.parametrize(
     "recorded,turn_thread,allowed",
     [("9001", "9001", True), (None, "9001", False), ("9001", "4242", False)],
 )

@@ -30,13 +30,14 @@ from daimon.core.door_execution import (
     lock_private_read,
     read_private_stamp,
 )
-from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_selection import (
     DoorConnections,
     declared_door_choice,
     door_connections,
     hosted_receiver_conflicts,
     hosted_saved_agent_allowed,
+    operator_permits_door_read,
     saved_agent_matches,
 )
 from daimon.core.features.snapshot import deployment_on
@@ -414,6 +415,106 @@ class HostedRecords:
     agent: BetaManagedAgentsAgent
 
 
+async def _hosted_connections(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    credential: SessionCredential,
+    registration: DoorRegistration,
+    origin: TurnOriginRow,
+) -> tuple[DoorRegistration, DoorConnections]:
+    """What a hosted private job's run reads `registration` with. Raises `ReadRefused`."""
+    installed = connection_door_registration(settings, registration)
+    if (
+        credential.provider not in DAIMON_RECORD_PROVIDERS
+        or not credential.connection
+        or installed is None
+        or credential.seal_ids
+        and origin.memory_read_only is not True
+    ):
+        raise ReadRefused("access")
+    try:
+        await check_door_authority_fields(
+            db,
+            settings=settings,
+            registration=registration,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            hold=credential.hold,
+            seal_ids=credential.seal_ids,
+        )
+    except ValueError:
+        raise ReadRefused("access") from None
+    return installed, await door_connections(
+        db,
+        tenant_id=credential.tenant_id,
+        agent_id=credential.agent_id,
+        account_id=credential.account_id,
+    )
+
+
+def _hosted_agent_reads(
+    settings: Settings,
+    agent: BetaManagedAgentsAgent,
+    *,
+    credential: SessionCredential,
+    registration: DoorRegistration,
+    origin: TurnOriginRow,
+    connections: DoorConnections,
+) -> bool:
+    """Whether the saved agent is the run's own, and nothing it has of its own shares the
+    server's name or address."""
+    return hosted_saved_agent_allowed(
+        settings,
+        agent,
+        tenant_id=credential.tenant_id,
+        credential_agent_id=credential.agent_id,
+        record_agent_id=origin.responder_ma_agent_id,
+        record_agent_name=origin.responder_name,
+        provider=credential.provider,
+    ) and not hosted_receiver_conflicts(
+        settings,
+        registration,
+        saved=agent,
+        provider=credential.provider,
+        connections=connections,
+    )
+
+
+async def hosted_run_reads(
+    db: AsyncSession,
+    *,
+    settings: Settings,
+    credential: SessionCredential,
+    origin: TurnOriginRow,
+    saved: BetaManagedAgentsAgent,
+    server: str,
+    tool: str,
+) -> bool:
+    """Whether a hosted private job's run may make this read of an attached `server`, as far as
+    its credential, its agent and the operator's rules say: for a list, by what decides each call.
+    The run's lease and its owner's Spaces are the call's to check."""
+    registration = next(
+        (entry for entry in eligible_door_registrations(settings) if entry.name == server), None
+    )
+    if registration is None:
+        return False
+    try:
+        _, connections = await _hosted_connections(
+            db, settings=settings, credential=credential, registration=registration, origin=origin
+        )
+    except ReadRefused:
+        return False
+    return _hosted_agent_reads(
+        settings,
+        saved,
+        credential=credential,
+        registration=registration,
+        origin=origin,
+        connections=connections,
+    ) and operator_permits_door_read(settings.tool_safety, server=server, tool=tool, arguments=None)
+
+
 class HostedPrivateExecution:
     """The stamped lease and Daimon's saved record for a hosted owner-DM fire."""
 
@@ -436,33 +537,10 @@ class HostedPrivateExecution:
     ) -> HostedPreparedExecution:
         pin = cast(HostedIdentifiedExecution, identified).pin
         origin = pin.origin
-        installed = connection_door_registration(settings, registration)
-        if (
-            credential.provider not in DAIMON_RECORD_PROVIDERS
-            or not credential.connection
-            or edits
-            or installed is None
-            or credential.seal_ids
-            and origin.memory_read_only is not True
-        ):
+        if edits:
             raise ReadRefused("access")
-        try:
-            await check_door_authority_fields(
-                db,
-                settings=settings,
-                registration=registration,
-                tenant_id=credential.tenant_id,
-                account_id=credential.account_id,
-                hold=credential.hold,
-                seal_ids=credential.seal_ids,
-            )
-        except ValueError:
-            raise ReadRefused("access") from None
-        connections = await door_connections(
-            db,
-            tenant_id=credential.tenant_id,
-            agent_id=credential.agent_id,
-            account_id=credential.account_id,
+        installed, connections = await _hosted_connections(
+            db, settings=settings, credential=credential, registration=registration, origin=origin
         )
         return HostedPreparedExecution(
             pin, credential, origin.responder_ma_agent_id, installed, connections
@@ -492,20 +570,12 @@ class HostedPrivateExecution:
             agent is None
             or draft
             or edits
-            or not hosted_saved_agent_allowed(
+            or not _hosted_agent_reads(
                 settings,
                 agent,
-                tenant_id=credential.tenant_id,
-                credential_agent_id=credential.agent_id,
-                record_agent_id=origin.responder_ma_agent_id,
-                record_agent_name=origin.responder_name,
-                provider=credential.provider,
-            )
-            or hosted_receiver_conflicts(
-                settings,
-                registration,
-                saved=agent,
-                provider=credential.provider,
+                credential=credential,
+                registration=registration,
+                origin=origin,
                 connections=prepared.connections,
             )
         ):

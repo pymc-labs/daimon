@@ -96,7 +96,13 @@ class Sender(Protocol):
     key. It decides no access."""
 
     def open(
-        self, server: DoorServer, caller: Person | AgentTurn, limits: Limits, *, by_rule: bool
+        self,
+        server: DoorServer,
+        caller: Person | AgentTurn,
+        limits: Limits,
+        *,
+        by_rule: bool,
+        connection: ConnectionRow,
     ) -> Opened: ...
 
 
@@ -290,7 +296,7 @@ async def open_upstream(
     try:
         match plan:
             case _Sent(server, sender, caller):
-                return sender.open(server, caller, limits, by_rule=by_rule)
+                return sender.open(server, caller, limits, by_rule=by_rule, connection=conn)
             case _Public(token):
                 opened = mcp_tool_session(
                     conn.url,

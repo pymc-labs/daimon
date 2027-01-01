@@ -10,8 +10,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from daimon.core.config import load_settings, load_turn_settings
+from daimon.core.config import Settings, load_settings, load_turn_settings
 from daimon.core.host_calls import gate_path
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.openai_deployment import OpenAIDeployment
@@ -22,6 +23,13 @@ from daimon.core.turn.runtime_manifest import (
 )
 from mux.profiles import PROFILES
 from pydantic import TypeAdapter, ValidationError
+
+
+def _settings(**fields: object) -> Settings:
+    return Settings(
+        database={"url": "postgresql+asyncpg://offline/unused"}, _env_file=None, **fields
+    )
+
 
 PREFIXES = ("OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_")
 
@@ -265,6 +273,104 @@ def test_every_non_ma_profile_mounts_connectors_never_a_loss(profile: str) -> No
         source, daimon, provider=provider, relay_on=False, public_url=daimon.url
     )
     assert off == (), "with the relay off nothing mounts"
+
+
+@pytest.mark.parametrize(
+    ("kind", "mounted"),
+    [
+        (None, [("records", "https://d.invalid/mcp/connectors/records", {})]),
+        (
+            "watch_report",
+            [("records", "https://d.invalid/mcp/connectors/records", {"allowed_tools": ["read"]})],
+        ),
+        ("private_job", []),
+    ],
+)
+def test_a_contained_private_job_mounts_no_server_of_its_agents_own(
+    kind: str | None, mounted: list[object]
+) -> None:
+    """Its calls there are refused, so it is given no address for one."""
+    from daimon.core.contained_run import ContainedRun
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+
+    url, relayed = "https://records.invalid/mcp", "https://d.invalid/mcp/connectors/records"
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="openai", id="m"),
+        mcp_servers=(MCPConnection(name="records", url=url),),
+        tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
+    )
+    daimon = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
+    contained = None if kind is None else ContainedRun(
+        kind, frozenset(), frozenset(), (), (("records", relayed),),
+        (("records", frozenset({"read"})),), definition_urls=(("records", url),),
+    )  # fmt: skip
+    servers = relayed_connectors(
+        source, daimon, provider="openai", relay_on=True, public_url=daimon.url,
+        contained=contained, dialled={"records"},
+    )  # fmt: skip
+    assert [(s.name, s.url, s.tool_policy) for s in servers] == mounted
+
+
+@pytest.mark.parametrize(
+    "url,agents,app,thread,mounts",
+    [
+        ("https://d.invalid/mcp-identity/records", ["source"], False, "9001", True),
+        ("https://d.invalid/mcp-identity/records", [str(uuid.UUID(int=7))], False, "9001", True),
+        ("https://d.invalid/mcp-identity/records", ["source"], False, "dm:1", False),
+        ("https://d.invalid/mcp-identity/records", ["other"], False, "9001", False),
+        ("https://d.invalid/mcp-identity/records", [], False, "9001", False),
+        ("https://d.invalid/mcp-identity/gone", ["source"], False, "9001", False),
+        (GITHUB_COPILOT_MCP_URL, ["source"], False, "9001", True),
+        (GITHUB_COPILOT_MCP_URL, ["source"], True, "9001", False),
+        (github_router_url("https://d.invalid/mcp"), ["source"], False, "9001", False),
+        (github_router_url("https://d.invalid/mcp"), ["source"], True, "9001", False),
+    ],
+)
+async def test_a_contained_watch_mounts_only_an_address_that_can_answer(
+    url: str, agents: list[str], app: bool, thread: str, mounts: bool
+) -> None:
+    """The live decision asks the same question of the agent's definition as it is then."""
+    from typing import Any, cast
+
+    from daimon.core.contained_run import ContainedRun
+    from daimon.core.signed_server_access import dialled_servers
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+
+    relayed = "https://d.invalid/mcp/connectors/records"
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="openai", id="m"),
+        mcp_servers=(MCPConnection(name="records", url=url),),
+        tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
+    )
+    server = {
+        "name": "records", "url": "https://records.invalid/mcp", "issuer": "example",
+        "audience": "records", "agents": agents,
+    }  # fmt: skip
+    settings = _settings(
+        mcp_identity={"servers": [server]},
+        github_app={"app_id": "1", "private_key": "key"} if app else {},
+    )
+    daimon = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
+    contained = ContainedRun(
+        "watch_report", frozenset(), frozenset(), (), (("records", relayed),),
+        (("records", frozenset({"read"})),), definition_urls=(("records", url),),
+    )  # fmt: skip
+    dialled = await dialled_servers(
+        cast(Any, None), None, settings, source, tenant_id=uuid.UUID(int=1),
+        workspace="discord:1", agent_id=uuid.UUID(int=7), agent_name="source", thread_id=thread,
+        public_url=daimon.url,
+    )  # fmt: skip
+    servers = relayed_connectors(
+        source, daimon, provider="openai", relay_on=True, public_url=daimon.url,
+        contained=contained, dialled=dialled,
+    )  # fmt: skip
+    assert [s.url for s in servers] == ([relayed] if mounts else [])
 
 
 @pytest.mark.parametrize(

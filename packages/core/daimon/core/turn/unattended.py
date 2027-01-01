@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -69,7 +69,7 @@ from daimon.core.turn.approvals import (
     unattended_decider,
 )
 from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
-from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn.posture import PolicyApproval, ToolCallDecider, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
     UnattendedEntryPoint,
@@ -433,6 +433,42 @@ def session_annotations(
     )
 
 
+def unattended_agent_decider(
+    policy: ToolSafetyPolicy,
+    sessions: async_sessionmaker[AsyncSession] | None,
+    *,
+    tenant_id: uuid.UUID | None,
+    agent_id: str,
+    server_urls: Mapping[str, str],
+    public_url: str | None,
+    channel_id: str | None,
+    annotations_for: AnnotationLookup | None = None,
+    owner_tools: frozenset[str] = frozenset(),
+    routine_approval: Callable[[ToolCall], Awaitable[bool]] | None = None,
+) -> ToolCallDecider:
+    """The live rules of one agent for a run nobody watches, on the servers it was given: its
+    own, its channel's and the agent-wide deny, with `protected_tools` refused."""
+    return unattended_decider(
+        policy,
+        trusted_servers=trusted_servers_for(public_url, server_urls),
+        confirmed_tools=protected_tools(policy),
+        rules_for=agent_rule_lookup(
+            sessions,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            server_urls=server_urls,
+            also_urls=daimon_endpoint(public_url),
+            channel_id=channel_id,
+        )
+        if sessions is not None and tenant_id is not None
+        else None,
+        daimon_rules=True,
+        annotations_for=annotations_for,
+        owner_tools=owner_tools,
+        routine_approval=routine_approval,
+    )
+
+
 def unattended_posture(
     policy: ToolSafetyPolicy,
     *,
@@ -468,23 +504,14 @@ def unattended_posture(
     `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
     """
     posture = PolicyApproval(
-        decide=unattended_decider(
+        decide=unattended_agent_decider(
             policy,
-            trusted_servers=trusted_servers_for(
-                public_url, {s.name: s.url for s in session.agent.mcp_servers}
-            ),
-            confirmed_tools=protected_tools(policy),
-            rules_for=agent_rule_lookup(
-                session_factory,
-                tenant_id=tenant_id,
-                agent_id=session.agent.id,
-                server_urls={s.name: s.url for s in session.agent.mcp_servers},
-                also_urls=daimon_endpoint(public_url),
-                channel_id=channel_id,
-            )
-            if session_factory is not None and tenant_id is not None
-            else None,
-            daimon_rules=True,
+            session_factory,
+            tenant_id=tenant_id,
+            agent_id=session.agent.id,
+            server_urls={s.name: s.url for s in session.agent.mcp_servers},
+            public_url=public_url,
+            channel_id=channel_id,
             owner_tools=owner_tools,
             routine_approval=routine_approval,
             annotations_for=annotations_for

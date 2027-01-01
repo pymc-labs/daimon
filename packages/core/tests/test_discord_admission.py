@@ -52,7 +52,7 @@ async def test_live_discord_reads_only_the_tenants_server_with_a_token(
     monkeypatch, committing_sessionmaker
 ):
     settings = _personal_registration_settings([])
-    unconfigured = DiscordAdmission(settings, committing_sessionmaker)
+    unconfigured = DiscordAdmission(_personal_registration_settings([]), committing_sessionmaker)
     discord = DiscordAPI(monkeypatch, settings, FACTS, committing_sessionmaker)
     other = derive_tenant_uuid(platform="discord", workspace_id="4001")
     ready_by = asyncio.get_running_loop().time() + 5

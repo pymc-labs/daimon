@@ -20,11 +20,12 @@ from daimon.adapters.mcp.connection_tools import (
     overview,
     register_connection_tools,
 )
+from daimon.adapters.mcp.contained_access import ContainedDecision, decide_contained
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import routine_privacy
 from daimon.adapters.mcp.tools._card import require_card_in, require_older_than_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
+from daimon.adapters.mcp.tools._live_asker import Asking, caller_of, live_asker
 from daimon.core.connections import approval, calls
 from daimon.core.connections.agent_safety import inner_verdict, runs_alone
 from daimon.core.connections.agent_use import (
@@ -35,8 +36,8 @@ from daimon.core.connections.agent_use import (
     for_yes,
     named_for_yes,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result, Verdict
-from daimon.core.connections.decide import Rule, Via
+from daimon.core.connections.calls import ByAgent, CallDeps, Result
+from daimon.core.connections.decide import Via
 from daimon.core.connections.declared import fit
 from daimon.core.connections.model import Offered, Outcome, Person, Reach, Refused
 from daimon.core.connections.skills_knowledge import copy_skill
@@ -77,7 +78,16 @@ class _Approved(Connection):
 
     async def _listed(self) -> list[Offered] | NeedsSignIn | Refused:
         listed = await Connection._listed(self)
-        if not self.proof_missing or not isinstance(listed, list):
+        if not isinstance(listed, list):
+            return listed
+        if self.contained:
+            # Of what the server lists now, only what a call would run.
+            assert isinstance(self.caller, ByAgent), "a contained run is an agent's"
+            runs = await calls.reads_let_through(
+                self.deps, self.caller, self.reach, [tool.name for tool in listed]
+            )
+            listed = [tool for tool in listed if tool.name in runs]
+        if not self.proof_missing:
             return listed
         return [
             tool
@@ -92,6 +102,8 @@ class _Approved(Connection):
         return replace(tool, level="full") if alone else tool
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
+        if self.contained and (self.only is None or tool not in self.only):
+            raise ToolError(RUN_UNAVAILABLE)
         # With nobody there to approve, `calls` refuses what asks first itself.
         if self.auth.routine_id is not None:
             live = await routine_privacy(self.runtime, self.auth)
@@ -111,7 +123,9 @@ class _Approved(Connection):
             await require_card_in(*card, tool_name="make_change")
             made = self.reach.connection.created_at
             await require_older_than_card(*card, tool_name="make_change", made=made)
-        return await Connection.call(self, tool, arguments, via)
+        if not self.contained:
+            return await Connection.call(self, tool, arguments, via)
+        return await self._call_at(self.reach, tool, arguments, via)
 
 
 async def _asks(runtime: McpRuntime, auth: AuthIdentity) -> tuple[CallDeps, Asking]:
@@ -137,19 +151,9 @@ async def _use(deps: CallDeps, asking: Asking) -> AgentUse:
     return use
 
 
-def _said_yes(verdict: Verdict, approved: frozenset[str]) -> Verdict:
-    """A workflow step's approved tools run with no other yes, unless a rule turns them off."""
-
-    async def said(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
-        rule = await verdict(reach, tool, arguments)
-        yes = rule != "deny" and f"{reach.handle}/{tool.name}" in approved
-        return "alone" if yes else rule
-
-    return said
-
-
 async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     """What the calling agent may use now."""
+    decision: ContainedDecision | None = await decide_contained(runtime, auth)
     deps, asking = await _asks(runtime, auth)
     use = await _use(deps, asking)
     before_private = use
@@ -165,12 +169,15 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         use = private_use(use, attached)
     if asking.step is not None:
         policy, listed = asking.step.policy, asking.step.tools.tool_allowlist
-    verdict = inner_verdict(deps.upstream.sessions, policy, asking.turn)
-    if asking.step is not None and asking.step.approved:
-        verdict = _said_yes(verdict, asking.step.approved)
-    caller = ByAgent(asking.turn, verdict, private=private)
+    caller = caller_of(deps, runtime.settings.tool_safety, asking)
 
     def using(reach: Reach) -> _Approved | None:
+        visible = None
+        if decision is not None:
+            target = decision.connection_for(reach)
+            if target is None:
+                return None
+            reach, visible = target.reach, target.tools
         only = None
         if listed is not None:
             only = frozenset(t.tool for t in listed if t.server == reach.handle)
@@ -178,16 +185,20 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
             only = attached.get(reach.connection.signed_server or "", frozenset())
         if only is not None and not only:
             return None
+        if visible is not None:
+            only = visible if only is None else only & visible
+            if not only:
+                return None
         return _Approved(
             deps, caller, reach, reach.handle,
             only=only, runtime=runtime, auth=auth, asking=asking, policy=policy,
-            proof_missing=private and not proven,
+            proof_missing=private and not proven, contained=decision is not None,
             **({"refusal": PRIVATE_CONNECTION_TOOL_REFUSAL} if private else {}),
         )  # fmt: skip
 
     async def by_name(wanted: str) -> Connection | Refused:
         # A private run may refuse a name, but must never leave a first-use ask for anyone.
-        if private:
+        if private and decision is None:
             waiting = before_private.named(wanted)
             if (
                 isinstance(waiting, Reach)
@@ -205,14 +216,16 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
                 return Refused(PRIVATE_CONNECTION_PROOF_REFUSAL)
         found = (
             use.find(wanted)
-            if private
+            if private or decision is not None
             else await calls.find_here(deps.upstream.sessions, asking.turn, use, wanted)
         )
         if isinstance(found, Refused):
-            return Refused(missing) if private else found
+            return Refused(missing) if private or decision is not None else found
         return using(found) or Refused(missing)
 
     missing = PRIVATE_CONNECTION_TOOL_REFUSAL if private else use.missing
+    # What ends an ordinary list names connections outside a contained run's grant.
+    closing = use.closing if decision is None else None
     # A team room's list also holds what only the asker has, marked.
     sources = [source for reach in use.usable if (source := using(reach))]
     sources += [
@@ -223,7 +236,7 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
         missing=missing,
         describe_listed=private,
         empty=PRIVATE_CONNECTION_PROOF_REFUSAL if private and not proven else "",
-        notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
+        notes=tuple(filter(None, (closing, SPACES_UNREAD if use.spaces_unread else None))),
         by_name=by_name,
     )
 
@@ -244,6 +257,10 @@ async def copy_connection_skill(
     """A skill of a connection the asker reaches, for the calling agent to keep. Never one of
     fewer than everyone here, or read with their account: everyone who talks to the agent reads
     it."""
+    decision = await decide_contained(runtime, auth)
+    if decision is not None:
+        # A grant for calls confers no right to copy server resources into an agent.
+        raise ToolError(RUN_UNAVAILABLE)
     deps, asking = await _asks(runtime, auth)
     if asking.turn.place.private_job:
         raise ToolError(ONLY_TO_OWNER)
@@ -287,6 +304,8 @@ async def use_my_connections_impl(
 ) -> str:
     """Keep the person's one yes to a connection, once their press on its card is proven, or
     end it."""
+    if await decide_contained(runtime, auth) is not None:
+        raise ToolError(RUN_UNAVAILABLE)
     deps, asking = await _asks(runtime, auth)
     if stop:
         return await _stop(deps, asking, connection)

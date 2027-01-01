@@ -202,6 +202,15 @@ def _same_permissions(first: ValidatedScan, last: ValidatedScan) -> bool:
     )
 
 
+def unserved(settings: Settings, guild_id: str) -> tuple[DiscordFailure, str] | None:
+    """Why this process reads nothing of the server, whoever asks; None where it reads it."""
+    if settings.discord is None:
+        return "unavailable", "no_bot_token"
+    if not serves_discord_guild(settings, int(guild_id)):
+        return "denied", "server_not_allowed"
+    return None
+
+
 class DiscordAdmission:
     """Reads servers as the configured bot. One per application, so that its requests share
     Discord's cooldowns and each server's running scan."""
@@ -269,10 +278,9 @@ class DiscordAdmission:
     ) -> LiveGuild | DiscordFailure:
         if derive_tenant_uuid(platform="discord", workspace_id=guild_id) != tenant_id:
             return "denied"
-        if self._shared is None:
-            return _failed(guild_id, "unavailable", "no_bot_token")
-        if not serves_discord_guild(self._settings, int(guild_id)):
-            return _failed(guild_id, "denied", "server_not_allowed")
+        if (why := unserved(self._settings, guild_id)) is not None:
+            return _failed(guild_id, *why)
+        assert self._shared is not None, "built with the bot's settings"
         return await self._shared.read(tenant_id, guild_id, ready_by, room_ids)
 
 
