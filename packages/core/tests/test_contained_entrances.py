@@ -125,6 +125,7 @@ def provider_agent(
     agent_id: str,
     tenant_id: uuid.UUID,
     *,
+    name: str = "bound",
     url: str | None = "https://records.example.test/mcp",
     default: Mapping[str, object] = ALLOWED,
     skills: tuple[str, ...] = (),
@@ -134,7 +135,7 @@ def provider_agent(
     """An agent the first provider keeps, with one connector and custom skills pinned at v1."""
     return ma_agent(
         id=agent_id,
-        name="bound",
+        name=name,
         tenant_id=tenant_id,
         metadata=metadata,
         mcp_servers=[] if url is None else [{"type": "url", "name": "records", "url": url}],
@@ -306,6 +307,7 @@ async def _watch_run(
     delivery: str,
     agent_id: str = "dm_agent_bound",
     loadable: tuple[tuple[str, str], ...] = (),
+    name: str = "bound",
 ) -> tuple[uuid.UUID, str, uuid.UUID]:
     await install_poll_ports(session)
     await set_watch_control(session, scope="global", enabled=True)
@@ -322,7 +324,7 @@ async def _watch_run(
         parent_channel_id=parent,
         thread_id=made_in,
         agent_id=agent_id,
-        agent_name="bound",
+        agent_name=name,
         session_id=native_session_id if delivery == "thread" else None,
         delivery=delivery,
         instructions="Report changes.",
@@ -344,7 +346,7 @@ async def _watch_run(
         requester_account_id=account_id,
         requester_external_user_id="42",
         target_ma_agent_id=agent_id,
-        target_name="bound",
+        target_name=name,
         requested_work=None,
         reason="watch_fired" if delivery == "thread" else "watch_report",
         idempotency_key=key,
@@ -382,7 +384,7 @@ async def _watch_run(
         parent_channel_id=scope if delivery == "dm" else parent,
         thread_id=scope,
         responder_ma_agent_id=agent_id,
-        responder_name="bound",
+        responder_name=name,
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
         role=Role.USER,

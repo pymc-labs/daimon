@@ -23,13 +23,13 @@ from daimon.core.contained_run import (
     authority,
     declares_servers,
     definition_now,
-    dials_server,
     parse_contained_claim,
     verified_grant,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import CONTAINED_CLAIM
 from daimon.core.mux_compat import read_agent_source
+from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.tool_safety import APPROVAL_TOOLS, DAIMON_SERVER_NAME, ToolCall
 from fastmcp.exceptions import AuthorizationError, ToolError
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._live_asker import Asking
-    from daimon.core.connections.calls import ByAgent, CallDeps
+    from daimon.core.connections.calls import CallDeps
     from daimon.core.connections.review import Listed
     from daimon.core.stores.domain import TurnOriginRow
 
@@ -109,15 +109,16 @@ class ContainedDecision:
 
 async def _live_connections(
     runtime: McpRuntime,
+    identity: AuthIdentity,
     asking: Asking,
     grant: ContainedGrant,
     definition: AgentSpec,
+    agent: BetaManagedAgentsAgent,
     own: Runs,
     *,
     call: ToolCall | None = None,
 ) -> tuple[list[DeclaredTarget], list[ConnectionTarget]]:
     """Use the turn's own connection lookup before a listed server is dialled."""
-    from daimon.adapters.mcp.tools._live_asker import caller_of
     from daimon.core.connections.agent_use import AgentUse, agent_use
     from daimon.core.connections.declared import server_of
     from daimon.core.connections.moved import still_served
@@ -145,20 +146,22 @@ async def _live_connections(
                 agent_id=grant.agent_id,
                 since=asking.origin.created_at,
             )
+        dialled = await dialled_servers(
+            runtime.session_factory,
+            runtime.client,
+            runtime.settings,
+            definition,
+            tenant_id=grant.binding.tenant_id,
+            workspace=f"{identity.platform}:{identity.external_id}",
+            agent_id=agent_id,
+            agent_name=asking.origin.responder_name,
+            thread_id=grant.binding.channel_id or "",
+            public_url=str(public_url),
+        )
         declared = {
             key: connector
             for key, connector in declared.items()
-            if key in served
-            and not served[key].moved_to
-            and dials_server(
-                runtime.settings,
-                definition,
-                connector.url,
-                agent_id=agent_id,
-                thread_id=grant.binding.channel_id or "",
-                public_url=str(public_url),
-                agent_name=asking.origin.responder_name,
-            )
+            if key in served and not served[key].moved_to and key in dialled
         }
     else:
         declared = {}
@@ -195,8 +198,8 @@ async def _live_connections(
                     row = reach.connection
                     signed = server_of(runtime.settings.mcp_identity, row)
                     if row.signed_server is None or (signed is not None and signed.url == row.url):
-                        caller = caller_of(deps, runtime.settings.tool_safety, asking)
-                        route = _route("connection", own, _connection_runs(deps, caller, reach))
+                        decides = _connection_runs(runtime, deps, asking, reach, agent)
+                        route = _route("connection", own, decides)
                         connection_targets.append(
                             ConnectionTarget(reach, await _let_through(route, server, live, call))
                         )
@@ -308,9 +311,12 @@ async def _live_own(
     effective_identity = replace(
         identity, daimon_tools=saved, new_own_tools=has_new_own_tools(saved)
     )
-    names: frozenset[str] = grant.daimon_tools & (offered | run_tools(effective_identity))
-    if asking.turn.place.private_job:
-        names &= private_names_for(effective_identity) or frozenset()
+    names: frozenset[str] = grant.daimon_tools & (
+        # A private job keeps its own tools whatever the saved list names, in any run.
+        private_names_for(effective_identity) or frozenset()
+        if asking.turn.place.private_job
+        else offered | run_tools(effective_identity)
+    )
     if grant.kind == "watch_report":
         names = frozenset[str]()
     names -= APPROVAL_TOOLS  # Nobody is there to press a card.
@@ -416,15 +422,43 @@ async def _never(_: ToolCall) -> bool:
     return False
 
 
-def _connection_runs(deps: CallDeps, caller: ByAgent, reach: Reach) -> Runs:
-    """Whether a read of a workspace connection runs, decided as its call is. The server is not
+def _connection_runs(
+    runtime: McpRuntime,
+    deps: CallDeps,
+    asking: Asking,
+    reach: Reach,
+    agent: BetaManagedAgentsAgent,
+) -> Runs:
+    """Whether a read of a workspace connection runs, decided as its call is, and where Daimon
+    signs the call for a private job as its data server's route then decides it. The server is not
     asked what it lists: a list asks it (`connection_use._Approved`)."""
+    from daimon.adapters.mcp.tools._live_asker import caller_of
     from daimon.core.connections.calls import reads_let_through
+    from daimon.core.door_private_execution import hosted_run_reads
+
+    caller = caller_of(deps, runtime.settings.tool_safety, asking)
+    signed = reach.connection.signed_server
 
     async def runs(asked: ToolCall) -> bool:
         name = asked.tool_name
         listed: list[Listed] = [{"name": name, "annotations": {"readOnlyHint": True}}]
-        return bool(await reads_let_through(deps, caller, reach, [name], listed=listed))
+        if not await reads_let_through(deps, caller, reach, [name], listed=listed):
+            return False
+        if signed is None or not caller.private:
+            return True
+        if asking.fire is None:
+            return False
+        credential, origin = asking.fire
+        async with runtime.session_factory() as session:
+            return await hosted_run_reads(
+                session,
+                settings=runtime.settings,
+                credential=credential,
+                origin=origin,
+                saved=agent,
+                server=signed,
+                tool=name,
+            )
 
     return runs
 
@@ -532,7 +566,7 @@ async def decide_contained(
         definition, agent = read[0].spec, read[1]
         own = await _live_own(runtime, identity, asking, grant, agent, definition.model.provider)
         declared, connections = await _live_connections(
-            runtime, asking, grant, definition, own.runs, call=call
+            runtime, identity, asking, grant, definition, agent, own.runs, call=call
         )
         if not own.connections_open:
             declared, connections = [], []

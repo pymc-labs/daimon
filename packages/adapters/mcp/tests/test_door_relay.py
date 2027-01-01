@@ -3107,6 +3107,7 @@ class PrivateRun:
     grant: Any
     target: Any
     source: Any
+    key: str
 
     async def text(self, token: str, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
         """Whether the tool answered, and its words."""
@@ -3128,7 +3129,7 @@ class PrivateRun:
         """Whether the connection's read came back, and how many calls the receiver got."""
         start = len(self.wire.calls)
         done, said = await self.text(
-            token, "use_tool", {"connection": "tools", "tool": "read", "arguments": {}}
+            token, "use_tool", {"connection": self.key, "tool": "read", "arguments": {}}
         )
         sent = [call[0]["method"] for call in self.wire.calls[start:]]
         assert done is ("28" in said)
@@ -3231,6 +3232,7 @@ async def private_run(
     connector: str = "connection",
     own_tools: tuple[str, ...] = ("use_tool", "load_skill", "list_loadable_skills"),
     by_yes: bool = False,
+    key: str = "tools",
 ):
     """A private job's own turn, mounted as production does, that may use one signed server.
     `by_yes` has somebody else add it, so the owner reaches it through their Space and their yes."""
@@ -3328,8 +3330,7 @@ async def private_run(
         relay_on=True,
         public_url=own_url,
         contained=ceiling,
-        settings=settings,
-        agent_id=derive_agent_uuid(tenant_id=setup.room.tenant_id, ma_agent_id=agent_id),
+        dialled={"tools"},
     )
     # Not even the agent's own server gets a relay address, which would refuse each call.
     assert mounted == ()
@@ -3394,7 +3395,7 @@ async def private_run(
         connection = await create_connection(
             session,
             tenant_id=setup.room.tenant_id,
-            key="tools",
+            key=key,
             name="Tools",
             url=wire.url,
             sign_in="signed",
@@ -3596,7 +3597,7 @@ async def private_run(
     try:
         yield PrivateRun(
             setup, settings, app, wire, live, contained, ordinary, access,
-            connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime, grant, target, source,
+            connection.id, routine.id, agent_id, (skill_id, secret_skill_id), runtime, grant, target, source, key,
         )  # fmt: skip
     finally:
         await skill_runtime.client.close()

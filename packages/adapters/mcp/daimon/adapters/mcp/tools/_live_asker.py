@@ -15,11 +15,11 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.connector_relay import relay_turn
+from daimon.adapters.mcp.connector_relay import relay_turn, run_credential
 from daimon.adapters.mcp.middleware.capability_gate import find_executing_agent
-from daimon.adapters.mcp.provider_signing import ProviderDMJob, classify_provider_dm_job
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import placed_turn
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
@@ -35,7 +35,6 @@ from daimon.core.door_routine import dm_routine, prove_dm_routine
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import TEMPLATE_TURN_PROVIDERS, SessionCredential
-from daimon.core.mcp_identity import SESSION_KIND_CLAIM, parse_session_kind
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores.domain import TurnOriginRow
@@ -48,21 +47,27 @@ from fastmcp.server.dependencies import get_access_token
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
+type Fire = tuple[SessionCredential, TurnOriginRow]
+"""What a private job's proven run on another provider calls a data server with, and its record."""
+
 
 @dataclass(frozen=True, slots=True)
 class Asking:
     """The agent's running turn. `turn.person` is for whom it runs; `origin` is the
-    turn's record, None outside a chat turn; `step` is the workflow step it runs, if one."""
+    turn's record, None outside a chat turn; `step` is the workflow step it runs, if one;
+    `fire` is a private job's proven run, if it is one on another provider."""
 
     turn: AgentTurn
     origin: TurnOriginRow | None
     step: StepLimits | None = None
+    fire: Fire | None = None
 
 
 async def _hosted_dm_fire(
     runtime: McpRuntime, auth: AuthIdentity, session: AsyncSession
-) -> bool | None:
-    """The connection uses the same routine proof as the company data door."""
+) -> Fire | Literal[False] | None:
+    """The connection uses the same credential and routine proof as the company data door. None
+    for any other run, False for one without its proof."""
     if (
         auth.routine_id is None
         or auth.token_label not in TEMPLATE_TURN_PROVIDERS
@@ -72,48 +77,33 @@ async def _hosted_dm_fire(
     token = get_access_token()
     claims = token.claims if token is not None else {}
     turn = relay_turn(claims)
-    job = classify_provider_dm_job(claims, turn, enabled=True)
+    found = run_credential(claims, turn, None, dm_facts=True)
     if (
-        not isinstance(job, ProviderDMJob)
+        not isinstance(found, SessionCredential)
+        or found.session_kind != "private"
+        or found.routine_execution is None
         or turn is None
         or turn.held
         or turn.shared
-        or turn.token_jti is None
-        or turn.expires_at is None
-        or parse_session_kind(claims.get(SESSION_KIND_CLAIM)) != "private"
     ):
         return False
+    credential, claim = replace(found, connection=True), found.routine_execution
     origin = await read_execution_origin(
         session,
-        tenant_id=turn.tenant_id,
-        account_id=turn.account_id,
-        grant=turn.chat_session_id,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        grant=credential.grant,
         lock="none",
     )
-    if isinstance(origin, str) or str(origin.id) != turn.chat_session_id:
+    if isinstance(origin, str) or str(origin.id) != credential.grant:
         return False
-    asker = claims.get("platform_user_id")
-    credential = SessionCredential(
-        turn.tenant_id,
-        turn.account_id,
-        turn.agent_id,
-        turn.chat_session_id,
-        None,
-        turn.token_jti,
-        turn.expires_at,
-        asker if isinstance(asker, str) else None,
-        session_kind="private",
-        routine_execution=(job.routine_id, job.execution_id),
-        provider=TEMPLATE_TURN_PROVIDERS[auth.token_label or ""],
-        connection=True,
-    )
     try:
-        routine = await dm_routine(session, credential, (job.routine_id, job.execution_id))
+        routine = await dm_routine(session, credential, claim)
         await prove_dm_routine(
             session,
             settings=runtime.settings,
             credential=credential,
-            claim=(job.routine_id, job.execution_id),
+            claim=claim,
             routine=routine,
             origin=origin,
             tool_name="",
@@ -121,7 +111,7 @@ async def _hosted_dm_fire(
         )
     except ReadRefused:
         return False
-    return True
+    return credential, origin
 
 
 async def _agent_chat(
@@ -237,10 +227,10 @@ async def live_asker(runtime: McpRuntime, auth: AuthIdentity) -> Asking | None:
         return None
     async with runtime.session_factory() as session:
         turn = await owner_turn(session, place if chat is None else chat, agent_id)
-        dm_fire = await _hosted_dm_fire(runtime, auth, session)
-        if dm_fire is not None:
-            turn = replace(turn, dm_fire=dm_fire)
-    return Asking(turn, None if chat is None else origin)
+        fire = await _hosted_dm_fire(runtime, auth, session)
+        if fire is not None:
+            turn = replace(turn, dm_fire=fire is not False)
+    return Asking(turn, None if chat is None else origin, fire=fire or None)
 
 
 def reader_of(deps: CallDeps, asking: Asking | None) -> ByAgent | None:

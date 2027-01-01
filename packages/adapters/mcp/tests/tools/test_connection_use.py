@@ -112,6 +112,8 @@ from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from packages.core.tests.test_contained_entrances import provider_agent
+
 from ..hub.test_connections import FERNET, Hub, Server
 from .agent_turns import AGENT, DM, GRANT, Turns, agent_turns
 
@@ -472,7 +474,15 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
         assert asking.turn.common
         async with scene.sessions.begin() as session:
             await connection_consents.allow(session, asking.turn.channel, connection.id)
-    declared, connections = await _live_connections(runtime, asking, grant, definition, _use_tool)
+    declared, connections = await _live_connections(
+        runtime,
+        identity,
+        asking,
+        grant,
+        definition,
+        provider_agent(AGENT, scene.turns.tenant.id),
+        _use_tool,
+    )
     if state in {"extension_only_with_override", "extension_overlap_with_override"}:
         assert len(declared) == 1
         assert declared[0].connector.key == "tracker"
@@ -503,7 +513,15 @@ async def test_contained_connection_preflight_matches_live_reach(scene: Scene, s
     if state == "thread_parent_consent":
         async with scene.sessions.begin() as session:
             await connection_consents.end_for_connection(session, connection_id=connection.id)
-        assert await _live_connections(runtime, asking, grant, definition, _use_tool) == ([], [])
+        assert await _live_connections(
+            runtime,
+            identity,
+            asking,
+            grant,
+            definition,
+            provider_agent(AGENT, scene.turns.tenant.id),
+            _use_tool,
+        ) == ([], [])
     if state in {"change_default_ask", "change_without_row"}:
         # Stage one admits the connection name. Stage two keeps the live default permission.
         refusal = await _refusal(scene, "use_tool", CHANGE)
@@ -553,7 +571,15 @@ async def test_a_contained_watch_never_reaches_github_through_the_app(
         mcp_servers=(MCPConnection(name="github", url=url),),
         tools=(ToolSpec(name="github", kind="mcp_toolset", permission="auto"),),
     )
-    found, _ = await _live_connections(scene.turns.runtime, asking, grant, definition, _use_tool)
+    found, _ = await _live_connections(
+        scene.turns.runtime,
+        scene.identity(),
+        asking,
+        grant,
+        definition,
+        provider_agent(AGENT, scene.turns.tenant.id),
+        _use_tool,
+    )
     assert [target.connector.key for target in found] == declared
 
 
@@ -610,7 +636,15 @@ async def test_a_connections_tool_is_offered_only_where_its_call_runs(
         binding=RunIdentity(kind, uuid.uuid4(), connection.tenant_id, scene.turns.ana.id, AGENT),
     )  # fmt: skip
     definition = AgentSpec(name="Analyst", model=ModelRef(provider="selfhosted", id="model"))
-    _, (target,) = await _live_connections(runtime, asking, grant, definition, _use_tool)
+    _, (target,) = await _live_connections(
+        runtime,
+        scene.identity(),
+        asking,
+        grant,
+        definition,
+        provider_agent(AGENT, scene.turns.tenant.id),
+        _use_tool,
+    )
     caller = caller_of(deps, runtime.settings.tool_safety, asking)
     runs = [
         name

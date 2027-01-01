@@ -16,7 +16,11 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core._models import LongJobRecord, TenantAccessPolicyRecord
+from daimon.core._models import (
+    AgentDaimonToolAllowlist,
+    LongJobRecord,
+    TenantAccessPolicyRecord,
+)
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import DiscordSettings, SlackSettings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
@@ -362,3 +366,35 @@ async def test_in_each_named_state_a_tool_is_hidden_only_where_an_ordinary_run_g
         # whole app without one offers neither tool.
         loaders = {"load_skill", "list_loadable_skills"} & offered[whole]
         assert len(loaders) == (0 if keyless or lacks == "a skill" else 2)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+async def test_a_private_job_keeps_its_own_tools_whatever_the_agents_saved_list_names(
+    read_setup: ReadSetup, signed_call: object, wire: object, call_log: object
+) -> None:
+    """An admin's list for the agent cuts both credentials of a running job alike."""
+    async with private_run(
+        read_setup, signed_call, wire, call_log, own_tools=("get_long_job", "now", "parse_link")
+    ) as run:
+        await _long_job(run)
+        run.app = create_mcp_app(
+            settings=run.settings, sessionmaker=read_setup.sessions, anthropic=run.live.client
+        )
+
+        async def seen(bearer: str) -> tuple[set[str], bool]:
+            done, said = await run.text(bearer, "get_long_job", {"job_id": _JOB})
+            return await _listed(run.app, bearer), done and "succeeded" in said
+
+        listed, done = await seen(run.ordinary)
+        assert {"get_long_job", "now", "parse_link"} <= listed and done
+        assert await seen(run.contained) == ({"get_long_job", "now", "parse_link"}, True)
+        async with read_setup.sessions.begin() as session:
+            session.add(
+                AgentDaimonToolAllowlist(
+                    tenant_id=read_setup.room.tenant_id,
+                    agent_id=run.access.claims["chat_agent_id"],
+                    tool_names=["list_agents"],
+                )
+            )
+        assert await seen(run.ordinary) == ({"get_long_job"}, True)
+        assert await seen(run.contained) == ({"get_long_job"}, True)

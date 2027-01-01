@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -262,13 +263,14 @@ _LIVE_FACTS = {
     "an agent its provider keeps": ("read_agent_source", "mcp/connector_relay.py"),
     "the agent's servers and tool levels": ("connectors_of", "mcp/connector_relay.py"),
     "servers moved since the turn began": ("still_served", "mcp/connector_relay.py"),
-    "servers a run may dial": ("dials_server", "core/turn/runtime_manifest.py"),
+    "servers a run may dial": ("dialled_servers", "core/turn/runtime_manifest.py"),
     "connections, shares and yeses": ("agent_use", "mcp/tools/connection_use.py"),
     "a private job's connections": ("private_use", "mcp/tools/connection_use.py"),
     "a private job's reads": ("attached_reads", "mcp/tools/connection_use.py"),
     "a connection's registered server": ("server_of", "core/connections/upstream.py"),
     "who uses a connection, under which rules": ("caller_of", "mcp/tools/connection_use.py"),
     "what a connection's call would be told": ("reads_let_through", None),
+    "what a data server's route would be told": ("hosted_run_reads", None),
     "what the relay tells a call": ("turn_verdict", "mcp/connector_relay.py"),
     "skills the conversation loads": ("session_skills_with_origin", "mcp/tools/skill_loading.py"),
     "a channel's skills": ("list_channel_skills", "core/channel_skills.py"),
@@ -301,6 +303,21 @@ _INSIDE = {
         "_listed": "core/connections/calls.py",
         "_planned": "core/connections/calls.py",
         "_ready": "core/connections/calls.py",
+    },
+    # Whom a signed server lists, by the name its relay asks with.
+    ("dialled_servers", "core/signed_server_access.py"): {
+        "caller_refusal": "mcp/identity_relay.py"
+    },
+    # The credential and the proof a private job's call of a data server is decided by.
+    ("_hosted_dm_fire", "mcp/tools/_live_asker.py"): {
+        "run_credential": "mcp/connector_relay.py",
+        "dm_routine": "core/door_routine.py",
+        "prove_dm_routine": "core/door_routine.py",
+    },
+    ("hosted_run_reads", "core/door_private_execution.py"): {
+        "_hosted_connections": "core/door_private_execution.py",
+        "_hosted_agent_reads": "core/door_private_execution.py",
+        "operator_permits_door_read": "core/door_routine.py",
     },
     ("_private_authority", "core/contained_run.py"): {
         "get_routine": "core/routine_place.py",
@@ -414,7 +431,7 @@ def test_a_contained_decision_reads_each_live_fact_as_an_ordinary_route_does() -
     for reader, route in _LIVE_FACTS.values():
         assert route is None or reader in _calls_in(route), (reader, route)
     assert {reader for reader, route in _LIVE_FACTS.values() if route is None} == {
-        "authority", "definition_now", "reads_let_through",
+        "authority", "definition_now", "hosted_run_reads", "reads_let_through",
     }  # fmt: skip
     for (function, path), readers_inside in _INSIDE.items():
         assert readers_inside.keys() <= _calls_in(path, inside=function), function
@@ -461,7 +478,10 @@ _OFFERS = {
         "_live_connections", (),
         {"watch_posture": "_declared_runs", "turn_verdict": "_declared_runs"},
     ),
-    "connection": ("_live_connections", ("use_tool",), {"reads_let_through": "_connection_runs"}),
+    "connection": (
+        "_live_connections", ("use_tool",),
+        {"reads_let_through": "_connection_runs", "hosted_run_reads": "_connection_runs"},
+    ),
     "skill": (
         "_live_skills", ("load_skill",),
         {"session_skills_with_origin": "_live_skills", "anthropic_configured": "_live_skills"},
@@ -542,6 +562,95 @@ _CALL_STEPS: dict[tuple[str, str], dict[str, str]] = {
         "running_step_decider": _NEVER, "_ask": _NEVER, "_run_confirmed": _NEVER,
         "_find": _LATE, "schema_problem": _LATE, "open": _LATE, "call_tool_result": _LATE,
     },
+}  # fmt: skip
+_SAME = "the relay's own list comes this way too"
+_STATE = "the deployment, the process, or what Discord says at that moment"
+# The rest of the way, to where the request leaves: each function the listing does not call
+# itself | how many points it can stop at (`_points`) | why the listing asks none of them but
+# these, which are about the run | what the listing asks for each of those. A new refusal changes
+# the count: give it its place here, or have the listing ask it, and then count again.
+_WALKED: dict[tuple[str, str], tuple[int, str, dict[str, str]]] = {
+    # A watch's call of its agent's own signed server.
+    ("mcp/connector_relay.py", "_answer"): (6, _SAME, {}),
+    ("mcp/connector_relay.py", "_handle_message"): (91, _SAME, {
+        # And, with `connection`, a private job's call of a workspace connection.
+        "isinstance(run, SignedRefused)": "run_credential",
+        "turn.platform == 'discord'": "live_asker",
+        "not turn.shared": "live_asker",
+        "not turn.held": "live_asker",
+        "origin is not None": "live_asker",
+        "origin is not None and str(origin.id) == turn.chat_session_id": "live_asker",
+        "origin is not None and origin.attended == (run is None)": "prove_dm_routine",
+        "isinstance(asker, str) and bool(asker.strip())": "prove_dm_routine",
+        "served is not None": "attached_reads",
+        "served is not None and served[1].workspaces == workspace": "_hosted_connections",
+        "run is not None or not write_call": "attached_reads",
+    }),
+    ("mcp/connector_relay.py", "_signed_request"): (2, _SAME, {}),
+    ("mcp/provider_signing.py", "provider_caller"): (15, _SAME, {
+        "turn.shared": "live_asker", "turn.held": "live_asker",
+    }),
+    ("mcp/provider_signing.py", "signed_server"): (4, _SAME, {
+        "server is None": "dialled_servers", "isinstance(server, DoorServer)": "dialled_servers",
+    }),
+    ("mcp/provider_signing.py", "check"): (2, _SAME, {}),
+    ("mcp/identity_relay.py", "decide"): (18, _SAME, {
+        "caller.hold is not None": "live_asker", "unlisted is not None": "caller_refusal",
+        "not isinstance(who, Verified)": "authority",
+    }),
+    ("mcp/identity_relay.py", "_closed"): (9, _SAME, {}),
+    ("mcp/identity_relay.py", "send"): (9, _STATE, {}),
+    # A private job's `use_tool`, after `calls.call`.
+    ("mcp/door_sender.py", "call_tool_result"): (7, _STATE, {"claims is None": "live_asker"}),
+    ("mcp/connector_relay.py", "_session_request"): (19, _STATE, {
+        "self._contained_destination(served[1].url)": "server_of",
+        "not is_eval_tenant(credential.tenant_id)": "live_asker",
+        "served[1].workspaces == frozenset({workspace})": "_hosted_connections",
+        "self._calls_declared_write(key, message, claims, room_only=not credential.unattended)":
+            "attached_reads",
+    }),
+    ("mcp/door_relay.py", "handle_door_request"): (48, _STATE, {}),
+    ("core/door_routine.py", "decide_private_read"): (55, _STATE, {
+        "declaration is None": "attached_reads",
+        "declaration.channel_scoped is not False": "attached_reads",
+        "unsupported_hosted_run_personal_google(declaration.door, tool_name, hosted_dm_run="
+        "credential.provider != MANAGED_AGENTS.provider and claim is not None and "
+        "(credential.session_kind == 'private') and deployment_on(settings, "
+        "'provider_dm_signing', 'discord'))": "reads_let_through",
+        "not (claim is not None and credential.session_kind == 'private' and "
+        "run_may_read(declaration.door, tool_name))": "attached_reads",
+        "kind is None": "attached_reads",
+        "declaration.door.from_apps.get(tool_name) == 'facts'": "attached_reads",
+        "kind != 'read'": "attached_reads",
+        "platform != 'discord'": "live_asker",
+        "not await proven_private_run(db, settings, credential)": "prove_dm_routine",
+    }),
+    ("core/door_routine.py", "confirm_in"): (43, _STATE, {
+        "proof != current_proof": "prove_dm_routine",
+        "not operator_permits_door_read(settings.tool_safety, server=registration.name, "
+        "tool=tool_name, arguments=arguments)": "operator_permits_door_read",
+    }),
+    ("core/door_private_execution.py", "prepare"): (2, _STATE, {"edits": "attached_reads"}),
+    ("core/door_private_execution.py", "records"): (5, _STATE, {
+        "not _hosted_agent_reads(settings, agent, credential=credential, registration="
+        "registration, origin=origin, connections=prepared.connections)": "_hosted_agent_reads",
+    }),
+    ("core/door_execution.py", "_hosted_run_origin"): (5, _STATE, {
+        "str(origin.id) != credential.grant": "live_asker",
+        "derive_agent_uuid(tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id)"
+        " != credential.agent_id": "_hosted_agent_reads",
+        "not is_dm_routine_turn(origin, now=await mux_state.database_clock(session))":
+            "prove_dm_routine",
+    }),
+    ("core/door_execution.py", "identify_hosted_run"): (6, _STATE, {}),
+    ("core/door_execution.py", "_hosted_run_binding"): (4, _STATE, {}),
+    ("core/door_execution.py", "lock_hosted_run"): (15, _STATE, {}),
+    ("core/door_private.py", "private_read_scope"): (3, _STATE, {}),
+    ("core/door_private.py", "private_live"): (6, _STATE, {}),
+    ("core/door_private.py", "private_scope_in"): (18, _STATE, {}),
+    ("core/door_private.py", "confirm_private_scope"): (3, _STATE, {}),
+    ("core/door_private.py", "private_reader_grant"): (2, _STATE, {}),
+    ("core/door_private.py", "require_private_reader"): (1, _STATE, {}),
 }  # fmt: skip
 # Calls on those paths that decide nothing.
 _NO_STEP = frozenset(
@@ -639,6 +748,74 @@ def test_every_step_of_a_contained_call_is_asked_at_the_listing_or_says_why_not(
     for _, _, deciders in _OFFERS.values():
         for decider, function in deciders.items():
             assert decider in _calls_in(_ACCESS, inside=function), decider
+
+
+def _points(source: str, function: str) -> list[str]:
+    """Each point at which one function can stop: every term of a condition that ends it, every
+    term it answers with, every `raise`, every call made only for what it does, and every named
+    check of a table. What a helper raises while it gives a value back is not seen here."""
+    found = list[str]()
+    body = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == function
+    ][-1]  # Of a name that a protocol and two classes define, the hosted one is last.
+
+    def own(node: ast.AST) -> Iterator[ast.AST]:
+        for child in ast.iter_child_nodes(node):
+            yield child
+            if not isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+                yield from own(child)
+
+    def terms(test: ast.expr) -> list[str]:
+        if isinstance(test, ast.BoolOp):
+            return [term for value in test.values for term in terms(value)]
+        return [ast.unparse(test)]
+
+    for node in own(body):
+        match node:
+            case ast.If(test=test, body=then) if any(
+                isinstance(part, ast.Raise | ast.Return | ast.Continue)
+                for each in then
+                for part in (each, *own(each))
+            ):
+                found += terms(test)
+            case ast.Return(value=ast.BoolOp() as said):
+                found += terms(said)
+            case ast.Raise() | ast.Expr(value=ast.Await() | ast.Call()):
+                found.append(ast.unparse(node))
+            case ast.Tuple(elts=[check, ast.Constant(value=str()) | ast.IfExp()]) if not isinstance(
+                check, ast.Constant | ast.Name
+            ):
+                found.append(ast.unparse(check))
+            case _:
+                pass
+    return found
+
+
+def test_the_rest_of_a_calls_way_is_asked_at_the_listing_or_says_why_not() -> None:
+    asked = {reader for reader, _ in _LIVE_FACTS.values()}
+    asked |= {inner for readers in _INSIDE.values() for inner in readers}
+    for (path, function), (count, _, about_the_run) in _WALKED.items():
+        points = _points(_source(path), function)
+        assert len(points) == count, (path, function)
+        assert about_the_run.keys() <= set(points), (path, function)
+        assert set(about_the_run.values()) <= asked, (path, function)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "if paused(run): return refuse(run)",
+        "if known and paused(run):\n    raise ReadRefused('access')",
+        "await require_running(run)",
+        "return fresh and not paused(run)",
+        "checks = ((not run.paused, 'paused'),)",
+    ],
+)
+def test_the_walk_sees_a_new_refusal(line: str) -> None:
+    source = "async def call(run):\n" + "\n".join(f"    {part}" for part in line.split("\n"))
+    assert _points(source, "call") != []
 
 
 @pytest.mark.parametrize(("path", "function"), _CALL_STEPS)

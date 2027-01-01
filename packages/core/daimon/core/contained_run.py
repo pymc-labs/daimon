@@ -81,50 +81,6 @@ def declares_servers(kind: str) -> bool:
     return kind != "private_job"
 
 
-def dials_server(
-    settings: Settings,
-    spec: AgentSpec,
-    url: str,
-    *,
-    agent_id: uuid.UUID,
-    thread_id: str,
-    public_url: str,
-    agent_name: str | None = None,
-) -> bool:
-    """Whether a contained run in `thread_id` may use its agent's own server at `url`.
-
-    At an address where Daimon signs: only a server that this deployment serves to this agent,
-    and not in a direct message, where no provider's turn is signed for a watch
-    (`provider_caller`). It may list any name an agent rule may be keyed by, `agent_name`, what
-    the turn calls it, included. The relay then decides and signs as for any other run. Never the
-    App's GitHub router, which calls under a key of its own, whether the agent has its address
-    or GitHub's, which the relay then takes there.
-    """
-    from daimon.core.authz import build_agent_ref
-    from daimon.core.mcp_identity import identity_relay_urls, relay_server_name
-    from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
-    from daimon.core.signed_server_access import names_builtin
-    from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
-
-    if identity_relay_urls((url,), public_url=public_url):
-        if thread_id.startswith(DM_SCOPE_PREFIX):
-            return False
-        named = relay_server_name(url, public_url)
-        names = build_agent_ref(spec.name, spec.metadata or {}, agent_name).names
-        return any(
-            server.name == named
-            and (server.lists_agent(name=name, agent_id=agent_id) or names_builtin(name, server))
-            for server in settings.mcp_identity.ordinary_servers
-            for name in names
-            if name
-        )
-    if same_mcp_url(url, github_router_url(public_url)):
-        return False
-    app = settings.github_app
-    routed = app.app_id is not None and app.private_key is not None
-    return not (routed and same_mcp_url(url, GITHUB_COPILOT_MCP_URL))
-
-
 def _check_servers(policy: ContainedRun | ContainedGrant) -> None:
     """The one rule for both: each server that is named has its address and its reads, and
     nothing else has either. A server without one is refused here, never left out later."""

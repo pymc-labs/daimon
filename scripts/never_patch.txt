@@ -24,7 +24,8 @@ daimon.core.contained_run.authority
 daimon.core.contained_run.verified_grant
 daimon.core.contained_run.admits
 daimon.core.contained_run.definition_now
-daimon.core.contained_run.dials_server
+daimon.core.signed_server_access.dialled_servers
+daimon.core.signed_server_access.caller_refusal
 daimon.adapters.mcp.contained_access.decide_contained
 daimon.adapters.mcp.contained_access.decision_claims
 daimon.adapters.mcp.contained_access.admitted_identity
@@ -39,6 +40,9 @@ daimon.core.connections.calls.reads_let_through
 daimon.core.discord_admission.unserved
 daimon.core.connector_relay.turn_verdict
 daimon.adapters.mcp.auth.verifier.ended_row
+daimon.core.door_private_execution.hosted_run_reads
+daimon.core.door_private_execution._hosted_connections
+daimon.core.door_private_execution._hosted_agent_reads
 daimon.core.door_private_execution.prepare_private_execution
 daimon.core.door_private_execution.read_private_execution_records
 daimon.core.door_private_execution.private_execution_port

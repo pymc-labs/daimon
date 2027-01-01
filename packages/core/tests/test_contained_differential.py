@@ -39,7 +39,11 @@ from daimon.core.contained_run import (
     declares_servers,
 )
 from daimon.core.continuity.watch_turn import watch_posture
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED, MA_METADATA_KEY_NAME
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ISOLATED,
+    MA_METADATA_KEY_MANAGED,
+    MA_METADATA_KEY_NAME,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     OPENAI_TEMPLATE_MCP_LABEL,
@@ -52,6 +56,7 @@ from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession, mcp_to
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.private_job import PRIVATE_DAIMON_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores import connection_approvals
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.accounts import set_role
@@ -177,6 +182,12 @@ _SIGNED_ROWS = (
 # Another live agent of the same name, made after or before the turn's, with its own server.
 _TWIN_URL = "https://twin.example.test/mcp"
 _SIGNED_URL = signed_relay_url("https://x/mcp", "records")
+# What the relay tells a call of a server that does not list its agent, and one it never lets run.
+_NOT_LISTED = (
+    "This agent isn't allowed to use this server. Signing in again won't change that. "
+    "An admin can check which agents the server allows."
+)
+_CANNOT_RUN = "This connector tool can't run here."
 _SIGNED_SERVER = SignedIdentityServer(
     name="records", url=_SOURCE_URL, issuer="example", audience="records", agents=("bound",)
 )
@@ -394,9 +405,18 @@ async def test_live_watch_cut_by_real_grant(
             relay_on=True,
             public_url=own_url,
             contained=ceiling,
-            settings=settings,
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
-            thread_id=channel,
+            dialled=await dialled_servers(
+                db_session_factory,
+                None,
+                settings,
+                source,
+                tenant_id=tenant.id,
+                workspace=f"{tenant.platform}:{tenant.external_id}",
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+                agent_name="bound",
+                thread_id=channel,
+                public_url=own_url,
+            ),
         )
         if in_dm:
             # It is given no address. A grant that held one all the same reads nothing either.
@@ -841,10 +861,236 @@ async def test_a_private_job_that_reads_nothing_reads_nothing_contained(
         record=record,
         claim=turn if turn in {"held", "eval"} else "plain",
         connector=turn if turn in {"declared", "both"} else "connection",
+        own_tools=("now", "use_tool", "what_can_i_use"),
     ) as run:
         assert [server.name for server in run.target.mcp_servers] == ["daimon-mcp"]
         assert await run.read(run.ordinary) == (False, 0)
         assert await run.read(run.contained) == (False, 0)
+        # Nor is it told of a read: no such tool is listed, and none is named.
+        listed = await mcp_session(run.app, token=run.contained, method="tools/list")
+        names = {item["name"] for item in listed["result"]["tools"]}
+        _, shown = await run.text(run.contained, "what_can_i_use", {})
+        assert ("use_tool" in names, "read on Tools" in shown) == (False, False)
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("record", _RECORDS)
+@pytest.mark.parametrize("change", ["operator_rule", "other_name", "other_workspace"])
+async def test_what_the_data_servers_route_refuses_is_not_listed(
+    read_setup: ReadSetup,
+    signed_call: object,
+    wire: object,
+    call_log: object,
+    record: str,
+    change: str,
+) -> None:
+    """Past the connection's own rules. The operator's list holds the SERVER's name, and a
+    connection can have another key than the server it is for."""
+    async with private_run(
+        read_setup, signed_call, wire, call_log, record=record, key="files",
+        own_tools=("now", "use_tool", "what_can_i_use"),
+    ) as run:  # fmt: skip
+        ordinary, contained = await run.read(run.ordinary), await run.read(run.contained)
+        assert (ordinary, contained) == ((True, 1), (True, 1))
+        assert "read on Tools" in (await run.text(run.contained, "what_can_i_use", {}))[1]
+        if change == "operator_rule":
+            run.settings.tool_safety = ToolSafetyPolicy(enabled=True, denied=("tools/read",))
+        elif change == "other_name":
+            await read_setup.change_origin(responder_name="another")
+        else:
+            held = run.settings.mcp_identity
+            (declared,) = held.doors
+            moved = {**declared.model_dump(), "workspaces": ["discord:another"]}
+            run.settings.mcp_identity = McpIdentitySettings.model_validate(
+                {**held.model_dump(), "servers": [moved]}
+            )
+        ordinary, contained = await run.read(run.ordinary), await run.read(run.contained)
+        assert (ordinary, contained) == ((False, 0), (False, 0))
+        assert "read on Tools" not in (await run.text(run.contained, "what_can_i_use", {}))[1]
+
+
+# What the server's list names | the agent's own name, its turn's name for it, whether Daimon made
+# it | what the relay answers a call.
+_ASKED_BY_NAME: dict[str, tuple[str, str, str, bool, str]] = {
+    "another name of the agent": ("analyst", "analyst", "reader", False, _NOT_LISTED),
+    "the turn's name": ("reader", "analyst", "reader", False, "Done get_summary."),
+    "a built-in name of somebody's agent": ("default", "daimon", "daimon", False, _NOT_LISTED),
+    "a built-in name of Daimon's agent": ("default", "daimon", "daimon", True, "Done get_summary."),
+}
+
+
+@pytest.mark.parametrize("case", _ASKED_BY_NAME)
+async def test_a_signed_server_knows_a_watchs_agent_by_its_turns_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """The mount, the list and the call give one answer, the ordinary relay's own."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    listed, defined, called, seeded, answer = _ASKED_BY_NAME[case]
+    served = answer != _NOT_LISTED
+    server = _SIGNED_SERVER.model_copy(update={"agents": (listed,)})
+    settings = door_settings("records").model_copy(
+        update={
+            "mcp": McpSettings(
+                jwt_secret=SecretStr(_SECRET.decode()), public_url=HttpUrl("https://x/mcp")
+            ),
+            "mcp_identity": McpIdentitySettings.model_validate(
+                {"servers": [server.model_dump(mode="json")]}
+            ),
+        }
+    )
+    own_url, now = "https://x/mcp", datetime.now(UTC)
+    metadata = {MA_METADATA_KEY_NAME: called}
+    if seeded:
+        metadata[MA_METADATA_KEY_MANAGED] = "true"
+    source = AgentSpec(
+        name=defined,
+        model=ModelRef(provider="anthropic", id="model"),
+        tools=(ToolSpec(name="records", kind="mcp_toolset", permission="auto"),),
+        mcp_servers=(MCPConnection(name="records", url=_SIGNED_URL),),
+        metadata=metadata,
+    )
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session)
+        owner = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform=tenant.platform, external_id="42", tenant=tenant, account=owner
+        )
+        await set_role(session, owner.id, Role.ADMIN)
+        run_id, channel, origin_id = await _watch_run(
+            session, tenant.id, owner.id, tenant.platform, now, "new_thread", "agent_named",
+            name=called,
+        )  # fmt: skip
+        origin = await session.get(TurnOrigin, origin_id)
+        wake = await session.get(TaskContinuation, run_id)
+        assert origin is not None and wake is not None
+        origin.platform_channel_id = channel
+        wake.status, wake.lease_owner, wake.attempts = "claimed", origin_id.hex, 1
+        wake.claimed_at = wake.started_at = now
+        wake.lease_expires_at = now + timedelta(minutes=5)
+    live = LiveProvider(
+        provider_agent("agent_named", tenant.id, name=defined, url=_SIGNED_URL, metadata=metadata)
+    )
+    derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_named")
+    address = str(relay_url(own_url, "records"))
+    ceiling = ContainedRun(
+        "watch_report", frozenset(), frozenset(), (), (("records", address),),
+        (("records", frozenset({"get_summary"})),), "agent_named", own_url,
+        definition_urls=(("records", _SIGNED_URL),),
+    )  # fmt: skip
+    daimon = MCPConnection(name="daimon-mcp", url=own_url, tool_policy={"allowed_tools": []})
+    mounted = relayed_connectors(
+        source,
+        daimon,
+        provider=PERSISTENT_WORKSPACE.provider,
+        relay_on=True,
+        public_url=own_url,
+        contained=ceiling,
+        dialled=await dialled_servers(
+            db_session_factory,
+            live.client,
+            settings,
+            source,
+            tenant_id=tenant.id,
+            workspace=f"{tenant.platform}:{tenant.external_id}",
+            agent_id=derived,
+            agent_name=called,
+            thread_id=channel,
+            public_url=own_url,
+        ),
+    )
+    assert [server.url for server in mounted] == ([address] if served else [])
+    # A grant that held the address all the same.
+    held = MCPConnection(
+        name="records", url=address, tool_policy={"allowed_tools": ["get_summary"]}
+    )
+    grant = ceiling.granted(source.model_copy(update={"mcp_servers": (daimon, held)}))
+    async with db_session_factory.begin() as session:
+        tokens = [
+            await mint_agent_mcp_token(
+                session,
+                account_id=owner.id,
+                tenant_id=tenant.id,
+                agent_id=derived,
+                label=OPENAI_TEMPLATE_MCP_LABEL,
+                template_turn=True,
+                secret=_SECRET,
+                now=now,
+                ttl_days=120 / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                platform=tenant.platform,
+                channel_id=channel,
+                contained_grant=frozen,
+                contained_id=None if frozen is None else run_id,
+            )
+            for frozen in (None, grant)
+        ]
+    with execution_origin(origin_id):
+        tokens = [
+            await bind_execution_session(
+                db_session_factory,
+                token=token,
+                secret=_SECRET,
+                scope=Scope(
+                    tenant_id=str(tenant.id),
+                    account_id=str(owner.id),
+                    principal_id="turn",
+                    authorization_id="turn",
+                ),
+                agent_id=derived,
+                now=now,
+            )
+            for token in tokens
+        ]
+    upstream = ConnectionServer(tools=[tool("get_summary", reads=True)])
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return upstream(request)
+
+    runtime = McpRuntime(db_session_factory, live.client, settings, DeploymentDefault())
+    verifier = DaimonJWTVerifier(secret=_SECRET, sessionmaker=db_session_factory, settings=settings)
+    relay = build_connector_relay(
+        runtime,
+        verifier,
+        own_url,
+        signed=SignedServers(
+            servers={"records": server},
+            sessionmaker=db_session_factory,
+            tokens=IdentitySigner(generate_signing_key(), door_names=frozenset()),
+            clients={"records": httpx.AsyncClient(transport=httpx.MockTransport(respond))},
+            clock=lambda: datetime.now(UTC),
+            anthropic=live.client,
+            public_url=own_url,
+        ),
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+
+    async def answered(token: str, method: str, params: JsonValue) -> dict[str, Any]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://x"
+        ) as http:
+            response = await http.post(
+                "/mcp/connectors/records",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+        return response.json()
+
+    for token, refused in zip(tokens, (_NOT_LISTED, _CANNOT_RUN), strict=True):
+        tools = (await answered(token, "tools/list", {}))["result"]["tools"]
+        assert [item["name"] for item in tools] == (["get_summary"] if served else [])
+        said = await answered(token, "tools/call", {"name": "get_summary", "arguments": {}})
+        assert (answer if served else refused) in json.dumps(said), said
+    assert bool(sent) is served
+    access = await verifier.verify_token(tokens[1])
+    assert access is not None
+    decision = await decision_claims(runtime, access.claims)
+    assert decision is not None
+    assert [target.connector.key for target in decision.declared] == (["records"] if served else [])
 
 
 _OWN = ("now", "where_am_i")

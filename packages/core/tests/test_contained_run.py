@@ -3,6 +3,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from daimon.core._models import (
@@ -23,13 +24,13 @@ from daimon.core.contained_run import (
     authority,
     contained_tool_policy,
     definition_now,
-    dials_server,
     parse_contained_claim,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.mcp_identity import relay_url
 from daimon.core.routine_approval import revision_now
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.signed_server_access import dialled_servers
 from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -150,10 +151,18 @@ def test_every_policy_is_built_through_the_one_check() -> None:
 
 @pytest.mark.parametrize(
     "listed,served",
-    [("analyst", True), ("reader", True), ("asked", True), ("another", False)],
+    [
+        ("asked", True),
+        ("00000000-0000-0000-0000-000000000007", True),
+        ("analyst", False),
+        ("reader", False),
+        ("another", False),
+    ],
 )
-def test_a_signed_server_may_list_any_name_of_the_agent(listed: str, served: bool) -> None:
-    """By its definition's name, its configured one, or the one its turn calls it by."""
+async def test_a_signed_server_knows_the_agent_by_its_turns_name_or_its_id(
+    listed: str, served: bool
+) -> None:
+    """Not by its definition's name or its configured one: the relay asks by the turn's."""
     server = {
         "name": "records", "url": "https://records.example.test/mcp",
         "issuer": "example", "audience": "records", "agents": [listed],
@@ -164,20 +173,16 @@ def test_a_signed_server_may_list_any_name_of_the_agent(listed: str, served: boo
     spec = AgentSpec(
         name="analyst",
         model=ModelRef(provider="anthropic", id="model"),
+        mcp_servers=(MCPConnection(name="own", url=relay_url("https://x/mcp", "records")),),
+        tools=(ToolSpec(name="own", kind="mcp_toolset", permission="auto"),),
         metadata={MA_METADATA_KEY_NAME: "reader"},
     )
-    assert (
-        dials_server(
-            settings,
-            spec,
-            relay_url("https://x/mcp", "records"),
-            agent_id=uuid.uuid4(),
-            thread_id="4242",
-            public_url="https://x/mcp",
-            agent_name="asked",
-        )
-        is served
-    )
+    found = await dialled_servers(
+        cast(Any, None), None, settings, spec, tenant_id=uuid.uuid4(), workspace="discord:1",
+        agent_id=uuid.UUID(int=7), agent_name="asked", thread_id="4242",
+        public_url="https://x/mcp",
+    )  # fmt: skip
+    assert found == ({"own"} if served else set())
 
 
 def test_grant_digest_covers_every_capability() -> None:

@@ -309,7 +309,7 @@ def test_a_contained_private_job_mounts_no_server_of_its_agents_own(
     )  # fmt: skip
     servers = relayed_connectors(
         source, daimon, provider="openai", relay_on=True, public_url=daimon.url,
-        contained=contained, settings=_settings(), agent_id=uuid.uuid4(),
+        contained=contained, dialled={"records"},
     )  # fmt: skip
     assert [(s.name, s.url, s.tool_policy) for s in servers] == mounted
 
@@ -329,11 +329,14 @@ def test_a_contained_private_job_mounts_no_server_of_its_agents_own(
         (github_router_url("https://d.invalid/mcp"), ["source"], True, "9001", False),
     ],
 )
-def test_a_contained_watch_mounts_only_an_address_that_can_answer(
+async def test_a_contained_watch_mounts_only_an_address_that_can_answer(
     url: str, agents: list[str], app: bool, thread: str, mounts: bool
 ) -> None:
     """The live decision asks the same question of the agent's definition as it is then."""
+    from typing import Any, cast
+
     from daimon.core.contained_run import ContainedRun
+    from daimon.core.signed_server_access import dialled_servers
     from daimon.core.turn.runtime_manifest import relayed_connectors
     from mux.contracts.ids import ModelRef
     from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
@@ -358,9 +361,14 @@ def test_a_contained_watch_mounts_only_an_address_that_can_answer(
         "watch_report", frozenset(), frozenset(), (), (("records", relayed),),
         (("records", frozenset({"read"})),), definition_urls=(("records", url),),
     )  # fmt: skip
+    dialled = await dialled_servers(
+        cast(Any, None), None, settings, source, tenant_id=uuid.UUID(int=1),
+        workspace="discord:1", agent_id=uuid.UUID(int=7), agent_name="source", thread_id=thread,
+        public_url=daimon.url,
+    )  # fmt: skip
     servers = relayed_connectors(
         source, daimon, provider="openai", relay_on=True, public_url=daimon.url,
-        contained=contained, settings=settings, agent_id=uuid.UUID(int=7), thread_id=thread,
+        contained=contained, dialled=dialled,
     )  # fmt: skip
     assert [s.url for s in servers] == ([relayed] if mounts else [])
 

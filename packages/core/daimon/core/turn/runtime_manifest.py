@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -535,21 +535,18 @@ def relayed_connectors(
     public_url: str,
     on_over_limit: Callable[[Sequence[str]], None] | None = None,
     contained: ContainedRun | None = None,
-    settings: Settings | None = None,
-    agent_id: UUID | None = None,
-    agent_name: str | None = None,
-    thread_id: str = "",
+    dialled: Collection[str] = (),
 ) -> tuple[MCPConnection, ...]:
     """The target's source connectors, in mount order.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
     could not tell apart, or one past OpenAI's metadata room, stays a named loss;
-    `on_over_limit` hears the latter's names. A `contained` run also needs `settings`,
-    `agent_id` and its `thread_id`: it gets no address where its call would be refused.
+    `on_over_limit` hears the latter's names. A `contained` run gets only the addresses that
+    its call may use, `dialled` (`signed_server_access.dialled_servers`).
     """
     from daimon.core.connector_relay import connectors_of, relay_url
-    from daimon.core.contained_run import declares_servers, dials_server
+    from daimon.core.contained_run import declares_servers
     from mux.drivers.gemini import native_server_name
     from mux.drivers.openai import fits_shared_credential
 
@@ -559,7 +556,7 @@ def relayed_connectors(
     names = set(declared)
     reads = {} if contained is None else dict(contained.connector_reads)
     if contained is not None:
-        names &= reads.keys()
+        names &= reads.keys() & set(dialled)
     ordered = sorted(n for n in names if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
     if gemini:
@@ -573,20 +570,7 @@ def relayed_connectors(
             if dict(contained.servers).get(name) != destination:
                 continue
             connector = declared[name]
-            if (
-                connector.url != dict(contained.definition_urls).get(name)
-                or settings is None
-                or agent_id is None
-                or not dials_server(
-                    settings,
-                    source,
-                    connector.url,
-                    agent_id=agent_id,
-                    agent_name=agent_name,
-                    thread_id=thread_id,
-                    public_url=public_url,
-                )
-            ):
+            if connector.url != dict(contained.definition_urls).get(name):
                 continue
             allowed = frozenset(tool for tool in allowed if connector.permission(tool) == "auto")
             if not allowed:
@@ -1273,6 +1257,27 @@ async def _capture_source_capabilities(
                 )
             )
             over_limit: list[str] = []
+            dialled = frozenset[str]()
+            if request.admission.contained is not None and settings is not None:
+                from daimon.core.signed_server_access import dialled_servers
+                from daimon.core.stores.tenants import get_tenant
+
+                async with request.deps.sessionmaker() as session:
+                    tenant = await get_tenant(session, source.tenant_id)
+                assert tenant is not None, "a turn runs in a workspace"
+                dialled = await dialled_servers(
+                    request.deps.sessionmaker,
+                    request.deps.anthropic,
+                    settings,
+                    spec,
+                    tenant_id=source.tenant_id,
+                    workspace=f"{tenant.platform}:{tenant.external_id}",
+                    agent_id=source.agent_id,
+                    # As the turn's record names it.
+                    agent_name=request.admission.config.agent_name or request.admission.agent.name,
+                    thread_id=request.thread_id,
+                    public_url=str(request.deps.mcp.public_url),
+                )
             relayed = relayed_connectors(
                 spec,
                 connection,
@@ -1281,10 +1286,7 @@ async def _capture_source_capabilities(
                 public_url=str(request.deps.mcp.public_url),
                 on_over_limit=over_limit.extend,
                 contained=request.admission.contained,
-                settings=settings,
-                agent_id=source.agent_id,
-                agent_name=request.admission.config.agent_name,
-                thread_id=request.thread_id,
+                dialled=dialled,
             )
             if over_limit and not capability_preview:
                 log.warning(

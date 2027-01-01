@@ -412,7 +412,7 @@ def _action_credential(
     return turn, credential
 
 
-def _run_credential(
+def run_credential(
     claims: Mapping[str, object],
     turn: RelayTurn | None,
     scope: str | None,
@@ -1004,7 +1004,7 @@ class ConnectorRelay:
         request_id = message.get("id")
         provider_turn = claims.get("no_confirmation_surface") is True
         if provider_turn and declared and not connection:
-            direct = _run_credential(
+            direct = run_credential(
                 claims,
                 turn,
                 None,
@@ -1119,7 +1119,7 @@ class ConnectorRelay:
             write_call = (
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
-            run = _run_credential(
+            run = run_credential(
                 claims,
                 turn,
                 origin.thread_id if origin is not None else None,
