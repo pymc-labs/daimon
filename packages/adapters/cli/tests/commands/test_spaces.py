@@ -27,6 +27,7 @@ from typing import Any, cast
 
 import click
 import pytest
+import typer
 import yaml
 from click.testing import Result
 from daimon.adapters.cli.commands import spaces as spaces_cmd
@@ -36,6 +37,7 @@ from daimon.adapters.cli.commands.spaces import (
     spaces_check,
     spaces_export,
 )
+from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core import spaces
@@ -55,6 +57,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy_and_revision,
     set_access_policy,
 )
+from daimon.core.stores.agent_rename import rename_policy_keys
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import (
     ROLE,
@@ -82,6 +85,7 @@ from daimon.testing.factories import (
     make_tenant_config,
     make_tenant_github_repo,
 )
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.ma_models import ma_agent, ma_environment
 from hypothesis import given
 from hypothesis import strategies as st
@@ -146,7 +150,8 @@ async def _world(
     """The workspace, with the audience hold's room facts `rooms` (none by default)."""
     now = datetime.now(UTC)
     async with sessions.begin() as session:
-        row = await make_tenant(session, platform="discord", workspace_id=GUILD)
+        # Its own id: a room's lock is keyed by it, across every test worker's schema.
+        row = await make_tenant(session, platform="discord", workspace_id=GUILD, id=uuid.uuid4())
         tenant, person = row.id, (await make_account(session, tenant=row)).id
         await make_tenant_github_repo(
             session,
@@ -637,6 +642,85 @@ async def test_apply_reports_verification_failure_after_commit(
         result.exception,
     )
     assert result.stderr == "", result.stderr
+
+
+HELPER_FILE = FILE.replace("  south:\n", "  south:\n    agent: helper\n")
+MOVED_ON = (
+    "✗ The access settings changed since you opened them. Open them again and make your "
+    "change there. Nothing was changed.\n"
+)
+
+
+async def _answered_by_helper(sessions: async_sessionmaker[AsyncSession]) -> World:
+    w = await _world(sessions)
+    async with w.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=w.tenant,
+            policy=TenantAccessPolicy(agent_rules={"helper": AgentRule(runs_in=(OPEN_ROOM,))}),
+        )
+    return w
+
+
+async def _run_apply(w: World, path: Path, base: str) -> tuple[int, str]:
+    """`daimon spaces apply` as the command runs it: its exit code and what it printed."""
+    out = StringIO()
+    console = Console(file=out, width=400)
+
+    async def run() -> None:
+        await spaces_apply(
+            sessions=w.sessions,
+            console=console,
+            selector=w.selector,
+            path=path,
+            base=base,
+            stage_only=True,
+            why=None,
+            approved_by=None,
+            os_user="operator",
+        )
+
+    try:
+        await asyncio.to_thread(run_cli, run(), console=console)
+    except typer.Exit as end:
+        return end.exit_code, out.getvalue()
+    return 0, out.getvalue()
+
+
+async def _agents_named(w: World) -> tuple[list[str], str]:
+    """The agents of `agent_rules` and the agent of the `south` Space, as stored."""
+    async with w.sessions() as session:
+        policy = await load_access_policy(session, tenant_id=w.tenant)
+    return list(policy.agent_rules), policy.spaces["south"]["agent"]
+
+
+async def test_apply_during_an_agent_rename_waits_and_keeps_the_rename(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _answered_by_helper(schema_sessionmaker)
+    path = _file(tmp_path, HELPER_FILE)
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+    base = _base(await _check(w, path))
+
+    async with w.sessions() as rename:
+        assert await rename_policy_keys(
+            rename, tenant_id=w.tenant, old="helper", new="assistant"
+        ) == ["agent_rules", "spaces"]
+        applying = asyncio.create_task(_run_apply(w, path, base))
+        waiting = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks"
+            " WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        async with hang_limit("apply to wait for the rename"):
+            while not await rename.scalar(waiting):
+                assert not applying.done(), applying.result()
+                await asyncio.sleep(0)
+        await rename.commit()
+
+    ended = await applying
+    assert await _agents_named(w) == (["assistant"], "assistant"), ended
+    assert await _revision(w) == 3, "two writes and the rename; the apply wrote nothing"
+    assert ended == (1, MOVED_ON)
 
 
 async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
