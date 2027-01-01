@@ -653,11 +653,13 @@ async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime, _client, reply = await _burst_setup(db_session_factory, monkeypatch, 0.05)
-    live = AsyncMock(side_effect=[Role.ADMIN, Role.USER])
+    live = AsyncMock(return_value=Role.ADMIN)
     monkeypatch.setattr(dm_module, "_live_role", live)
     gate, started = asyncio.Event(), asyncio.Event()
+    roles: list[Role] = []
 
     async def first_waits(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        roles.append((await kwargs["standing"]())[0])
         if reply.await_count == 1:
             started.set()
             await gate.wait()
@@ -669,9 +671,10 @@ async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts
     )
     await asyncio.wait_for(started.wait(), 5)
     await dm_module.handle_direct_message(runtime, _dm("two", "11.2"), team_id=_TEAM)
+    live.return_value = Role.USER
     gate.set()
     await first
-    assert [call.kwargs["role"] for call in reply.await_args_list] == [Role.ADMIN, Role.USER]
+    assert roles == [Role.ADMIN, Role.USER]
 
 
 def _slow_lookup(monkeypatch: pytest.MonkeyPatch, *, fails: bool = False) -> asyncio.Event:

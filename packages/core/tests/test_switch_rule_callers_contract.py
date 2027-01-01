@@ -1431,7 +1431,7 @@ _SITE_COUNTS = {
     (
         "packages/core/daimon/core/continuity/private_chats.py",
         "dispatch_private_continuations.run",
-    ): (2, 0),
+    ): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "pause_for_lost_access"): (1, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "require_watch_send"): (3, 0),
     ("packages/core/daimon/core/continuity/watch_turn.py", "validate_watch_snapshot"): (2, 0),

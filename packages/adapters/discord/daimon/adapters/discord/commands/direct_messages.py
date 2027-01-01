@@ -75,9 +75,13 @@ from daimon.core.channel_audience import (
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, env_admits, env_dm_policy
-from daimon.core.continuity.continuation import ResponderChanged, continuation_attended
+from daimon.core.continuity.continuation import continuation_attended
 from daimon.core.continuity.messages import render_fresh_start
-from daimon.core.continuity.wakes import is_transient_denial
+from daimon.core.continuity.private_chats import (
+    ACCESS_DENIALS,
+    access_lost,
+    queue_has_the_word,
+)
 from daimon.core.direct_messages import (
     COLD_DM_START_LOST,
     ColdDmNotices,
@@ -151,10 +155,8 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_card_intents import get_turn_card_intent
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.errors import (
-    AdmissionDenialReason,
     AdmissionDenied,
     SessionAgentMismatch,
-    SessionBusyError,
     TurnNotStarted,
 )
 from daimon.core.turn.notices import ai_service_copy
@@ -176,16 +178,6 @@ _DM_LANE_CAP = 1_000_000
 DISCOVERY_BURST = 3
 DISCOVERY_REFILL_SECONDS = 20
 SELECTION_SECONDS = 300
-_ACCESS_DENIALS: frozenset[AdmissionDenialReason] = frozenset(
-    {
-        "invoker_not_allowed",
-        "writers_none",
-        "runs_elsewhere",
-        "own_agents_only",
-        # A person with no internal role has room turns only (`audience_hold` on).
-        "client_requester",
-    }
-)
 _DM_FAILURES = (
     DaimonError,
     MuxError,
@@ -300,15 +292,6 @@ def _error_text(
         return _BUSY_NOTICE
     # Only these are written for the person; any other error names our own parts.
     return str(exc) if isinstance(exc, (UserFacingError, SessionAgentMismatch)) else fallback
-
-
-def _access_lost(exc: Exception) -> str | None:
-    """Why the person may no longer be answered, when that is what `exc` says."""
-    if isinstance(exc, DirectMessageAccessRevoked):
-        return exc.reason
-    if isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS:
-        return exc.reason
-    return None
 
 
 @dataclass(frozen=True)
@@ -591,7 +574,7 @@ class DirectMessageCog(commands.Cog):
         except (DaimonError, MAResolverMissError, anthropic.APIError) as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 return _Eligibility(unknown=True)
-            if (isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS) or isinstance(
+            if (isinstance(exc, AdmissionDenied) and exc.reason in ACCESS_DENIALS) or isinstance(
                 exc,
                 (
                     DirectMessageAccessRevoked,
@@ -2440,7 +2423,7 @@ class DirectMessageCog(commands.Cog):
         exc: Exception,
     ) -> None:
         """Show why queued work stopped, as a thread does. Its wake retries or tells the rest."""
-        if (lost := _access_lost(exc)) is not None:
+        if (lost := access_lost(exc)) is not None:
             self._suppress(message, lost)
             await self._tell_refused(message, conversation, cards, exc)
             return
@@ -2450,11 +2433,10 @@ class DirectMessageCog(commands.Cog):
             causes=backend_refusal_causes(exc),
             error_type=type(exc).__name__,
         )
-        if isinstance(exc, (ResponderChanged, SessionBusyError, TurnNotStarted)) or (
-            isinstance(exc, AdmissionDenied) and is_transient_denial(exc) and not exc.send_attempted
-        ):
-            return
-        await self._say_failed(message, cards, exc, _WORK_FAILED_NOTICE, conversation.workspace_id)
+        if not queue_has_the_word(exc):
+            await self._say_failed(
+                message, cards, exc, _WORK_FAILED_NOTICE, conversation.workspace_id
+            )
 
     def _unchecked(
         self, conversation: DirectMessageRow, again: str = "Send your message again"
@@ -2914,7 +2896,7 @@ class DirectMessageCog(commands.Cog):
                 causes=backend_refusal_causes(exc),
                 error_type=type(exc).__name__,
             )
-            if (lost := _access_lost(exc)) is not None:
+            if (lost := access_lost(exc)) is not None:
                 self._suppress(message, lost)
                 await self._tell_refused(message, conversation, cards, exc)
                 return False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from daimon.core.stores.domain import Role as AccountRole
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_thread_session
 from httpx import Response
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, sign_in_token
@@ -85,6 +87,39 @@ async def test_a_thread_is_changed_only_if_it_is_there(
     assert ok.status_code == 200, ok.text
     assert nonexistent.status_code == 404, "a thread with no session is not found"
     assert other_channel.status_code == 404, "a thread of another channel is not found"
+
+
+async def test_a_private_conversation_is_no_thread_of_the_channel_that_pays_for_it(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Neither one whose session says where it ran nor one from before sessions said it."""
+    current, old = f"dm:{uuid.uuid4()}", f"dm:{uuid.uuid4()}"
+    body = {"key": "progress_plans", "tier": "thread", "value": "on"}
+    async with _channels(web_client, db_session_factory, tmp_path) as admin:
+        async with db_session_factory.begin() as db:
+            tenant = await get_tenant(db, admin.ws.tenant_id)
+            assert tenant is not None, "the signed-in workspace exists"
+            for scope in (current, old):
+                await make_thread_session(
+                    db, tenant=tenant, platform="discord", thread_id=scope, channel_id="c1"
+                )
+            await db.execute(
+                text("UPDATE thread_sessions SET origin_channel_id = 'd1' WHERE thread_id = :id"),
+                {"id": current},
+            )
+        answers = [
+            answer
+            for scope in (current, old)
+            for answer in (
+                await admin.client.get(f"/api/features?channel=c1&thread={scope}"),
+                await admin.client.put(f"/api/features?channel=c1&thread={scope}", json=body),
+            )
+        ]
+    assert [(a.status_code, a.json()["detail"]) for a in answers] == [
+        (404, "No such thread in this channel.")
+    ] * 4
 
 
 @pytest.mark.parametrize(

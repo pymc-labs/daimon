@@ -30,7 +30,7 @@ from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
-from daimon.core.direct_messages import start_dm
+from daimon.core.direct_messages import owner_dm_turn, start_dm
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -65,6 +65,7 @@ from daimon.testing.connection_server import (
     ready_turns,
 )
 from daimon.testing.factories import make_ledger_entry
+from daimon.testing.hang_limit import hang_limit
 from daimon.testing.shared_helpers import vault_obj
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_router import ENV_ID, build_turn_router, turn_events
@@ -73,6 +74,7 @@ from mux.testing.drivers.anthropic.ma import (
     NotHandled,
     build_fake_anthropic,
     combine_handlers,
+    list_response,
     make_fake_memory_store_handler,
     sse_response,
 )
@@ -81,8 +83,8 @@ from mux.testing.drivers.anthropic.ma_models import (
     DEFAULT_ENV_NAME,
     ma_session,
 )
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 Who = Literal["admin", "member"]
 AGENT: Final = "agent_01Helper"
@@ -441,6 +443,30 @@ class PrivateRooms:
         blocks = [e["content"] for e in events if e["type"] == "user.message"]
         return ["\n".join(b["text"] for b in found if b["type"] == "text") for found in blocks]
 
+    async def while_it_waits[T](
+        self, who: Who, start: Callable[[], Awaitable[T]], happens: Callable[[], Awaitable[None]]
+    ) -> T:
+        """`happens` while the turn that `start` begins waits for another reply of this person."""
+        platform, owner = self.chats[who].platform, self.chats[who].external_user_id
+        engine: AsyncEngine = self.turns.sessionmaker.kw["bind"]
+        tried = asyncio.Event()
+
+        def watch(_c: object, _cur: object, sql: str, params: object, *_: object) -> None:
+            if "pg_try_advisory_xact_lock" in sql and f"owner_dm:{platform}:{owner}" in str(params):
+                tried.set()
+
+        async with hang_limit("the turn runs after the other reply"):
+            async with owner_dm_turn(self.turns, platform=platform, owner=owner, wait=True):
+                event.listen(engine.sync_engine, "before_cursor_execute", watch)
+                try:
+                    turn = asyncio.ensure_future(start())
+                    await tried.wait()
+                finally:
+                    event.remove(engine.sync_engine, "before_cursor_execute", watch)
+                assert not turn.done() and self.asked() == [], "it waits for the running reply"
+                await happens()
+            return await turn
+
     def answers(self) -> list[str]:
         """What each tool that asked first got back: `allow` or `deny`."""
         events = [event for body in self.sent for event in body["events"]]
@@ -517,6 +543,21 @@ async def private_turns(
         return httpx.Response(200, json=kept.model_dump(mode="json"))
 
     turns.add("POST", r"/v1/files", keep_file)
+
+    def mount(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        """A session already made gets a later key's file the same way."""
+        now = datetime.now(UTC).isoformat()
+        made = {"id": f"sesrsc_{uuid.uuid4().hex}", "created_at": now, "updated_at": now}
+        return httpx.Response(200, json={**json.loads(request.content), **made})
+
+    turns.add("POST", r"/v1/sessions/[^/]+/resources", mount)
+    # A session that gives way to a new one leaves no files and no log to carry over.
+    for listing in (
+        r"/v1/files",
+        r"/v1/sessions/[^/]+/events",
+        r"/v1/sessions/[^/]+/resources",
+    ):
+        turns.add("GET", listing, lambda _request, _match: list_response([]))
 
     def create_vault(request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
         body = json.loads(request.content)

@@ -10,12 +10,19 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
+from daimon.adapters.mcp.tools._session_gate import (
+    _candidate_toolsets,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role, SessionPlace
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import CARDED_TOOLS, CONNECTION_CARD_TOOLS, ToolSafetyPolicy
+from daimon.testing.builders import new_thread_session
+from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import auth_identity, discord_turn_origin
 
@@ -1113,3 +1120,26 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
 
     assert await proven(stripped), "bound without the identity servers"
     assert await proven(agent), "bound with them, as before"
+
+
+@pytest.mark.parametrize(("off_in", "expected"), [("ran", ["bash"]), ("billed", [])])
+async def test_the_tools_of_a_session_are_those_of_the_channel_it_ran_in(
+    db_session_factory: async_sessionmaker[AsyncSession], off_in: str, expected: list[str]
+) -> None:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        await set_feature_value(
+            session, tenant_id=tenant.id, target=FeatureTarget("channel", channel_id=off_in),
+            key="tool.bash", value="off", set_by=None, surface="chat",
+        )  # fmt: skip
+        live = await new_thread_session(
+            session, tenant_id=tenant.id, thread_id="300", ma_session_id="sesn",
+            ma_agent_id="agent", channel_id="billed", budget_channel_id="billed",
+            place=SessionPlace("discord", "ran", "300"),
+        )  # fmt: skip
+    runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory, settings=None))
+    caller = auth_identity(uuid.UUID(int=2), tenant.id, role=Role.USER)
+
+    found = await _candidate_toolsets(runtime, caller, live, AGENT)
+
+    assert [name for tools in found for name, on in tools.builtins.items() if not on] == expected

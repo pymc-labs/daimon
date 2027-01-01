@@ -285,6 +285,7 @@ async def effective_thread_backend(
     caller_id: str | None,
     agent_id: uuid.UUID | None = None,
     daimon_record: bool = False,
+    billed_here: bool = False,
 ) -> Provider:
     """Honor the retained shared/caller binding before the current channel selection.
 
@@ -295,7 +296,8 @@ async def effective_thread_backend(
     and a channel nobody pinned runs the conversation's pick (`thread_backend`, a
     Claude pick only for a Managed Agents record, not a `daimon_record`), else
     that agent's own choice of backend. A conversation kept for that agent runs where
-    its next message moves it (`thread_follow`).
+    its next message moves it (`thread_follow`). `billed_here` also refuses a Managed Agents
+    session billed to another channel than this one (`provider_at_fire`).
     """
     channel = channel_ref(tenant_id, platform, channel_id)
     latest, ever_shared = await current_backend_and_sharing(session, channel)
@@ -307,6 +309,7 @@ async def effective_thread_backend(
         thread_id=thread_id,
         caller_id=caller_id,
         agent_id=agent_id,
+        billed_here=billed_here,
     )
     pinned = latest is not None and (
         agent_id is None
@@ -487,6 +490,7 @@ async def _kept_backend(
     thread_id: str | None,
     caller_id: str | None,
     agent_id: uuid.UUID | None,
+    billed_here: bool = False,
 ) -> _KeptBackend | None:
     tenant_id, platform, channel_id = (
         uuid.UUID(channel.tenant_id),
@@ -557,7 +561,8 @@ async def _kept_backend(
                 at=datetime.now(UTC),
             )
             if previous is not None:
-                if previous.channel_id not in (None, channel_id):
+                place = previous.channel_id if billed_here else previous.ran_in
+                if place not in (None, channel_id):
                     raise ScopeViolation(
                         previous.ma_session_id, "session history differs from authorized channel"
                     )

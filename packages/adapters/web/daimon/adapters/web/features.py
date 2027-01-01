@@ -41,6 +41,7 @@ from daimon.core.features.service import (
 )
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.surface import feature_schema, present, view_json
+from daimon.core.session_seal import is_private_conversation
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.tenants import get_tenant
@@ -59,6 +60,7 @@ _NEEDED: dict[Tier, str] = {
     "routine": "workspace.manage",
 }
 _NO_WEB = "Web chat has no such setting."
+_NO_THREAD = "No such thread in this channel."
 
 
 class FeatureChangeBody(BaseModel):
@@ -95,6 +97,8 @@ def features_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(422, "A thread belongs to a channel.")
         if channel == WEB_ROW_ID:
             raise HTTPException(422, _NO_WEB)
+        if thread and is_private_conversation(thread):
+            raise HTTPException(404, _NO_THREAD)
         if channel:
             platform = (await one_row(runtime, caller, channel)).platform
         else:
@@ -218,7 +222,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
                         thread_key=thread_key,
                     )
                 ):
-                    raise HTTPException(404, "No such thread in this channel.")
+                    raise HTTPException(404, _NO_THREAD)
         account = caller.person.account_id
 
         async def admin_for(action: DelegatedAction | None) -> bool:

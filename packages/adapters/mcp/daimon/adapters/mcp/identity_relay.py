@@ -428,7 +428,7 @@ async def _credential_room(
             return ""
         if row.thread_id.startswith(DM_SCOPE_PREFIX):
             return None
-        return row.origin_channel_id or row.channel_id or row.thread_id
+        return row.ran_in or row.thread_id
     if binding.grant is not None:
         origin = await get_session_origin(
             session,
