@@ -138,7 +138,7 @@ from daimon.adapters.teams.restart_catch_up import RestartCatchUp
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.adapters.teams.setup_conversation import route_to_setup
 from daimon.adapters.teams.thread_handoff import hand_over_button
-from daimon.adapters.teams.thread_reader import ThreadReader
+from daimon.adapters.teams.thread_reader import ThreadReader, root_id
 from daimon.adapters.teams.tool_confirmation import TeamsConfirmationCards
 from daimon.adapters.teams.turn_hooks import turn_hooks
 from daimon.core.agent_identity import identity_enabled_for, is_builtin_agent
@@ -731,6 +731,8 @@ class TeamsApp:
         self._queued_here: set[Key] = set()
         # The card intent of each running reply whose card is up and recorded.
         self._recorded_cards: WeakKeyDictionary[Reply, uuid.UUID] = WeakKeyDictionary()
+        # The turns of rows that are on their way to a card.
+        self._hand_overs: set[HandOver] = set()
         # One holding notice at a time in each chat, from its record to its send's result.
         self._hold_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # Requests under way, which a writer's stop waits for.
@@ -1783,9 +1785,13 @@ class TeamsApp:
             return gone
         if not self._messages.may_act():
             raise StartRefused
-        hand_over = HandOver(arrivals, handed)
         turn = _compose([item.inbound for item in batch])
-        await self._run_row_turn(turn, tenant_id, hand_over)
+        hand_over = HandOver(turn, arrivals, handed)
+        self._hand_overs.add(hand_over)
+        try:
+            await self._run_row_turn(turn, tenant_id, hand_over)
+        finally:
+            self._hand_overs.discard(hand_over)
         if hand_over.lost:
             return hand_over.lost
         if hand_over.stopped:
@@ -1912,11 +1918,13 @@ class TeamsApp:
         hand_over.handed()
 
     def _keep_card(self, hand_over: HandOver, card: TeamsTurnLifecycle) -> asyncio.Future[None]:
-        """Store the id of a card that is up, in a task that outlives the turn's: without it the
-        next process's sweep finds no card in a group chat. When it cannot be stored, the turn
-        is recorded as failed and not told, and the pass tells it."""
+        """Store the id of a card that is up, in a task that outlives the turn's. When it cannot
+        be stored, the next process's sweep looks for the card in a channel's thread. It finds
+        none in a group chat: there the turn is recorded as failed and not told, and the pass
+        tells it."""
         intent_id, message_id = hand_over.intent_id, card.posted_id
         assert intent_id is not None and message_id is not None
+        findable = root_id(hand_over.turn.conversation_id) is not None
 
         async def write() -> bool:
             async with self._messages.transaction() as session:
@@ -1932,7 +1940,7 @@ class TeamsApp:
             except Exception as exc:
                 log.error("teams.turn_card_intent.id_not_kept", error_type=type(exc).__name__)
             finally:  # also when the end of the stop cuts it
-                if not kept:
+                if not (kept or findable):
                     start_live_failure(
                         self._messages,
                         self._pass,
@@ -2093,6 +2101,11 @@ class TeamsApp:
             await self._cancel_all(working)
         finally:
             self._cut_off = True
+            # A turn that is not over by now could not record this itself any more.
+            for hand_over in list(self._hand_overs):
+                self._card_failed(
+                    hand_over.turn, hand_over, asyncio.CancelledError(), hand_over.card
+                )
             self._messages.revoke_handlers()
             try:
                 await self._queue.close(within_s=QUEUE_CLOSE_S)
@@ -3276,6 +3289,8 @@ class TeamsApp:
 
         cancel = asyncio.Event()
         lifecycle = new_lifecycle(cancel, None)
+        if hand_over is not None:
+            hand_over.card = lifecycle
         marker: TurnMarker | None = None
         try:
             # Posted before bind: session creation can take minutes.

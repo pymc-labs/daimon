@@ -253,7 +253,7 @@ OFFER_CALLS = {
     "packages/adapters/discord/daimon/adapters/discord/commands/direct_messages.py": 1,
     "packages/adapters/slack/daimon/adapters/slack/app.py": 1,
     "packages/adapters/slack/daimon/adapters/slack/direct_messages.py": 1,
-    "packages/adapters/teams/daimon/adapters/teams/app.py": 2,
+    "packages/adapters/teams/daimon/adapters/teams/app.py": 3,
 }
 
 # The PR's agent-reference table is rendered from these checked source anchors.

@@ -185,7 +185,13 @@ async def test_no_call_is_made_to_teams_after_the_loss(
         await left_by(sessions, asked)
         await change(sessions, "ending = 'failed', handled = true", asked)
     said = None
-    with contextlib.suppress(HTTPStatusError, HandlerRevoked):
+    # A command's send says why: a 429 would count as Teams' refusal of it.
+    revoked = way == "command" and lost != "never"
+    with (
+        pytest.raises(HandlerRevoked)
+        if revoked
+        else contextlib.suppress(HTTPStatusError, HandlerRevoked)
+    ):
         said = await sends[way]()
     tries = {"before the call": 0, "while throttled": 1, "never": 1 if way == "pass" else 2}
     assert len(calls) == tries[lost]
@@ -295,6 +301,45 @@ async def test_no_chat_is_opened_when_the_loss_comes_while_the_member_is_looked_
     with pytest.raises(HandlerRevoked):
         await teams._admit(ask("setup"))
     assert calls == ["GET"] and sender.sent == []
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_pointer_that_runs_out_of_time_does_not_stop_the_command(
+    sessions: Sessions, lost: bool
+) -> None:
+    """The 1:1 chat is open. What says so in the channel is a courtesy; the message is decided,
+    so nobody else would answer it."""
+    ran, sends = list[str](), list[str]()
+
+    async def answered(*_: Any) -> Response:
+        return Response(201, request=Request("POST", "https://teams.test"))
+
+    async def post(conversation: str, *_: Any, **__: Any) -> SentActivity:
+        sends.append(conversation)
+        if len(sends) < 3:
+            clock._now += SEND_TIMEOUT_S * 0.6  # no step of the loop in between: no timer fires
+        if len(sends) == 1:
+            request = Request("POST", "https://teams.test")
+            raise HTTPStatusError("no", request=request, response=Response(400, request=request))
+        if len(sends) == 2 and lost:
+            teams.runtime.heartbeat.lost.set()
+        await http_service._RetryThrottled().send(AsyncMock(), answered)
+        return SentActivity(id="sent", activity_params=MessageActivityInput(text=""))
+
+    async def setup(ctx: CommandContext) -> None:
+        ran.append(ctx.inbound.conversation_id)
+        await ctx.send(MessageActivityInput(text="the answer"))
+
+    teams = app(sessions, SimpleNamespace(send=post), commands={"setup": setup}, direct=_Chats())
+    asked = ask("setup")
+    with (
+        stopped_clock() as clock,
+        pytest.raises(HandlerRevoked) if lost else contextlib.nullcontext(),
+    ):
+        await teams._admit(asked)
+    here = asked.conversation_id
+    assert sends == [here, here] + ([] if lost else ["a:direct"])
+    assert ran == ([] if lost else ["a:direct"])
 
 
 @pytest.mark.parametrize("way", ["notice", "answer"])

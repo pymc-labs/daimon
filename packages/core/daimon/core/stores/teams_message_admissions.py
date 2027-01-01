@@ -492,7 +492,7 @@ async def hold_teams_messages(
     `proceed`, asked once the chat's rows are locked, says no: nothing is written then. The
     caller sends the notice, and takes it back with `unhold_teams_message` when it cannot.
     An open notice told the whole chat; one for a message that only the bot could see went to
-    its sender alone, and covers only that person's messages.
+    its sender alone, and covers only that person's messages. So does one that nobody can tell.
     """
     chat = (
         TeamsMessageAdmission.tenant_id == tenant_id,
@@ -526,7 +526,7 @@ async def hold_teams_messages(
         for r in rows
         if r.message_id in wanted
         and r.offered_intent_id is None
-        and not any(not alone or who == r.user_id for who, alone in told)
+        and not any(alone is False or who == r.user_id for who, alone in told)
     ]
     if not held or not proceed():
         return None

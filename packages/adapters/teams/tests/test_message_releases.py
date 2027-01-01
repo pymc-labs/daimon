@@ -19,6 +19,7 @@ from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.teams_claims import start_process
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 from .conftest import CHANNEL_ID, OTHER_AAD_OBJECT_ID, FakeSender, make_channel_activity
 from .message_rows import (
@@ -223,10 +224,11 @@ async def test_a_refused_second_delivery_leaves_the_first_ones_answer_alone(
         | {"id": asked.activity_id}
     )
     again.send = again.reply = refused
-    with patch.object(app_module.log, "warning") as warned:
+    with capture_logs() as logs:
         await teams.handle_message(again)
         await settle(teams)
-    assert refused.await_count == 0 and not warned.called
+    assert refused.await_count == 0
+    assert [each for each in logs if each["log_level"] in ("warning", "error")] == []
     assert await row(sessions, asked) == WAITING
     for _ in range(2):
         await teams._reclaim()

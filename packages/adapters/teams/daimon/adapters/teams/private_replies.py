@@ -371,6 +371,10 @@ class PrivateReplies:
                 status=status,
                 error_code=error_code,
             )
+        except HandlerRevoked:
+            if self._guard is None or not self._guard.live():
+                raise
+            log.info("teams.notice.pointer_failed", reason="out of time")
         routed = await route_to_setup(self._runtime.sessionmaker, chat, tenant_id)
         await self._invoke(name, args, routed, tenant_id, send=self._public(routed), asked=inbound)
 

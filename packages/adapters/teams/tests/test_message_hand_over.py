@@ -18,18 +18,30 @@ from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.card import INTERRUPTED_NOTICE
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.message_lifecycle import Arrival
+from daimon.adapters.teams.thread_reader import ThreadReader
+from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.teams_graph import GraphClient, TeamGroups
+from daimon.core.turn import message_endings as endings
 from daimon.core.turn.notices import FAILED_NOTICE, UNSURE_NOTICE
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.hang_limit import hang_limit
-from httpx import HTTPStatusError, Request, Response
+from httpx import AsyncClient, HTTPStatusError, MockTransport, Request, Response
 from microsoft_teams.api import MessageActivityInput
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .conftest import GROUP_CHAT_ID, OTHER_AAD_OBJECT_ID, THREAD_ID, FakeSender, shown_text
+from .conftest import (
+    BOT_CLIENT_ID,
+    GROUP_CHAT_ID,
+    OTHER_AAD_OBJECT_ID,
+    THREAD_ID,
+    FakeSender,
+    shown_text,
+)
 from .message_rows import (
+    TENANT,
     GatedSender,
     Row,
     Sessions,
@@ -432,14 +444,15 @@ async def test_cancel_during_the_hand_over(sessions: Sessions, scripted: Turns, 
         ("group", "lost", "lands"),
         ("group", "cut", "fails"),
         ("group", "cut", "hangs"),
+        ("channel", "cut", "fails"),
     ],
 )
 async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
     sessions: Sessions, scripted: Turns, kind: Any, how: str, write: str
 ) -> None:
-    """Teams took the card, and the turn ended before the card's id was stored. In a group chat
-    the next start finds a card by that id alone. Where it cannot be stored after all, the
-    sender is told once."""
+    """Teams took the card, and the turn ended before the card's id was stored. Where it cannot
+    be stored after all, the next start finds a channel's card through Graph, and the sender in
+    a group chat is told by the pass. Never both."""
     record, storing, tries = app_module.record_turn_card_message, asyncio.Event(), list[int]()
 
     async def records(*args: Any, **given: Any) -> bool:
@@ -468,21 +481,133 @@ async def test_a_card_whose_id_was_not_stored_is_closed_at_the_next_start(
             await settle(teams)
         await teams.drain(timeout=0.0)
     assert len(tries) == 2 and len(sender.sent) == 1, "the card, and nothing about it"
-    assert await row(sessions, asked) == (CARD if write == "lands" else OWED)
+    swept = write == "lands" or kind == "channel"
+    assert await row(sessions, asked) == (CARD if swept else OWED)
 
     await end(teams)
     later = FakeSender()
-    successor = app(sessions, later)
+    successor = app(sessions, later, reader=await _finds_the_card(sessions))
     await successor._recover()
     await rounds(successor, 2)
-    if write == "lands":
+    if swept:
         assert [(said.id, shown_text(said)) for said in later.activities] == [
             ("m-1", INTERRUPTED_NOTICE)
         ]
     else:
         assert texts(later) == [FAILED_NOTICE]
     assert scripted.seen == [] and await _intents(sessions) == 1
-    assert await row(sessions, asked) == (CARD if write == "lands" else TOLD)
+    assert await row(sessions, asked) == (CARD if swept else TOLD)
+
+
+async def _finds_the_card(sessions: Sessions) -> ThreadReader:
+    """Graph, which lists a channel thread's card with the key of its Stop button."""
+    async with sessions.begin() as session:
+        key = (await session.execute(text("SELECT id FROM turn_card_intents"))).scalar_one().hex
+        await record_teams_installation(
+            session, tenant_id=TENANT, team_id="19:team@thread.tacv2", group_id="g-1", name="Team"
+        )
+
+    async def token() -> str:
+        return "graph-token"
+
+    async def no_lookup(_: str) -> str | None:
+        raise AssertionError("the installation names the group")
+
+    def replies(_: Request) -> Response:
+        card = {
+            "id": "m-1",
+            "body": {"contentType": "html", "content": ""},
+            "from": {"application": {"id": BOT_CLIENT_ID}},
+            "attachments": [{"contentType": "card", "content": f'{{"turn": "{key}"}}'}],
+        }
+        return Response(200, json={"value": [card]})
+
+    graph = GraphClient(AsyncClient(transport=MockTransport(replies)), token)
+    return ThreadReader(graph, TeamGroups(no_lookup), bot_app_id=BOT_CLIENT_ID)
+
+
+@pytest.mark.parametrize(
+    ("at", "how"),
+    [
+        ("post", "ignores its cancel"),
+        ("post", "drain given up"),
+        ("post", "drain given up twenty times"),
+        ("commit", "drain given up"),
+    ],
+)
+async def test_a_turn_that_outlives_the_stop_is_recorded_before_it_ends(
+    sessions: Sessions, scripted: Turns, at: str, how: str
+) -> None:
+    """Decided for a card that is not up. The turn comes too late to record that itself."""
+    hangs, over = asyncio.Event(), asyncio.Event()
+
+    async def gate(*_: Any) -> None:
+        hangs.set()
+        while not over.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await over.wait()
+        raise asyncio.CancelledError
+
+    sender = GatedSender(gate=gate)
+    teams, asked = app(sessions, sender), ask()
+    with (
+        _commit(teams, True, hangs=hangs) if at == "commit" else contextlib.nullcontext(),
+        patch.object(app_module, "CANCEL_JOIN_S", 0.05),
+        patch.object(app_module, "REACTIONS_CLOSE_S", 0.2),
+    ):
+        turn = teams.spawn(teams._admit(asked), name="teams.turn")
+        async with hang_limit("the hand-over"):
+            await hangs.wait()
+        try:
+            if how == "ignores its cancel":
+                await teams.drain(timeout=0)
+            else:
+                drain = asyncio.ensure_future(teams.drain(timeout=60))
+                await asyncio.sleep(0)
+                for _ in range(20 if "twenty" in how else 1):  # also while it already closes
+                    drain.cancel()
+                    await asyncio.sleep(0)
+                async with hang_limit("the drain"):
+                    await asyncio.wait({drain})
+                assert drain.cancelled()
+            assert not turn.done() and await row(sessions, asked) == OWED
+            assert teams._pass.closed and not teams._messages.held._tokens
+        finally:  # also when this fails, or nothing would end the turn
+            over.set()
+            turn.cancel()
+            await asyncio.wait({turn})
+    assert sender.sent == [] and await row(sessions, asked) == OWED
+
+    await end(teams)
+    told = FakeSender()
+    await rounds(app(sessions, told), 2)
+    assert texts(told) == [FAILED_NOTICE] and await row(sessions, asked) == TOLD
+
+
+async def test_a_failure_still_being_recorded_is_recorded_before_the_stop_ends(
+    sessions: Sessions, scripted: Turns
+) -> None:
+    sender, hangs = FakeSender(refuse_on={0}), asyncio.Event()
+    teams, asked, real = app(sessions, sender), ask(), endings.live_failure
+
+    async def records(*args: Any, **given: Any) -> Any:
+        if not hangs.is_set():
+            hangs.set()
+            await asyncio.Event().wait()
+        return await real(*args, **given)
+
+    with (
+        patch.object(endings, "live_failure", records),
+        patch.object(app_module, "PASS_CLOSE_S", 2.0),  # the cut comes 1.5 s before its end
+    ):
+        teams.spawn(teams._admit(asked), name="teams.turn")
+        async with hang_limit("the record"):
+            await hangs.wait()
+        drain = asyncio.ensure_future(teams.drain(timeout=0))
+        await asyncio.sleep(0)
+        drain.cancel()
+        await asyncio.wait({drain})
+    assert texts(sender)[1:] == [app_module._FAILED] and await row(sessions, asked) == TOLD
 
 
 async def test_an_error_after_the_card_is_recorded_is_the_cards(

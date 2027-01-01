@@ -38,7 +38,12 @@ from typing import Any, Literal, Protocol, cast
 import structlog
 from daimon.adapters.teams.admissions import REPLAY_MAX_AGE, decode
 from daimon.adapters.teams.identity import TeamsInbound
-from daimon.adapters.teams.lifecycle import HandlerRevoked, TeamsSender, sending_while
+from daimon.adapters.teams.lifecycle import (
+    HandlerRevoked,
+    TeamsSender,
+    TeamsTurnLifecycle,
+    sending_while,
+)
 from daimon.core.process_owner import OwnerHeartbeat
 from daimon.core.stores.message_endings import Key, MessageRows, Owed
 from daimon.core.stores.teams_message_admissions import (
@@ -156,12 +161,14 @@ class HandOver:
     `committed`, and `recorded` once the card's id is saved. `over`: nothing is left to do.
     """
 
+    turn: TeamsInbound
     arrivals: Mapping[Key, Arrival]
     let_go: Callable[[Collection[Key]], None]
     phase: Phase = "waiting"
     lost: set[Key] = field(default_factory=set[Key])
-    #: The card's intent, once `committed`.
+    #: The card's intent, once `committed`, and then the card.
     intent_id: uuid.UUID | None = None
+    card: TeamsTurnLifecycle | None = None
     #: The process stopped before the card was owed: the messages go to the next one.
     stopped: bool = False
     failure: asyncio.Future[None] | None = None

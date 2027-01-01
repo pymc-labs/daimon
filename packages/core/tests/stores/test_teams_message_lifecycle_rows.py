@@ -465,7 +465,7 @@ async def test_a_hold_names_one_message_to_answer_once_per_chat(
     assert await _hold(db_session, tenant, "c") is None, "the chat was told"
 
 
-@pytest.mark.parametrize("written_by", ["this release", "an earlier one"])
+@pytest.mark.parametrize("written_by", ["this release", "an earlier one", "nobody can tell"])
 async def test_a_notice_for_one_person_covers_only_that_persons_messages(
     db_session: AsyncSession, tenant: uuid.UUID, written_by: str
 ) -> None:
@@ -473,6 +473,8 @@ async def test_a_notice_for_one_person_covers_only_that_persons_messages(
     alone: dict[str, Any] = {"sender_only": True}
     if written_by == "an earlier one":
         alone = {"sender_only": None, "message": WORDS | {"is_targeted": True}}
+    if written_by == "nobody can tell":
+        alone = {"sender_only": None, "message": {"kind": "channel"}}
     await _put(db_session, tenant, "1", ME, **alone)
     await _put(db_session, tenant, "2", ME)
     await _put(db_session, tenant, "3", ME, user_id="u-2")

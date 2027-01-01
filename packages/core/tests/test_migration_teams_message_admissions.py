@@ -53,16 +53,21 @@ async def test_teams_admissions_migration_upgrade_downgrade_upgrade_matches_the_
 
 async def test_a_cut_off_build_of_the_open_index_is_built_again(db_session: AsyncSession) -> None:
     """A failed concurrent build leaves an invalid index of that name. It commits DDL, so the
-    worker's schema is rebuilt once after it."""
+    worker's schema is rebuilt once after it. The index is looked up in that schema alone:
+    `public`, next on the search path, can hold a migrated copy."""
     connection = await db_session.connection()
     indexed = migration("teams_message_open_idx")
-    valid = text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)")
+    valid = text(
+        "SELECT indisvalid FROM pg_index"
+        " WHERE indexrelid = to_regclass(quote_ident(current_schema()) || '.' || :name)"
+    )
     name = {"name": indexed.INDEX}
 
     def cut_off_then_retried(sync: Connection) -> None:
         sync.commit()
         context = MigrationContext.configure(sync)
         with context.begin_transaction(), Operations.context(context):
+            assert sync.scalar(valid, name) is True, "or the downgrade drops the one in public"
             indexed.downgrade()
             with context.autocommit_block():
                 assert sync.scalar(valid, name) is None
