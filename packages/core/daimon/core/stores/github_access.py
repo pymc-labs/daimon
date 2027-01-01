@@ -686,6 +686,27 @@ async def agent_repository_inventory(
     ]
 
 
+@dataclass(frozen=True)
+class AccessStart:
+    """Since when an agent has the access it has to a repo, and who gave it then."""
+
+    at: datetime
+    by_account_id: uuid.UUID | None
+
+
+def access_start(grant: AgentGrant, repo: AuthorizedRepo) -> AccessStart:
+    """The later of the grant and the connection it uses: each can have been what was missing.
+
+    So an admin who confirms the same connection again counts as one who gives access now. One
+    whose account is erased does not hide the other's date."""
+    starts = (
+        AccessStart(grant.granted_at, grant.granted_by_account_id),
+        AccessStart(repo.authorized_at, repo.authorized_by_account_id),
+    )
+    known = [start for start in starts if start.by_account_id is not None]
+    return max(known or starts, key=lambda start: start.at)
+
+
 async def granted_repositories(
     session: AsyncSession,
     *,
@@ -694,8 +715,8 @@ async def granted_repositories(
     ability: Literal["read", "write"],
     mode: Literal["off", "shadow", "on"],
     granted_since: datetime | None = None,
-) -> dict[str, AgentGrant]:
-    """The grants that can give this agent `ability` now, by lower-case repository name.
+) -> dict[str, AccessStart]:
+    """The repos where this agent has `ability` now, by lower-case name, each with its start.
 
     Each level comes from the connection this agent uses (its own, else the server-wide one)
     and the grant's ceiling. No person's own access is looked up. With `mode` "on" the answer
@@ -722,16 +743,17 @@ async def granted_repositories(
         accepted, refused = admissible_grant_rows(
             tuple((grant, repo, _grant_profile(grant, repo)) for grant, repo in rows)
         )
-    granted: dict[str, AgentGrant] = {}
+    granted: dict[str, AccessStart] = {}
     for grant, repo, level in rows_given_a_token(accepted, refused):
         if ability == "write" and level != "write":
             continue
-        if granted_since is not None and grant.granted_at < granted_since:
+        start = access_start(grant, repo)
+        if granted_since is not None and start.at < granted_since:
             continue
-        # Two repos can share a name: a grant that names its approver goes first.
+        # Two repos can share a name: access that names its approver goes first.
         name = repo.repo_full_name.casefold()
-        if name not in granted or grant.granted_by_account_id is not None:
-            granted[name] = grant
+        if name not in granted or start.by_account_id is not None:
+            granted[name] = start
     return granted
 
 

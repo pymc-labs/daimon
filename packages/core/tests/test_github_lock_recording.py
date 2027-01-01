@@ -540,6 +540,9 @@ async def test_a_ready_answer_settles_the_wait_in_the_lock_order(
     assert [(lock.resource.partition(":")[0], lock.strength) for lock in locks] == [
         ("github-tenant-grants", "exclusive"),
         ("tenants", "SHARE"),
+        # The turn that asks is still running, and stays so until the answer is saved.
+        ("accounts", "KEY SHARE"),
+        ("turn_origins", "UPDATE"),
         # Whether this turn's work was queued meanwhile, the wait that is open, and its end: all
         # take the same two locks, in the same order, in one transaction.
         *[("github-access", "exclusive"), ("github_access_requests", "UPDATE")] * (2 if own else 3),
