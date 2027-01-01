@@ -76,7 +76,7 @@ async def hold_worker_owner(
     cannot be re-confirmed after a reconnect fails stop like an expired owner.
 
     `engine` must be this guard's own (`OwnerConnection`). Every call to the database is
-    given up by cutting that connection, which drops the owner key and the lease together.
+    given up by cutting that connection: this process then relies on neither key nor lease.
     """
     # asyncpg failures can surface as raw socket errors, not SQLAlchemyError.
     failures = (

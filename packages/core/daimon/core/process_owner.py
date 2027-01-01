@@ -163,9 +163,9 @@ class OwnerConnection:
             await _ended(asyncio.create_task(_release(connection), name="owner-key-release"))
 
     async def close(self) -> None:
-        """Give the connection back to the pool. Its session locks stay with it there, so they
-        must be unlocked first. The handle stays until the close returns: cleared before, a
-        close that stalls would leave a connection that nobody can drop any more."""
+        """Give the connection back to the pool, for good: never `open` this handle again (a
+        pooled reopen pings before `cut` can reach it). Unlock its session locks first: they
+        stay with it. The handle is kept until the close returns, so a stalled close can be cut."""
         self._open = False
         if self._connection is not None:
             await self._connection.close()

@@ -45,8 +45,8 @@ class GatewayLease:
     """The gateway lease of one process, taken on its owner connection.
 
     `line` is that connection, shared with the owner heartbeat. A query that is given up
-    cuts it: the lock is gone then, and the owner guard replaces the connection and
-    confirms a held lease on it, or fails stop.
+    cuts it: this process no longer relies on the lock (the server frees it once it sees the
+    close), and the owner guard confirms a held lease on a new connection, or fails stop.
     """
 
     held: bool
