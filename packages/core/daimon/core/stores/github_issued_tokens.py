@@ -21,6 +21,7 @@ from daimon.core.stores.github_access import (
     NoPerson,
     admissible_grant_rows,
     request_repositories,
+    rows_given_a_token,
 )
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from daimon.core.stores.github_router_sessions import (
@@ -605,8 +606,7 @@ def _legacy_differing_installations(
                 repo.repo_id,
                 profile,
             )
-            for _, repo, profile in admissible
-            if f"https://github.com/{repo.repo_full_name}" not in excluded_urls
+            for _, repo, profile in rows_given_a_token(admissible, excluded_urls)
         ],
         sort_repo_ids=multi_installation,
     )

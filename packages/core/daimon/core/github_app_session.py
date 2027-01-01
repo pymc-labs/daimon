@@ -65,6 +65,7 @@ from daimon.core.stores.github_access import (
     lock_agent_grants,
     projected_session_credential_count,
     request_repositories,
+    rows_given_a_token,
 )
 from daimon.core.stores.github_app_installations import get as get_installation
 from daimon.core.stores.github_installation_reconciliation import enqueue as enqueue_reconciliation
@@ -371,12 +372,10 @@ async def effective_repo_plan(
         if grant.is_working_repo
     }
     multi_installation = len({repo.installation_id for _, repo, _ in rows}) > 1
-    excluded = set(excluded_repo_urls)
     groups = group_repository_access(
         [
             (repo.installation_id, repo.repo_id, profile)
-            for _, repo, profile in rows
-            if f"https://github.com/{repo.repo_full_name}" not in excluded
+            for _, repo, profile in rows_given_a_token(rows, excluded_repo_urls)
         ],
         sort_repo_ids=multi_installation,
     )
@@ -663,16 +662,13 @@ async def prepare_app_access(
         raise ValueError("GitHub App mode requires App credentials and encryption")
     repo_urls = {repo.repo_id: f"https://github.com/{repo.repo_full_name}" for _, repo, _ in rows}
     excluded_repo_urls = (*excluded_repo_urls, *inadmissible_urls)
-    skipped_repo_ids = {
-        repo.repo_id for _, repo, _ in rows if repo_urls[repo.repo_id] in excluded_repo_urls
+    token_rows = rows_given_a_token(rows, excluded_repo_urls)
+    skipped_repo_ids = {repo.repo_id for _, repo, _ in rows} - {
+        repo.repo_id for _, repo, _ in token_rows
     }
     multi_installation = len({repo.installation_id for _, repo, _ in rows}) > 1
     active_groups = group_repository_access(
-        [
-            (repo.installation_id, repo.repo_id, access)
-            for _, repo, access in rows
-            if repo.repo_id not in skipped_repo_ids
-        ],
+        [(repo.installation_id, repo.repo_id, access) for _, repo, access in token_rows],
         sort_repo_ids=multi_installation,
     )
     active_groups.sort(key=lambda group: (group[0], group[1], group[2]))
@@ -694,9 +690,7 @@ async def prepare_app_access(
             )
             for cred in existing
         )
-    active_working = any(
-        grant.is_working_repo and repo.repo_id not in skipped_repo_ids for grant, repo, _ in rows
-    )
+    active_working = any(grant.is_working_repo for grant, _, _ in token_rows)
     include_alias = active_working or (bool(active_groups) and not multi_installation)
     require_vault_budget(
         active_groups,

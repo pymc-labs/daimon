@@ -10,10 +10,8 @@ from daimon.core._models import GitHubAccessRequest
 from daimon.core.features.staged import github_person_mode
 from daimon.core.github_person_decisions import decide_request
 from daimon.core.stores.github_access import (
-    admissible_grant_rows,
-    list_authorized_repos,
+    granted_repositories,
     read_person_request_facts_in_session,
-    request_repositories,
 )
 from daimon.core.stores.github_access_requests import AccessRequest, ready_and_continue
 from daimon.core.stores.github_lock_order import acquire_github_locks
@@ -69,23 +67,18 @@ async def commit_linked_request(
                 if outcome == "person_wait":
                     return "checking"
         else:
-            if await github_person_mode(session, tenant_id, row.agent_id) == "on":
+            mode = await github_person_mode(session, tenant_id, row.agent_id)
+            if mode == "on":
                 return "ask_again"
-            reach = await request_repositories(
-                session, tenant_id=tenant_id, agent_id=row.agent_id, asker=account_id
+            granted = await granted_repositories(
+                session,
+                tenant_id=tenant_id,
+                agent_id=row.agent_id,
+                ability="write" if row.required_ability == "write" else "read",
+                mode=mode,
             )
-            accepted, _ = admissible_grant_rows(reach.rows)
-            available = {repo.repo_full_name.casefold() for _, repo, _ in accepted}
-            names = {name.casefold() for name in row.repo_names}
-            if not names <= available:
+            if not {name.casefold() for name in row.repo_names} <= granted.keys():
                 return "no_access"
-            if row.required_ability == "write":
-                # The legacy callback resolves write permissions by the workspace-wide name.
-                repos = await list_authorized_repos(session, tenant_id=tenant_id)
-                by_name = {repo.repo_full_name.casefold(): repo.repo_id for repo in repos}
-                write_ids = {repo.repo_id for _, repo, profile in accepted if profile == "write"}
-                if not all(by_name.get(name) in write_ids for name in names):
-                    return "no_access"
         resumed = await ready_and_continue(
             session, tenant_id=tenant_id, request_id=row.id, now=current
         )

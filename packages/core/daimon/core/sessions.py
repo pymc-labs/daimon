@@ -138,6 +138,7 @@ from daimon.core.stores.github_access import (
     MAX_SESSION_VAULT_CREDENTIALS,
     AskerNotKnown,
     asker_or_unknown,
+    rows_given_a_token,
 )
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
 from daimon.core.thread_models import sent_effort
@@ -252,8 +253,7 @@ def _needs_github_router(
     refused = set(inadmissible_urls)
     granted: list[tuple[int, int, PermissionProfile]] = [
         (repo.installation_id, repo.repo_id, profile)
-        for _, repo, profile in rows
-        if f"https://github.com/{repo.repo_full_name}" not in refused
+        for _, repo, profile in rows_given_a_token(rows, refused)
     ]
     multi_installation = len({installation_id for installation_id, _, _ in granted}) > 1
     groups = group_repository_access(granted, sort_repo_ids=multi_installation)

@@ -155,20 +155,21 @@ async def go_on_with_granted_dms(session: AsyncSession, *, tenant_id: uuid.UUID)
     for request in locked.requests:
         if request.expires_at <= now or is_person_wait(request):
             continue
-        granted = {
-            repo.repo_full_name.casefold(): grant
-            for grant, repo in await github_access.agent_repository_inventory(
-                session, tenant_id=request.tenant_id, agent_id=request.agent_id
-            )
-            if grant.ceiling_access == "write" and grant.granted_at >= request.created_at
-        }
+        mode = await github_person_mode(session, request.tenant_id, request.agent_id)
+        granted = await github_access.granted_repositories(
+            session,
+            tenant_id=request.tenant_id,
+            agent_id=request.agent_id,
+            ability="write" if request.required_ability == "write" else "read",
+            mode=mode,
+            granted_since=request.created_at,
+        )
         added = [granted.get(name.casefold()) for name in request.repo_names]
         by = next((grant.granted_by_account_id for grant in added if grant is not None), None)
         if None in added or by is None:
             continue
-        mode_on = await github_person_mode(session, request.tenant_id, request.agent_id) == "on"
         request.approved_by_account_id = by
-        if mode_on:
+        if mode == "on":
             await continue_or_abort(
                 session, tenant_id=request.tenant_id, request_id=request.id, now=now
             )
