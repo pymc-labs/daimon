@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.adapters.discord.bot import DaimonBot
@@ -25,6 +27,7 @@ from daimon.adapters.discord.posted_controls.host_call import HostCallControl
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import WorkflowCardControl
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import LongJobsSettings, McpSettings
 from daimon.core.connections.model import Person
 from daimon.core.continuity.timers import list_timers, schedule_timer
@@ -43,6 +46,7 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import host_call_cards, long_jobs
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.direct_messages import (
@@ -50,6 +54,7 @@ from daimon.core.stores.direct_messages import (
     set_dm_enabled,
     start_conversation,
 )
+from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import (
     ContinuationReason,
     CredentialRequestRow,
@@ -73,10 +78,13 @@ from daimon.testing.connect_contract import (
 from daimon.testing.eventually import eventually
 from daimon.testing.factories import make_tenant
 from daimon.testing.migrations import load_migration
+from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience
 from daimon.testing.workflows import make_settings, make_world
+from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.typing import EventDict
 
 from .harness import make_bot
 from .shared_fakes import posted, press
@@ -425,14 +433,20 @@ async def test_a_workflow_card_in_a_dm_acts_only_for_someone_in_its_server_now(
 # --- going on: what a card or a finished job lets the agent do next ---
 
 
-async def queued(dm: Dm, reason: ContinuationReason, *, attended: bool = True) -> uuid.UUID:
+async def queued(
+    dm: Dm,
+    reason: ContinuationReason,
+    *,
+    attended: bool = True,
+    agent: tuple[str, str] = (AGENT, "helper"),
+) -> uuid.UUID:
     """Work that waits for Maya's private chat, as the code that queues `reason` writes it."""
     key = uuid.uuid4()
     async with dm.sessions.begin() as session:
         await record_continuation(
             session, tenant_id=dm.tenant_id, platform="discord", parent_channel_id=str(CHANNEL),
             thread_id=dm.chat.scope_id, requester_account_id=dm.chat.account_id,
-            requester_external_user_id=str(MAYA), target_ma_agent_id=AGENT, target_name="helper",
+            requester_external_user_id=str(MAYA), target_ma_agent_id=agent[0], target_name=agent[1],
             reason=reason, idempotency_key=key, requested_work="log my hours", attended=attended,
             available_at=None if reason == "task_handoff" else datetime.now(UTC),
         )  # fmt: skip
@@ -554,6 +568,115 @@ async def test_an_approved_call_starts_in_a_conversation_from_before_sessions_ke
     assert "delete_allowance" in asked
 
 
+async def ended(dm: Dm) -> list[tuple[str, str | None]]:
+    """How each piece of queued work ended: its stored status, and why it was skipped."""
+    async with dm.sessions() as session:
+        rows = await session.execute(
+            text("SELECT status, skip_reason FROM task_continuations ORDER BY created_at")
+        )
+        return [(status, reason) for status, reason in rows]
+
+
+async def its_wait_is_over(dm: Dm) -> None:
+    async with dm.sessions.begin() as session:
+        due = {"due": datetime.now(UTC)}
+        await session.execute(text("UPDATE task_continuations SET available_at = :due"), due)
+
+
+async def sessions_made(dm: Dm) -> int:
+    async with dm.sessions() as session:
+        return await session.scalar(text("SELECT count(*) FROM thread_sessions")) or 0
+
+
+async def open_to_one_group(dm: Dm) -> None:
+    """The agent that answers here is for the people of group 77 in direct messages."""
+    async with dm.sessions.begin() as session:
+        await set_grant(
+            session, tenant_id=dm.tenant_id, agent_name=DEFAULT_AGENT_NAME, who="listed",
+            user_ids=[], group_ids=["77"], set_by=None, now=datetime.now(UTC),
+        )  # fmt: skip
+
+
+def cards(dm: Dm) -> list[discord.ui.LayoutView]:
+    sends = [call.kwargs for call in dm.channel.send.call_args_list]
+    return [sent["view"] for sent in sends if sent.get("view")]
+
+
+@pytest.mark.parametrize(
+    "start",
+    [github_ready, finished_job, pressed_approval],
+    ids=["a repo", "a job", "an approved call"],
+)
+async def test_queued_work_of_someone_who_left_the_agents_group_starts_no_turn(
+    dm: Dm, start: Callable[[Dm], Awaitable[object]]
+) -> None:
+    """Her right to the agent in direct messages is asked before the turn, not only before its
+    answer. She waits for none of it, so nothing is said."""
+    await open_to_one_group(dm)
+    dm.members[str(MAYA)] = Membership(is_member=True, role_ids=("77",))
+    await start(dm)
+    dm.members[str(MAYA)] = Membership(is_member=True)
+    before = await sessions_made(dm)
+    assert await dm.poll() == []
+    assert dm.rooms.asked() == [] and await sessions_made(dm) == before and cards(dm) == []
+    assert [status for status, _ in await ended(dm)] == ["skipped"]
+    assert await dm.poll() == []
+
+
+async def test_work_for_an_agent_that_left_is_told_though_the_new_one_is_closed_to_the_person(
+    dm: Dm,
+) -> None:
+    await open_to_one_group(dm)
+    await queued(dm, "github_access_ready", agent=("agent_01Old", "old-helper"))
+    assert await dm.poll() == [] and dm.rooms.asked() == [], "no turn runs"
+    assert dm.notices == [
+        "Work here was queued for old-helper, but test-agent answers here now.\n"
+        "It did not run.\nAsk again and the current agent will pick it up.\n\nServer: Acme"
+    ]
+
+
+@contextmanager
+def once_logged(event: str, happens: Callable[[], None]) -> Iterator[None]:
+    """`happens` as soon as the code logs `event`."""
+
+    def seen(_logger: object, _method: str, entry: EventDict) -> EventDict:
+        if entry["event"] == event:
+            happens()
+        return entry
+
+    processors = structlog.get_config()["processors"]
+    processors.insert(0, seen)
+    try:
+        yield
+    finally:
+        processors.remove(seen)
+
+
+async def test_work_waits_when_discord_stops_answering_once_it_is_admitted(dm: Dm) -> None:
+    """Her roles are not known then, which is not the same as having none: where outsiders are
+    told apart, she would be taken for one and the work would end without a word."""
+    now = datetime.now(UTC)
+    async with dm.sessions.begin() as session:
+        await hold_audience(session, dm.tenant_id)
+        await publish_facts(
+            session, tenant_id=dm.tenant_id, now=now, fresh_until=now + timedelta(hours=1),
+            rooms={SOURCE: StoredRoom(RoomFacts(contained=False, narrow=False))},
+        )  # fmt: skip
+    insider = Membership(is_member=True, role_ids=(INTERNAL_ROLE,))
+    dm.members[str(MAYA)] = insider
+    await github_ready(dm)
+    silent = Membership()
+    # The last thing that admission does.
+    with once_logged("turn.admission_timing", lambda: dm.members.update({str(MAYA): silent})):
+        assert await dm.poll() == [] and dm.rooms.asked() == [], "no turn runs"
+    assert dm.members[str(MAYA)] is silent, "it was admitted first"
+    assert await ended(dm) == [("pending", None)]
+    dm.members[str(MAYA)] = insider
+    await its_wait_is_over(dm)
+    assert await dm.poll() == [ANSWER], (dm.notices, await ended(dm))
+    assert len(dm.rooms.asked()) == 1, "it was not lost, and runs once"
+
+
 async def test_a_timer_can_be_set_in_a_dm_opened_from_a_channel(dm: Dm) -> None:
     """It answers in a conversation of its own, so the one it was set in may be paid elsewhere."""
     await talked(dm)
@@ -659,9 +782,7 @@ async def test_work_waits_while_membership_cannot_be_read_and_runs_after(
     dm.members[str(MAYA)] = Membership()
     assert await dm.poll() == [] and dm.rooms.asked() == [], "an unread membership runs nothing"
     dm.members[str(MAYA)] = Membership(is_member=True)
-    async with dm.sessions.begin() as session:
-        due = {"due": datetime.now(UTC)}  # its wait is over
-        await session.execute(text("UPDATE task_continuations SET available_at = :due"), due)
+    await its_wait_is_over(dm)
     assert await dm.poll() == [ANSWER], dm.notices
     assert len(dm.rooms.asked()) == 1, "it was not lost, and runs once"
 

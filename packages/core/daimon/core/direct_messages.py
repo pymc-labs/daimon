@@ -212,7 +212,11 @@ def files_unsent_message(place: str) -> str:
 
 
 async def require_dm_delivery(
-    deps: TurnDeps, reply: DirectMessageReply, *, member_groups: frozenset[str] | None = None
+    deps: TurnDeps,
+    reply: DirectMessageReply,
+    *,
+    member_groups: frozenset[str] | None = None,
+    ma_agent_id: str | None = None,
 ) -> None:
     """Recheck recipient and exact answering agent immediately before private output.
 
@@ -225,7 +229,9 @@ async def require_dm_delivery(
     finished reply also passes after a switch, for the same person's account.
 
     `member_groups` are the groups of a person the adapter just found to be a member, for a
-    platform that can't be asked from here (Slack); None proves nothing.
+    platform that can't be asked from here (Slack); None proves nothing. `ma_agent_id` is the
+    agent that is about to run, before it is the conversation's own: nothing is written yet, so
+    a failed lookup decides nothing and only raises `DirectMessageMembershipUnknown`.
     """
     conversation = reply.conversation
     subject = await resolve_subject(
@@ -236,6 +242,8 @@ async def require_dm_delivery(
         require_fresh=True,
     )
     looked_up = subject.verified_membership is not None
+    if not looked_up and ma_agent_id is not None:
+        raise DirectMessageMembershipUnknown()
     resolved_roles = subject.role_ids
     if not looked_up:
         admitted = reply.grant.subject
@@ -257,6 +265,7 @@ async def require_dm_delivery(
             agent=reply.grant.agent,
             cold_dm=reply.grant.cold_dm,
             unattended=reply.grant.act_for_creator or not reply.grant.human_invocation,
+            ma_agent_id=ma_agent_id,
             check_claim=True,
             stopped=reply.stopped,
         )
@@ -280,6 +289,21 @@ def private_delivery_refusal_message(reason: str) -> str:
         "delivery_outsider": "Private access revoked.",
         "claim_superseded": "This reply was replaced.",
     }.get(reason, "Private agent access revoked.")
+
+
+async def _require_delivery_ahead(
+    deps: TurnDeps, conversation: DirectMessageRow, admission: Admission
+) -> None:
+    """Queued work of a Discord private chat: ask now what the delivery of its answer will ask,
+    so that no turn is paid for a person who may not read it. Nobody said who they are: the
+    work is tried again."""
+    if admission.grant is None:
+        return
+    ahead = DirectMessageReply(text="", conversation=conversation, grant=admission.grant)
+    try:
+        await require_dm_delivery(deps, ahead, ma_agent_id=admission.agent.id)
+    except DirectMessageMembershipUnknown as error:
+        raise AdmissionDenied(reason="membership_unavailable") from error
 
 
 async def require_dm_turn_grant(
@@ -1110,9 +1134,9 @@ async def reply_to_dm_result(
     card must recheck delivery for it before each write, as the adapter does before
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
-    `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
-    `standing` reads the role and the groups once the turn has waited for the person's
-    other replies, in place of `role` and `groups`, which may have changed meanwhile.
+    `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`, which queued
+    work asks here too. `standing` reads the role and the groups once the turn has waited for
+    the person's other replies, in place of `role` and `groups`, which may have changed meanwhile.
 
     `continues` is the queued work this turn carries on after a request card
     or a finished job (`continuity.private_chats`), with `text` its seed and `message_id` its
@@ -1222,6 +1246,8 @@ async def reply_to_dm_result(
                     admitted_name=admission.agent.name,
                     asking_ma_agent_id=asking,
                 )
+                if platform == "discord":
+                    await _require_delivery_ahead(deps, conversation, admission)
             if on_agent is not None:
                 await on_agent(admission.config.agent_name or admission.agent.name)
             execution_id = uuid.uuid4() if platform == "slack" else None
