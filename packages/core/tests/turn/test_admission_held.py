@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, Surface, authorize
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.identity import (
@@ -15,8 +18,14 @@ from daimon.core.stores.identity import (
     mark_principal_foreign,
 )
 from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
-from daimon.core.turn.admission import Admission, AdmissionDenied, reauthorize
+from daimon.core.turn.admission import (
+    Admission,
+    AdmissionDenied,
+    decide_before_send,
+    reauthorize,
+)
 from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.testing.builders import admit_chat
 from sqlalchemy import text
@@ -415,13 +424,42 @@ async def test_reauthorize_holds_a_turn_admitted_unheld_once_the_channel_is_mark
     assert current.grant.subject.is_admin is False
 
 
-async def test_reauthorize_makes_a_requester_marked_foreign_since_admission_a_client(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+@pytest.mark.parametrize("tied", [False, True], ids=["any-room", "tied-agent"])
+@pytest.mark.parametrize("asks_the_platform", [False, True], ids=["stored-facts", "platform"])
+async def test_a_requester_marked_foreign_since_admission_is_a_client_and_the_send_waits(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    asks_the_platform: bool,
+    tied: bool,
 ) -> None:
-    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    """Also when the platform is asked again and still calls them a member, and when the agent
+    is tied to the room, so that the limit changes nothing else the turn carries."""
+    policy = TenantAccessPolicy(agent_channel_pins={"daimon": (CHANNEL,)}) if tied else None
+    tenant = await _seed_admittable_tenant(db_session, policy=policy)
+    asked: list[str] = []
+
+    async def member(_tenant_id: UUID, _home_id: str, user_id: str) -> Membership:
+        asked.append(user_id)
+        return Membership(is_member=True)
+
     deps = _deps_for(db_session_factory, tmp_path, tenant)
-    admission = await _admit(db_session_factory, tmp_path, tenant)
+    if asks_the_platform:
+        deps = replace(deps, membership_resolver=CachedMembershipResolver(member))
+    admission = await admit_chat(
+        deps,
+        tenant,
+        platform=PLATFORM,
+        external_user_id=USER,
+        channel_id=CHANNEL,
+        thread_id="1700000000.000100",
+        now=_NOW,
+        role=Role.USER,
+        verified_membership=True if asks_the_platform else None,
+    )
     assert admission.hold is None
+    assert admission.asks_before_publishing is tied
+    await decide_before_send(deps, admission)()
     principal = await get_or_create_platform_principal(
         db_session, tenant_id=tenant.id, platform=PLATFORM, external_id=USER
     )
@@ -431,15 +469,16 @@ async def test_reauthorize_makes_a_requester_marked_foreign_since_admission_a_cl
     current = await reauthorize(deps, admission)
 
     assert current.hold == TurnHold(PLATFORM, CHANNEL, client=True)
-    assert current.grant is not None and current.grant.subject.client is True
+    assert current.grant is not None and current.grant.hold == current.hold
+    assert current.grant.subject.client is True
+    assert set(asked) == ({USER} if asks_the_platform else set())
+    with pytest.raises(SessionBusyError):
+        await decide_before_send(deps, admission)()
 
 
 async def test_before_send_waits_when_the_turn_was_tightened_after_its_session_was_built(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
-    from daimon.core.turn.admission import decide_before_send
-    from daimon.core.turn.errors import SessionBusyError
-
     tenant = await _seed_admittable_tenant(db_session, policy=None)
     deps = _deps_for(db_session_factory, tmp_path, tenant)
     admission = await _admit(db_session_factory, tmp_path, tenant)
