@@ -15,7 +15,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import structlog
 from daimon.core.mux_backend import TurnRuntime
-from daimon.core.pricing import ProviderPrice, provider_cost_of
+from daimon.core.pricing import ProviderPrice, provider_cost_of, unpriced_cache_writes
 from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_space_label
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
@@ -637,6 +637,7 @@ async def _settle_hold(
         or price is None
         # A running snapshot may still grow: only the terminal reading frees the hold.
         or not observation.final
+        or unpriced_cache_writes(observation, price)
     ):
         return
     assert observation.model is not None

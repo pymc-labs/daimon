@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
@@ -27,10 +27,11 @@ from daimon.core.pricing import (
     MODEL_PRICING,
     PROVIDER_PRICED_INPUT_LIMITS,
     LegacyUsage,
+    ProviderPrice,
     UsageTokens,
     cost_of_bucket,
     provider_cost_of_bucket,
-    provider_price_on,
+    tariff_at,
     usage_tokens,
 )
 from daimon.core.stores.domain import UsageEventRow
@@ -71,6 +72,11 @@ class SearchTally:
     paid: int = 0
 
 
+def _dated(occurred_at: datetime | None) -> dict[str, datetime]:
+    """The row's own time, or nothing: the database then stamps when it is stored."""
+    return {} if occurred_at is None else {"occurred_at": occurred_at}
+
+
 async def record(
     session: AsyncSession,
     *,
@@ -88,13 +94,15 @@ async def record(
     workflow_step_id: uuid.UUID | None = None,
     settled_usd: Decimal | None = None,
     capped: bool = False,
+    occurred_at: datetime | None = None,
 ) -> bool:
     """Insert one usage row idempotently on (managed_session_id, event_id); True if new.
 
     `agent_id` is the agent whose turn or tool call spent it; None when unknown.
     `workflow_run_id`/`workflow_step_id` tag a workflow lane's model call.
     `paid_web_searches` is the row's billed searches, none of them free. `settled_usd` as in
-    `project_revision`; `capped` as in `mark_capped`."""
+    `project_revision`; `capped` as in `mark_capped`. `occurred_at` is when the usage was
+    observed, whose day's tariff prices the row; the time it is stored when not given."""
     if observation is not None:
         if model_usage is not None:
             raise ValueError("supply either an observation or legacy usage")
@@ -121,6 +129,7 @@ async def record(
             workflow_step_id=workflow_step_id,
             settled_usd=settled_usd,
             capped=capped,
+            **_dated(occurred_at),
         )
         .on_conflict_do_nothing(
             index_elements=["managed_session_id", "event_id"],
@@ -170,12 +179,17 @@ async def project_revision(
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
     settled_usd: Decimal | None = None,
+    occurred_at: datetime | None = None,
 ) -> None:
     """Project complete effective counts, preserving the original row identity.
 
     `workflow_run_id`/`workflow_step_id` tag a provider workflow lane's first revision.
     `settled_usd` is the revision's whole cost before markup when no table can price the
     row again (`UsageEvent.settled_usd`); it replaces the previous revision's.
+    `occurred_at` dates usage at a listed tariff as its ledger entry is: spend reads price
+    the row on that day, as its debit was. A newer revision sets it again, so a row once
+    dated when it was stored then reads as it was debited. Without it the row keeps the
+    time it is stored.
 
     The row also keeps `searches`, which `web_search_tally` reads back. An older
     revision still records the searches it counted against the allowance.
@@ -256,6 +270,7 @@ async def project_revision(
             agent_id=agent_id,
             workflow_run_id=workflow_run_id,
             workflow_step_id=workflow_step_id,
+            **_dated(occurred_at),
             **values,
         )
         .on_conflict_do_nothing(index_elements=["managed_session_id", "event_id"])
@@ -272,7 +287,9 @@ async def project_revision(
         existing.observation_revision is None
         or existing.observation_revision < observation.revision
     ):
-        await session.execute(update(UsageEvent).where(*where).values(**values))
+        # Adopting a historical row is no correction: it keeps its date.
+        dated = {} if existing.observation_revision is None else _dated(occurred_at)
+        await session.execute(update(UsageEvent).where(*where).values(**dated, **values))
     elif searches.counted > existing.web_searches:
         await session.execute(
             update(UsageEvent)
@@ -420,7 +437,14 @@ def _bucket_cost(
     if day is None:
         tokens = cost_of_bucket(usage, MODEL_PRICING.get(model), long_prompt=long_prompt) or 0.0
         return tokens + float(paid_searches * AGENT_WEB_SEARCH_USD)
-    price = provider_price_on(model, day)
+    price = tariff_at(model, datetime.combine(day, time.min, UTC))
+    return listed_bucket_cost(price, usage, long_prompt=long_prompt, paid_searches=paid_searches)
+
+
+def listed_bucket_cost(
+    price: ProviderPrice | None, usage: UsageTokens, *, long_prompt: bool, paid_searches: int
+) -> float:
+    """`_bucket_cost` at a listed tariff; None, for a day without one, prices nothing."""
     cost = None if price is None else provider_cost_of_bucket(usage, price, long_prompt=long_prompt)
     searches = (
         paid_searches * price.web_search.usd

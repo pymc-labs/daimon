@@ -286,46 +286,36 @@ async def test_spend_reads_match_the_ledger(sessions):
     at = datetime(2026, 11, 15, tzinfo=UTC)
     real = provider_price_on("gemini-3.8-flash", at.date())
     assert real is not None and real.web_search is not None
-    rate = dataclasses.replace(
-        real, web_search=dataclasses.replace(real.web_search, free_monthly=2)
-    )
-    usage = observation(searches=5, model="gemini-3.8-flash", observed_at=at)
-    assert await record(sessions, usage, rate)
-    # The read prices a row on the day it was stored, so fix that day.
-    async with sessions() as session, session.begin():
-        await session.execute(
-            text("UPDATE usage_events SET occurred_at = :at WHERE event_id = :id"),
-            {"at": at, "id": usage.id},
+    async with sessions() as session, session.begin():  # other work leaves two free searches
+        await web_search_usage.claim(
+            session,
+            provider="gemini",
+            account_scope_id="project",
+            pool=real.web_search.pool,
+            at=at,
+            searches=4_998,
+            free_monthly=5_000,
         )
+    usage = observation(searches=5, model="gemini-3.8-flash", observed_at=at)
+    assert await record(sessions, usage, real)
     async with sessions() as session:
+        dated = (await session.scalars(text("SELECT occurred_at FROM usage_events"))).all()
+        assert dated == [at], "dated when it was observed, not when it was stored"
         spend = await usage_events.cost_for_tenant_since(
             session, tenant_id=TENANT, since=at - timedelta(days=1)
         )
     # The ledger rounds each debit to the micro-dollar; the read reprices exactly.
     assert spend == pytest.approx(float(-await balance(sessions)), abs=5e-7)
-    assert -await balance(sessions) > 3 * real.web_search.usd
+    # 8 x 0.75 + 2 x 0.075 + 100 x 3.75, per 1M, and three paid searches at 0.014.
+    assert -await balance(sessions) == Decimal("0.042381")
 
 
-async def test_spend_reads_when_tokens_are_unpriced_then_keep_paid_searches(sessions, monkeypatch):
+def test_spend_reads_when_tokens_are_unpriced_then_keep_paid_searches():
     """A long prompt with no long-context tariff prices no tokens, but its searches still cost."""
-    luna = usage_events.provider_price_on("gpt-6-luna", date.today())
-    assert luna is not None, "Luna has a current tariff"
+    luna = provider_price_on("gpt-6-luna", date(2026, 12, 1))
+    assert luna is not None, "Luna has a tariff"
     unpriced = dataclasses.replace(luna, long_context_multipliers=None)
-    monkeypatch.setattr(usage_events, "provider_price_on", lambda model, on: unpriced)
-    tokens = UsageTokens(300_000, 10, 0, 0)
-    async with sessions() as session, session.begin():
-        assert await usage_events.record(
-            session,
-            tenant_id=TENANT,
-            platform_user_id="user",
-            managed_session_id="session-long",
-            model="gpt-6-luna",
-            model_usage=tokens,
-            event_id="usage-long",
-            paid_web_searches=2,
-        ), "expected a new usage row"
-    async with sessions() as session:
-        spend = await usage_events.cost_for_tenant_since(
-            session, tenant_id=TENANT, since=datetime.now(UTC) - timedelta(days=1)
-        )
+    spend = usage_events.listed_bucket_cost(
+        unpriced, UsageTokens(300_000, 10, 0, 0), long_prompt=True, paid_searches=2
+    )
     assert spend == pytest.approx(0.02), "paid searches must survive unpriced tokens"
