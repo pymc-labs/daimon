@@ -7,12 +7,15 @@ from functools import partial
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsModelConfig
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core._models import ChannelConfig, FeatureValue
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.roster import Roster, RosterAgent, load_roster, order_roster, paginate
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.scope import ChannelScopeRef, ConfigTier, DeploymentDefault
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.answering import resolve_asking_person
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.testing.factories import make_tenant
@@ -438,3 +441,81 @@ async def test_member_viewer_recognizes_explicit_rules_for_the_current_thread(
         )
         assert viewer is not None
         assert viewer.sees_agent(agent) == visible
+
+
+@pytest.mark.parametrize(
+    ("roles", "has_rule", "expected"),
+    [
+        (("22",), False, {"space-agent"}),
+        (("22",), True, {"space-agent"}),
+        (None, False, set()),
+        (None, True, set()),
+        (("11",), False, {"room-agent"}),
+        (("11",), True, {"room-agent", "ruled"}),
+    ],
+    ids=[
+        "outside-no-rule",
+        "outside-own-rule-names-room",
+        "not-known-no-rule",
+        "not-known-own-rule-names-room",
+        "staff-no-rule",
+        "staff-own-rule-names-room",
+    ],
+)
+async def test_an_own_rule_naming_the_room_shows_its_agent_to_the_team_only(
+    db_session: AsyncSession, roles: tuple[str, ...] | None, has_rule: bool, expected: set[str]
+) -> None:
+    """`ruled` runs only in this room and answers nobody: the team sees it, others do not."""
+    tenant = await make_tenant(db_session, platform="discord")
+    router = MARouter()
+    router.add_agent_list(
+        *(
+            ma_agent(id=f"ag_{name}", name=name, tenant_id=tenant.id)
+            for name in ("room-agent", "space-agent", "ruled")
+        )
+    )
+    space = {"rooms": ["33"], "guest_roles": ["22"], "agent": "space-agent"}
+    policy = TenantAccessPolicy.model_validate(
+        {**from_yaml_spaces({"acme": space}), "internal_role_ids": ["11"]}
+    )
+    rules = {name: AgentRule(runs_in=("33",)) for name in ("room-agent", "ruled")}
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=policy.model_copy(update={"agent_rules": rules if has_rule else {}}),
+    )
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    db_session.add(ChannelConfig(tenant_id=tenant.id, channel_id="33", agent_name="room-agent"))
+    await db_session.flush()
+    person = (
+        await resolve_asking_person(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="33",
+            user_id="44",
+            event_role_ids=roles,
+            mode="on",
+        )
+    ).person
+
+    async def seen(*, is_admin: bool) -> set[str]:
+        viewer = await load_rule_viewer(
+            db_session,
+            build_fake_anthropic(router.dispatch),
+            tenant_id=tenant.id,
+            channel_id="33",
+            platform="discord",
+            is_admin=is_admin,
+            person=person,
+        )
+        return {
+            name
+            for name in ("room-agent", "space-agent", "ruled")
+            if viewer is None or viewer.sees(name)
+        }
+
+    assert await seen(is_admin=False) == expected
+    assert await seen(is_admin=True) == {"room-agent", "space-agent", "ruled"}

@@ -14,13 +14,16 @@ from datetime import datetime, timedelta
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import put_named_spaces
+from daimon.core.stores.thread_agent_bindings import create_binding
 from sqlalchemy import Connection, event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -99,6 +102,54 @@ async def save_space_agents(
         session,
         tenant_id=tenant_id,
         policy=TenantAccessPolicy.model_validate({**policy.model_dump(), "spaces": spaces}),
+    )
+
+
+async def save_setup_thread_of_a_ruled_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, room: str, thread: str, guest_role: str
+) -> None:
+    """`room-agent` answers `room`, its own rule names it, and `thread` there sets it up.
+
+    Outside people are held, and the room's Space answers `guest_role` with `space-agent`.
+    """
+    for key in ("spaces", "audience_hold"):
+        await set_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    space = {"rooms": [room], "guest_roles": [guest_role], "agent": "space-agent"}
+    await set_access_policy(
+        session,
+        tenant_id=tenant_id,
+        policy=TenantAccessPolicy.model_validate(
+            {
+                **from_yaml_spaces({"acme": space}),
+                "internal_role_ids": [TEAM_ROLE],
+                "agent_rules": {"room-agent": {"runs_in": [room]}},
+            }
+        ),
+    )
+    await set_fields(
+        session,
+        scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=room),
+        tenant_id=tenant_id,
+        agent_name="room-agent",
+    )
+    await create_binding(
+        session,
+        tenant_id=tenant_id,
+        platform="discord",
+        parent_channel_id=room,
+        thread_id=thread,
+        responder_ma_agent_id="ag_daimon",
+        responder_name="daimon",
+        configuration_target_ma_agent_id="ag_room-agent",
+        configuration_target_name="room-agent",
     )
 
 

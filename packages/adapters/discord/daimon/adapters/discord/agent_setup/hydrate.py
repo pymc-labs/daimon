@@ -270,7 +270,7 @@ def _channel_label(state: PanelState) -> str | None:
     return f"#{state.channel_name}"
 
 
-def _panel_location(
+def panel_location(
     interaction: discord.Interaction,
 ) -> tuple[str | None, str | None, str | None]:
     """The interaction's (channel id, channel name, thread id).
@@ -299,13 +299,16 @@ async def load_roster_state(
 ) -> PanelState:
     """Everything the roster screen renders, in one session.
 
+    It is about the place, not the person: whoever gets here sets up what the room answers
+    with. The GitHub page lists the person's own agents (`github_home.load_home`).
+
     The selection starts on the thread's setup target when the panel was opened
     in a live setup conversation and that target is still on the roster, and on
     whichever agent answers here otherwise — so the primary action already
     points somewhere sensible before the reader touches anything.
     """
     assert interaction.guild_id is not None, "the setup panel is guild-only"
-    channel_id, channel_name, thread_id = _panel_location(interaction)
+    channel_id, channel_name, thread_id = panel_location(interaction)
     if channel_id is None:
         raise UserFacingError("Run `/agent-setup` in a server channel.")
 
@@ -396,7 +399,6 @@ async def load_roster_state(
         default_mcp_url=public_mcp_url(runtime),
         is_admin=is_admin,
         github_link_offered=github_link_offered,
-        can_manage_github_agents=is_admin,
         guild_id=interaction.guild_id,
         channel_id=int(channel_id),
         channel_name=channel_name,

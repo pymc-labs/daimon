@@ -302,3 +302,23 @@ class Unbounded(discord.ui.Modal, title="Unbounded"):
     field = discord.ui.TextInput(label="F", max_length=min(a, b))
 """
     assert _rules(source) == ["discord/non-literal-max-length"], "no visible bound, no trust"
+
+
+def test_a_form_that_inherits_through_another_class_in_another_file_is_linted(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "base.py").write_text("class PanelForm(discord.ui.Modal): ...\n")
+    (tmp_path / "middle.py").write_text("class SkillForm(base.PanelForm): ...\n")
+    (tmp_path / "form.py").write_text(
+        "from middle import SkillForm as Form\n"
+        "class Add(Form, title='Add'):\n"
+        f"    name = discord.ui.TextInput(label={'x' * 46!r})\n"
+        "class Other(Unrelated):\n"
+        f"    name = discord.ui.TextInput(label={'x' * 46!r})\n"
+    )
+
+    found = lint_discord_modals.lint_tree(tmp_path)
+
+    assert [(Path(f.file).name, f.line, f.rule) for f in found] == [
+        ("form.py", 3, "discord/label-too-long")
+    ]

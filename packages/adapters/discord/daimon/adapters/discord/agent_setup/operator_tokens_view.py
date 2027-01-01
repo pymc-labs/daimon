@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from typing import Final
 
 import structlog
-from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
+from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import refuse_if_not_platform_admin
@@ -205,11 +205,11 @@ class OperatorTokensView(PanelViewBase):
         await self.swap_to(interaction, await self.rebuilt(notice=notice))
 
 
-class MintOperatorTokenModal(discord.ui.Modal):
+class MintOperatorTokenModal(SetupModal):
     """Pick the scopes and an optional label; the token comes back once, ephemerally."""
 
     def __init__(self, view: OperatorTokensView) -> None:
-        super().__init__(title="Mint an operator token")
+        super().__init__(view, title="Mint an operator token")
         self._view = view
         self.scopes: discord.ui.Select[discord.ui.View] = discord.ui.Select(
             min_values=1,

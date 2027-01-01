@@ -149,6 +149,7 @@ def _clicker(*, user_id: int = 42, responded: bool = False) -> MagicMock:
     interaction.response.is_done = MagicMock(return_value=responded)
     interaction.followup.send = AsyncMock()
     interaction.edit_original_response = AsyncMock()
+    interaction.extras = {}
     return interaction
 
 
@@ -454,13 +455,19 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
 ) -> None:
     from daimon.adapters.discord.agent_setup.github_home import load_home
     from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
     from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.daimon_admins import change_grant
     from daimon.core.stores.domain import FeatureTarget
     from daimon.core.stores.feature_values import set_feature_value
 
     async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
+        tenant = await make_tenant(
+            session,
+            platform="discord",
+            workspace_id=str(GUILD_ID),
+            id=derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID)),
+        )
         await set_feature_value(
             session,
             tenant_id=tenant.id,
@@ -504,6 +511,7 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     state.github_link_offered = True
     view = RosterView(state, runtime=runtime, allowed_user_id=42)
     interaction = _clicker(responded=True)
+    interaction.client.runtime = runtime
     interaction.user = MagicMock(spec=discord.User)
     interaction.user.id = 42
     interaction.guild = None
@@ -522,8 +530,20 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     assert "Connect repos" not in _text(home)
     assert ("Button", "Link GitHub", None) in _structure(home)
     back_click = _clicker(responded=True)
-    back_click.user.id = 42
-    back_click.guild_id = GUILD_ID
+    back_click.user.guild_permissions = discord.Permissions.none()
+    back_click.user.roles = []
+    back_click.client.runtime = runtime
+    async with db_session_factory.begin() as session:
+        await change_grant(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            subject_kind="user",
+            subject_id="42",
+            actor_user_id="1",
+            is_platform_admin=True,
+        )
+    back_click.guild, back_click.channel = None, interaction.channel
     await home._on_back(back_click)  # pyright: ignore[reportPrivateUsage]
     roster = back_click.edit_original_response.call_args.kwargs["view"]
     assert roster.state is state and roster.state.is_admin
@@ -533,7 +553,12 @@ async def test_setup_admin_opens_github_as_a_member_when_not_platform_admin(
     assert interaction.edit_original_response.await_count == edits_before_timeout
 
     member_state = _state(agents=(_agent("helper"),), is_admin=False)
-    promoted_page = await load_home(member_state, runtime=runtime, user_id=42, platform_admin=True)
+    promoted = _clicker(responded=True)
+    promoted.client.runtime = runtime
+    promoted.guild, promoted.channel = None, interaction.channel
+    promoted.user.id, promoted.user.roles = 42, []
+    promoted.user.guild_permissions = discord.Permissions(administrator=True)
+    promoted_page = await load_home(member_state, promoted, runtime=runtime)
     assert "hidden" in _text(promoted_page)
     assert len(member_state.roster_agents) == 1
 

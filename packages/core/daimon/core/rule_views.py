@@ -309,6 +309,10 @@ class RuleViewer:
     routed_agent_names: frozenset[str] = frozenset()
     """Effective responders at the location; unrestricted drafts are hidden."""
 
+    own_rule_admits: bool = True
+    """Whether an agent's own rule naming the location shows it. Not for a person from outside
+    the team, or one not known to be inside: they see only what answers them."""
+
     @property
     def is_active(self) -> bool:
         return any_own_readers(self.policy) or self.restrict_to_location
@@ -332,7 +336,10 @@ class RuleViewer:
                 channel_id=self.location_thread_id or self.location_channel_id,
                 parent_channel_id=self.location_channel_id if self.location_thread_id else None,
             ),
-        ) and (bool(agent.runs_in) or bool(self.routed_agent_names.intersection(agent_names)))
+        ) and (
+            (self.own_rule_admits and bool(agent.runs_in))
+            or bool(self.routed_agent_names.intersection(agent_names))
+        )
 
     def sees(self, agent_name: str | None) -> bool:
         """For a place that records one name (a routing row, a binding, a routine)."""
@@ -391,6 +398,7 @@ async def load_rule_viewer(
             default=default or DeploymentDefault(),
             person=person,
         ),
+        own_rule_admits=person is None or person.internal is True,
     )
 
 

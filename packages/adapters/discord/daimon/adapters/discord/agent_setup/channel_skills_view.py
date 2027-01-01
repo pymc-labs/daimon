@@ -14,7 +14,7 @@ from typing import Any, Final, cast
 
 import anthropic
 import structlog
-from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
+from daimon.adapters.discord.agent_setup.navigation import PanelViewBase, SetupModal
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import refuse_if_not_admin
@@ -190,12 +190,12 @@ class ChannelSkillsView(PanelViewBase):
         await self.swap_to(interaction, await self.rebuilt())
 
 
-class AddChannelSkillModal(discord.ui.Modal):
+class AddChannelSkillModal(SetupModal):
     """Name a skill to add to this channel."""
 
     def __init__(self, view: ChannelSkillsView) -> None:
         name = view.state.channel_name or "this channel"
-        super().__init__(title=f"Add a skill to #{name}"[:45])
+        super().__init__(view, title=f"Add a skill to #{name}"[:45])
         self._view = view
         skill_label: discord.ui.Label[AddChannelSkillModal] = discord.ui.Label(
             text="Skill",

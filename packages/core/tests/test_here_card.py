@@ -24,6 +24,11 @@ from daimon.core.rule_views import RuleViewer
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, ResolvedConfig, TenantConfigRow
 from daimon.core.stores.domain import McpOAuthGrantRow
 from daimon.core.stores.platform_names import KnownName
+from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import TEAM_ROLE, save_setup_thread_of_a_ruled_agent
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _assemble_here_card = partial(
     assemble_here_card,
@@ -41,6 +46,7 @@ _here_card = partial(
 
 TENANT = uuid.uuid4()
 SETTER = uuid.uuid4()
+GUEST_ROLE = "710000000000000002"
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -629,6 +635,46 @@ async def test_loader_names_a_teams_setter_from_the_stored_name_never_a_mention(
     teams_lookup.assert_awaited_with(ANY, account_id=SETTER)
     assert unnamed == "unknown", "someone never named to us reads unknown"
     assert entra_id not in named + unnamed, "the Entra object id never reaches the card"
+
+
+@pytest.mark.parametrize(
+    ("role", "target"), [(GUEST_ROLE, None), (TEAM_ROLE, "room-agent")], ids=["outside", "staff"]
+)
+async def test_a_setup_threads_target_is_named_to_the_team_only_when_just_its_own_rule_shows_it(
+    db_session: AsyncSession, role: str, target: str | None
+) -> None:
+    """`/here` and `where_am_i` both load this card."""
+    tenant = await make_tenant(db_session, platform="discord")
+    await save_setup_thread_of_a_ruled_agent(
+        db_session, tenant_id=tenant.id, room="33", thread="34", guest_role=GUEST_ROLE
+    )
+    router = MARouter()
+    agents = [
+        ma_agent(id=f"ag_{name}", name=name, tenant_id=tenant.id)
+        for name in ("room-agent", "space-agent", "daimon")
+    ]
+    router.add_agent_list(*agents)
+    for agent in agents:
+        router.add_agent(agent)
+    router.add("GET", r"/v1/skills", lambda _r, _m: list_response([]))
+
+    card = await load_here_card(
+        db_session,
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="33",
+        thread_id="34",
+        default=DeploymentDefault(),
+        github=GitHubDeploymentFacts(app_configured=False),
+        public_mcp_url=None,
+        is_admin=False,
+        caller_account_id=None,
+        requester_id="44",
+        event_role_ids=(role,),
+    )
+
+    assert (card.agent_name, card.configuration_target_name) == ("daimon", target)
 
 
 @pytest.mark.parametrize("has_agent", [False, True])

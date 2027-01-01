@@ -27,9 +27,12 @@ class SearchModal(discord.ui.Modal):
         *,
         title: str = SEARCH_LABEL,
         field: str = SEARCH_FIELD,
+        check: Callable[[discord.Interaction[Any]], Awaitable[bool]] | None = None,
+        timeout: float | None = None,
     ) -> None:
-        super().__init__(title=title)
+        super().__init__(title=title, timeout=timeout)
         self._on_search = on_search
+        self._check = check
         self.query: discord.ui.TextInput[SearchModal] = discord.ui.TextInput(
             label=field,
             default=query or None,
@@ -37,6 +40,12 @@ class SearchModal(discord.ui.Modal):
             max_length=100,
         )
         self.add_item(self.query)
+
+    async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
+        allowed = self._check is None or await self._check(interaction)
+        if not allowed:
+            self.stop()
+        return allowed
 
     async def on_submit(self, interaction: discord.Interaction[Any]) -> None:
         await self._on_search(interaction, self.query.value.strip())
@@ -50,15 +59,20 @@ def search_button(
     title: str = SEARCH_LABEL,
     field: str = SEARCH_FIELD,
     custom_id: str | None = None,
+    check: Callable[[discord.Interaction[Any]], Awaitable[bool]] | None = None,
+    timeout: float | None = None,
 ) -> discord.ui.Button[Any]:
-    """The button that opens the form, with the last search in it."""
+    """The button that opens the form, with the last search in it.
+
+    `check` is the opening screen's own, asked again when the form is sent, and `timeout`
+    how long the form waits for that."""
     button: discord.ui.Button[Any] = discord.ui.Button(
         label=label, style=discord.ButtonStyle.secondary, custom_id=custom_id
     )
 
     async def opened(interaction: discord.Interaction[Any]) -> None:
         await interaction.response.send_modal(
-            SearchModal(query, on_search, title=title, field=field)
+            SearchModal(query, on_search, title=title, field=field, check=check, timeout=timeout)
         )
 
     button.callback = opened  # type: ignore[method-assign]  # per-instance callback

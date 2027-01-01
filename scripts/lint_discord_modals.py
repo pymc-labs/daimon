@@ -21,7 +21,7 @@ from __future__ import annotations
 import argparse
 import ast
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,11 +68,30 @@ _MODAL_CHILD_NAMES = {
 }
 
 
-def _is_modal_base(base: ast.expr) -> bool:
-    """Match ``discord.ui.Modal`` or ``Modal`` in the bases tuple."""
-    if isinstance(base, ast.Attribute) and base.attr == "Modal":
-        return True
-    return isinstance(base, ast.Name) and base.id == "Modal"
+_MODAL = frozenset({"Modal"})
+
+
+def _is_modal_base(base: ast.expr, forms: frozenset[str] = _MODAL) -> bool:
+    """Match ``discord.ui.Modal``, ``Modal`` or a class of `forms` in the bases tuple."""
+    if isinstance(base, ast.Attribute):
+        return base.attr in forms
+    return isinstance(base, ast.Name) and base.id in forms
+
+
+def _form_names(trees: Iterable[ast.Module]) -> frozenset[str]:
+    """`Modal` and every class that reaches it through its bases, in any of these files."""
+    nodes = [node for tree in trees for node in ast.walk(tree)]
+    classes = [node for node in nodes if isinstance(node, ast.ClassDef)]
+    imported = [a for node in nodes if isinstance(node, ast.ImportFrom) for a in node.names]
+    forms = _MODAL
+    while True:
+        found = forms.union(
+            (cls.name for cls in classes if any(_is_modal_base(b, forms) for b in cls.bases)),
+            (alias.asname for alias in imported if alias.asname and alias.name in forms),
+        )
+        if found == forms:
+            return forms
+        forms = found
 
 
 def _is_text_input(node: ast.expr) -> bool:
@@ -391,34 +410,24 @@ def _walk_modal_class(
             )
 
 
-def lint_file(path: Path) -> list[Finding]:
-    try:
-        source = path.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    try:
-        tree = ast.parse(source, filename=str(path))
-    except SyntaxError as e:
-        return [
-            Finding(
-                file=str(path),
-                line=e.lineno or 0,
-                rule="syntax-error",
-                message=str(e),
-            )
-        ]
-    findings: list[Finding] = []
-    int_constants = _module_int_constants(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and any(_is_modal_base(b) for b in node.bases):
-            findings.extend(_walk_modal_class(node, str(path), int_constants))
-    return findings
-
-
 def lint_tree(root: Path) -> list[Finding]:
     findings: list[Finding] = []
+    trees: dict[Path, ast.Module] = {}
     for py in root.rglob("*.py"):
-        findings.extend(lint_file(py))
+        try:
+            trees[py] = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        except OSError:
+            continue
+        except SyntaxError as e:
+            findings.append(
+                Finding(file=str(py), line=e.lineno or 0, rule="syntax-error", message=str(e))
+            )
+    forms = _form_names(trees.values())
+    for py, tree in trees.items():
+        int_constants = _module_int_constants(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and any(_is_modal_base(b, forms) for b in node.bases):
+                findings.extend(_walk_modal_class(node, str(py), int_constants))
     return findings
 
 

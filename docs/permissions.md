@@ -206,7 +206,7 @@ GitHub repos for their own agent only:
 | Remove any repo from the agent | yes | yes | no |
 | Choose the agent's working repo | yes | yes | no |
 | Connect a repo for every agent on the server | yes | no | no |
-| Installation notices, GitHub home, new-repo cards, approvals | yes | no | no |
+| Installation notices, new-repo cards, approvals | yes | no | no |
 | Add or remove owners | yes | no | no |
 
 Owners cannot change what the whole workspace shares: the provider
@@ -261,9 +261,9 @@ or rule, and cannot start a turn in a DM, hub, routine or agent chat. Daimon
 answers them in the channel they share.
 
 A person verified as belonging to another organisation is marked foreign, and
-the mark is never cleared. A channel found to be shared is remembered, so every
-later turn in it is held. The default agent and agents bound to several channels
-still run inside a held channel.
+the mark is never cleared. Every later turn in a channel found shared is held.
+The default agent and agents bound to several channels still run inside a held
+channel.
 
 ## Exemptions
 
@@ -287,10 +287,10 @@ people outside the organisation can view a channel whose readers are not
 `own`. Admins can press **Make confidential** to set readers to `own`, or on
 Discord make it a [team room](outside-people.md#team-rooms).
 
-On Discord, admins name the organisation's internal roles with **Name your
-internal roles** on the Permissions screen. The warning shows when a person
-with none of them can view the channel; without them it is not made. **Name
-your team roles** picks the team. Operators set them:
+On Discord, admins press **Name your internal roles** on the Permissions screen.
+The warning shows when a person with none of them can view the channel; without
+them it is not made. **Name your team roles** picks the team. Operators set
+them:
 
 ```bash
 daimon tenants access-policy set discord GUILD_ID --internal-role ROLE_ID
@@ -298,15 +298,20 @@ daimon tenants access-policy set discord GUILD_ID --team-role ROLE_ID
 daimon tenants access-policy set discord GUILD_ID --clear-internal-roles
 ```
 
-**Rooms with outside people** (`audience_hold`, Discord only) decides what Daimon
-does there. Off changes nothing. Report only logs what On would do. On
-holds turns in a room that outsiders can read, and offers an internal asker a
-private answer in a DM. A room is held when an outsider can see it or Daimon cannot
-tell, and it opens again when the outsider leaves. Set it with
-`daimon features set audience_hold on --tier workspace`. To see a server's stored
-facts:
+**Rooms with outside people** (`audience_hold`, Discord only) decides what
+Daimon does there. Off changes nothing. Report only logs what On would do. On
+holds turns in a room while an outsider can see it or Daimon cannot tell, and
+offers an internal asker a private answer by DM.
+
+With this setting On, outside people who run `/agent-setup` are directed to
+`/here`. They can still use `/github home`. If Daimon cannot check your
+membership, try again in a minute. If it cannot read the access settings, ask an
+admin to fix them.
+
+Set it, or see facts:
 
 ```bash
+daimon features set audience_hold on --tier workspace
 daimon tenants audience-report discord GUILD_ID
 ```
 
@@ -330,14 +335,14 @@ daimon tenants access-policy rules <platform> <workspace-id> --json
 ```
 
 The last command lists every channel, category and agent rule, and each
-agent's home. To list the Discord channels where Daimon may answer at all:
+agent's home. To list Discord channels where Daimon may answer:
 
 ```bash
 daimon channels answerable discord GUILD_ID --expect handed-over.txt --json
 ```
 
 It writes nothing. With `--expect`, a file of channel ids one per line, any
-difference exits 1. Use it when another bot hands some channels to Daimon.
+difference exits 1. Use it when another bot hands channels to Daimon.
 
 Setting `readers: own` makes the channel's default agent its own, or copies an
 agent for it (`copy_from`). Moving readers off `own` keeps its agents' rules, so

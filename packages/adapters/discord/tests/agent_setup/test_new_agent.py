@@ -18,6 +18,7 @@ import pytest
 from daimon.adapters.discord.agent_setup import new_agent as new_agent_mod
 from daimon.adapters.discord.agent_setup.details_view import DetailsView
 from daimon.adapters.discord.agent_setup.new_agent import NewAgentModal
+from daimon.adapters.discord.agent_setup.roster_view import RosterView
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import agent_lifecycle
@@ -77,7 +78,7 @@ def _state(account_id: uuid.UUID, *, guild_account_id: uuid.UUID | None = None) 
 
 
 def _modal(state: PanelState, *, runtime: DiscordRuntime) -> NewAgentModal:
-    return NewAgentModal(state, runtime=runtime, allowed_user_id=42)
+    return NewAgentModal(RosterView(state, runtime=runtime, allowed_user_id=42))
 
 
 def _fill(

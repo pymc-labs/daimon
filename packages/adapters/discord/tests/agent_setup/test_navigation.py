@@ -25,14 +25,16 @@ class _Screen(PanelViewBase):
     """A minimal concrete screen — the base class is what is under test."""
 
 
-def _state() -> PanelState:
-    return PanelState(roster=[], selected=None, account_id=uuid.uuid4())
+def _state(*, is_admin: bool = False) -> PanelState:
+    return PanelState(roster=[], selected=None, account_id=uuid.uuid4(), is_admin=is_admin)
 
 
 def _clicker(*, user_id: int = 42, responded: bool = False) -> MagicMock:
     interaction = MagicMock(spec=discord.Interaction)
     interaction.user = MagicMock(spec=discord.Member)
     interaction.user.id = user_id
+    interaction.user.guild_permissions = discord.Permissions(administrator=True)
+    interaction.extras = {}
     interaction.response.defer = AsyncMock()
     interaction.response.send_message = AsyncMock()
     interaction.response.edit_message = AsyncMock()
@@ -54,7 +56,7 @@ async def test_interaction_check_refuses_anyone_but_the_invoker() -> None:
 
 
 async def test_interaction_check_admits_the_invoker() -> None:
-    view = _Screen(_state(), runtime=MagicMock(), allowed_user_id=42)
+    view = _Screen(_state(is_admin=True), runtime=MagicMock(), allowed_user_id=42)
 
     assert await view.interaction_check(_clicker()) is True, "the invoker's clicks go through"
 

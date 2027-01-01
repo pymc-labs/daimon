@@ -6,9 +6,11 @@ import re
 import uuid
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+import discord.http
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools.discord._models import ChannelRow
@@ -19,9 +21,25 @@ from daimon.adapters.mcp.tools.here import (  # pyright: ignore[reportPrivateUsa
 )
 from daimon.core.access_policy import ChannelRule
 from daimon.core.here_card import HereCard
+from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.room_spaces import TEAM_ROLE, save_setup_thread_of_a_ruled_agent
 from fastmcp.exceptions import ToolError
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
+from .conftest import patch_discord_http
+from .test_discord import (  # pyright: ignore[reportPrivateUsage]
+    _everyone_role,
+    _guild_payload,
+    _member_payload,
+    _runtime_with_discord_token,
+    _text_channel_payload,
+    _thread_payload,
+)
+
+GUEST_ROLE = "710000000000000002"
 
 #: "1:1" as the chat, not inside a time such as "21:15".
 _ONE_TO_ONE = re.compile(r"(?<![\d:])1:1(?![\d:])")
@@ -81,6 +99,52 @@ async def test_admin_channel_turn_gets_member_card_and_unknown_bot_visibility() 
     assert load.await_args.kwargs["event_role_ids"] is None
     assert "category_channels_bot_can_view" not in load.await_args.kwargs
     assert callable(load.await_args.kwargs["resolve_setter_display"])
+
+
+@pytest.mark.parametrize(
+    ("role", "target"), [(GUEST_ROLE, None), (TEAM_ROLE, "room-agent")], ids=["outside", "staff"]
+)
+async def test_where_am_i_names_a_setup_threads_target_to_the_team_only(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    role: str,
+    target: str | None,
+) -> None:
+    """Only the target's own rule names the room, and that shows it to the team alone."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="111")
+    await save_setup_thread_of_a_ruled_agent(
+        db_session, tenant_id=tenant.id, room="222", thread="901", guest_role=GUEST_ROLE
+    )
+    await db_session.commit()
+    router = MARouter()
+    agents = [
+        ma_agent(id=f"ag_{name}", name=name, tenant_id=tenant.id)
+        for name in ("room-agent", "space-agent", "daimon")
+    ]
+    router.add_agent_list(*agents)
+    for agent in agents:
+        router.add_agent(agent)
+    router.add("GET", r"/v1/skills", lambda _r, _m: list_response([]))
+
+    async def discord_answers(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:
+        return {
+            "/guilds/{guild_id}": {**_guild_payload(), "roles": [_everyone_role("111", 1 << 10)]},
+            "/guilds/{guild_id}/members/{member_id}": _member_payload("123"),
+            "/guilds/{guild_id}/channels": [_text_channel_payload()],
+            "/channels/{channel_id}": _thread_payload(thread_id="901", parent_id="222"),
+        }[route.path]
+
+    patch_discord_http(monkeypatch, discord_answers)
+    runtime = replace(
+        _runtime_with_discord_token(session_factory=sessionmaker),
+        client=build_fake_anthropic(router.dispatch),
+    )
+    auth = replace(_auth(), tenant_id=tenant.id, external_id="111", verified_role_ids=("111", role))
+
+    card = await _where_am_i_impl(runtime, auth, "222", "901")
+
+    assert (card.agent_name, card.configuration_target_name) == ("daimon", target)
 
 
 async def test_slack_setter_uses_plain_display_name() -> None:

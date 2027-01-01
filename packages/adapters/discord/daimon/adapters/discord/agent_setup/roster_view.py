@@ -40,6 +40,7 @@ from daimon.core.roster import Page, RosterAgent, paginate
 from daimon.core.scope import ChannelConfigRow, ConfigTier, DeploymentDefault, TenantConfigRow
 from daimon.core.scope import answering_places as core_answering_places
 from daimon.core.setup_conversations import EMPTY_ROSTER_COPY, setup_target_label
+from sqlalchemy.exc import SQLAlchemyError
 
 import discord
 
@@ -327,9 +328,11 @@ class RosterView(PanelViewBase):
             return
         self.state.github_link_offered = offered
         await interaction.response.defer()
-        home = await load_home(
-            self.state, runtime=self.runtime, user_id=interaction.user.id, platform_admin=admin
-        )
+        try:
+            home = await load_home(self.state, interaction, runtime=self.runtime)
+        except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as error:
+            await self.say_not_loaded(interaction, error)
+            return
         await self.swap_to(interaction, home)
 
     def _attach_details_callbacks(
@@ -406,9 +409,7 @@ class RosterView(PanelViewBase):
     async def _on_new(self, interaction: discord.Interaction) -> None:
         from daimon.adapters.discord.agent_setup.new_agent import NewAgentModal
 
-        await interaction.response.send_modal(
-            NewAgentModal(self.state, runtime=self.runtime, allowed_user_id=self.allowed_user_id)
-        )
+        await interaction.response.send_modal(NewAgentModal(self))
 
     async def _on_routing(self, interaction: discord.Interaction) -> None:
         from daimon.adapters.discord.agent_setup.routing_view import build_routing_view

@@ -108,7 +108,20 @@ def is_platform_admin(interaction: Interaction) -> bool:
 async def is_guild_admin(
     interaction: discord.Interaction, *, action: DelegatedAction | None = None
 ) -> bool:
-    """Daimon authority, re-read from this interaction and uncached tenant grants."""
+    """`read_guild_admin`, where a grant that cannot be read never confers authority."""
+    try:
+        return await read_guild_admin(interaction, action=action)
+    except (SQLAlchemyError, ValueError):
+        return False
+
+
+async def read_guild_admin(
+    interaction: discord.Interaction, *, action: DelegatedAction | None = None
+) -> bool:
+    """Daimon authority, re-read from this interaction and uncached tenant grants.
+
+    Raises when the grants cannot be read, for a caller that says so.
+    """
     if interaction.guild_id is None or not isinstance(interaction.user, discord.Member):
         return False
     if is_platform_admin(interaction):
@@ -117,18 +130,15 @@ async def is_guild_admin(
         return False
     runtime = cast(DiscordRuntime, interaction.client.runtime)  # type: ignore[attr-defined]
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
-    try:
-        async with runtime.sessionmaker() as session:
-            return await is_daimon_admin(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                platform_user_id=str(interaction.user.id),
-                is_platform_admin=False,
-                role_ids=[*member_role_ids(interaction.user), str(interaction.guild_id)],
-            )
-    except (SQLAlchemyError, ValueError):
-        return False  # unavailable grants never confer authority
+    async with runtime.sessionmaker() as session:
+        return await is_daimon_admin(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            platform_user_id=str(interaction.user.id),
+            is_platform_admin=False,
+            role_ids=[*member_role_ids(interaction.user), str(interaction.guild_id)],
+        )
 
 
 class PressRefused(Exception):

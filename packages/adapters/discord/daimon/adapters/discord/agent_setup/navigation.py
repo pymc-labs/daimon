@@ -12,15 +12,26 @@ live view instance, within the panel's ten-minute life.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Final, Self
+from typing import Any, ClassVar, Final, Self
 
+import anthropic
+import structlog
+from daimon.adapters.discord.agent_setup.door import ask_setup_door
 from daimon.adapters.discord.agent_setup.expiry import ExpiringView
+from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.card import card_edit, notice_card
+from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.roster import Page
+from sqlalchemy.exc import SQLAlchemyError
 
 import discord
+
+log = structlog.get_logger()
 
 INVOKER_ONLY_MESSAGE: Final = "Only the command invoker can use these buttons."
 STALE_PANEL_MESSAGE: Final = "This panel has moved on. Use the controls currently shown."
@@ -35,6 +46,9 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
     callbacks; this class only supplies what all three do identically.
     """
 
+    #: Every screen stands behind the set-up door, except one that `/github home` also opens.
+    behind_door: ClassVar[bool] = True
+
     def __init__(
         self,
         state: PanelState,
@@ -48,22 +62,53 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         self.allowed_user_id = allowed_user_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # discord.py's base is typed against the broader Interaction[Client]
-        """Refuse everyone but the person who ran the command.
+        """Refuse everyone but the person who ran the command, and them if the door is shut.
 
         The panel is ephemeral, so nobody else should see it at all; this is the
-        guard for the case where they somehow do.
+        guard for the case where they somehow do. If their authority is no longer the
+        one the panel was drawn with, the press only shows them the roster again.
         """
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
                 view=notice_card(INVOKER_ONLY_MESSAGE), ephemeral=True
             )
             return False
+        standing = await ask_setup_door(interaction) if self.behind_door else None
+        if self.behind_door and standing is None:
+            return False
         if self._is_superseded():
             await interaction.response.send_message(
                 view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
             )
             return False
+        if standing is not None and standing.is_admin != self.state.is_admin:
+            await self.show_roster(interaction, is_admin=standing.is_admin)
+            return False
         return True
+
+    async def show_roster(self, interaction: discord.Interaction, *, is_admin: bool) -> None:
+        """Load the panel's first page again, for the authority this press settled."""
+        from daimon.adapters.discord.agent_setup.roster_view import RosterView
+
+        await interaction.response.defer()
+        try:
+            fresh = await load_roster_state(
+                self.runtime,
+                interaction,
+                tenant_id=derive_tenant_uuid(
+                    platform="discord", workspace_id=str(self.state.guild_id)
+                ),
+                is_admin=is_admin,
+            )
+        except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as error:
+            await self.say_not_loaded(interaction, error)
+            return
+        if not self._is_superseded():
+            self.state.take_roster(fresh)
+        await self.swap_to(
+            interaction,
+            RosterView(self.state, runtime=self.runtime, allowed_user_id=self.allowed_user_id),
+        )
 
     async def swap_to(self, interaction: discord.Interaction, view: PanelViewBase) -> None:
         """Replace what the panel's one message shows with ``view``.
@@ -95,6 +140,19 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
             return
         await interaction.response.edit_message(
             **edit, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    async def say_not_loaded(self, interaction: discord.Interaction, error: Exception) -> None:
+        """Answer a deferred click whose next page could not be read; this page stays."""
+        request_id = generate_request_id()
+        log.exception(
+            "agent_setup.page.failed",
+            page=type(self).__name__,
+            request_id=request_id,
+            causes=backend_refusal_causes(error),
+        )
+        await interaction.followup.send(
+            view=notice_card(render_error(error, request_id=request_id)), ephemeral=True
         )
 
     async def _on_done(self, interaction: discord.Interaction) -> None:
@@ -141,3 +199,19 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         row.add_item(previous)
         row.add_item(following)
         return row
+
+
+class SetupModal(discord.ui.Modal):
+    """A form of the set-up panel, opened from `page`, whose own check its submit asks: it
+    writes nothing once the page would not act. It lives as long as the panel, and a refused
+    one is over."""
+
+    def __init__(self, page: PanelViewBase, *, title: str = discord.utils.MISSING) -> None:
+        super().__init__(title=title, timeout=PANEL_TIMEOUT_SECONDS)
+        self.page = page
+
+    async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
+        allowed = await self.page.interaction_check(interaction)
+        if not allowed:
+            self.stop()
+        return allowed

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.agent_detail_lists import DetailListName
 from daimon.core.agent_details import AgentDetails
@@ -75,6 +75,18 @@ class WebhookBlock:
     roles: tuple[DenyingRole, ...] = ()
 
 
+_KEPT_BY_AN_OPEN_PANEL: Final = frozenset(
+    {
+        "render_seq",
+        "details_request_seq",
+        "roster_page",
+        "routing_page",
+        "owned_agent_ids",
+        "avatar_urls",
+    }
+)
+
+
 @dataclasses.dataclass
 class PanelState:
     """State held for one /agent-setup or /github home panel.
@@ -107,10 +119,10 @@ class PanelState:
     # Set by the hydrate callers from runtime settings; display-only.
     last_sync_error: str | None = None
     default_mcp_url: str | None = None
-    # Setup-panel authority. The GitHub page keeps its live platform-admin fact on the page.
+    # Setup-panel authority. A press by someone whose authority has changed since loads the
+    # roster again (`PanelViewBase.show_roster`), so no page outlives it.
     is_admin: bool = False
     github_link_offered: bool = False
-    can_manage_github_agents: bool = False
     # MA ids of the agents the panel's user owned when their Details last loaded. Shows
     # an owner the buttons only owners get; each click reads ownership again.
     owned_agent_ids: set[str] = dataclasses.field(default_factory=set[str])
@@ -168,6 +180,16 @@ class PanelState:
     # Channels whose overwrites deny Manage Webhooks while the server grants
     # it, for the same admin note. Empty hides the lines.
     webhook_blocks: tuple[WebhookBlock, ...] = ()
+
+    def take_roster(self, fresh: PanelState) -> None:
+        """Show the roster `fresh` just read on the panel that is open.
+
+        Everything is replaced but what the open panel itself keeps: its render order, the
+        pages it stands on and what Details already found out.
+        """
+        for field in dataclasses.fields(self):
+            if field.name not in _KEPT_BY_AN_OPEN_PANEL:
+                setattr(self, field.name, getattr(fresh, field.name))
 
     def select_agent(self, agent: RosterAgent) -> None:
         """Point Details and setup at `agent`, keeping the legacy selection in step.

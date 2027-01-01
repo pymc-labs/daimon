@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import anthropic
 import structlog
+from daimon.adapters.discord.agent_setup.door import ask_setup_door
 from daimon.adapters.discord.agent_setup.github_new_repo import (
     send_pending_notice as send_pending_new_repo_notice,
 )
@@ -16,13 +17,11 @@ from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
 from daimon.adapters.discord.agent_setup.roster_view import RosterView
 from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.checks import (
-    is_guild_admin,
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import CUSTOM_PICTURES_OFF
 from daimon.core.errors import DaimonError
 from daimon.core.platform_words import DESCRIPTIONS
@@ -92,7 +91,6 @@ class AgentSetupCog(commands.Cog):
         try:
             runtime = _get_runtime(interaction)
             assert interaction.guild_id is not None, "require_registered_guild guarantees guild"
-            is_admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
             tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
             assert tenant_id is not None, "require_registered_guild guarantees a tenant"
             async with runtime.sessionmaker() as session:
@@ -104,8 +102,11 @@ class AgentSetupCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            standing = await ask_setup_door(interaction)
+            if standing is None:
+                return
             state = await load_roster_state(
-                runtime, interaction, tenant_id=tenant_id, is_admin=is_admin
+                runtime, interaction, tenant_id=tenant_id, is_admin=standing.is_admin
             )
             await interaction.edit_original_response(
                 view=RosterView(
@@ -115,7 +116,7 @@ class AgentSetupCog(commands.Cog):
                 ).bind_render_interaction(interaction, panel=state),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            if is_admin:
+            if standing.is_admin:
                 await send_pending_new_repo_notice(runtime, interaction, tenant_id=tenant_id)
                 await send_pending_removal_notice(runtime, interaction, tenant_id=tenant_id)
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:

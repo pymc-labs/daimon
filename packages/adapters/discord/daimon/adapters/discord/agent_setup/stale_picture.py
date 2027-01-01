@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Self
 
+from daimon.adapters.discord.agent_setup.door import ask_setup_door
 from daimon.adapters.discord.card import notice_card
 from daimon.core.agent_identity import CUSTOM_PICTURES_OFF
 
@@ -37,6 +38,9 @@ class StalePictureChangeButton(
         /,
     ) -> Self:
         return cls()
+
+    async def interaction_check(self, interaction: discord.Interaction[Any]) -> bool:
+        return await ask_setup_door(interaction) is not None
 
     async def callback(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot]
