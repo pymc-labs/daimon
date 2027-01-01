@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import traceback
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import cast
 from urllib.parse import urlsplit, urlunsplit
@@ -199,7 +199,10 @@ def process_credentials() -> dict[str, str]:
 
 _LOG_LOCK = threading.RLock()
 _LOG_CREDENTIALS: dict[object, dict[str, str]] = {}
-_log_factory_installed = False
+_log_factory: tuple[Callable[..., logging.LogRecord], Callable[..., logging.LogRecord]] | None = (
+    None
+)
+"""While ours is installed: our record factory, and the one it took the place of."""
 
 
 def _scrub_log_text(value: str) -> str:
@@ -231,6 +234,8 @@ def _scrub_log_value(value: object) -> object:
 
 class CredentialLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        if not _LOG_CREDENTIALS:
+            return True  # a handler keeps this filter after the last turn's secrets are gone
         # Logger filters (notably the SDK's SensitiveHeadersFilter) have already
         # run. Preserve interpolation arguments for any later handler filters.
         record.msg = _scrub_log_text(str(record.msg))
@@ -251,12 +256,23 @@ def remember_log_secret(credentials: dict[str, str], name: str, value: str) -> N
         credentials[name] = value
 
 
+def _restore_log_factory() -> None:
+    """Under `_LOG_LOCK`, once no secrets are held. A factory set over ours stays."""
+    global _log_factory
+    if _log_factory is None:
+        return
+    ours, before = _log_factory
+    if logging.getLogRecordFactory() is ours:
+        logging.setLogRecordFactory(before)
+    _log_factory = None
+
+
 @contextmanager
 def credential_log_redaction(credentials: dict[str, str]) -> Iterator[dict[str, str]]:
-    global _log_factory_installed
+    global _log_factory
     key = object()
     with _LOG_LOCK:
-        if not _log_factory_installed:
+        if _log_factory is None:
             original = logging.getLogRecordFactory()
 
             def factory(*args: object, **kwargs: object) -> logging.LogRecord:
@@ -273,7 +289,7 @@ def credential_log_redaction(credentials: dict[str, str]) -> Iterator[dict[str, 
                 return record
 
             logging.setLogRecordFactory(factory)
-            _log_factory_installed = True
+            _log_factory = (factory, original)
         values = credentials.copy()
         _LOG_CREDENTIALS[key] = values
     try:
@@ -281,3 +297,5 @@ def credential_log_redaction(credentials: dict[str, str]) -> Iterator[dict[str, 
     finally:
         with _LOG_LOCK:
             _LOG_CREDENTIALS.pop(key, None)
+            if not _LOG_CREDENTIALS:
+                _restore_log_factory()
