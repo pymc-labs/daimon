@@ -25,16 +25,19 @@ _GATED = {
     ("app", "handle_graph_message"),
     ("app", "_reclaim"),
     ("app", "_retry_unfenced"),
+    ("message_lifecycle", "may_scan"),
+    ("message_lifecycle", "replay"),
     ("app", "on_request"),
 }
 
 # What starts a replay: a call to one of these names, or `on_message(..., startup_replay=...)`.
-_TRIGGERS = {"reclaim", "_replay"}
+_TRIGGERS = {"reclaim", "_replay", "_start_replay"}
 
 # A function that triggers a replay and need not check, with why.
 _NEED_NOT_CHECK = {
     ("bot", "_archive_when_idle"): "hands back a mention that already passed the way-in gate",
     ("bot", "dispatch"): "the way-in gate itself",
+    ("app", "_reclaim_rows"): "called by `_reclaim`, after its check",
     ("app", "_recover"): "its replay entry points (_reclaim, catch-up) check",
 }
 

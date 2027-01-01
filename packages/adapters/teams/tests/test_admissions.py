@@ -12,7 +12,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from daimon.adapters.teams import admissions as admissions_module
@@ -22,6 +22,7 @@ from daimon.adapters.teams.app import TeamsApp
 from daimon.adapters.teams.commands import fresh_start
 from daimon.adapters.teams.identity import DENIED, TeamsInbound
 from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.turn import steering
@@ -846,3 +847,23 @@ async def test_a_message_reaching_its_turn_during_the_drain_is_held_not_started(
 
     assert ran == ["hi"], "the next process runs it"
     assert _texts(sender) == [HOLDING], "and the chat is told once it is held"
+
+
+async def test_a_reader_parses_a_failed_command_only_after_its_fence(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A message another process has by now is not looked into any more."""
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
+    )
+    command = MagicMock(return_value=None)
+    with (
+        patch.object(TeamsApp, "_route", AsyncMock(side_effect=DaimonError("no"))),
+        patch.object(TeamsApp, "_finish", AsyncMock(return_value=[])),
+        patch.object(teams._private, "command", command),  # pyright: ignore[reportPrivateUsage]
+    ):
+        await teams._handle(make_inbound("hi"))  # pyright: ignore[reportPrivateUsage]
+    command.assert_not_called()

@@ -11,6 +11,7 @@ before the turn starts, as that person, with the answer block as its message.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 
 from daimon.adapters.teams.card_actions import (
@@ -23,8 +24,11 @@ from daimon.adapters.teams.card_actions import (
     toast,
 )
 from daimon.adapters.teams.identity import TeamsInbound, canonical_uuid, display_bot_name
+from daimon.adapters.teams.lifecycle import HandlerRevoked
+from daimon.adapters.teams.message_lifecycle import FormRows, Grip
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.stores.domain import WizardSessionRow
+from daimon.core.stores.teams_message_admissions import Claim
 from daimon.core.stores.wizard_session import (
     get_wizard_session,
     try_claim_submit,
@@ -46,6 +50,7 @@ from daimon.core.wizard.teams_card import (
 from microsoft_teams.api import AdaptiveCardInvokeActivity, AdaptiveCardInvokeResponse
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import AdaptiveCard
+from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = ["VERB", "TeamsWizards"]
 
@@ -125,8 +130,16 @@ def _inbound(
     )
 
 
+class _NotAdmitted(Exception):
+    """The form's message was not stored, so the form stays open."""
+
+
 class TeamsWizards:
-    """Wizard taps; `start_turn` runs a submitted form's turn in the background."""
+    """Wizard taps; `start_turn` runs a submitted form's turn in the background.
+
+    With `rows`, a form in a channel or group chat is stored in the transaction that submits
+    it, so that it survives a restart.
+    """
 
     def __init__(
         self,
@@ -134,10 +147,12 @@ class TeamsWizards:
         *,
         start_turn: Callable[[TeamsInbound], None],
         draining: Callable[[], bool],
+        rows: FormRows | None = None,
     ) -> None:
         self._runtime = runtime
         self._start_turn = start_turn
         self._draining = draining
+        self._rows = rows
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -173,7 +188,8 @@ class TeamsWizards:
         try:
             state = _selected(state, spec, data)
             if op == "submit":
-                return await self._submit(ctx, row, spec, state, actor)
+                with nullcontext() if self._rows is None else self._rows.entered():
+                    return await self._submit(ctx, row, spec, state, actor)
             state = apply(state, spec, build_action(op, spec=spec, values=[], text=text or None))
         except ValueError:
             return toast(_STALE)
@@ -212,17 +228,59 @@ class TeamsWizards:
             entra_tenant_id=teams.tenant_id,
             service_url=ctx.conversation_ref.service_url,
         )
+        grip = None if self._rows is None else self._rows.hold(inbound)
+        if self._rows is not None and grip is not None:
+            return await self._submit_kept(self._rows, grip, inbound, row, spec, submitted)
         async with self._runtime.sessionmaker.begin() as session:
-            claimed = await try_claim_submit(
-                session,
-                short_id=row.id,
-                answers=submitted.answers,
-                current_step=submitted.current_step,
-                expected_updated_at=row.updated_at,
-                now=datetime.now(UTC),
-            )
-        if claimed is None:
+            claimed = await self._claim(session, row, submitted)
+        if not claimed:
             return toast(_STALE)
         # Nothing that can fail sits between the claim and the turn it paid for.
         self._start_turn(inbound)
         return replace_card(_card(spec, submitted))
+
+    async def _claim(
+        self, session: AsyncSession, row: WizardSessionRow, submitted: WizardState
+    ) -> bool:
+        claimed = await try_claim_submit(
+            session,
+            short_id=row.id,
+            answers=submitted.answers,
+            current_step=submitted.current_step,
+            expected_updated_at=row.updated_at,
+            now=datetime.now(UTC),
+        )
+        return claimed is not None
+
+    async def _submit_kept(
+        self,
+        rows: FormRows,
+        grip: Grip,
+        inbound: TeamsInbound,
+        row: WizardSessionRow,
+        spec: WizardSpec,
+        submitted: WizardState,
+    ) -> AdaptiveCardInvokeResponse:
+        """Submit the form and store its message, or neither."""
+        started = False
+        try:
+            try:
+                async with self._runtime.sessionmaker.begin() as session:
+                    if not await self._claim(session, row, submitted):
+                        return toast(_STALE)
+                    if await rows.admit(session, inbound) is not Claim.ROW:
+                        raise _NotAdmitted
+            except (_NotAdmitted, HandlerRevoked):
+                return toast(_DRAINING)
+            except Exception:
+                # The commit may have gone through. A row shows that it did, whoever has it
+                # now: this attempt starts nothing, and who owns the row or the pass runs it.
+                if await rows.standing(inbound) == "none":
+                    raise
+                return replace_card(_card(spec, submitted))
+            rows.start(inbound, grip)
+            started = True
+            return replace_card(_card(spec, submitted))
+        finally:
+            if not started:
+                grip.let_go()

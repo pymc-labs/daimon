@@ -177,6 +177,7 @@ async def _exchange(
         patch("daimon.adapters.teams.app.run_wake_poller", new_callable=AsyncMock),
         patch("daimon.adapters.teams.app.run_delivery_poller", new_callable=AsyncMock),
         patch("daimon.adapters.teams.app.TeamsApp._reclaim_loop", new_callable=AsyncMock),
+        patch("daimon.adapters.teams.app.TeamsApp._run_passes", new_callable=AsyncMock),
     ):
         service = create_teams_http_service(
             settings=runtime.settings.teams, runtime=runtime, client=client
@@ -294,6 +295,8 @@ class TeamsDriver:
     """Drives Teams through `/api/messages`, the real Teams entry point."""
 
     param_id: str = "teams"
+    #: Run as a process with `teams_message_lifecycle` on.
+    writes_messages: bool = False
     _cards: list[CapturedCard] = field(default_factory=list[CapturedCard])
     _fernet_key: str = field(default_factory=lambda: Fernet.generate_key().decode())
     _views: list[CapturedView] = field(default_factory=list[CapturedView])
@@ -368,6 +371,7 @@ class TeamsDriver:
             deployment_default=default,
             team_owners=_admin_team(admins) if admins else None,
             heartbeat=OwnerHeartbeat(confirmed_at=math.inf),  # alive until the test ends it
+            writes_messages=self.writes_messages,
         )
 
     async def dispatch_turn(

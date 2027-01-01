@@ -20,19 +20,26 @@ _MAX_RETRY_AFTER_S = 10.0
 _DEFAULT_RETRY_AFTER_S = 1.0
 
 
-def throttle_delay(exc: BaseException) -> float | None:
-    """Seconds to wait before retrying `exc`, or None unless it is a 429 worth waiting for."""
+def retry_after(exc: BaseException) -> float | None:
+    """The seconds Teams asked to wait, however long, or None unless `exc` is a 429."""
     if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
         return None
     try:
-        delay = max(0.0, float(exc.response.headers.get("Retry-After", _DEFAULT_RETRY_AFTER_S)))
+        return max(0.0, float(exc.response.headers.get("Retry-After", _DEFAULT_RETRY_AFTER_S)))
     except ValueError:
-        delay = _DEFAULT_RETRY_AFTER_S
-    return delay if delay <= _MAX_RETRY_AFTER_S else None
+        return _DEFAULT_RETRY_AFTER_S
 
 
-async def retry_throttled[T](call: Callable[[], Awaitable[T]]) -> T:
-    """Run `call`, and once more after `Retry-After` if Teams throttled it.
+def throttle_delay(exc: BaseException) -> float | None:
+    """Seconds to wait before retrying `exc`, or None unless it is a 429 worth waiting for."""
+    delay = retry_after(exc)
+    return delay if delay is not None and delay <= _MAX_RETRY_AFTER_S else None
+
+
+async def retry_throttled[T](
+    call: Callable[[], Awaitable[T]], *, wanted: Callable[[], bool] = lambda: True
+) -> T:
+    """Run `call`, and once more after `Retry-After` if Teams throttled it and it is still `wanted`.
 
     A 429 means Teams did not act on the request, so even a post is safe to
     repeat. One retry, as Slack's clients do.
@@ -45,4 +52,6 @@ async def retry_throttled[T](call: Callable[[], Awaitable[T]]) -> T:
             raise
         log.warning("teams.throttled", retry_after_s=delay)
         await asyncio.sleep(delay)
+        if not wanted():
+            raise
         return await call()

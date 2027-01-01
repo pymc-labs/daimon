@@ -6,9 +6,12 @@ import asyncio
 import dataclasses
 from collections.abc import Coroutine
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from daimon.adapters.teams import http_service
+from daimon.adapters.teams.lifecycle import sending_while
 from daimon.adapters.teams.reactions import (
     CHECK,
     EYES,
@@ -299,3 +302,60 @@ async def test_nothing_reacts_to_a_form_a_reply_nobody_addressed_or_without_a_cl
     assert harness.reactions.acknowledger(make_inbound()) is None, "no client, no reactions"
     harness.reactions.mark_queued(make_inbound())
     assert harness.tasks == [], "without a client nothing is spawned"
+
+
+async def test_a_mark_is_not_added_once_the_message_stopped_waiting() -> None:
+    """Asked after the wait for a place in the rate, in the step of the call."""
+    calls = Calls()
+    harness = Harness(calls)
+    waits = [True]
+    first, second = make_inbound("one"), make_inbound("two")
+
+    async def sleep(seconds: float) -> None:
+        harness.slept.append(seconds)
+        waits[0] = False
+
+    harness.reactions = TeamsReactions(calls, spawn=harness.spawn, clock=lambda: 0.0, sleep=sleep)
+    harness.reactions.mark_queued(first, still=lambda: waits[0])
+    harness.reactions.mark_waiting(second, on=True, still=lambda: waits[0])
+    harness.reactions.clear_queued([first])
+    harness.reactions.mark_waiting(second, on=False)
+    await harness.settle()
+    assert calls.made == [
+        (first.activity_id, HOURGLASS, True),
+        (first.activity_id, HOURGLASS, False),
+    ], "the mark that was made comes off; the other was never made"
+
+
+@pytest.mark.parametrize("add", [True, False])
+async def test_a_throttled_mark_is_added_only_while_its_message_waits(add: bool) -> None:
+    """The client waits before its second try. A removal is wanted whatever happened, also
+    when what asked for it may send nothing more itself."""
+    calls: list[bool] = []
+    waits = [True]
+
+    async def react(target: ReactionTarget, reaction: str, *, add: bool) -> None:
+        async def call(*_: Any) -> httpx.Response:
+            calls.append(add)
+            request = httpx.Request("PUT", "https://teams.test")
+            if calls.count(add) > 1:
+                return httpx.Response(200, request=request)
+            waits[0] = False
+            throttled = httpx.Response(429, headers={"Retry-After": "0"}, request=request)
+            raise httpx.HTTPStatusError("slow down", request=request, response=throttled)
+
+        await http_service._RetryThrottled().send(AsyncMock(), call)
+
+    harness = Harness(None)
+    reactions = TeamsReactions(react, spawn=harness.spawn, clock=lambda: 0.0, sleep=harness.sleep)
+    inbound = make_inbound()
+    if add:
+        reactions.mark_queued(inbound, still=lambda: waits[0])
+    else:
+        reactions.mark_queued(inbound)
+        await harness.settle()
+        calls.clear()
+        with sending_while(lambda: False):
+            reactions.clear_queued([inbound])
+    await harness.settle()
+    assert calls == ([True] if add else [False, False])

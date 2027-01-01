@@ -23,7 +23,8 @@ import contextlib
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -128,6 +129,40 @@ class TeamsSender(Protocol):
     ) -> SentActivity: ...
 
 
+class HandlerRevoked(Exception):
+    """This process gave the handler up: it may write and send nothing any more."""
+
+
+@dataclass(frozen=True)
+class SendTerms:
+    """What the HTTP client asks right before each try of a send, after any wait of its own."""
+
+    live: Callable[[], bool] = lambda: True
+    #: Told the seconds Teams asks to wait when it throttles a send, which then fails. Without
+    #: it the client waits and tries once more.
+    throttled: Callable[[float], None] | None = None
+
+
+_UNGUARDED = SendTerms()
+#: The terms of the sends under way.
+send_terms: ContextVar[SendTerms] = ContextVar("teams_send_terms", default=_UNGUARDED)
+
+
+@contextlib.contextmanager
+def sending_while(
+    live: Callable[[], bool], *, throttled: Callable[[float], None] | None = None
+) -> Iterator[None]:
+    """Have the client make the sends of this block only while `live`, and only while whatever
+    surrounds the block wants them too. With `throttled` each is tried once."""
+    outer = send_terms.get()
+    terms = SendTerms(lambda: outer.live() and live(), throttled or outer.throttled)
+    token = send_terms.set(terms)
+    try:
+        yield
+    finally:
+        send_terms.reset(token)
+
+
 class TimedSender:
     """Bounds every send: neither the SDK's HTTP client nor MSAL sets a timeout."""
 
@@ -201,6 +236,7 @@ class TeamsTurnLifecycle(OutputGate):
         hold_controls: bool = False,
         ma_agent_id: str | None = None,
         turn_card_intent_id: uuid.UUID | None = None,
+        close_posted: bool = False,
     ) -> None:
         self._sender = sender
         # The turn's agent and card intent, for recording its posts; None records none.
@@ -262,6 +298,12 @@ class TeamsTurnLifecycle(OutputGate):
         # Seeded by dead-session recovery so the retry edits the card the
         # person is already watching instead of posting a second one.
         self._message_id = adopt_message_id
+        # The first card Teams accepted, and that a closing notice was accepted: both known
+        # before the database has recorded the post, which can fail or hang.
+        self.posted_id: str | None = None
+        self.notice_landed = asyncio.Event()
+        # A failure notice goes into a card that is up although its id was never recorded.
+        self._closes_posted = close_posted
         self._last_flush = 0.0
         # Edits of the live status card, one at a time: a render's, then Stop's.
         self._card_edits = _CardEdits()
@@ -306,6 +348,10 @@ class TeamsTurnLifecycle(OutputGate):
             self._conversation_id, activity, service_url=self._service_url
         )
         posted = message_id or sent.id
+        if sent.id and self.posted_id is None:
+            self.posted_id = sent.id
+        if role == "notice":
+            self.notice_landed.set()
         # A fresh post is recorded even unlabelled, so delete_reply finds it.
         if message_id is None or (role is not None and self._roles.get(posted) != role):
             await self._record(posted, role, fresh=message_id is None)
@@ -531,7 +577,8 @@ class TeamsTurnLifecycle(OutputGate):
     ) -> None:
         """Replace the card with a final notice; an edit that timed out is sent once more."""
         notice = card.notice_card(text, actions=actions, summary=summary, error=error)
-        self._message_id = message_id = await self._edit(notice, self._message_id, "notice")
+        shown = self._message_id or (self.posted_id if self._closes_posted else None)
+        self._message_id = message_id = await self._edit(notice, shown, "notice")
         self.final_message_id = self._answer_id = message_id
         self.card_closed = True
         # A tool-only or failed turn's notice still carries what is edited into it.

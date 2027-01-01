@@ -21,6 +21,7 @@ for its answer to explain: nothing is posted on its own.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -309,6 +310,38 @@ async def _inline_history(
         f"[attachment] {inlined} image(s) from earlier messages are attached after the "
         "person's own, in history order; `images_attached` on a replayed message counts its own."
         + (f" {missed} could not be fetched, so the counts overstate." if missed else "")
+    )
+
+
+def readable_until(deadline: float, found: PreparedAttachments) -> PreparedAttachments:
+    """`found`, whose files and videos can be read until `deadline`, in the loop's time. A read
+    that would start or end later, even with an error, cancels the offer it is for, which was
+    not posted yet: the message then waits for its own turn. Any other failed read leaves only
+    the file's link."""
+
+    def bounded(
+        read: Callable[[], Awaitable[bytes | None]],
+    ) -> Callable[[], Awaitable[bytes | None]]:
+        async def within_deadline() -> bytes | None:
+            now, limit = asyncio.get_running_loop().time, asyncio.timeout_at(deadline)
+            if now() < deadline:
+                try:
+                    async with limit:
+                        data = await read()
+                    if now() < deadline:
+                        return data
+                except Exception:
+                    if now() < deadline and not limit.expired():
+                        raise
+            # Not an error: whoever reads a turn's files goes on without one that fails.
+            raise asyncio.CancelledError("the time for this offer's files is over")
+
+        return within_deadline
+
+    return dataclasses.replace(
+        found,
+        videos=tuple(dataclasses.replace(each, read=bounded(each.read)) for each in found.videos),
+        files=tuple(dataclasses.replace(each, read=bounded(each.read)) for each in found.files),
     )
 
 

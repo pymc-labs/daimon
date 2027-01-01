@@ -603,6 +603,9 @@ class TeamsMessageAdmissionRow(BaseModel):
     notice_sent: bool
     sent_at: datetime
     created_at: datetime
+    kind: str | None = None
+    sender_only: bool | None = None
+    ending: str | None = None
 
 
 class SlackUserTokenRow(BaseModel):

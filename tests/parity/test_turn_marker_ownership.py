@@ -49,7 +49,10 @@ _REPLACEMENT = "sess_parity_test"
 _FIRST = "sess_first"
 _OTHER_TURN = "the-other-turns-card"
 
-_platforms = pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+#: Teams with `teams_message_lifecycle` on.
+_TEAMS_RECORDED = "teams, messages recorded"
+
+_platforms = pytest.mark.parametrize("platform", ["discord", "slack", "teams", _TEAMS_RECORDED])
 
 
 @dataclass
@@ -66,6 +69,7 @@ class _Room:
     parent_id: str
     thread_id: str
     router: MARouter
+    records_messages: bool = False
 
     async def marked(self) -> list[tuple[str, str | None]]:
         async with self.factory() as session:
@@ -129,7 +133,11 @@ class _Room:
             return await SlackDriver().dispatch_turn(
                 **common, channel_id=self.parent_id, thread_ts=self.thread_id
             )
-        driver = DiscordDriver() if self.platform == "discord" else TeamsDriver()
+        driver = (
+            DiscordDriver()
+            if self.platform == "discord"
+            else TeamsDriver(writes_messages=self.records_messages)
+        )
         return await driver.dispatch_turn(**common, channel_id=self.thread_id)
 
 
@@ -140,6 +148,8 @@ def _stream(session_id: str) -> str:
 async def _room(
     platform: str, db_session: AsyncSession, factory: async_sessionmaker[AsyncSession]
 ) -> _Room:
+    records_messages = platform == _TEAMS_RECORDED
+    platform = "teams" if records_messages else platform
     if platform == "slack":
         workspace, user, parent, thread = "T_MARKER", "U_MARKER", "C_MARKER", "9000006000.000001"
     else:
@@ -168,6 +178,7 @@ async def _room(
         parent,
         thread,
         build_turn_router(str(tenant.id)),
+        records_messages,
     )
     room.router.add_session(
         ma_session(id=_FIRST, agent_id=AGENT_ID, model=MODEL_ID, environment_id=ENV_ID)

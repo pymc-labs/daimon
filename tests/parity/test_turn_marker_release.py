@@ -64,7 +64,11 @@ _STORE_USERS = {
 }
 
 #: A cancel in a module that runs marked turns, of tasks that are not turns.
-_CANCELS_NO_TURN = {(f"{_TEAMS}/app.py", "drain", "pollers")}
+_CANCELS_NO_TURN = {
+    (f"{_TEAMS}/app.py", "drain", "pollers"),
+    (f"{_TEAMS}/app.py", "_drain_writer", "pollers"),
+    (f"{_TEAMS}/app.py", "_drain_writer", "ending"),
+}
 
 #: Callers with nothing to release: their turns have no card, so they write no marker.
 _WRITE_NO_MARKER = {
