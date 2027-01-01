@@ -236,8 +236,7 @@ as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 An Agent step that reads content which must not spread declares `contained:` with a
 `profile`. It holds the tools it lists, starts fresh for each For each item, takes
 that item alone, needs its own `untrusted_waiver` and leaves `builtins` unset. Publish
-accepts only tools built for the profile, today
-[lead intake's](lead-intake.md#run-intake-as-a-workflow).
+accepts only tools built for the profile.
 
 - `profile: closed` has no built-in tools and gets its skills as text. It is never
   continued or nudged, and runs only on Managed Agents. Its run history leaves out what it
