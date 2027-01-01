@@ -110,8 +110,10 @@ class PolicyMovedOn(UserFacingError):
 @dataclass(frozen=True)
 class PolicyBase:
     """What an editor showed a person: the latest revision number and a digest of the stored
-    row as it was read. The digest catches a change that numbers nothing (a release from
-    before revisions, a direct edit); no row has a digest of its own, so a clear counts."""
+    row as it was read. At the write's check the digest catches a change that numbers nothing
+    (a release from before revisions, a direct edit); no row has a digest of its own, so a
+    clear counts. After the check only the conditional write protects the row: it does not
+    see every direct database edit made in between."""
 
     rev: int
     digest: str
