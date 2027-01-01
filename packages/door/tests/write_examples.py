@@ -168,11 +168,13 @@ def example(
     claims: dict[str, Any] | None = None,
     params_change: dict[str, Any] | None = None,
     personal_writes: list[str] | None = None,
+    step_tools: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """One `tools/call` to `/mcp`. `signed` is the document whose hash the token signs (a dict
     is written as its text); `sent` the `daimon/audience` sent, when it is not that text;
     `params_change` replaces members of the call's `params`; `personal_writes` are the changes
-    this server lets a person's own client make, none when it is absent."""
+    this server lets a person's own client make, `step_tools` the tools only its contained steps
+    may call, with their kinds (CONTRACT section 11); none when either is absent."""
     signed_text = text(signed) if isinstance(signed, dict) else signed
     payload: dict[str, Any] = {
         "iss": ISSUER,
@@ -192,7 +194,8 @@ def example(
     params |= params_change or {}
     if expected["outcome"] == "ran":
         assert isinstance(signed, dict), name
-        signed_arguments = None if tool in READS else approved
+        read = tool in READS or (step_tools or {}).get(tool) == "read"
+        signed_arguments = None if read else approved
         expected = {**expected, "signed_arguments": signed_arguments, "reading": reading(signed)}
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     return {
@@ -208,6 +211,7 @@ def example(
         "needs_a_person": NEEDS_A_PERSON,
         **({"file_edits": FILE_EDITS} if tool in FILE_EDITS else {}),
         **({} if personal_writes is None else {"personal_writes": personal_writes}),
+        **({} if step_tools is None else {"step_tools": step_tools}),
         "verify_at": VERIFY_AT,
         "claims": payload,
         "document": signed_text,
@@ -239,6 +243,37 @@ def erasure(
         "public_key_pem": PUBLIC_KEY_PEM,
         "issuer": ISSUER,
         "server_name": SERVER,
+        "verify_at": VERIFY_AT,
+        "claims": payload,
+        "token": sign(payload),
+        "request_body": body,
+        "expected": expected,
+    }
+
+
+def question(
+    number: int, name: str, why: str, expected: dict[str, Any], *, body: str, signed_body: str
+) -> dict[str, Any]:
+    """One question about a step's outcome (CONTRACT section 11): `body` sent, `signed_body`
+    signed."""
+    payload = {
+        "iss": ISSUER,
+        "aud": SERVER,
+        "iat": ISSUED_AT,
+        "exp": ISSUED_AT + 120,
+        "jti": f"example-v2-{number:03d}",
+        "ws": WORKSPACE,
+        "purpose": "step_outcome",
+        "body_sha": digest(signed_body),
+    }
+    return {
+        "name": name,
+        "why": why,
+        "path": "/daimon/v1/step-outcome",
+        "public_key_pem": PUBLIC_KEY_PEM,
+        "issuer": ISSUER,
+        "server_name": SERVER,
+        "workspace": WORKSPACE,
         "verify_at": VERIFY_AT,
         "claims": payload,
         "token": sign(payload),
@@ -319,6 +354,11 @@ def gate_off(by: str, arguments: str = APPROVED, tool: str = "records_add") -> d
     return {"kind": "gate_off", "by": by, "op": digest(f"{SERVER}\n{tool}\n{arguments}")}
 
 
+def step_document(**change: Any) -> dict[str, Any]:
+    """A version-3 read by the contained workflow step `STEP`."""
+    return {**document(caller=unattended("run")), "v": 3, "step": STEP, **change}
+
+
 PRIVATE = {**DM, "private_coverage": None}
 """The same place on a write: only a read says what was searched."""
 EDIT = '{"file":"1AbCdEf","revision":"r1","text":"Beta"}'
@@ -369,6 +409,16 @@ ERASE = (
 REPEATED_ROOM = text(document()).replace('"room":"room-1"', '"room":"room-1","room":"room-9"')
 STAFF_ROOM = {**ROOM, "all_readers_internal": True}
 """A room of the Space `alpha` where Daimon established that every reader is staff."""
+STEP = {
+    "workflow": "00000000-0000-4000-8000-0000000000b1", "version": 4,
+    "run": "00000000-0000-4000-8000-0000000000b2",
+    "step": "00000000-0000-4000-8000-0000000000b3",
+    "attempt": "00000000-0000-4000-8000-0000000000b4",
+    "generation": 7, "item": "record_41", "profile": "closed",
+}  # fmt: skip
+"""One contained workflow step (CONTRACT section 11)."""
+STEP_TOOLS = {"records_item": "read"}
+ASKED = text({"v": 1, "step": STEP})
 READERS = {**ROOM, "reader_emails": ["ana@example.test", "ben@example.test"]}
 """A room of the Space `alpha` with the reserved list of every reader's email: Daimon's sender
 at this version never sends one, so this example is made up."""
@@ -678,6 +728,25 @@ EXAMPLES = [
         refused("approval", "needs_a_card"), signed=document(caller={"kind": "unattended",
         "entry": "routine", "person": IMPORTED}, place=DM, operation={"kind": "owner_read"}),
         tool="records_add"),
+    example(102, "step-read", "a contained workflow step reads with a tool declared for it",
+        ran("records_item", SEARCH), signed=step_document(), tool="records_item",
+        step_tools=STEP_TOOLS),
+    example(103, "step-on-an-ordinary-tool", "a contained step calls a tool that is not one of "
+        "a step's", refused("document", "not_for_steps"), signed=step_document()),
+    example(104, "step-tool-without-a-step", "the same run, naming no step, calls a step's tool",
+        refused("document", "needs_step"), signed=document(caller=unattended("run")),
+        tool="records_item", step_tools=STEP_TOOLS),
+    example(105, "step-by-a-person", "a live person never names a step",
+        refused("document", "document_unreadable"), signed=step_document(caller={"kind": "live",
+        "person": NO_EMAIL}), tool="records_item", step_tools=STEP_TOOLS),
+    question(106, "step-question", "how one attempt of a contained step ended",
+        {"outcome": "asked", "step": STEP}, body=ASKED, signed_body=ASKED),
+    question(107, "step-question-changed", "a question whose body is not the one signed",
+        refused("door", "question_malformed"), body=ASKED.replace(":7", ":8"), signed_body=ASKED),
+    example(108, "step-write", "a contained workflow step records its outcome with a tool declared "
+        "for it", ran("records_finish", json.loads(APPROVED)), signed=step_document(
+        operation=gate_off("routine", tool="records_finish")), tool="records_finish", approved=APPROVED,
+        step_tools=STEP_TOOLS | {"records_finish": "write"}),
 ]  # fmt: skip
 
 

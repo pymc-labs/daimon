@@ -121,8 +121,10 @@ def test_a_value_of_another_json_type_is_refused(drawn: Drawn, data: st.DataObje
     assert refusal(text_of(wire)) == code
 
 
-@pytest.mark.parametrize("version", [1, 3, 2.0, "2", True, None, [2]], ids=lambda v: f"v={v!r}")
-def test_a_version_other_than_the_integer_2_is_refused_as_unknown(version: object) -> None:
+@pytest.mark.parametrize(
+    "version", [1, 4, 2.0, 3.0, "2", True, None, [2]], ids=lambda v: f"v={v!r}"
+)
+def test_a_version_other_than_the_integers_2_and_3_is_refused_as_unknown(version: object) -> None:
     assert refusal(text_of({**_valid(), "v": version})) == "unknown_version"
 
 

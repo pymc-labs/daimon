@@ -82,6 +82,9 @@ PUBLIC = {
     # One permission for one file, and what kind of proof each kind of tool takes.
     "FileGrantWrite", "FileFacts", "FILE_ID", "FILE_KEY", "read_file_facts", "is_write", "needs_exact_card",
     "may_run_under_sitting", "EFFECT", "Effect",
+    # Document version 3: a contained workflow step, its one outcome and the question about it.
+    "STEP_VERSION", "STEP_ITEM", "STEP_OUTCOME", "Step", "StepDocument", "StepProfile",
+    "StepOutcome", "step_wire",
 }  # fmt: skip
 """Every public name of the package, written out: one added or removed changes the release."""
 
@@ -91,5 +94,5 @@ def test_the_public_names_are_the_version_2_api_and_each_one_is_there() -> None:
     assert len(daimon_door.__all__) == len(PUBLIC), "each listed once"
     missing = [name for name in PUBLIC if not hasattr(daimon_door, name)]
     assert missing == [], "every listed name imports"
-    assert daimon_door.VERSION == 2, "the document version it reads"
+    assert (daimon_door.VERSION, daimon_door.STEP_VERSION) == (2, 3), "the versions it reads"
     assert daimon_door.__version__ == version("daimon-door"), "the installed release"

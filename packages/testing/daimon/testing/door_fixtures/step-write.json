@@ -1,0 +1,105 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "R6rzhxdCqT1D3sNb-15rxwAkEBw6jarBXxpw83jx_mc",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-108",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"entry\":\"run\",\"kind\":\"unattended\",\"person\":null},\"operation\":{\"by\":\"routine\",\"kind\":\"gate_off\",\"op\":\"7kOw2zvqD7jCdp0g3PH8vkyZ8UUhuV-LNAKlV3gzPkU\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"step\":{\"attempt\":\"00000000-0000-4000-8000-0000000000b4\",\"generation\":7,\"item\":\"record_41\",\"profile\":\"closed\",\"run\":\"00000000-0000-4000-8000-0000000000b2\",\"step\":\"00000000-0000-4000-8000-0000000000b3\",\"version\":4,\"workflow\":\"00000000-0000-4000-8000-0000000000b1\"},\"v\":3}",
+  "expected": {
+    "arguments": {
+      "table": "launches",
+      "values": [
+        {
+          "column": "Name",
+          "new": "Beta"
+        }
+      ]
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": false,
+        "entry": "run",
+        "kind": "unattended",
+        "person": null
+      },
+      "operation": {
+        "by": "routine",
+        "kind": "gate_off",
+        "op": "7kOw2zvqD7jCdp0g3PH8vkyZ8UUhuV-LNAKlV3gzPkU"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [],
+          "open_threads": [],
+          "rooms": [
+            "chat:workspace-1:room-1"
+          ],
+          "unlisted_threads": "closed"
+        },
+        "kind": "space",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": null,
+        "reader_emails": null,
+        "room": "room-1",
+        "spaces": [
+          {
+            "name": "alpha",
+            "settings": {
+              "folders": [
+                "folder-a"
+              ]
+            },
+            "standing": "member"
+          }
+        ],
+        "thread": null
+      },
+      "server": "acme-records",
+      "step": {
+        "attempt": "00000000-0000-4000-8000-0000000000b4",
+        "generation": 7,
+        "item": "record_41",
+        "profile": "closed",
+        "run": "00000000-0000-4000-8000-0000000000b2",
+        "step": "00000000-0000-4000-8000-0000000000b3",
+        "version": 4,
+        "workflow": "00000000-0000-4000-8000-0000000000b1"
+      }
+    },
+    "signed_arguments": "{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Beta\"}]}",
+    "tool": "records_finish",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "step-write",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_finish\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"entry\\\":\\\"run\\\",\\\"kind\\\":\\\"unattended\\\",\\\"person\\\":null},\\\"operation\\\":{\\\"by\\\":\\\"routine\\\",\\\"kind\\\":\\\"gate_off\\\",\\\"op\\\":\\\"7kOw2zvqD7jCdp0g3PH8vkyZ8UUhuV-LNAKlV3gzPkU\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"step\\\":{\\\"attempt\\\":\\\"00000000-0000-4000-8000-0000000000b4\\\",\\\"generation\\\":7,\\\"item\\\":\\\"record_41\\\",\\\"profile\\\":\\\"closed\\\",\\\"run\\\":\\\"00000000-0000-4000-8000-0000000000b2\\\",\\\"step\\\":\\\"00000000-0000-4000-8000-0000000000b3\\\",\\\"version\\\":4,\\\"workflow\\\":\\\"00000000-0000-4000-8000-0000000000b1\\\"},\\\"v\\\":3}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
+  "server_name": "acme-records",
+  "step_tools": {
+    "records_finish": "write",
+    "records_item": "read"
+  },
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiUjZyemh4ZENxVDFEM3NOYi0xNXJ4d0FrRUJ3NmphckJYeHB3ODNqeF9tYyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTEwOCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.L7GmaTx5A5X-oeiYFEIZwBYvdoxiMCb0SKUdBxvxGSv-82Eh-AYlFxFS21-nh-ZIgoZx_xCsfFV8jjk7hVotCw",
+  "verify_at": 1797206401,
+  "why": "a contained workflow step records its outcome with a tool declared for it",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

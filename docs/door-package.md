@@ -3,9 +3,8 @@
 `daimon-door` checks signed requests to an MCP server. Your server supplies its tools and
 the rule for what each Space opens. The package depends on PyJWT.
 
-Daimon does not sign the audience document yet. The package refuses today's tokens, so test
-with the contract's examples, as
-[Test your server](#test-your-server) says.
+Daimon signs audience document version 2 today. The package also reads version 3, which Daimon
+does not send yet. [Test with the contract's examples](#test-your-server).
 
 The rules it checks are Daimon's
 [door contract](https://github.com/pymc-labs/daimon/blob/main/packages/testing/daimon/testing/door_fixtures/CONTRACT.md).
@@ -22,7 +21,7 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
   workspace, and a lifetime of more than 0 and at most 120 seconds. Each token id is accepted
   once. Only a tool call's token signs a document's hash.
 - **The audience document, on every tool call.** The exact string the token signed, read
-  strictly as audience document version 2, for your server. A document that breaks the
+  strictly as audience document version 2, or 3 for a contained step, for your server. A document that breaks the
   contract in any way is refused before your tool runs. Email and identifier acceptance use
   Unicode 16.0.0 on every supported Python.
 - **Who may do what, where.** Each kind of caller gets only the operations and places the
@@ -32,6 +31,9 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
   `needs_a_person` tool runs only on a card. `OwnerRead` is an unattended routine's read for its
   person in their private place, after Daimon verifies the job can only read and report to that
   person. Treat it as `Read` unless your tool widens that read.
+- **A contained workflow step.** `Door(..., step_tools=(("read_note", "read"),))` declares a tool
+  for such steps alone, outside `tools`. `door.step_question` checks Daimon's question about a lost
+  outcome. Section 11 of the contract says what to record.
 - **The erasure request**, with `door.erasure` alone. Its token, its body and its operation must
   agree.
 
@@ -92,8 +94,8 @@ it. Its `stage` says how to answer:
 
 | `stage` | Codes | Answer |
 | --- | --- | --- |
-| `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed` | HTTP 401; nothing runs |
-| `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation` | an error result; the tool does not run |
+| `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed`, `question_malformed` | HTTP 401; nothing runs |
+| `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation`, `needs_step`, `not_for_steps` | an error result; the tool does not run |
 | `approval` | `needs_a_card`, `different_call`, `other_file`, `grant_ended` | an error result that says nothing changed |
 
 `place_unreadable` also carries `retryable`: whether trying again may help.
@@ -102,9 +104,8 @@ The
 [plain](https://github.com/pymc-labs/daimon/blob/main/docs/examples/signed_server.py) and
 [FastMCP](https://github.com/pymc-labs/daimon/blob/main/docs/examples/fastmcp_server.py)
 examples limit the body to 1,000,000 bytes before checking the token. The plain example reads
-no more than that. The FastMCP example checks the bytes it has received after each chunk, so an
-oversized chunk is received before it is refused. They stop on an oversized upload or a
-disconnect. If your framework needs the body to find the method, bound the read,
+no more than that. The FastMCP example counts after each chunk, so one oversized chunk still
+arrives. Both stop on an oversized upload or a disconnect. If your framework needs the body to find the method, bound the read,
 check the token before dispatch and pass the accepted bytes to the framework unchanged.
 
 `request_method(body)` reads the method from the body bytes exactly as written (`""` when the
@@ -155,8 +156,8 @@ middleware after its bearer check.
   company email address, only when Daimon's identity import tied it to the account
   (`person.email_how` is then `"imported"`). Only then may a tool act as this person in another
   service, and your own checks of that service still apply. When both are `None`, refuse what
-  needs the person's own account elsewhere and run the rest. `person.github_id` is reserved;
-  the first private-service signer sends `None`.
+  needs the person's own account elsewhere and run the rest. `person.github_id` is reserved
+  and `None`.
 - **How a write was approved.** The package checks `call.document.operation` against the tool
   kind. `CardWrite` records exact approval from a card or the person's app. `GateOff` records
   automatic approval by an `operator`, `rule`, `admin` or `routine`. `FileGrantWrite` covers an
@@ -182,16 +183,16 @@ middleware after its bearer check.
   with `effect`.
 
 Everything the package returns is frozen, except a Space's `settings` and a call's `arguments`.
-Those are plain JSON objects from that one call, so you can store a copy as it is.
+Those are plain JSON objects from that one call.
 
 `read_document` reads a document without its token, for your tests and never for a call.
 `document_text` writes a document as the one exact string Daimon signs.
 
 ## Keep spent token ids
 
-`door.token` and `door.erasure` use the same spent-id store. Keep each id through
+`door.token`, `door.erasure` and `door.step_question` use the same spent-id store. Keep each id through
 `retain_until`, including that second. A token that passed verification stays spent if a later
-document, approval or erasure-body check fails. `retain_until` is the first whole second at or
+document, approval or body check fails. `retain_until` is the first whole second at or
 after the last moment the door accepts the token; after it, the token is refused as expired.
 
 Keep the ids in one table that every process of your server shares. `SpentIds` has one method,
@@ -206,12 +207,11 @@ A returned row is the first use. Delete rows in small batches, on a timer of you
 inside a request. Delete only rows whose `retain_until` passed a margin ago, such as a minute:
 the timer's clock may run ahead of the door's.
 
-`MemorySpentIds` is for tests and demonstrations. It forgets every id when the process stops, so
-a token could be used again after a restart.
+`MemorySpentIds` is for tests only: it forgets every id when the process stops.
 
 ## What stays yours
 
-The package checks what Daimon sends. Your company still builds and runs the rest:
+Your company still builds and runs:
 
 - the wiring into your HTTP or MCP framework, such as the FastMCP example's `behind_the_door`;
 - the shared table of spent token ids, its cleanup timer, and the swap of keys at a rotation;
@@ -222,12 +222,12 @@ The package checks what Daimon sends. Your company still builds and runs the res
 
 ## Versions
 
-`daimon-door` has its own release numbers. Version 0.5.0 reads audience document version 2
-only. Version 0.4.0 read version 1. Adding an operation keeps `v`. Older receivers refuse
+`daimon-door` has its own release numbers. Version 0.9.0 reads audience document versions
+2 and 3, and 0.5.0 to 0.8.0 version 2 only. Adding an operation keeps `v`. Older receivers refuse
 unknown operations as `document_unreadable` before any tool runs.
 
-Pin one commit of the Daimon repository, with the install command above. Before you move the
-pin, replay the examples against your server on the commit you move to.
+Pin one commit, as above. Before you move the pin, replay the examples against your server on
+the commit you move to.
 
 ## Test your server
 

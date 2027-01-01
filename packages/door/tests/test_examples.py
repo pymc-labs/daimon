@@ -35,11 +35,13 @@ from daimon_door import (
     Placed,
     Read,
     Refused,
+    Step,
     ToolKind,
     UnattendedCaller,
     Unplaced,
     Unreadable,
     document_text,
+    step_wire,
 )
 
 from . import write_examples
@@ -82,11 +84,14 @@ def _door(example: dict[str, Any]) -> Door:
         tools=tools,
         clock=clock,
         personal_writes=frozenset(example.get("personal_writes", ())),
+        step_tools=tuple(example.get("step_tools", {}).items()),
     )
 
 
-async def _send(example: dict[str, Any], door: Door, ran: list[Call]) -> Call | Erasure:
+async def _send(example: dict[str, Any], door: Door, ran: list[Call]) -> Call | Erasure | Step:
     """The request as Daimon sends it, to a server that runs the tool only on a verified call."""
+    if example["path"] == "/daimon/v1/step-outcome":
+        return await door.step_question(example["token"], example["request_body"].encode())
     if example["path"] != "/mcp":
         return await door.erasure(example["token"], example["request_body"].encode())
     message = json.loads(example["request_body"])
@@ -96,7 +101,7 @@ async def _send(example: dict[str, Any], door: Door, ran: list[Call]) -> Call | 
     return call
 
 
-def _replay(example: dict[str, Any], ran: list[Call], times: int = 1) -> Call | Erasure:
+def _replay(example: dict[str, Any], ran: list[Call], times: int = 1) -> Call | Erasure | Step:
     """The request sent `times` times through one door: what the server reads the last time.
     Each verified call's tool runs, recorded in `ran`."""
     door = _door(example)
@@ -194,6 +199,9 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
         assert len(ran) == times - 1 + expected["tools_run"], "the refused call ran no tool"
         return
     call = _replay(example, ran)
+    if expected["outcome"] == "asked":
+        assert isinstance(call, Step) and step_wire(call) == expected["step"], "the whole question"
+        return
     assert isinstance(call, Call) and len(ran) == expected["tools_run"] == 1, "it ran once"
     assert call.tool == expected["tool"], "the tool it named"
     assert _same(call.arguments, expected["arguments"]), "on exactly these arguments"
@@ -205,7 +213,7 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    [path for path in EXAMPLES if _load(path)["expected"]["outcome"] in ("ran", "accepted")],
+    [path for path in EXAMPLES if _load(path)["expected"]["outcome"] != "refused"],
     ids=lambda path: path.stem,
 )
 def test_any_example_that_runs_is_refused_when_its_token_is_sent_again(path: Path) -> None:
