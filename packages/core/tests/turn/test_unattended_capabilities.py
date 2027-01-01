@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from types import UnionType
@@ -64,6 +65,8 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import BaseModel
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import make_status_idle
 
@@ -1950,3 +1953,113 @@ async def test_completion_allowlist_keeps_verified_daimon_reader_only():
     assert not mcp["default_config"]["enabled"]
     assert [c["name"] for c in mcp["configs"]] == ["get_long_job"]
     assert not _builtins_runnable(list(constrained.send.tools))
+
+
+_STEP = StepTools(
+    frozenset({"bash", "edit"}),
+    frozenset({ServerTool("daimon-mcp", "read_channel")}),
+    frozenset({"now"}),
+)
+_LOG_READER = frozenset({ServerTool("linear", "create_issue")})
+
+
+_BUILTIN, _LINEAR, _DAIMON = "agent_toolset_20260401", "linear", "daimon-mcp"
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
+@pytest.mark.parametrize(
+    ("limits", "left"),
+    [
+        # Each toolset left: whether a tool it does not name is on, and the tools it names on.
+        (
+            {},
+            {
+                _BUILTIN: (False, set[str]()),
+                _LINEAR: (True, {"create_issue"}),
+                _DAIMON: (False, {"read_channel", "now"}),
+            },
+        ),
+        (
+            {"allow_builtins": True},
+            {
+                _BUILTIN: (True, {"bash", "write"}),
+                _LINEAR: (True, {"create_issue"}),
+                _DAIMON: (False, {"read_channel", "now"}),
+            },
+        ),
+        (
+            {"tool_allowlist": _LOG_READER},
+            {_BUILTIN: (False, set[str]()), _LINEAR: (False, {"create_issue"})},
+        ),
+        (
+            {"step_tools": _STEP},
+            {_BUILTIN: (False, {"bash", "edit"}), _DAIMON: (False, {"read_channel", "now"})},
+        ),
+        # The session has `edit` off: an ordinary step turns it on, a bare one does not.
+        (
+            {"step_tools": replace(_STEP, bare=True)},
+            {_BUILTIN: (False, {"bash"}), _DAIMON: (False, {"read_channel", "now"})},
+        ),
+    ],
+    ids=["nothing-extra", "its-built-ins", "one-tool-allowed", "a-step", "a-bare-step"],
+)
+async def test_a_sessions_constraint_and_an_agent_alone_keep_the_same_tools(
+    limits: dict[str, Any], left: dict[str, tuple[bool, set[str]]], enabled: bool
+) -> None:
+    policy, own = ToolSafetyPolicy(enabled=enabled), "https://daimon.example/mcp"
+    off = {"enabled": False, "permission_policy": {"type": "always_allow"}}
+    offered = [{"name": name, **ALLOW} for name in ("read_channel", "now")]
+    daimon = {"type": "mcp_toolset", "mcp_server_name": "daimon-mcp"}
+    builtins, outside = _tools()
+    builtins["configs"] = [
+        {"name": name, **(off if name == "edit" else ALLOW)} for name in BUILTINS
+    ]
+    session = _root_session(
+        tools=[builtins, outside, {**daimon, "default_config": off, "configs": offered}],
+        mcp_servers=[*SERVERS, {"name": "daimon-mcp", "type": "url", "url": own}],
+    )
+    constrained = await constrain_capabilities(
+        session, policy, public_url=own, session_factory=None, tenant_id=None, **limits
+    )
+    config = caps.SessionToolConfig.of(session)
+    assert constrained.send == caps.unattended_tools(config, policy, public_url=own, **limits)
+    assert {
+        toolset.get("mcp_server_name") or toolset["type"]: (
+            toolset["default_config"]["enabled"],
+            {tool["name"] for tool in toolset["configs"] if tool["enabled"]},
+        )
+        for toolset in constrained.send.tools
+    } == left
+
+
+async def test_the_agents_rules_are_read_only_after_the_tools_are_filtered(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        statements.append(statement)
+
+    async def constrain(allowed: ServerTool) -> None:
+        await constrain_capabilities(
+            _root_session(),
+            ToolSafetyPolicy(enabled=True, agent_rules=True),
+            public_url=None,
+            session_factory=db_session_factory,
+            tenant_id=uuid.uuid4(),
+            tool_allowlist=frozenset({allowed}),
+        )
+
+    def rule_reads() -> int:
+        return sum("FROM agent_tool_rules" in statement for statement in statements)
+
+    connection = db_session_factory.kw["bind"].sync_connection
+    event.listen(connection, "before_cursor_execute", record)
+    try:
+        with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+            await constrain(ServerTool("linear/bridge", "get_issue"))
+        assert rule_reads() == 0
+        await constrain(ServerTool("linear", "create_issue"))
+        assert rule_reads() == 1
+    finally:
+        event.remove(connection, "before_cursor_execute", record)
