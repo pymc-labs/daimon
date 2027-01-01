@@ -159,6 +159,7 @@ another provider, or asking whoever runs Daimon to add the Anthropic key.
   It reads rooms and, with `provider_dm_signing` On, company data, but no personal Google data.
   Its skills are text only, no file over 200,000 bytes, without shell or web. Gemini cuts a
   tool's answer over 65,536 bytes; its own file tool opens the rest.
+  When Gemini cannot set a run up, Daimon may retry once.
   [Turn it on in this order](self-hosting.md#private-jobs-on-gemini).
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so

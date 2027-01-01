@@ -108,6 +108,7 @@ from mux.drivers.gemini.transport import (
     DispatchCompletion,
     DispatchFacts,
     EnvironmentTransport,
+    EnvironmentUse,
     Object,
     OwnedStream,
     ReplyIdentities,
@@ -120,6 +121,7 @@ from mux.drivers.gemini.transport import (
     named_environment,
     object_value,
     relative_path,
+    setup_failed,
     string,
 )
 from mux.drivers.gemini.usage import observation_from_interaction, provider_time
@@ -186,6 +188,22 @@ def stated_model(read: Object) -> ModelRef | None:
     config = read.get("agent_config")
     model = config.get("model") if isinstance(config, dict) else None
     return ModelRef(provider="gemini", id=str(model)) if model in FLASH_MODELS else None
+
+
+class _NeverBegan(Exception):
+    """Gemini could not set a run up, and the run's own environment shows that none began."""
+
+    def __init__(self, answer: ProviderError, unused: str) -> None:
+        super().__init__(answer.category)
+        self.answer, self.unused = answer, unused
+
+
+class _SettledUnsent(Exception):
+    """An earlier send of this input ended as not sent; a second create may have followed it."""
+
+
+class _MayHaveBegun(Exception):
+    """A run may have used the environment since: a second create could be a second run."""
 
 
 @dataclass(frozen=True)
@@ -1895,9 +1913,39 @@ class GeminiEvents(Base):
     ) -> SendReceipt:
         # Every history read precedes begin_operation, so a retried attempt
         # starts from a rolled-back transaction and can never dispatch twice.
-        return await self.retrying(
-            lambda: self._send(scope, session, events, key=key, expected_turn=expected_turn)
-        )
+        def attempt(key: str, unused: str | None = None) -> Awaitable[SendReceipt]:
+            return self.retrying(
+                lambda: self._send(
+                    scope, session, events, key=key, expected_turn=expected_turn, unused=unused
+                )
+            )
+
+        # The second create is its own operation, found by this name alone: the first one is
+        # settled as not sent.
+        second = f"{key}:again"
+        try:
+            return await attempt(key)
+        except _SettledUnsent:
+            offered = await self._state_store.get_operation(scope, second)
+            if offered is None or offered.operation.status == "pending":
+                return SendReceipt(operation_id=key, status="outcome_unknown", input_ids=())
+            return await attempt(second)  # begun already, so it only answers, and never creates
+        except _NeverBegan as first:
+            log.warning("gemini_create_offered_again session_id=%s", session.id)
+            unused = first.unused
+        try:
+            return await attempt(second, unused)
+        except _NeverBegan as error:
+            raise error.answer from None
+
+    async def _last_used(self, environment_id: str) -> str | None:
+        """When a run last used this environment; None when that cannot be read."""
+        if not isinstance(self._transport, EnvironmentUse):
+            return None
+        try:
+            return await self._transport.environment_last_used(environment_id)
+        except ProviderError:
+            return None
 
     async def _send(
         self,
@@ -1907,7 +1955,10 @@ class GeminiEvents(Base):
         *,
         key: str,
         expected_turn: str | None,
+        unused: str | None = None,
     ) -> SendReceipt:
+        """`unused`: the time its environment was last used before an earlier create of this
+        input, so that no run between the two goes unseen."""
         self._check(scope, session, "session")
         if not events:
             raise ValueError("empty input")
@@ -2013,6 +2064,14 @@ class GeminiEvents(Base):
                         record.sends[key] = scope.principal_id, digest, receipt
                         restored.error = self._keep(records, record, accepted, raw, events)
                         return receipt
+                    if (
+                        # Only a contained session is ever offered a second create.
+                        contained is not None
+                        and operation is not None
+                        and operation.operation.status == "failed"
+                        and not key.endswith(":again")
+                    ):
+                        raise _SettledUnsent
                 return prior[2]
             if record.unknown_delivery:
                 refuse("unreconciled_delivery")
@@ -2110,15 +2169,41 @@ class GeminiEvents(Base):
             record.unknown_delivery = True
             record.sends[key] = scope.principal_id, digest, unknown
             facts = self._dispatch_facts(record)
+            # A contained run's first request alone runs in an environment nothing else uses.
+            own = held if contained is not None and record.current is None else None
+        again = unused is not None
+        if own is None:
+            unused = None
+        elif unused is None:
+            unused = await self._last_used(own)
+
+        async def still_unused() -> bool:
+            return own is not None and unused is not None and await self._last_used(own) == unused
+
+        async def began_nothing(error: ProviderError) -> bool:
+            return setup_failed(error) and await still_unused()
+
+        async def before_post() -> None:
+            if not await still_unused():
+                raise _MayHaveBegun
+
+        never_began = False
+        completion: DispatchCompletion | None = None
         try:
             with dispatching(facts) as completion:
+                completion.began_nothing = began_nothing
+                completion.before_post = before_post if again else None
                 raw = await self._transport.create(request)
-        except (ContainmentRefused, ProviderError) as exc:
-            if isinstance(exc, ProviderError) and exc.category in (
-                "transient_network",
-                "upstream",
-                "overloaded",
-            ):
+        except (ContainmentRefused, ProviderError, _MayHaveBegun) as exc:
+            unclear = isinstance(exc, _MayHaveBegun)
+            if isinstance(exc, ProviderError):
+                never_began = completion is not None and await completion.never_began(exc)
+                unclear = not never_began and exc.category in (
+                    "transient_network",
+                    "upstream",
+                    "overloaded",
+                )
+            if unclear:
                 await self._state_store.advance_operation(
                     scope, key, "outcome_unknown", now=now(), fence=None
                 )
@@ -2130,6 +2215,8 @@ class GeminiEvents(Base):
             ) as records:
                 record = self._record(records, scope, session)
                 record.unknown_delivery = False
+            if never_began and isinstance(exc, ProviderError) and unused is not None:
+                raise _NeverBegan(exc, unused) from None
             if (
                 isinstance(exc, ProviderError)
                 and exc.category == "not_found"

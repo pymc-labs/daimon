@@ -83,7 +83,7 @@ from mux.drivers.gemini.transport import dispatching
 from mux.errors import ContainmentRefused, ProviderError, UnsupportedCapability
 from mux.profiles.gemini import CONTAINED_TOOLS, SESSION_NAMESPACE
 from mux.state.lease import Slot
-from mux.testing.drivers.gemini.edge import Edge
+from mux.testing.drivers.gemini.edge import Edge, setup_failed
 from mux.testing.isolated_sdk import build_gemini_client
 from pydantic import JsonValue
 from sqlalchemy import Insert, delete, event, func, select, text, update
@@ -1431,16 +1431,35 @@ async def test_a_grant_or_an_agent_that_changes_while_its_request_is_noted_sends
     await _not_noted(workers)
 
 
+@pytest.mark.parametrize(
+    ("rules", "ends", "creates", "reason"),
+    [
+        (PRIVATE_JOB, "before", 0, "the run's authority ended"),
+        (PRIVATE_JOB, "after the first create", 1, "the run's authority ended"),
+        # The first create's note stands, although Gemini could not set that run up.
+        (ONE_REQUEST, "never", 1, "the run already sent its request"),
+    ],
+    ids=["first-create", "second-create", "second-create-of-a-kind-that-sends-once"],
+)
 async def test_a_turns_refused_send_is_unsent_in_the_hosts_journal_and_the_drivers(
-    workers: Rig,
+    workers: Rig, rules: KindRules, ends: str, creates: int, reason: str
 ) -> None:
-    """The host's turn, the driver and the check together: the run loses its authority after
-    its session was made."""
+    """The host's turn, the driver and the check together. Gemini cannot set up the first
+    create, so a second one is offered where the check lets it, and never a third."""
     empty = ContainedGrant("private_job", frozenset(), frozenset(), (), (), (), "agent_one", OWN)
-    driver, scope = _driver(workers, workers.check(grant=empty))
+    driver, scope = _driver(workers, workers.check(rules, grant=empty))
     session = await _create(driver, scope)
     await workers.bind(session.id)
-    await workers.withdraw()
+    workers.edge.responses = deque([setup_failed()])
+
+    async def arrived() -> None:
+        if workers.edge.posts:
+            await workers.withdraw()
+
+    if ends == "before":
+        await workers.withdraw()
+    elif ends == "after the first create":
+        workers.arrived = arrived
     async with workers.sessions() as db:
         bound = await get_binding(db, workers.slot)
     store = PostgresStateStore(workers.sessions)
@@ -1456,13 +1475,16 @@ async def test_a_turns_refused_send_is_unsent_in_the_hosts_journal_and_the_drive
             )
     finally:
         unattended_gate.reset(token)
-    assert refused.value.reason == "private_job: the run's authority ended"
-    assert workers.posts == [("environments", OFFLINE)]
+    assert refused.value.reason == f"private_job: {reason}"
+    assert [kind for kind, _ in workers.posts] == ["environments", *["interactions"] * creates]
+    assert workers.posts[0] == ("environments", OFFLINE)
     hosts = await store.get_operation(scope, "root:send:0")
     drivers = await store.get_operation(scope, "driver:root:send:0")
     assert hosts is not None
     assert drivers is not None
     assert (hosts.operation.status, drivers.operation.status) == ("failed", "failed")
+    again = await store.get_operation(scope, "driver:root:send:0:again")
+    assert (None if again is None else again.operation.status) == ("failed" if creates else None)
     assert hosts.result == {
         "failure": {
             "delivery": "rejected",

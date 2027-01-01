@@ -7,9 +7,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,6 +33,7 @@ from daimon.core._models import (
     Tenant,
     TurnOrigin,
 )
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, McpIdentitySettings
 from daimon.core.defaults.loader import load_platform_skills
 from daimon.core.defaults.metadata import (
@@ -43,6 +45,7 @@ from daimon.core.discord_membership import open_discord_dm
 from daimon.core.features.registry import DYNAMIC
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mcp_auth import token_jti
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.ops_events import drain_ops_events
@@ -66,6 +69,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini_state import SQLiteGeminiStorage
 from daimon.core.turn.runtime_manifest import prepare_source
 from daimon.core.turn.unattended import dm_private_run
+from daimon.testing.access_policy import seed_access_policy
 from daimon.testing.asgi import mcp_session
 from daimon.testing.builders import new_routine, set_routine_private
 from daimon.testing.factories import make_platform_principal
@@ -86,6 +90,7 @@ from daimon.testing.settings_mock import bare_settings
 from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.deployment import configured_catalog_transport, configured_transport
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.gemini.edge import UNUSED, USED, environment_read, setup_failed
 from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -1037,6 +1042,162 @@ async def test_a_private_job_not_bound_to_its_owners_chat_sends_nothing(
     assert after.delivery_payload is None
 
 
+SETUP_FAILED = setup_failed()
+# Synthetic, each never seen: the same code outside `error`, another code, a run without its id.
+FLAT_BODY = httpx.Response(500, json={"code": "api_error", "message": "no"})
+OTHER_FAILURE = httpx.Response(500, json={"error": {"code": "internal", "message": "no"}})
+ERROR = {"code": "api_error", "message": "no"}
+BEGAN = {
+    "its-id-beside-it": {"error": ERROR, "id": "i1"},
+    "its-status-beside-it": {"error": ERROR, "status": "in_progress"},
+    "its-usage-beside-it": {"error": ERROR, "usage": {"total_tokens": 1}},
+    "its-id-inside": {"error": {**ERROR, "interaction_id": "i1"}},
+    "no-words": {"error": {**ERROR, "message": None}},
+    "empty-words": {"error": {**ERROR, "message": ""}},
+    "a-run-for-words": {"error": {**ERROR, "message": {"id": "i1", "status": "in_progress"}}},
+}
+BUSY = httpx.Response(500, json={"error": {"code": "api_error", "message": "high demand"}})
+NO_RUN = httpx.Response(200, json={"status": "in_progress"})
+# The answers to its first creates, then ordinary ones | when its environment was last used, by
+# how often that was asked after a create | creates | what its owner is told | how each create
+# ended in the ledger, and what it still keeps back.
+KEPT, FREED, BILLED = "unknown 0.05", "refused 0", "accepted 0"
+_OFFERS: dict[str, tuple[list[Any], list[str], int, list[str], list[str]]] = {
+    "once": ([SETUP_FAILED], ["unused"], 2, [], [FREED, BILLED]),
+    "twice": ([SETUP_FAILED] * 2, ["unused"], 2, ["upstream"], [FREED, FREED]),
+    "a-run-began": ([SETUP_FAILED], ["moved"], 1, ["connection_lost"], [KEPT]),
+    "cannot-tell": ([SETUP_FAILED], ["unread"], 1, ["connection_lost"], [KEPT]),
+    "a-run-began-before-the-second": (
+        [SETUP_FAILED], ["unused", "moved"], 1, ["connection_lost"], [FREED, KEPT],
+    ),
+    "cannot-tell-before-the-second": (
+        [SETUP_FAILED], ["unused", "unread"], 1, ["connection_lost"], [FREED, KEPT],
+    ),
+    "a-run-began-by-the-second": (
+        [SETUP_FAILED] * 2, ["unused", "unused", "moved"], 2, ["connection_lost"], [FREED, KEPT],
+    ),
+    "another-environment": ([SETUP_FAILED], ["other"], 1, ["connection_lost"], [KEPT]),
+    "no-time": ([SETUP_FAILED], ["never"], 1, ["connection_lost"], [KEPT]),
+    "answer-lost": ([httpx.ReadError("lost")], ["unused"], 1, ["connection_lost"], [KEPT]),
+    "answer-late": ([httpx.ReadTimeout("late")], ["unused"], 1, ["connection_lost"], [KEPT]),
+    "another-failure": ([OTHER_FAILURE], ["unused"], 1, ["connection_lost"], [KEPT]),
+    "flat-body": ([FLAT_BODY], ["unused"], 1, ["connection_lost"], [KEPT]),
+    # The environment alone does not clear an answer that may tell of a run.
+    **{
+        case: ([httpx.Response(500, json=body)], ["unused"], 1, ["connection_lost"], [KEPT])
+        for case, body in BEGAN.items()
+    },
+    # Refused before the first POST, and in the same way before the second. A job changed while
+    # it runs has nothing written to its new state.
+    "no-longer-private-before-the-first": ([], ["made shared"], 0, [], [FREED]),
+    "no-longer-private-before-the-second": (
+        [SETUP_FAILED], ["unused", "made shared"], 1, [], [FREED, FREED],
+    ),
+    # What the first send asked of the workspace is asked again after the environment was read.
+    "room-sealed-before-the-first": ([], ["sealed"], 0, ["source_sealed"], [FREED]),
+    "room-sealed-before-the-second": (
+        [SETUP_FAILED], ["unused", "sealed"], 1, ["source_sealed"], [FREED, FREED],
+    ),
+    "messages-off-before-the-first": ([], ["messages off"], 0, ["invoker_not_allowed"], [FREED]),
+    "messages-off-before-the-second": (
+        [SETUP_FAILED], ["unused", "messages off"], 1, ["invoker_not_allowed"], [FREED, FREED],
+    ),
+    "busy": ([BUSY], ["unused"], 1, ["connection_lost"], [KEPT]),
+    "no-run-named": ([NO_RUN], ["unused"], 1, ["connection_lost"], [KEPT]),
+}  # fmt: skip
+
+
+@WITH_ONE_SKILL
+@pytest.mark.parametrize("case", _OFFERS)
+async def test_a_create_is_offered_again_only_when_gemini_says_it_began_no_run(
+    fire: Fire, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Only its answer that the set-up failed, and only while the run's own environment stays
+    unused up to the second create. The ledger has room for one create at a time. The second
+    asks for its credential again, and gets the run's own, which ends with the turn."""
+    answers, uses, runs, told, holds = _OFFERS[case]
+    creates: list[dict[str, Any]] = []
+    asked: list[str] = []
+    carried: list[uuid.UUID] = []
+
+    async def live() -> set[uuid.UUID]:
+        mine = McpToken.tenant_id == fire.request.tenant_id, McpToken.revoked_at.is_(None)
+        async with fire.deps.sessionmaker() as db:
+            return set((await db.scalars(select(McpToken.jti).where(*mine))).all())
+
+    async def provider(call: httpx.Request) -> httpx.Response | None:
+        path = call.url.path
+        if call.method == "GET" and "/environments/" in path and "/files" not in path:
+            used = uses[min(len(asked), len(uses) - 1)] if creates or not runs else "unused"
+            asked.extend([used] if creates else [])
+            if used == "unread":
+                return httpx.Response(503, json={"error": {"code": "unavailable"}})
+            if used == "made shared":
+                async with fire.deps.sessionmaker.begin() as db:
+                    await set_routine_private(db, fire.routine.id, private=False)
+            if used in ("sealed", "messages off"):
+                async with fire.deps.sessionmaker.begin() as db:
+                    tenant = fire.routine.tenant_id
+                    if used == "sealed":
+                        room = TenantAccessPolicy(sealed_channel_ids=(ROOM,))
+                        await seed_access_policy(db, tenant_id=tenant, policy=room)
+                    else:
+                        await set_dm_enabled(db, tenant_id=tenant, enabled=False)
+            own = path.rpartition("/")[2]
+            at = {"never": "never", "moved": USED}.get(used, UNUSED)
+            read = environment_read("another" if used == "other" else own, at)
+            return httpx.Response(200, json=read)
+        if call.method == "POST" and "interactions" in path:
+            creates.append(json.loads(call.content))
+            bearer = creates[-1]["tools"][0]["headers"]["Authorization"]
+            carried.append(token_jti(bearer.removeprefix("Bearer ")))
+            assert carried[-1] in await live()
+            if len(creates) == 1:
+                _others_hold(4)
+            answer = answers[len(creates) - 1] if len(creates) <= len(answers) else None
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return None
+
+    at_the_provider(monkeypatch, provider)
+    after = await fire.tick()
+    assert len(creates) == runs
+    assert ("unread" in asked) is ("unread" in uses), "the read that fails was made"
+    environments = {str(body["environment"]) for body in creates}
+    assert len(environments) == min(runs, 1), "the run's own environment, both times"
+    assert len(set(carried)) == min(runs, 1), "the credential it was checked with, both times"
+    assert not await live() & set(carried), "revoked as the turn ended"
+    failed = {"connection_lost": "execution_failed", "upstream": "execution_failed"}
+    assert after.last_error == (failed.get(told[0], told[0]) if told else None)
+    assert fire.told == told
+    assert (after.delivery_payload is not None) is (BILLED in holds)
+    kept = [
+        f"{row['outcome']} {row['held_usd']}" for id_, row in _holds().items() if "other" not in id_
+    ]
+    assert sorted(kept) == sorted(holds)
+
+
+def _holds() -> dict[str, Any]:
+    with closing(sqlite3.connect(_ledger())) as db:
+        ((body,),) = db.execute("SELECT body FROM payloads")
+    return json.loads(body)
+
+
+def _ledger() -> str:
+    (plan,) = json.loads(Path(os.environ["DAIMON_TURN__PROVIDER_RUNTIME_FILE"]).read_text())
+    return plan["holds_path"]
+
+
+def _others_hold(count: int) -> None:
+    """The account's other conversations hold this much too: with one more, the cap is full."""
+    ((id_, own),) = _holds().items()
+    rows = {id_: own, **{f"other-{n}": own for n in range(count)}}
+    with closing(sqlite3.connect(_ledger())) as db, db:
+        db.execute("UPDATE payloads SET body = ?", (json.dumps(rows),))
+
+
+# Without built-in tools, which stop any turn nobody attends that keeps them.
 @pytest.mark.parametrize(
     "switched_request", [{**ONE_SKILL, "tools": ONE_SKILL["tools"][1:]}], indirect=True
 )

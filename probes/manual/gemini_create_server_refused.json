@@ -1,0 +1,231 @@
+{
+  "lost samples": 0,
+  "normal": {
+    "creates": {
+      "200": 5
+    },
+    "refusals say": [],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    },
+    "second creates": 0,
+    "second creates that made one run": 0,
+    "looks after a second create": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    }
+  },
+  "401": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  },
+  "500": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  },
+  "slow 5": {
+    "creates": {
+      "200": 5
+    },
+    "refusals say": [],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    },
+    "second creates": 0,
+    "second creates that made one run": 0,
+    "looks after a second create": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    }
+  },
+  "slow 15": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  },
+  "slow 30": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  },
+  "slow 60": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  },
+  "slow 120": {
+    "creates": {
+      "500 api_error": 5
+    },
+    "refusals say": [
+      "{\"body\": [\"error\"], \"error\": [\"code\", \"message\"]}"
+    ],
+    "refusals that name a run or usage": 0,
+    "looks after a refusal": {
+      "a run": 0,
+      "no run": 15,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "looks after a run": {
+      "a run": 0,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 0
+    },
+    "second creates": 5,
+    "second creates that made one run": 5,
+    "looks after a second create": {
+      "a run": 5,
+      "no run": 0,
+      "unreadable": 0,
+      "time moved": 5
+    }
+  }
+}

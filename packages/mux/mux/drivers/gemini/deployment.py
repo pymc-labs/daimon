@@ -302,6 +302,10 @@ class _ConfiguredTransport:
         async with self._client() as client:
             await self._sdk(client).see_environment(environment_id)
 
+    async def environment_last_used(self, environment_id: str) -> str | None:
+        async with self._client() as client:
+            return await self._sdk(client).environment_last_used(environment_id)
+
     async def delete_environment(self, environment_id: str) -> None:
         async with self._client() as client:
             await self._sdk(client).delete_environment(environment_id)

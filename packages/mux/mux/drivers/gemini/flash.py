@@ -6,7 +6,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, cast
 
 from pydantic import JsonValue
@@ -19,6 +19,7 @@ from mux.drivers.gemini.transport import (
     DispatchCompletion,
     EnvironmentListing,
     EnvironmentTransport,
+    EnvironmentUse,
     Object,
     Transport,
     object_value,
@@ -43,7 +44,8 @@ class FlashAttempt:
     outcome: Literal["accepted", "refused", "unknown"]
     http_status: int | None = None
     interaction_id: str | None = None
-    # False when dispatch was refused locally or the connection never opened.
+    # False when dispatch was refused locally, the connection never opened, or the driver
+    # found that the create began no run.
     sent: bool = True
     # The wait Google named for a rate limit, in seconds.
     retry_after_s: float | None = None
@@ -230,6 +232,8 @@ class FlashTransport:
                 sent=not unsent,
                 retry_after_s=error.retry_after_s if error.category == "rate_limited" else None,
             )
+            if receipt.outcome == "unknown" and await completion.never_began(error):
+                receipt = replace(receipt, outcome="refused", sent=False)
             raise
         finally:
             # Awaited in this task, never shielded: the owner's per-attempt marker is
@@ -327,6 +331,12 @@ class FlashTransport:
         await self._environments().upload_archive(
             environment_id, path, archive, overwrite=overwrite
         )
+
+    async def environment_last_used(self, environment_id: str) -> str | None:
+        source = self.source
+        if not isinstance(source, EnvironmentUse):
+            return None
+        return await source.environment_last_used(environment_id)
 
     async def delete_environment(self, environment_id: str) -> None:
         await self._environments().delete_environment(environment_id)
