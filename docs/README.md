@@ -12,6 +12,7 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 ## Try it
 
 - [Get a first reply in Discord](quickstart.md) with Docker Compose. Try the sample orders before connecting company data.
+- See [what a restart does in Discord](discord-restarts.md).
 - Connect [Slack](slack.md) or [Microsoft Teams](teams.md).
 <!-- knowledge: web -->
 - [Open the web app](web.md).

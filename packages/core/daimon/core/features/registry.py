@@ -817,15 +817,10 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         default="off",
         tiers=("deployment",),
         binds="restart",
-        doc=(
-            "Daimon tries to send one short notice for a mention that a restart, a crash or a "
-            "failed reply left without an answer, asking the person to send it again. Off, and "
-            "being tried out. Whoever runs Daimon sets it; it applies after a restart. An older "
-            "release does not start while this is set, whatever its value."
-        ),
+        doc="After a failed reply or restart, Daimon tries to answer or notify waiting senders.",
         platforms=frozenset({"discord"}),
         authority=_ADMIN,
-        page="operations.md#recover-discord-messages-after-a-restart",
+        page="discord-restarts.md#message-recovery",
     ),
     FeatureSpec(
         key="direct_messages",
