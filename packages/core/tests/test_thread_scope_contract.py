@@ -21,7 +21,6 @@ SERVER_ONLY = {
     ("discord", "bot.py", "retire"): "the card of a turn in a server's thread",
     ("discord", "bot.py", "_post_github_request_expiry"): "a direct message is answered above",
     ("discord", "bot.py", "_open_wake_thread"): "every scope is answered above",
-    ("discord", "github_requests.py", "update_requester_card"): "a server's shared admin card",
     (
         "discord",
         "credential_modals.py",

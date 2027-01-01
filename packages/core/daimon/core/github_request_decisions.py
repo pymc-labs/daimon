@@ -7,15 +7,20 @@ write and says what the requester's card should now show.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
+import structlog
 from daimon.core.config import Settings
 from daimon.core.db_transient import sqlstate
 from daimon.core.github_panel import connect_link, sync_connect_admin
-from daimon.core.stores.github_access_requests import AccessRequest
+from daimon.core.github_request_cards import requester_card
+from daimon.core.stores.github_access_requests import (
+    AccessRequest,
+    lookup_request,
+)
 from daimon.core.stores.github_request_actions import (
     approve_connected_request,
     approve_connection_request,
@@ -30,7 +35,12 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DECLINED_TEXT = "An admin declined GitHub access for this request."
+EXPIRED_TEXT = "Stopped waiting for GitHub access. Ask again any time."
 RETRY_TEXT = "This request couldn't be saved just now. Try the button again."
+#: A safety stop for `write_requester_card`, which its docstring says is not reached.
+CARD_WRITES = 10
+
+log = structlog.get_logger(__name__)
 
 
 @asynccontextmanager
@@ -64,6 +74,49 @@ class RequesterUpdate:
 
 WAITING = RequesterUpdate(WAITING_TEXT, can_cancel=True)
 DECLINED = RequesterUpdate(DECLINED_TEXT, can_cancel=True)
+
+
+def requester_update(request: AccessRequest, *, now: datetime) -> RequesterUpdate:
+    """What the requester's card says about the request as it is stored."""
+    if request.status == "ready":
+        return RequesterUpdate(added_text(request.agent_name), can_cancel=False)
+    if request.status == "cancelled":
+        return RequesterUpdate("Request cancelled.", can_cancel=False)
+    if request.status == "declined":
+        return DECLINED
+    if request.status == "expired" or request.expires_at <= now:
+        return RequesterUpdate(EXPIRED_TEXT, can_cancel=False)
+    if request.status == "waiting_github":
+        return WAITING
+    asked = requester_card(request, connected_names=(), asker_is_admin=False, ability="write")
+    return RequesterUpdate(asked.text, can_cancel=True)
+
+
+async def write_requester_card(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    request_id: uuid.UUID,
+    write: Callable[[RequesterUpdate], Awaitable[bool]],
+) -> None:
+    """Let `write` put on the requester's card how the request stands, until that is what is saved.
+
+    Every decision commits before its card is written. Each writer checks the request again after
+    writing and corrects its own late update. Writers cannot keep one another running. Stop after
+    ten writes and log any remaining mismatch. This helper releases its database connection before
+    calling `write`. A failed write is not retried."""
+    shown: RequesterUpdate | None = None
+    for left in range(CARD_WRITES, -1, -1):
+        async with sessionmaker() as session:
+            request = await lookup_request(session, request_id=request_id)
+        if request is None:
+            return
+        update = requester_update(request, now=datetime.now(UTC))
+        if update == shown:
+            return
+        if not left:
+            log.info("github_request.card_keeps_changing", status=request.status)
+        elif not await write(update):
+            return
+        shown = update
 
 
 async def decline(

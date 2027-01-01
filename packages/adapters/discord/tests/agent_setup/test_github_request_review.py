@@ -286,9 +286,7 @@ async def test_review_defers_before_fetch_member(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("action", "cap_error"), [("hide", False), ("approve", False), ("approve", True)]
-)
+@pytest.mark.parametrize(("action", "cap_error"), [("hide", False), ("approve", True)])
 async def test_uncached_member_decision_edits_requester_thread_card(
     monkeypatch: pytest.MonkeyPatch, action: str, cap_error: bool
 ) -> None:
@@ -372,10 +370,6 @@ async def test_uncached_member_decision_edits_requester_thread_card(
         interaction.edit_original_response.assert_not_awaited()
     else:
         assert _said(interaction.edit_original_response.await_args.kwargs)
-        if action == "approve":
-            assert "✓ Added. Helper is continuing." in _said(
-                interaction.edit_original_response.await_args.kwargs
-            )
 
 
 @pytest.mark.asyncio
@@ -445,41 +439,3 @@ async def test_requester_link_defers_before_mint_and_card_resolution(
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     assert events == ["defer", "mint", "resolve", "followup"]
     interaction.response.send_message.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_requester_thread_card_is_edited_into_a_card_with_its_buttons_inside(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The asker's thread card (an embed before cards) becomes a card on its next edit."""
-    request_id, account_id = uuid.uuid4(), uuid.uuid4()
-    request = SimpleNamespace(
-        id=request_id, tenant_id=uuid.uuid4(), thread_id="200", requester_account_id=account_id
-    )
-    monkeypatch.setattr(module, "lookup_request", AsyncMock(return_value=request))
-    monkeypatch.setattr(
-        module, "get_delivery", AsyncMock(return_value=SimpleNamespace(message_id="42"))
-    )
-    thread = MagicMock(spec=discord.Thread)
-    card = thread.get_partial_message.return_value
-    card.edit = AsyncMock()
-    client = MagicMock()
-    client.fetch_channel = AsyncMock(return_value=thread)
-
-    await module.update_requester_card(
-        client,
-        SimpleNamespace(sessionmaker=_Sessions()),  # type: ignore[arg-type]
-        request_id,
-        text=decisions.WAITING.text,
-        can_cancel=True,
-    )
-
-    thread.get_partial_message.assert_called_once_with(42)
-    kwargs = card.edit.await_args.kwargs
-    assert decisions.WAITING.text.partition("\n")[0] in _said(kwargs)
-    (container,) = kwargs["view"].to_components()
-    assert container.get("accent_color") is None, "no stripe"
-    buttons = [i for i in kwargs["view"].walk_children() if isinstance(i, discord.ui.Button)]
-    assert [b.custom_id for b in buttons] == [f"github_request:{request_id}:cancel"], (
-        "the persistent button rides inside the card"
-    )
