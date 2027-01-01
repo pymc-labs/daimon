@@ -20,10 +20,12 @@ from daimon.core.contained_run import (
     ContainedClaim,
     ContainedGrant,
     ContainedRun,
+    KindRules,
     RunIdentity,
     authority,
     contained_tool_policy,
     definition_now,
+    kind_rules,
     parse_contained_claim,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -688,3 +690,11 @@ def test_grant_digest_includes_reads_and_oversize_refuses() -> None:
     oversized = ContainedGrant(grant.kind, frozenset({"x" * 65536}), frozenset(), (), (), ())
     with pytest.raises(ValueError, match="size limit"):
         oversized.digest(binding)
+
+
+def test_registered_kinds_have_the_default_rules_and_any_other_has_none() -> None:
+    assert {kind: kind_rules(kind) for kind in ("private_job", "watch_report", "nope")} == {
+        "private_job": KindRules(stand_in=True, continued=True),
+        "watch_report": KindRules(stand_in=True, continued=True),
+        "nope": None,
+    }
