@@ -16,7 +16,12 @@ from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory, ensure_database_migrated
+from daimon.core.db import (
+    DatabaseRole,
+    build_engine,
+    build_session_factory,
+    ensure_database_migrated,
+)
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
@@ -76,14 +81,34 @@ async def build_runtime(
     """
     if settings.teams is None:
         raise ValueError("Teams runtime requires configured Teams settings")
-    make_engine = make_engine or build_engine
-    engine = make_engine(
-        str(settings.database.url),
+
+    def open_engine(*, pool_size: int, max_overflow: int, role: DatabaseRole) -> AsyncEngine:
+        url, pool_timeout = str(settings.database.url), settings.database.pool_timeout
+        timeouts = settings.database.apply_role_timeouts
+        if make_engine is not None:
+            return make_engine(
+                url,
+                pool_size=pool_size,
+                max_overflow=max_overflow,
+                pool_timeout=pool_timeout,
+                role=role,
+                apply_role_timeouts=timeouts,
+            )
+        # By name: the scan for processes that must check the migration before they serve
+        # finds this one by its call to `build_engine`.
+        return build_engine(
+            url,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
+            role=role,
+            apply_role_timeouts=timeouts,
+        )
+
+    engine = open_engine(
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
-        pool_timeout=settings.database.pool_timeout,
         role="app",
-        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     sessionmaker = build_session_factory(
         engine,
@@ -95,14 +120,7 @@ async def build_runtime(
     resolver_cache = new_resolver_cache()
     billing_config = load_billing_config()
     owner_key = randbits(63)
-    lock_engine = make_engine(
-        str(settings.database.url),
-        pool_size=1,
-        max_overflow=3,
-        pool_timeout=settings.database.pool_timeout,
-        role="advisory_lock",
-        apply_role_timeouts=settings.database.apply_role_timeouts,
-    )
+    lock_engine = open_engine(pool_size=1, max_overflow=3, role="advisory_lock")
     async with AsyncExitStack() as stack:
         stack.push_async_callback(engine.dispose)
         stack.push_async_callback(lock_engine.dispose)
