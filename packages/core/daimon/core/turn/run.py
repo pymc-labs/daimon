@@ -15,7 +15,7 @@ import contextlib
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, TypedDict, cast
 
@@ -127,11 +127,14 @@ from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
+    decide_next_input,
+    decide_who_may,
     is_direct_mention_admission,
     reauthorize,
     reauthorize_in_room,
     refresh_approval_gate,
     require_current_spend,
+    require_prepared_settings,
 )
 from daimon.core.turn.agent_notices import (
     GITHUB_KEY_RESTART_NOTICE,
@@ -178,7 +181,11 @@ from daimon.core.turn.driver import (
     run_turn,
     unattended_sends,
 )
-from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.errors import (
+    AdmissionDenied,
+    SessionBusyError,
+    is_decided,
+)
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.io import TurnIO, turn_io
 from daimon.core.turn.lifecycle import (
@@ -193,9 +200,12 @@ from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_perm
 from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
+    LastCheck,
     OutputAuthorization,
+    ask_until_decided,
     audience_output_check,
     output_authorization,
+    withholds_answer,
 )
 from daimon.core.turn.persistence import BindingSuperseded, LeaseWait, TurnPersistence
 from daimon.core.turn.posture import (
@@ -543,6 +553,9 @@ class RunOutcome:
     not -- and `user_prefix` / `system_blocks` are what the replacement was
     actually told, not what the overtaken bind had decided. `loss_told`: the
     replacement was sent that framing (or an earlier turn's, when adopted).
+
+    `refusal` is what withheld the finished answer: the last check before it leaves did not
+    pass. `state` then holds no content and `outputs` is None, so no reader can deliver any.
     """
 
     state: TurnState
@@ -554,6 +567,7 @@ class RunOutcome:
     # Where this turn's output files live; None when its provider has none to
     # deliver or the turn never reached a provider.
     outputs: OutputRuntime | None = None
+    refusal: Exception | None = None
 
     @property
     def termination(self) -> TerminationReason:
@@ -584,6 +598,21 @@ class _DeferredFailureLifecycle:
     inner: TurnLifecycle
     _held: tuple[TurnState, Exception] | None = None
     authorize_final: Callable[[], Awaitable[None]] | None = None
+    last_check: LastCheck = field(default_factory=LastCheck)
+    #: What withheld the turn's answer: the one decision `outcome` and the caller read.
+    refusal: Exception | None = None
+
+    def outcome(self, state: TurnState) -> TurnState:
+        """`state` as the turn's caller may have it: without the answer that was withheld."""
+        if self.refusal is None:
+            return state
+        return replace(
+            state,
+            content=[],
+            termination=state.termination
+            if state.error is not None
+            else termination_reason(self.refusal),
+        )
 
     async def on_acknowledgment(self, phase: Acknowledgment) -> None:
         await acknowledge(self.inner, phase)
@@ -596,20 +625,17 @@ class _DeferredFailureLifecycle:
             return
         await self.inner.on_render(state)
 
-    async def _may_finish(self) -> bool:
+    async def _may_finish(self, *, failed: bool) -> bool:
         if self.authorize_final is None:
             return True
-        for delay in (1, 2, None):
-            try:
-                await self.authorize_final()
-                return True
-            except Exception as err:
-                if not isinstance(err, AdmissionDenied) and delay is not None:
-                    await asyncio.sleep(delay)
-                    continue
-                await self._output_refused(err)
-                break
-        return False
+        try:
+            await ask_until_decided(self.authorize_final)
+        except Exception as err:
+            if withholds_answer(asking=self.last_check.asking, failed=failed):
+                self.refusal = err
+            await self._output_refused(err)
+            return False
+        return True
 
     async def _output_refused(self, err: Exception) -> None:
         log.warning("turn.final_output_refused", error_type=type(err).__name__)
@@ -618,7 +644,7 @@ class _DeferredFailureLifecycle:
             await cast(Callable[[], Awaitable[None]], cleanup)()
 
     async def on_terminal_success(self, state: TurnState) -> None:
-        if await self._may_finish():
+        if await self._may_finish(failed=False):
             try:
                 await self.inner.on_terminal_success(state)
             except Exception as err:
@@ -661,7 +687,7 @@ class _DeferredFailureLifecycle:
         self._held = None
         if termination is not None:
             state = replace(state, termination=termination)
-        if await self._may_finish():
+        if await self._may_finish(failed=True):
             try:
                 await self.inner.on_terminal_failure(state, err)
             except Exception as delivery_error:
@@ -955,7 +981,11 @@ def _install_audience_gate(
     install = getattr(lifecycle, "set_audience_latch", None)
     if install is not None:
         cast(Callable[[OutputAuthorization], None], install)(latch)
-    return OutputAuthorization(both)
+    # Each of the two keeps its own refusals; a watch's asks an undecided one again.
+    return OutputAuthorization(
+        both,
+        asks_again_when_undecided=prior is not None and prior.asks_again_when_undecided,
+    )
 
 
 def _with_prefix(prefix: str, message: str) -> str:
@@ -2549,10 +2579,14 @@ async def run_prepared_turn_impl(
             ),
         )
 
-    async def authorize_watch(admission: Admission, session_id: str) -> None:
+    async def authorize_watch(
+        admission: Admission, session_id: str, *, last_check: LastCheck | None = None
+    ) -> None:
         assert watch_row is not None
         from daimon.core.continuity.watch_turn import require_watch_send
 
+        check = last_check or LastCheck()
+        check.asking = "turn"
         await require_watch_send(
             deps.sessionmaker,
             watch_row,
@@ -2562,7 +2596,13 @@ async def run_prepared_turn_impl(
             platform=platform,
             thread_id=thread_id,
         )
-        await decide_before_send(deps, admission, attended=not unattended)()
+        check.asking = "access"
+        who = await decide_who_may(deps, admission)
+        check.asking = "session"
+        current = await decide_next_input(deps, who)
+        check.asking = "session"
+        require_prepared_settings(admission, current, attended=not unattended)
+        check.asking = "money"
         await require_current_spend(
             deps,
             tenant_id=watch_row.tenant_id,
@@ -2576,6 +2616,7 @@ async def run_prepared_turn_impl(
             else admission.request.principal_platform,
         )
         if before_send is not None:
+            check.asking = "access"
             await before_send()
 
     rules_for = (
@@ -3746,17 +3787,24 @@ async def run_prepared_turn_impl(
                 now=now,
             )
 
+        last_check = LastCheck()
+
         async def check_watch_delivery() -> None:
             assert watch_row is not None
             try:
-                await authorize_watch(prepared.admission, ma_session_id)
+                await authorize_watch(prepared.admission, ma_session_id, last_check=last_check)
             except asyncio.CancelledError:
                 raise
-            except AdmissionDenied:
-                cancel.set()
+            except AdmissionDenied as refusal:
+                if is_decided(refusal):
+                    cancel.set()
                 raise
 
-        delivery = OutputAuthorization(check_watch_delivery) if watch_row is not None else None
+        delivery = (
+            OutputAuthorization(check_watch_delivery, asks_again_when_undecided=True)
+            if watch_row is not None
+            else None
+        )
         # Gate A: every turn in a room checks the room's audience before each post and edit.
         audience_guard = _install_audience_gate(
             deps,
@@ -3773,7 +3821,9 @@ async def run_prepared_turn_impl(
             if install is not None:
                 cast(Callable[[OutputAuthorization], None], install)(delivery)
         first_attempt = _DeferredFailureLifecycle(
-            inner=lifecycle, authorize_final=delivery.check if delivery is not None else None
+            inner=lifecycle,
+            authorize_final=delivery.check if delivery is not None else None,
+            last_check=last_check,
         )
         superseded: BindingSuperseded | None = None
         try:
@@ -3862,12 +3912,16 @@ async def run_prepared_turn_impl(
             if superseded is not None:
                 raise superseded
             await first_attempt.flush_held_failure()
+            refusal = first_attempt.refusal
+            if isinstance(refusal, AdmissionDenied):
+                cancel.set()
             return RunOutcome(
-                state=state,
+                state=first_attempt.outcome(state),
                 ma_session_id=ma_session_id,
                 mapping_id=mapping_id,
                 recovered=False,
                 continuity=prepared.continuity,
+                refusal=refusal,
             )
 
         # A cancel already signalled by the time we'd start recovery
@@ -4318,7 +4372,9 @@ async def run_prepared_turn_impl(
         )
     return replace(
         outcome,
-        outputs=turn_output_runtime(
+        outputs=None
+        if outcome.refusal is not None
+        else turn_output_runtime(
             deps, active_admission, active_session_id_cell[0], prepared, tenant_id=tenant_id
         ),
     )

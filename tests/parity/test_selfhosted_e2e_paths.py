@@ -40,7 +40,7 @@ from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import McpIdentitySettings, Settings, WebSettings
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -58,6 +58,7 @@ from daimon.core.stores import (
     web_people,
     web_sessions,
 )
+from daimon.core.stores.access_policy import configured_providers, set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
@@ -66,7 +67,7 @@ from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.core.workflows.runs import start_run
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_platform_principal, mark_principal_foreign
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.watch_fixtures import add_firing
 from daimon.testing.workflows import make_world
@@ -91,6 +92,7 @@ from .selfhosted_e2e import (
     MODEL,
     PERSON,
     PROMPT,
+    SETTLED,
     WORKSPACE,
     CallNext,
     cost,
@@ -621,7 +623,7 @@ class SelfHostedDiscord(DiscordDriver):
             add_firing(db, fired.idempotency_key, watch, [{"body": event}])
         return await self.poll_watch_reports()
 
-    async def poll_watch_reports(self) -> str:
+    async def poll_watch_reports(self, *, member_left: bool = False) -> str:
         e2e = self.e2e
         runtime = self._make_runtime(e2e.sessionmaker, MARouter())
         runtime.settings.mcp_identity = McpIdentitySettings()
@@ -631,6 +633,11 @@ class SelfHostedDiscord(DiscordDriver):
         member = MagicMock(bot=False, create_dm=AsyncMock(return_value=dm))
         guild = MagicMock(get_member=MagicMock(return_value=member))
         guild.fetch_member = AsyncMock(return_value=member)
+        if member_left:
+            bot.membership_resolver = FixtureMembershipResolver()  # type: ignore[assignment]
+            gone = MagicMock(status=404, reason="Not Found")
+            unknown = discord.NotFound(gone, {"code": 10007, "message": "Unknown Member"})
+            guild.fetch_member = AsyncMock(side_effect=unknown)
         bot.get_guild = MagicMock(return_value=guild)  # pyright: ignore[reportAttributeAccessIssue]
         await poll_watch_reports_once(
             e2e.sessionmaker,
@@ -705,6 +712,125 @@ async def test_a_report_due_while_the_harness_is_away_is_sent_once_it_is_back(
     await due_again(discord_e2e)
     assert "The deploy finished" in await discord.poll_watch_reports()
     assert await bindings(discord_e2e) == kept, "each try runs on the same session"
+
+
+async def busy(request: Request, call_next: CallNext) -> Response:
+    return JSONResponse({"detail": "busy"}, 429, headers={"Retry-After": "0"})
+
+
+async def report_wake(e2e: E2E) -> tuple[str, str | None]:
+    async with e2e.sessionmaker() as db:
+        found = await db.execute(
+            text("SELECT status, skip_reason FROM task_continuations WHERE reason = 'watch_report'")
+        )
+    [(status, reason)] = found.all()
+    return status, reason
+
+
+@pytest.mark.parametrize("member_left", [False, True])
+async def test_a_report_a_busy_harness_never_took_runs_once_at_its_next_offer(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch, member_left: bool
+) -> None:
+    """Unless its owner left the server meanwhile: then that offer refuses it."""
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    await discord_e2e.start_harness()
+    discord = SelfHostedDiscord(e2e=discord_e2e)
+    discord_e2e.pi.script(replying("I will watch the deploy"))
+    await discord.mention("Watch it")
+    spent = len(await discord_e2e.ledger())
+    discord_e2e.pi.script(replying("The deploy finished"))
+    discord_e2e.gateway.script(
+        [say("The deploy finished", usage=Usage(input_tokens=200, output_tokens=40))]
+    )
+    discord_e2e.fault = busy
+    assert await discord.watch_reports_by_dm(monkeypatch, "deploy finished") == ""
+    assert await report_wake(discord_e2e) == ("pending", None)
+    assert len(await discord_e2e.ledger()) == spent, "nothing ran"
+
+    await due_again(discord_e2e)
+    sent = await discord.poll_watch_reports(member_left=member_left)
+    assert await discord.poll_watch_reports() == "", "and never again"
+
+    assert sent.count("The deploy finished") == (0 if member_left else 1), sent
+    assert await report_wake(discord_e2e) == (
+        ("skipped", "admission_denied:invoker_not_allowed") if member_left else ("delivered", None)
+    )
+    charged = [-row.delta_usd for row in (await discord_e2e.ledger())][spent:]
+    assert charged == ([] if member_left else [cost(200, 40) * MARKUP]), charged
+
+
+async def test_a_report_whose_self_hosted_turn_failed_ends_as_that_though_its_owner_left(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed turn has no answer to withhold: who may have the next one is asked then, as
+    `test_a_dm_report_whose_turn_failed_ends_as_that_and_the_next_one_is_refused` shows."""
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    await discord_e2e.start_harness()
+    discord = SelfHostedDiscord(e2e=discord_e2e)
+    discord_e2e.pi.script(replying("I will watch the deploy"))
+    await discord.mention("Watch it")
+    failed = {"role": "assistant", "content": [], "stopReason": "error"}
+    discord_e2e.pi.script([PROMPT, {"emit": {"type": "message_end", "message": failed}}, SETTLED])
+
+    async def left(request: Request, call_next: CallNext) -> Response:
+        if request.method == "POST" and request.url.path == "/v0/turns":
+            async with discord_e2e.sessionmaker.begin() as db:
+                await mark_principal_foreign(db, account_id=discord_e2e.account_id)
+        return await call_next(request)
+
+    discord_e2e.fault = left
+    assert await discord.watch_reports_by_dm(monkeypatch, "deploy finished") == ""
+    assert await report_wake(discord_e2e) == ("skipped", "dispatch_failed")
+
+
+@pytest.mark.parametrize(
+    ("changes", "copies", "end"),
+    [
+        (("provider_removed",), 1, ("delivered", None)),
+        (("provider_removed", "room_sealed"), 0, ("cancelled", "watch_revoked")),
+        (("owner_is_a_guest",), 0, ("skipped", "admission_denied:client_requester")),
+    ],
+    ids=["provider_removed", "and_its_room_sealed", "owner_is_a_guest"],
+)
+async def test_a_self_hosted_report_stays_back_only_for_who_may_read_it(
+    discord_e2e: E2E,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: tuple[str, ...],
+    copies: int,
+    end: tuple[str, str | None],
+) -> None:
+    """The harness answers, and something changes before the answer leaves. Which provider may
+    serve the next turn says nothing of who may read this one, nor hides what does."""
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    await discord_e2e.start_harness()
+    discord = SelfHostedDiscord(e2e=discord_e2e)
+    discord_e2e.pi.script(replying("I will watch the deploy"))
+    await discord.mention("Watch it")
+    discord_e2e.pi.script(replying("The deploy finished"))
+
+    async def changed(request: Request, call_next: CallNext) -> Response:
+        answer = await call_next(request)
+        if request.method == "POST" and request.url.path == "/v0/turns":
+            async with discord_e2e.sessionmaker.begin() as db:
+                if "provider_removed" in changes:
+                    await db.execute(text("DELETE FROM selfhosted_setups"))
+                if "room_sealed" in changes:
+                    policy = TenantAccessPolicy(sealed_channel_ids=(ROOM,))
+                    await set_access_policy(db, tenant_id=discord_e2e.tenant_id, policy=policy)
+                if "owner_is_a_guest" in changes:
+                    await mark_principal_foreign(db, account_id=discord_e2e.account_id)
+        return answer
+
+    discord_e2e.fault = changed
+    sent = await discord.watch_reports_by_dm(monkeypatch, "deploy finished")
+
+    async with discord_e2e.sessionmaker() as db:
+        left = await configured_providers(db, tenant_id=discord_e2e.tenant_id)
+    assert ("selfhosted" in left) is ("provider_removed" not in changes)
+    assert len(discord_e2e.pi.records("start")) == 2, "the report's turn ran"
+    assert (sent.count("The deploy finished"), await report_wake(discord_e2e)) == (copies, end), (
+        sent
+    )
 
 
 async def test_a_watch_reports_a_self_hosted_reply_in_its_owners_dm(

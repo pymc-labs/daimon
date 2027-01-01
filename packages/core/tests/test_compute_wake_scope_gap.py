@@ -40,6 +40,8 @@ from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_active_origin
+from daimon.core.turn.run import RunOutcome
+from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_origin import current_origin_id
 from daimon.testing.compute import FakeComputeProvider
@@ -167,11 +169,11 @@ async def test_a_wake_in_a_dm_or_plain_channel_reads_nothing_today(
             seen["run"] = "allowed"
         except StoreError as refusal:
             seen["run"] = str(refusal)
-        return SimpleNamespace(
-            state=SimpleNamespace(error=None, termination=TerminationReason.COMPLETED, content=[]),
+        return RunOutcome(
+            state=TurnState(termination=TerminationReason.COMPLETED),
             ma_session_id="sesn_wake",
             mapping_id=None,
-            outputs=(),
+            recovered=False,
         )
 
     admission = admission_for(tenant, account.id, "ag_target")

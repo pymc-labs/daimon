@@ -41,6 +41,7 @@ from daimon.core.stores.task_continuations import list_due_watch_report_rows
 from daimon.core.stores.watches import watch_seed
 from daimon.core.turn.errors import (
     AdmissionDenied,
+    OutputRefused,
     SessionBusyError,
     SessionPreparationFailed,
     TurnNotStarted,
@@ -141,6 +142,17 @@ async def dispatch_watch_report(
             skip_reason = f"not_started:{exc.result}"
         except SessionPreparationFailed:
             skip_reason = "blocked_preparation_failed"
+        except OutputRefused as exc:
+            # The turn ran and is paid for: never offered again, whatever refused its answer.
+            if exc.decided:
+                refusal = exc.refusal
+                skip_reason = "admission_denied:" + (
+                    refusal.reason
+                    if isinstance(refusal, AdmissionDenied)
+                    else "invoker_not_allowed"
+                )
+            else:
+                skip_reason, error_class = "final_check_failed", type(exc.refusal).__name__
         except AdmissionDenied as exc:
             if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                 return

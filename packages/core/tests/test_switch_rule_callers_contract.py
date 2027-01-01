@@ -888,11 +888,14 @@ _ADDED_RULES = {
     (CORE + "turn/admission.py", "_tightened_hold"): ProviderRule(
         "unrelated", "raises", "current DM source hold", dynamic_reasons="client_requester"
     ),
-    (CORE + "turn/admission.py", "_decide_again"): ProviderRule(
-        "runtime",
+    (CORE + "turn/admission.py", "decide_who_may"): ProviderRule(
+        "unrelated",
         "raises",
-        "current policy, membership, and backend revision",
+        "current policy, membership, and source room",
         dynamic_reasons="membership_unavailable or invoker_not_allowed",
+    ),
+    (CORE + "turn/admission.py", "decide_next_input"): ProviderRule(
+        "runtime", "raises", "current backend revision and configured providers"
     ),
     (CORE + "turn/admission.py", "require_current_spend"): ProviderRule(
         "unrelated",
@@ -1163,6 +1166,10 @@ _EXTRA_RULES = {
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.still_due",
+    ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "open_report_thread",
     ): ProviderRule("runtime", "raises", "current watch owner, delivery, or turn state"),
     (
@@ -1379,7 +1386,11 @@ _SITE_COUNTS = {
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_open",
-    ): (2, 0),
+    ): (1, 0),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.still_due",
+    ): (1, 0),
     ("packages/adapters/discord/daimon/adapters/discord/watch_delivery.py", "open_report_thread"): (
         5,
         0,
@@ -1454,7 +1465,8 @@ _SITE_COUNTS = {
     ("packages/core/daimon/core/turn/admission.py", "turn_start_hold"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_require_backend_origin"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "_tightened_hold"): (1, 1),
-    ("packages/core/daimon/core/turn/admission.py", "_decide_again"): (4, 1),
+    ("packages/core/daimon/core/turn/admission.py", "decide_who_may"): (3, 1),
+    ("packages/core/daimon/core/turn/admission.py", "decide_next_input"): (1, 0),
     ("packages/core/daimon/core/turn/admission.py", "require_current_spend"): (2, 1),
     ("packages/core/daimon/core/turn/admission.py", "require_run_agent"): (2, 0),
     ("packages/core/daimon/core/turn/admission.py", "require_tool_limits_hold"): (1, 0),

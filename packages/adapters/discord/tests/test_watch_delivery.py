@@ -4,7 +4,7 @@ one thread per fire, and never picked up by the thread wake path."""
 from __future__ import annotations
 
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -25,7 +25,7 @@ from daimon.core.stores import watches
 from daimon.core.stores.domain import TaskContinuationRow, WatchDelivery, WatchFiringRow, WatchRow
 from daimon.core.stores.task_continuations import get_continuation, list_due_watch_report_rows
 from daimon.core.stores.thread_sessions import get_live_thread_session, mark_dead
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, OutputRefused
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -118,7 +118,8 @@ def dm_store(monkeypatch):
         created_at=NOW,
     )
 
-    async def pause(db, watch_id, *, reason="owner_paused"):
+    async def pause(db, watch_id, *, reason="owner_paused", at_revision=None):
+        assert (watch_id, at_revision) == (watch.id, 1), "the firing's watch and revision"
         state.paused.append(reason)
 
     monkeypatch.setattr(watch_delivery, "get_firing", AsyncMock(return_value=firing))
@@ -240,24 +241,77 @@ async def test_agent_grant_leaving_the_owner_out_runs_no_turn_and_pauses_the_wat
 
 
 @pytest.mark.parametrize(
-    ("answers", "reason", "turns", "chunks"),
+    ("answers", "ends", "turns", "chunks"),
     [
-        ([None], "membership_unavailable", 0, 0),
-        ([True, None], "invoker_not_allowed", 1, 0),
-        ([True, True, None], "invoker_not_allowed", 1, 1),
+        ([None], AdmissionDenied, 0, 0),
+        ([True, None, None, None], OutputRefused, 1, 0),
+        ([True, True, None, None, None], OutputRefused, 1, 1),
+        ([True, None, True, None, None, True], None, 1, 2),
     ],
 )
-async def test_failed_role_lookup_only_retries_before_the_turn(
-    dm_store, answers, reason, turns, chunks
+async def test_a_failed_role_lookup_is_asked_again_once_the_turn_ran(
+    dm_store, monkeypatch, answers, ends, turns, chunks
 ):
+    """Before the turn the report goes back to wait. After it the lookup is asked three times,
+    then the rest is withheld as undecided: never as a refusal of the owner."""
     dm_store.admits.side_effect = answers
-    ports, dm = _ports(text="word " * 1200)
-    with pytest.raises(AdmissionDenied) as refused:
-        await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
-    assert refused.value.reason == reason
+    ports, dm = _ports(text="word " * 700)
+    raised = None
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        try:
+            await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+        except (AdmissionDenied, OutputRefused) as error:
+            raised = error
+    assert (None if raised is None else type(raised)) is ends
+    if isinstance(raised, OutputRefused):
+        assert not raised.decided
+        raised = raised.refusal
+    assert raised is None or raised.reason == "membership_unavailable"
+    assert dm_store.admits.await_count == len(answers)
     assert ports["run_turn"].await_count == turns
     assert dm.send.await_count == chunks
     assert not dm_store.paused
+
+
+_DOWN = discord.DiscordServerError(MagicMock(status=503, reason="down"), "down")
+
+
+@pytest.mark.parametrize(
+    ("present", "opens", "reads", "chunks", "fails"),
+    [
+        ([True, _DOWN, True, True], [None], 4, 2, False),
+        ([True, _DOWN, _DOWN, _DOWN], [], 4, 0, True),
+        ([True, True, _DOWN, True], [None], 4, 2, False),
+        ([True, True, _DOWN, _DOWN, _DOWN], [None], 5, 1, True),
+        ([True, True, True, True], [_DOWN, None], 4, 2, False),
+        ([True, True, True, True], [_DOWN, _DOWN, _DOWN], 4, 0, True),
+    ],
+    ids=["after_turn", "after_turn_down", "between", "between_down", "opening", "opening_down"],
+)
+async def test_a_failed_member_fetch_is_asked_again_once_the_turn_ran(
+    dm_store, monkeypatch, present, opens, reads, chunks, fails
+):
+    ports, dm = _ports(text="word " * 700)
+    ports["member_present"] = AsyncMock(side_effect=present)
+    ports["open_dm"] = AsyncMock(side_effect=[dm if error is None else error for error in opens])
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
+        with pytest.raises(discord.DiscordServerError) if fails else nullcontext():
+            await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert ports["member_present"].await_count == reads
+    assert ports["open_dm"].await_count == len(opens)
+    assert ports["run_turn"].await_count == 1
+    assert dm.send.await_count == chunks
+    assert not dm_store.paused
+
+
+async def test_a_send_that_failed_is_never_sent_again(dm_store):
+    ports, dm = _ports()
+    dm.send.side_effect = _DOWN
+    with pytest.raises(discord.DiscordServerError):
+        await deliver_dm_report(_Sessions(), _row(dm_store.watch), **ports)
+    assert dm.send.await_count == 1
 
 
 async def test_dm_disabled_runs_no_turn_and_pauses_the_watch(dm_store):

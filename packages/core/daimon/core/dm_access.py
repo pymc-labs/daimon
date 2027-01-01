@@ -22,7 +22,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authorize, build_agent_ref
-from daimon.core.channel_audience import channel_has_outsiders, requester_standing
+from daimon.core.channel_audience import ChannelAudience, channel_has_outsiders, requester_standing
 from daimon.core.config import Settings, env_admits
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_agents_by_tenants
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
@@ -569,6 +569,37 @@ async def private_chat_refusal(
     return None if permitted else "delivery_dm_grant"
 
 
+async def private_turn_hold(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    user_id: str,
+    source_channel_id: str | None,
+    report_shadow: bool = True,
+    now: datetime | None = None,
+) -> Literal["client_requester"] | ChannelAudience | None:
+    """What refuses a private turn: its requester is foreign, or its source is shared, by room
+    facts judged fresh at `now` (None: the current time). Those facts are returned: one whose
+    facts are not `known` is refused without anyone having found it shared."""
+    principal = await find_platform_principal(
+        session, tenant_id=tenant_id, platform=platform, external_id=user_id
+    )
+    if principal is not None and principal.foreign_home_id is not None:
+        return "client_requester"
+    if source_channel_id is None:
+        return None
+    facts = await channel_has_outsiders(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=source_channel_id,
+        now=now,
+        report_shadow=report_shadow,
+    )
+    return facts if facts.contained else None
+
+
 async def private_turn_hold_refusal(
     session: AsyncSession,
     *,
@@ -579,28 +610,17 @@ async def private_turn_hold_refusal(
     report_shadow: bool = True,
     now: datetime | None = None,
 ) -> Literal["client_requester", "dm_source_shared"] | None:
-    """Refuse a private turn when its requester is foreign or its source is shared, by room
-    facts judged fresh at `now` (None: the current time)."""
-    principal = await find_platform_principal(
-        session, tenant_id=tenant_id, platform=platform, external_id=user_id
+    """`private_turn_hold` as the reason a caller tells."""
+    hold = await private_turn_hold(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        user_id=user_id,
+        source_channel_id=source_channel_id,
+        report_shadow=report_shadow,
+        now=now,
     )
-    if principal is not None and principal.foreign_home_id is not None:
-        return "client_requester"
-    if (
-        source_channel_id is not None
-        and (
-            await channel_has_outsiders(
-                session,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=source_channel_id,
-                now=now,
-                report_shadow=report_shadow,
-            )
-        ).contained
-    ):
-        return "dm_source_shared"
-    return None
+    return "dm_source_shared" if isinstance(hold, ChannelAudience) else hold
 
 
 async def permits_dm(

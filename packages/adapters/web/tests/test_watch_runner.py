@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,23 +16,47 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from anthropic.types.beta.sessions import BetaManagedAgentsAgentToolUseEvent
 from daimon.adapters.web.watch_runner import WebWatchRunner
+from daimon.core._models import TaskContinuation, Watch, WatchFiring
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections.agent_use import own_turn
 from daimon.core.connections.manage import go_on
 from daimon.core.continuity.wakes import poll_wakes_once
+from daimon.core.continuity.watch_reports import dispatch_watch_report
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import web_chat as chat_store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import TaskContinuationRow, WebRefusalCard, WebThreadRow
+from daimon.core.stores.domain import (
+    TaskContinuationRow,
+    WebMessageBlocks,
+    WebMessageRow,
+    WebRefusalCard,
+    WebThreadRow,
+)
+from daimon.core.stores.task_continuations import get_continuation
+from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.turn_origins import list_active_origins
+from daimon.core.stores.watches import get_firing, set_watch_control
 from daimon.core.turn.errors import SessionBusyError, TurnNotStarted
 from daimon.core.turn.state import TurnState
-from daimon.core.web_identity import place_of, thread_key
-from daimon.testing.turn_router import AGENT_TEXT, build_turn_router
+from daimon.core.web_identity import place_of, principal_of, thread_key
+from daimon.testing.builders import file_meta
+from daimon.testing.hang_limit import HANG_LIMIT_S, hang_limit
+from daimon.testing.turn_router import AGENT_TEXT, ENV_ID, build_turn_router, turn_events
+from daimon.testing.watch_fixtures import install_poll_ports
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    list_response,
+    sse_response,
+)
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import (
     AGENT_ID,
+    SESSION_ID,
     Workspace,
     build_turns,
     funded_workspace,
@@ -105,6 +131,253 @@ async def test_a_watch_turn_runs_unattended_with_its_evidence_as_the_cue(
         await runner.run(wake, SEED)
     assert (seen["watch_row"], seen["attended"], seen["request_text"]) == (wake, False, None)
     assert seen["user_message"].endswith(SEED), "the evidence arrives as given, wrapped"
+
+
+async def _due_report(
+    factory: async_sessionmaker[AsyncSession], ws: Workspace, thread: WebThreadRow
+) -> TaskContinuationRow:
+    """A watch made in `thread` that reports in a new chat, with one report due."""
+    now, key, chat = datetime.now(UTC), uuid.uuid4(), thread_key(thread.id)
+    async with factory.begin() as db:
+        await install_poll_ports(db)
+        await set_watch_control(db, scope="global", enabled=True)
+        watch = Watch(
+            tenant_id=ws.tenant_id,
+            owner_account_id=ws.person.account_id,
+            owner_external_id=str(ws.person.id),
+            platform="web",
+            parent_channel_id=place_of(ws.person.id),
+            thread_id=chat,
+            agent_id=thread.agent_id,
+            agent_name=thread.agent_name,
+            session_id=None,
+            delivery="new_thread",
+            instructions="Report changes.",
+            producer=f"poll:{uuid.uuid4()}",
+            page_id=uuid.uuid4(),
+            source="poll",
+            source_state={"tool": "read_thread", "arguments": {"thread_id": "other"}},
+            rule={"projection": ".rows", "kind": "change"},
+            expires_at=now + timedelta(days=1),
+        )
+        db.add(watch)
+        await db.flush()
+        db.add(
+            TaskContinuation(
+                tenant_id=ws.tenant_id,
+                attended=False,
+                platform="web",
+                parent_channel_id=place_of(ws.person.id),
+                thread_id=chat,
+                requester_account_id=ws.person.account_id,
+                requester_external_user_id=str(ws.person.id),
+                target_ma_agent_id=thread.agent_id,
+                target_name=thread.agent_name,
+                requested_work=None,
+                reason="watch_report",
+                idempotency_key=key,
+                available_at=now,
+            )
+        )
+        await db.flush()
+        db.add(
+            WatchFiring(
+                wake_key=key, watch_id=watch.id, revision=1, generation=0, events=[], omitted=0
+            )
+        )
+    async with factory() as db:
+        row = await get_continuation(db, idempotency_key=key)
+    assert row is not None
+    return row
+
+
+class _Lines(httpx.AsyncByteStream):
+    """An event stream that is written while it is read."""
+
+    def __init__(self, lines: Callable[[], AsyncIterator[bytes]]) -> None:
+        self.lines = lines
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.lines()
+
+
+class _Session:
+    """The provider's side of one session that holds one downloadable file, until it is
+    deleted: once a message arrives a turn uses a tool and answers, and `after_answer` runs
+    before the answer is read."""
+
+    def __init__(self, router: MARouter) -> None:
+        self.router = router
+        self.after_answer: Callable[[], Awaitable[None]] | None = None
+        self.files = ["file_a"]
+        self.did: list[str] = []
+        self.turns = 0
+        self.asked = asyncio.Event()
+        self.session = ma_session(
+            id=SESSION_ID,
+            agent_id=AGENT_ID,
+            environment_id=ENV_ID,
+            metadata={"daimon_chat_session_id": "web-chat-session"},
+        )
+        router.add_session(self.session)
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        method, path = request.method, request.url.path
+        if (method, path) == ("POST", "/v1/sessions"):
+            return httpx.Response(200, json=self.session.model_dump(mode="json"))
+        if path.endswith("/events/stream"):
+            self.turns += 1
+            return self._answer(self.turns)
+        if path.endswith("/events") and method == "POST":
+            self.asked.set()
+        if path == "/v1/files":
+            at = datetime.now(UTC)
+            return list_response(
+                [
+                    file_meta(id=id, created_at=at, filename="rows.csv", size_bytes=4).model_dump(
+                        mode="json"
+                    )
+                    for id in self.files
+                ]
+            )
+        if path.startswith("/v1/files/"):
+            file = path.split("/")[3]
+            if file not in self.files:
+                return httpx.Response(404, json={"error": {"type": "not_found_error"}})
+            if path.endswith("/content"):
+                self.did.append("download")
+                return httpx.Response(200, content=b"data")
+            if method == "DELETE":
+                self.did.append("delete")
+                self.files.remove(file)
+                return httpx.Response(200, json={"id": file, "type": "file_deleted"})
+        return self.router.dispatch(request)
+
+    def _answer(self, turn: int) -> httpx.Response:
+        tool = BetaManagedAgentsAgentToolUseEvent(
+            id=f"evt_tool_{turn}",
+            type="agent.tool_use",
+            name="web_search",
+            input={"query": "votes"},
+            processed_at=datetime.now(UTC),
+        ).model_dump(mode="json")
+        events = [tool, *turn_events(agent_text="secret rows", event_id_suffix=f"_{turn}")]
+
+        async def lines() -> AsyncIterator[bytes]:
+            async with hang_limit("the turn's message"):
+                await self.asked.wait()
+            self.asked.clear()
+            if self.after_answer is not None:
+                await self.after_answer()
+            yield sse_response(events).content
+
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_Lines(lines)
+        )
+
+
+async def _ask(
+    runner: WebWatchRunner,
+    factory: async_sessionmaker[AsyncSession],
+    ws: Workspace,
+    chat: uuid.UUID,
+    text: str,
+) -> WebMessageRow:
+    """The person's own message in the chat, and the reply it got."""
+    async with factory.begin() as db:
+        thread = await chat_store.get_thread(db, person_id=ws.person.id, thread_id=chat)
+        assert thread is not None
+        asked, _ = await chat_store.insert_user_message(
+            db,
+            tenant_id=ws.tenant_id,
+            thread_id=chat,
+            message_id=uuid.uuid4(),
+            content=text,
+            blocks=WebMessageBlocks(),
+        )
+        principal = await principal_of(db, ws.person, "member")
+    runner.turns.start(person=ws.person, principal=principal, thread=thread, message=asked)
+    await runner.turns.drain(HANG_LIMIT_S)
+    async with factory() as db:
+        return (await chat_store.list_messages(db, thread_id=chat))[-1]
+
+
+@pytest.mark.parametrize(
+    ("change", "said", "files", "status"),
+    [
+        ("none", "secret rows", ["rows.csv"], "done"),
+        ("role_needed", "", [], "stopped"),
+        # Deliberate: in a chat, money withholds the answer too (`test_watch_reports_out_of_money`).
+        ("budget_used_up", "", [], "stopped"),
+    ],
+)
+async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    said: str,
+    files: list[str],
+    status: str,
+) -> None:
+    """Access changes after the provider answered. The session's file waits for a later turn
+    of its person, and is collected once."""
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    ws = await funded_workspace(db_session_factory)
+    thread, _ = await new_thread(db_session_factory, ws)
+    row = await _due_report(db_session_factory, ws, thread)
+    provider = _Session(build_turn_router(str(ws.tenant_id)))
+    runner = WebWatchRunner(build_turns(db_session_factory, provider.router, tmp_path, provider))
+
+    async def changed() -> None:
+        async with db_session_factory.begin() as db:
+            if change == "role_needed":
+                policy = TenantAccessPolicy(invoker_role_ids=("9009",))
+                await set_access_policy(db, tenant_id=ws.tenant_id, policy=policy)
+            elif change == "budget_used_up":
+                await insert_entry(
+                    db,
+                    tenant_id=ws.tenant_id,
+                    delta_usd=Decimal("-1000"),
+                    reason="adjustment",
+                    idempotency_key=uuid.uuid4().hex,
+                )
+
+    provider.after_answer = changed
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.output_delivery._POLL_DELAYS_S", (0.0, 0.0, 0.0))
+        quick.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0.0)
+        await dispatch_watch_report(db_session_factory, row, run_report=runner.run_report)
+    async with db_session_factory() as db:
+        firing = await get_firing(db, row.idempotency_key)
+        assert firing is not None and firing.delivery_thread_id is not None
+        chat = uuid.UUID(firing.delivery_thread_id.removeprefix("web:"))
+        reply = (await chat_store.list_messages(db, thread_id=chat))[-1]
+    assert provider.turns == 1
+    assert (reply.content, [f.name for f in reply.blocks.files], reply.status) == (
+        said,
+        files,
+        status,
+    )
+    assert provider.did == (["download", "delete"] if files else [])
+    if change != "role_needed":
+        return
+
+    # Access is back and the person asks in the same chat, twice.
+    provider.after_answer = None
+    async with db_session_factory.begin() as db:
+        await set_access_policy(db, tenant_id=ws.tenant_id, policy=TenantAccessPolicy())
+    with monkeypatch.context() as quick:
+        quick.setattr("daimon.core.output_delivery._POLL_DELAYS_S", (0.0, 0.0, 0.0))
+        quick.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0.0)
+        later = [
+            await _ask(runner, db_session_factory, ws, chat, text) for text in ("and now?", "more?")
+        ]
+    assert [(m.content, [f.name for f in m.blocks.files], m.status) for m in later] == [
+        ("secret rows", ["rows.csv"], "done"),
+        ("secret rows", [], "done"),
+    ]
+    assert provider.did == ["download", "delete"], "collected once"
 
 
 async def test_a_new_chat_report_makes_one_chat_and_reuses_it_on_retry(

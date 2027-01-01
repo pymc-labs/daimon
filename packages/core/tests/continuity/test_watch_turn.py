@@ -802,6 +802,7 @@ async def test_dm_watch_turn_runs_under_watch_posture_not_routine_posture(
     run = AsyncMock(
         return_value=MagicMock(
             state=MagicMock(error=None, termination=TerminationReason.COMPLETED, content=[]),
+            refusal=None,
             ma_session_id="sess_dm",
         )
     )

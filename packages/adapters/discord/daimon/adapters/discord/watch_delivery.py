@@ -36,7 +36,7 @@ from daimon.core.message_split import split_fenced
 from daimon.core.notice_facts import small_line
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, dm_enabled
-from daimon.core.stores.domain import TaskContinuationRow, WatchRow
+from daimon.core.stores.domain import TaskContinuationRow, WatchFiringRow, WatchRow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.watches import (
     get_firing,
@@ -46,7 +46,8 @@ from daimon.core.stores.watches import (
     watch_seed,
 )
 from daimon.core.turn.agent_notices import dm_report_notice
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, OutputRefused, is_decided
+from daimon.core.turn.output import ask_until_decided
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -70,20 +71,20 @@ DmPolicyLookup = Callable[[uuid.UUID], DirectMessagePolicy]
 
 async def _watch_of(
     sessionmaker: async_sessionmaker[AsyncSession], row: TaskContinuationRow
-) -> WatchRow:
+) -> tuple[WatchRow, WatchFiringRow]:
     async with sessionmaker() as db:
         firing = await get_firing(db, row.idempotency_key)
         watch = None if firing is None else await get_watch(db, firing.watch_id)
-    if watch is None or watch.owner_external_id != row.requester_external_user_id:
+    if firing is None or watch is None or watch.owner_external_id != row.requester_external_user_id:
         raise AdmissionDenied(reason="invoker_not_allowed")
-    return watch
+    return watch, firing
 
 
 async def _refuse_watch_dm_access(
-    sessionmaker: async_sessionmaker[AsyncSession], watch: WatchRow, reason: str
+    sessionmaker: async_sessionmaker[AsyncSession], firing: WatchFiringRow, reason: str
 ) -> AdmissionDenied:
     async with sessionmaker.begin() as db:
-        await pause_watch(db, watch.id, reason=reason)
+        await pause_watch(db, firing.watch_id, reason=reason, at_revision=firing.revision)
     return AdmissionDenied(reason="invoker_not_allowed")
 
 
@@ -101,14 +102,15 @@ async def deliver_dm_report(
     """Run the DM turn and send its text to the owner in chunks; how many chunks were sent.
 
     The report opens with a small line naming the watch and its server (`server_of`).
-    Raises `AdmissionDenied` when the report may not start or stops partway.
+    Raises `AdmissionDenied` when the report may not start or stops partway, and
+    `OutputRefused` when the turn ran and nobody could tell whether its answer may leave.
     """
-    watch = await _watch_of(sessionmaker, row)
+    watch, firing = await _watch_of(sessionmaker, row)
     if watch.delivery != "dm":
         raise AdmissionDenied(reason="invoker_not_allowed")
     owner = watch.owner_external_id
 
-    async def guild_id(*, before_turn: bool) -> int:
+    async def guild_id() -> int:
         async with sessionmaker() as db:
             tenant = await get_tenant(db, watch.tenant_id)
             enabled = await dm_enabled(db, tenant_id=watch.tenant_id)
@@ -116,7 +118,7 @@ async def deliver_dm_report(
             raise AdmissionDenied(reason="invoker_not_allowed")
         if not enabled:
             raise await _refuse_watch_dm_access(
-                sessionmaker, watch, "Watch paused: Daimon DMs are off here."
+                sessionmaker, firing, "Watch paused: Daimon DMs are off here."
             )
         granted = await sender_admission(
             sessionmaker,
@@ -128,21 +130,25 @@ async def deliver_dm_report(
             ),
         )
         if granted is None:
-            # Only the check before the turn can put this report back on the queue.
-            reason = (
-                "membership_unavailable"
-                if before_turn and membership_resolver is not None
-                else "invoker_not_allowed"
+            raise AdmissionDenied(
+                reason="invoker_not_allowed"
+                if membership_resolver is None
+                else "membership_unavailable"
             )
-            raise AdmissionDenied(reason=reason)
         if not (dm_policy(watch.tenant_id).allows(owner) and granted):
             raise await _refuse_watch_dm_access(
-                sessionmaker, watch, "Watch paused: you can no longer get DMs from Daimon here."
+                sessionmaker, firing, "Watch paused: you can no longer get DMs from Daimon here."
             )
         return int(tenant.external_id)
 
-    async def still_open(*, before_turn: bool = False) -> int:
-        guild = await guild_id(before_turn=before_turn)
+    async def still_due() -> None:
+        """The watch still runs this firing: its owner has not paused or changed it since."""
+        async with sessionmaker() as db:
+            if await watch_seed(db, row, now=datetime.now(UTC)) is None:
+                raise AdmissionDenied(reason="runs_elsewhere")
+
+    async def still_open() -> int:
+        guild = await guild_id()
         try:
             present = await member_present(guild, int(owner))
         except discord.NotFound as exc:
@@ -153,28 +159,55 @@ async def deliver_dm_report(
             present = False
         if not present:
             raise AdmissionDenied(reason="invoker_not_allowed")
-        async with sessionmaker() as db:
-            if await watch_seed(db, row, now=datetime.now(UTC)) is None:
-                raise AdmissionDenied(reason="runs_elsewhere")
+        await still_due()
         return guild
 
-    await still_open(before_turn=True)
-    text = await run_turn(watch)
-    guild = await still_open()
+    async def opened() -> tuple[int, discord.abc.Messageable]:
+        """The server and the owner's DM, opened right after the check that allows it."""
+        guild = await still_open()
+        return guild, await open_dm(guild, int(owner))
+
+    async def after_turn[T](
+        check: Callable[[], Awaitable[T]], *, final: tuple[type[Exception], ...] = ()
+    ) -> T:
+        """`check` once the turn ran: a read that fails is asked again, then ends the
+        report. It must not put one that ran back on the queue, nor read as a refusal."""
+        try:
+            return await ask_until_decided(check, final=final)
+        except AdmissionDenied as error:
+            if is_decided(error):
+                raise
+            raise OutputRefused(error) from error
+
+    await still_open()
+    try:
+        text = await run_turn(watch)
+    except OutputRefused:
+        # Closed DMs and a lost agent grant pause the watch, as after any other turn.
+        try:
+            await still_open()
+        except Exception as error:
+            # One that cannot tell, either, must not put a report that ran back on the queue.
+            if isinstance(error, AdmissionDenied) and is_decided(error):
+                raise
+        raise
     label = f'Watch "{watch_label(watch)}"' if watch.instructions.strip() else "Watch"
-    head = f"{small_line(label, server_of(str(guild)))}\n\n"
+    head = ""
     posted: list[str] = []
     try:
-        dm = await open_dm(guild, int(owner))
+        # Opening sends nothing, so it may be tried again, each time after a new check: access
+        # may have changed during the wait. A send is never tried again.
+        guild, dm = await after_turn(opened, final=(discord.Forbidden, LookupError))
+        head = f"{small_line(label, server_of(str(guild)))}\n\n"
         for chunk in split_fenced(head + text, _DISCORD_MAX_CHARS, word_boundary=True):
-            if posted:
-                await still_open()
+            # Opening takes a moment, in which the owner may pause or change the watch.
+            await after_turn(still_open if posted else still_due)
             await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
             posted.append(chunk)
     except discord.Forbidden:
         # The owner closed their DMs to Daimon: every later report would fail the same way.
         raise await _refuse_watch_dm_access(
-            sessionmaker, watch, "Watch paused: Discord does not let Daimon DM you."
+            sessionmaker, firing, "Watch paused: Discord does not let Daimon DM you."
         ) from None
     finally:
         # Whatever reached the DM, even a cut-off report, is told to the conversation.
@@ -212,7 +245,7 @@ async def open_report_thread(
     The owner's rights on the parent are checked over REST first; a proved loss
     pauses the watch and raises `AdmissionDenied`.
     """
-    watch = await _watch_of(sessionmaker, row)
+    watch, _ = await _watch_of(sessionmaker, row)
     if watch.delivery != "new_thread":
         raise AdmissionDenied(reason="invoker_not_allowed")
     await require_watch_parent_access(sessionmaker, row, client)

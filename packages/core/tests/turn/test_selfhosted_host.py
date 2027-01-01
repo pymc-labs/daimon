@@ -3209,9 +3209,12 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
     now = datetime.now(UTC)
 
     checked = []
+    owner_gone = False
 
     async def watch_send(*args, **kwargs):
         checked.append(kwargs.get("session_id"))
+        if owner_gone and len(actions) == len(calls):
+            raise AdmissionDenied(reason="invoker_not_allowed")
 
     monkeypatch.setattr(watch_turn, "require_watch_send", watch_send)
     monkeypatch.setattr(run_module, "require_current_spend", watch_send)
@@ -3339,6 +3342,16 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
         ("write", "deny"),
     ], "the host refuses a connector write and a Daimon call"
     assert set(checked) == {prepared.ma_session_id, None}, "each send rechecks the watch"
+    assert (outcome.refusal, outcome.outputs is None) == (None, False)
+
+    # The same report, refused only by its last check: no text, and no way to its files.
+    actions.clear()
+    owner_gone = True
+    withheld = await report(prepared, "watch-report-withheld")
+    await drain_outcomes()
+    assert isinstance(withheld.refusal, AdmissionDenied)
+    assert withheld.refusal.reason == "invoker_not_allowed"
+    assert (withheld.state.content, withheld.outputs) == ([], None)
 
 
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)

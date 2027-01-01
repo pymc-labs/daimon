@@ -112,7 +112,12 @@ from daimon.core.turn.admission import (
 from daimon.core.turn.approvals import RoomWriteHost
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, TURN_CEILING_S, turn_deadline
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import AdmissionDenied, DmSourceSealedError, SessionBusyError
+from daimon.core.turn.errors import (
+    AdmissionDenied,
+    DmSourceSealedError,
+    OutputRefused,
+    SessionBusyError,
+)
 from daimon.core.turn.io import turn_io
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import PreparedTurn, bind_session, owner_dm_binding_enabled
@@ -975,8 +980,13 @@ async def _run_admitted_dm_turn(
             # Decided again during a dead-session recovery.
             await on_sealed()
             raise
-    if isinstance(outcome.state.error, DmSourceSealedError):
+    refusal = None if outcome.refusal is None else OutputRefused(outcome.refusal)
+    if isinstance(outcome.state.error, DmSourceSealedError) or (
+        refusal is not None and refusal.decided and isinstance(refusal.refusal, DmSourceSealedError)
+    ):
         await on_sealed()
+    if refusal is not None:
+        raise refusal
     if outcome.state.error is not None:
         raise outcome.state.error
     if origin == "routine" and outcome.state.termination != TerminationReason.COMPLETED:

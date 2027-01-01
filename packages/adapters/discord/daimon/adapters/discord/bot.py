@@ -5327,7 +5327,7 @@ class DaimonBot(commands.Bot):
         async with self.runtime.sessionmaker() as db:
             firing = await get_firing(db, row.idempotency_key)
             watch = None if firing is None else await get_watch(db, firing.watch_id)
-        if watch is None:
+        if firing is None or watch is None:
             raise AdmissionDenied(reason="runs_elsewhere")
         if watch_delivery_scope(watch) == "dm":
 
@@ -5372,6 +5372,7 @@ class DaimonBot(commands.Bot):
                                 db,
                                 current.id,
                                 reason="Watch paused: it can no longer report in your DMs.",
+                                at_revision=firing.revision,
                             )
                     raise AdmissionDenied(reason="invoker_not_allowed") from None
                 return reply.text

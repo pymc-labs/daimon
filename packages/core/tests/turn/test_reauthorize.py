@@ -8,6 +8,7 @@ way an operator would in between, and asks `reauthorize` -- the check
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -20,12 +21,20 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.discord_membership import DiscordRestMembershipResolver
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.turn import admission as turn_admission
 from daimon.core.turn import outcomes
-from daimon.core.turn.admission import Admission, AdmissionDenied, AdmissionGrant, reauthorize
+from daimon.core.turn.admission import (
+    Admission,
+    AdmissionDenied,
+    AdmissionGrant,
+    DmSource,
+    reauthorize,
+)
+from daimon.core.turn.errors import DmSourceSealedError
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
@@ -36,6 +45,7 @@ from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .conformance_support import REVISION
 from .test_admission import (
     _NOW,
     _admittable_router,
@@ -58,8 +68,6 @@ async def _admit(db_session_factory, tmp_path: Path, tenant, *, role=Role.USER, 
     deps = _deps(
         sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
     )
-    from dataclasses import replace
-
     deps = replace(deps, membership_resolver=CachedMembershipResolver(member))
     admission = await admit_chat(
         deps,
@@ -215,8 +223,6 @@ async def test_a_dm_source_sealed_after_admission_refuses_the_dm_session(
     tmp_path: Path,
 ) -> None:
     """The DM path records its source in the grant; a seal on it since admission stops the DM."""
-    from dataclasses import replace
-
     from daimon.core.turn.admission import DmSource
     from daimon.core.turn.errors import DmSourceSealedError
 
@@ -280,8 +286,6 @@ async def test_an_isolated_channels_own_agent_keeps_its_memory_writable(
 async def test_role_removed_after_admission_refuses_reauthorization(
     db_session, db_session_factory, tmp_path
 ):  # type: ignore[no-untyped-def]
-    from dataclasses import replace
-
     from daimon.core.membership import CachedMembershipResolver, Membership
 
     tenant = await _seed_admittable_tenant(
@@ -408,7 +412,6 @@ async def test_concurrent_role_admissions_do_not_need_nested_pool_connections(
     db_session, db_engine, tmp_path
 ):  # type: ignore[no-untyped-def]
     import asyncio
-    from dataclasses import replace
 
     from daimon.core.membership import CachedMembershipResolver, Membership
 
@@ -471,8 +474,6 @@ async def test_agent_role_revoked_without_cache_invalidation_denies_every_rechec
     is_admin: bool,
     checkpoint: str,
 ) -> None:
-    from dataclasses import replace
-
     from daimon.core.access_policy import AgentRule
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.turn.admission import decide_before_send
@@ -610,3 +611,35 @@ async def test_nonhuman_origins_admit_gated_agent_only_for_an_owner_holding_the_
         return
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
         await run()
+
+
+async def test_a_sealed_source_room_is_told_before_a_provider_that_is_gone(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both refuse the turn. Who may have the answer is decided first, so the source room is
+    what the person is told of, and the provider only when the room still allows it."""
+    monkeypatch.delenv(DEFAULT_KEY_ENV["openai"], raising=False)
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    deps, admission = await _admit(db_session_factory, tmp_path, tenant, is_dm=True)
+    assert admission.grant is not None
+    deps = replace(deps, channel_backends=True)
+    admission = replace(
+        admission,
+        backend_revision=REVISION,
+        backend_revision_origin="channel",
+        grant=replace(admission.grant, dm_source=DmSource("chan-9", None)),
+    )
+
+    with pytest.raises(AdmissionDenied) as gone:
+        await reauthorize(deps, admission)
+    assert (gone.value.reason, gone.value.cause) == (
+        "backend_unsupported",
+        "provider_not_configured",
+    )
+
+    await _set_policy(db_session, tenant, TenantAccessPolicy(sealed_channel_ids=("chan-9",)))
+    with pytest.raises(DmSourceSealedError, match="dm_source_limited"):
+        await reauthorize(deps, admission)

@@ -1220,12 +1220,20 @@ async def require_owned_watch(
 
 
 async def pause_watch(
-    session: AsyncSession, watch_id: uuid.UUID, *, reason: str = "owner_paused"
+    session: AsyncSession,
+    watch_id: uuid.UUID,
+    *,
+    reason: str = "owner_paused",
+    at_revision: int | None = None,
 ) -> None:
+    """Pause the watch and cancel its queued firings. With `at_revision`, the revision an
+    automatic pause judged, a watch its owner stopped or changed since is left as it is."""
     await session.execute(text("SELECT pg_advisory_xact_lock(813749201)"))
     row = await session.scalar(select(Watch).where(Watch.id == watch_id).with_for_update())
     if row is None:
         raise ValueError("Watch not found")
+    if at_revision is not None and (row.status, row.revision) != ("active", at_revision):
+        return
     await _cancel_queued(session, [watch_id])
     if row.status != "paused" or row.paused_at is None:
         # A permanent watch expires 30 days after it was first paused.
