@@ -111,6 +111,8 @@ class Catalog(BaseModel):
     default_agent: str | None = None
     #: Each agent's own model, by key; an agent absent here has the deployment's default.
     models: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The connections each agent may use now, by its name for them.
+    connections: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
     #: The MCP server names an agent attaches more than once; a run finds none of them.
     duplicate_servers: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
 
@@ -123,6 +125,7 @@ def catalog_of(
     rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
     default_agent: str | None = None,
     duplicate_servers: Mapping[str, frozenset[str]] | None = None,
+    connections: Mapping[str, frozenset[str]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -135,6 +138,7 @@ def catalog_of(
         rules=dict(rules or {}),
         default_agent=default_agent,
         duplicate_servers=dict(duplicate_servers or {}),
+        connections=dict(connections or {}),
     )
 
 
@@ -246,6 +250,12 @@ def data_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write",
     agent step reads and writes, an Action only reads."""
     policy = catalog.policy if catalog is not None else None
     return policy.data_tools if isinstance(policy, DeclaredPolicy) else {}
+
+
+def step_tools(catalog: Catalog | None) -> Mapping[str, Literal["read", "write", "unusable"]]:
+    """The same of the tools those servers declare for contained steps alone."""
+    policy = catalog.policy if catalog is not None else None
+    return policy.step_tools if isinstance(policy, DeclaredPolicy) else {}
 
 
 def reads_company_data(node: AnyNode, catalog: Catalog | None) -> bool:

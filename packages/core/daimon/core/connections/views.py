@@ -27,7 +27,7 @@ from daimon.core.connections.access import (
 )
 from daimon.core.connections.agent_use import PRIVATE_ONLY, SPACES_UNREAD, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps, Caller
-from daimon.core.connections.declared import within
+from daimon.core.connections.declared import shown, within
 from daimon.core.connections.manage import ConnectionStatus, may_share_widely, status
 from daimon.core.connections.model import (
     Actor,
@@ -270,7 +270,8 @@ async def detail(
         tenant_id = conn.tenant_id
         shares = await list_shares(session, tenant_id=tenant_id)
         rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-        tools = theirs if own else within(deps.upstream.identity, conn, rows)
+        known = shown(deps.upstream.identity, conn, rows)
+        tools = theirs if own else within(deps.upstream.identity, conn, known)
     return Detail(
         entry=_entry(actor, conn, shares, manage, reach),
         signed_in=signed_in,

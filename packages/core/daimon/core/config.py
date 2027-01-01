@@ -35,7 +35,13 @@ from daimon.core.features.removed import (
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_door_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    PROXY_TOOL_NAME,
+    UNLISTED_TOOL,
+    ToolSafetyPolicy,
+    is_daimon_server,
+)
 from daimon.core.tool_titles import TITLE_MAX_CHARS
 from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
@@ -45,6 +51,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    JsonValue,
     PostgresDsn,
     PrivateAttr,
     SecretStr,
@@ -3042,6 +3049,26 @@ def card_refusal(error: ValidationError) -> str | None:
     return f"{subject} refused{place}: {issue['msg'].removeprefix('Value error, ')}."
 
 
+class StepTool(BaseModel):
+    """A tool only a workflow's contained step may use. A `write` ends the step: one that ended
+    nothing could happen again in the next attempt, unseen. A `read` ends nothing."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    kind: Literal["read", "write"]
+    description: str = Field(min_length=1, max_length=1024)
+    """What the step's agent reads of the tool. Reviewed here: the server is never asked."""
+    input_schema: dict[str, JsonValue]
+    """The JSON schema of its arguments, an object's, at most 8 KiB."""
+
+    @field_validator("input_schema")
+    @classmethod
+    def _bounded_object(cls, schema: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if schema.get("type") != "object" or len(json.dumps(schema)) > 8192:
+            raise ValueError("invalid door step_tools")
+        return schema
+
+
 class DoorSettings(BaseModel):
     """A receiver's reviewed declarations. They grant no execution authority."""
 
@@ -3063,6 +3090,12 @@ class DoorSettings(BaseModel):
         default_factory=dict[str, str], exclude_if=lambda titles: not titles
     )
     """What a person reads for a tool while it runs; one left out is named from its code."""
+    step_tools: dict[str, StepTool] = Field(
+        default_factory=dict[str, StepTool], exclude_if=lambda tools: not tools
+    )
+    """The tools only a contained step may use. None is in `tools`, so to everything else each is
+    an undeclared name. A server with one reads document version 3, which names the step. Left out
+    of the registration digest."""
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -3081,9 +3114,31 @@ class DoorSettings(BaseModel):
                 raise ValueError("invalid door tools")
             pairs.append((name, cast("ToolKind", kind)))
         try:
+            if any(name in (UNLISTED_TOOL, PROXY_TOOL_NAME) for name, _ in pairs):
+                raise ValueError
             return tuple(validate_tools(tuple(pairs)).items())
         except ValueError:
             raise ValueError("invalid door tools") from None
+
+    @field_validator("step_tools")
+    @classmethod
+    def _apart_from_tools(
+        cls, steps: dict[str, StepTool], info: ValidationInfo
+    ) -> dict[str, StepTool]:
+        # They read these settings.
+        from daimon.core.connections.review import INSTRUCTIONS
+        from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+
+        kinds: tuple[tuple[str, ToolKind], ...] = tuple((n, s.kind) for n, s in steps.items())
+        try:
+            names = validate_tools(kinds).keys()
+        except ValueError:
+            raise ValueError("invalid door step_tools") from None
+        # A person's own data is never a step's, and Daimon keeps a server's instructions by name.
+        taken = {UNLISTED_TOOL, PROXY_TOOL_NAME, INSTRUCTIONS, *PERSONAL_GOOGLE_TOOLS}
+        if names & (taken | dict(info.data.get("tools", ())).keys()):
+            raise ValueError("invalid door step_tools")
+        return steps
 
     @field_validator("cannot_undo", mode="before")
     @classmethod
@@ -3234,8 +3289,8 @@ def _identity_server_item(raw: object) -> object:
             category = "private_answers"
         elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
             category = "from_apps"
-        elif location[:2] == ("door", "titles"):
-            category = "titles"
+        elif location[:2] in (("door", "titles"), ("door", "step_tools")):
+            category = str(location[1])
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):

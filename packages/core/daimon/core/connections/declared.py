@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from itertools import product
 from typing import Final, Literal
@@ -22,7 +22,7 @@ import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, Settings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key, lists_per_person
 from daimon.core.connections.moved import taken_keys
-from daimon.core.connections.review import level_of, strictest
+from daimon.core.connections.review import INSTRUCTIONS, Listed, level_of, strictest
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.door_selection import (
     CallWhere,
@@ -161,10 +161,49 @@ def hosted_personal_google_refusal(
     )
 
 
+def shown(
+    identity: McpIdentitySettings, conn: ConnectionRow, tools: Sequence[ConnectionToolRow]
+) -> list[ConnectionToolRow]:
+    """The stored tools a screen may show: of a company data server only what it declares. A row
+    from before keeps its level, and is of no use to anyone."""
+    server = _door_of(identity, conn)
+    if server is None:
+        return list(tools)
+    declared = {INSTRUCTIONS, *dict(server.door.tools)}
+    return [tool for tool in tools if tool.name in declared]
+
+
 def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: str) -> str | None:
     """The name of the connection's server when it declares a card of its own for this tool."""
     server = _door_of(identity, conn)
     return server.name if server is not None and has_own_card(server.door, tool) else None
+
+
+def step_listing(
+    identity: McpIdentitySettings, conn: ConnectionRow, names: Collection[str]
+) -> tuple[Listed, ...]:
+    """A contained step's tools `names` of this connection, as its declaration has them: the
+    reviewed words and arguments, never the server's own listing. None for any other tool."""
+    server = _door_of(identity, conn)
+    if server is None:
+        return ()
+    return tuple(
+        {
+            "name": name,
+            "description": tool.description,
+            "inputSchema": tool.input_schema,
+            "annotations": {"readOnlyHint": tool.kind == "read"},
+        }
+        for name, tool in server.door.step_tools.items()
+        if name in names
+    )
+
+
+def step_may_use(level: Level | None) -> bool:
+    """Whether a contained step may use a tool it lists, by what an admin set for it: None where
+    none did. Nobody is there to say yes, so it may not where a person must; publishing said yes
+    only to a change that no admin made ask. Publishing and each call ask this."""
+    return level not in ("ask", "none")
 
 
 async def declared_policy(
@@ -176,7 +215,9 @@ async def declared_policy(
     policy, doors = settings.tool_safety, settings.mcp_identity.doors
     effects = dict(policy.effects)
     usable: dict[str, Literal["read", "write", "unusable"]] = {}
+    contained: dict[str, Literal["read", "write", "unusable"]] = {}
     names = {door.name: {door.name} for door in doors}
+    levels: dict[str, dict[str, Level | None]] = {}
     if doors:
         conns = await store.list_connections(session, tenant_id=tenant_id)
         signed = {conn.id: names.get(conn.signed_server or "") for conn in conns}
@@ -184,6 +225,10 @@ async def declared_policy(
             known = signed.get(move.connection_id) if move.connection_id else None
             if move.undone_at is None and known is not None:
                 known.add(move.name)
+        for conn in conns:
+            if (own := _door_of(settings.mcp_identity, conn)) and own.door.step_tools:
+                rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+                levels[own.name] = {row.name: row.level for row in rows}
     for server in doors:
         for (tool, kind), name in product(server.door.tools, sorted(names[server.name])):
             both, key = (server.name, name), f"{name}/{tool}"
@@ -205,8 +250,21 @@ async def declared_policy(
                     operator_denied_key(policy, server_name=n, tool_name=tool) for n in both
                 )
                 usable[key] = "write" if runs and not denied else "unusable"
+        for (tool, step), name in product(server.door.step_tools.items(), names[server.name]):
+            both, key = (server.name, name), f"{name}/{tool}"
+            level = levels.get(server.name, {}).get(tool)
+            pinned = any(
+                policy.effects.get(f"{n}/{tool}", policy.effects.get(n)) == "write" for n in both
+            )
+            denied = any(operator_denied_key(policy, server_name=n, tool_name=tool) for n in both)
+            # A read that the operator has asked about: nobody is there to say yes.
+            asks = pinned and step.kind == "read"
+            effects[key] = "write" if pinned else step.kind
+            contained[key] = (
+                step.kind if step_may_use(level) and not (denied or asks) else "unusable"
+            )
     return DeclaredPolicy.model_validate(
-        {**policy.model_dump(), "effects": effects, "data_tools": usable}
+        {**policy.model_dump(), "effects": effects, "data_tools": usable, "step_tools": contained}
     )
 
 
@@ -342,5 +400,7 @@ __all__ = [
     "refresh",
     "server_of",
     "servers",
+    "shown",
+    "step_listing",
     "within",
 ]

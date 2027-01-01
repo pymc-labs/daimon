@@ -716,7 +716,8 @@ _OFFLINE_LIMIT = (
 _OTHER_RECEIVERS = "Other receivers may already have unavailable permissions or destinations.\n"
 _FILE_ERROR = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
 _FILE_SHAPE = (
-    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps, "
+    "titles and step_tools."
 )
 _TOOLS_ERROR = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS_ERROR = "Invalid cannot_undo. List each irreversible write once."
@@ -846,7 +847,7 @@ def _expected_check(declaration: dict[str, Any], count: str = "3 tools") -> str:
     digest = registration_digest(DoorServer.model_validate(declaration))
     return (
         f"Checked {count} against the reviewed file. "
-        "All names, kinds, order, warnings, cards, app uses and titles match.\n"
+        "All names, kinds, order, warnings, cards, app uses, titles and step tools match.\n"
         f"Registration digest: {digest}\n" + _OTHER_RECEIVERS + _OFFLINE_LIMIT
     )
 
@@ -860,6 +861,7 @@ def _expected_differences(
     cards: str = "[]",
     app_uses: str = "[]",
     titles: str = "[]",
+    step_tools: str = "[]",
     order: str = "no",
 ) -> str:
     return (
@@ -871,6 +873,7 @@ def _expected_differences(
         f"Changed cards: {cards}\n"
         f"Changed app uses: {app_uses}\n"
         f"Changed titles: {titles}\n"
+        f"Changed step tools: {step_tools}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n" + _OFFLINE_LIMIT
     )
@@ -1015,6 +1018,39 @@ def test_reviewed_cards_survive_entry_and_comparison(
     check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
     assert check.exit_code == 1
     assert check.stdout == _expected_differences(titles='["change_record"]')
+    reviewed["titles"] = {"change_record": "Change a record"}
+    step = {"kind": "read", "description": "Read one.", "input_schema": {"type": "object"}}
+    reviewed["step_tools"] = {"read_one": step}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 1
+    assert check.stdout == _expected_differences(step_tools='["read_one"]')
+    _configure_receivers(monkeypatch, _ordinary_receiver())
+    made = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    made_entry = json.loads(made.stdout)
+    assert made_entry["door"]["step_tools"] == {"read_one": step}
+    # A schema that takes `true` is another one than a schema that takes `1`.
+    for reviewed_value, configured_value, code in ((True, True, 0), (True, 1, 1)):
+        for door, value in (
+            (reviewed, reviewed_value),
+            (made_entry["door"], configured_value),
+        ):
+            schema = {"type": "object", "properties": {"x": {"const": value}}}
+            door["step_tools"] = {"read_one": step | {"input_schema": schema}}
+        _configure_receivers(monkeypatch, made_entry)
+        reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+        check = _invoke_registration(
+            runner, "identity-check-tools", reviewed_file, registration_env
+        )
+        assert check.exit_code == code, check.stdout
+    assert check.stdout == _expected_differences(step_tools='["read_one"]')
+    _configure_receivers(monkeypatch, _ordinary_receiver())
+    reviewed["step_tools"] = {"change_record": step}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    assert bad.exit_code == 2
+    assert bad.stderr.startswith("Invalid step_tools. Give each tool, none of them in tools,")
+    del reviewed["step_tools"]
     reviewed["titles"] = {"change_record": "Change\na record"}
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
     bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)

@@ -93,24 +93,41 @@ def agent_name(agent: BetaManagedAgentsAgent) -> str:
     return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
 
 
-def agent_tool_ids(agent: BetaManagedAgentsAgent, servers: Sequence[AgentServer] = ()) -> list[str]:
+def agent_tool_ids(
+    agent: BetaManagedAgentsAgent,
+    servers: Sequence[AgentServer] = (),
+    policy: ToolSafetyPolicy | None = None,
+) -> list[str]:
     """The `server/tool` ids of the agent's enabled MCP tools, those of the connections among
     its `servers` included. A toolset on by default enables tools it does not list, as run time
     reads it (`tool_client._enabled`), and Managed Agents lists only the configured ones, so it adds
-    `server/*`, as a connection whose tools are not known here does (`AgentServer.others`)."""
+    `server/*`, as a connection whose tools are not known here does (`AgentServer.others`). `policy`
+    leaves out what a toolset or a listing from before names and a company data server now keeps
+    for contained steps, or declares no more."""
+    data, steps = (
+        (policy.data_tools, policy.step_tools) if isinstance(policy, DeclaredPolicy) else ({}, {})
+    )
     ids: list[str] = []
     for t in agent.tools:
         if t.type != "mcp_toolset":
             continue
-        ids += [f"{t.mcp_server_name}/{c.name}" for c in t.configs if c.enabled is not False]
+        named = [f"{t.mcp_server_name}/{c.name}" for c in t.configs if c.enabled is not False]
+        ids += [tool for tool in named if tool not in steps]
         if t.default_config.enabled is not False:
             ids.append(f"{t.mcp_server_name}/{ANY_TOOL}")
+    declared = {tool.partition("/")[0] for tool in (*data, *steps)}
     return ids + [
         f"{s.name}/{name}"
         for s in servers
         if s.connection is not None
         for name, on in [*s.tools.items(), (ANY_TOOL, s.others)]
+        # Another workspace may have a connection of its own under a data server's name.
         if on
+        and (
+            s.name not in declared
+            or s.connection.signed_server is None
+            or f"{s.name}/{name}" in data
+        )
     ]
 
 
@@ -145,7 +162,7 @@ async def tool_catalog(
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
     held_by = servers or {}
-    tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ())) for a in listed}
+    tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ()), policy) for a in listed}
     rules = {} if rules_of is None else await _rules(policy, listed, spec, rules_of, held_by)
     return catalog_of(
         policy,
@@ -157,6 +174,15 @@ async def tool_catalog(
         duplicate_servers={
             agent_key(a): d for a in listed if (d := _duplicates(_held(a, held_by)))
         },
+        connections={agent_key(a): _connected(held_by.get(a.id, ())) for a in listed},
+    )
+
+
+def _connected(servers: Sequence[AgentServer]) -> frozenset[str]:
+    return frozenset(
+        s.name
+        for s in servers
+        if s.connection is not None and not (s.needs_yes or s.connection.paused)
     )
 
 

@@ -362,7 +362,8 @@ async def provider_refusals(
         self_hosted = provider not in (DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS)
         named = named_tools(inner) if self_hosted else []
         if named and company is None:
-            company = (await declared_policy(session, settings, place.tenant_id)).data_tools
+            policy = await declared_policy(session, settings, place.tenant_id)
+            company = {**policy.data_tools, **policy.step_tools}
         if any(tool in (company or {}) for tool in named):
             message = f"Step {node_id} uses company data, which self-hosted agents can't."
             found.append(Refusal("backend_unsupported", message, node_id))

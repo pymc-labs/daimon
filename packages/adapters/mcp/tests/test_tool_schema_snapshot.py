@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.hub.app import build_hub_app
-from daimon.adapters.mcp.middleware.content_free_request import CLOSED_TOOL_NAMES, UNLISTED_TOOL
+from daimon.adapters.mcp.middleware.content_free_request import CLOSED_TOOL_NAMES
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import (
@@ -46,7 +46,7 @@ from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.mcp_identity import generate_signing_key
 from daimon.core.own_tools import REPLACED_OWN_TOOLS
 from daimon.core.scope import DeploymentDefault
-from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
+from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS, UNLISTED_TOOL
 from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.testing.crypto import make_fernet
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier

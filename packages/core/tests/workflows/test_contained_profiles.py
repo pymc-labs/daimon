@@ -254,8 +254,8 @@ def test_a_stored_step_without_the_field_is_read_as_published(
 
 @pytest.mark.parametrize(
     "tools",
-    [[], "inherit", ["crm/search"], [READ, "crm/search"], [SUBJECT], ["badtool"]],
-    ids=["empty", "inherit", "foreign", "one-foreign", "lookup-tool", "no-server"],
+    [[], "inherit", ["crm/a", "erp/b"], [READ, "crm/search"], [SUBJECT], ["badtool"]],
+    ids=["empty", "inherit", "two-servers", "one-foreign", "lookup-tool", "no-server"],
 )
 def test_a_closed_step_gets_no_terms_for_tools_its_profile_does_not_allow(
     tools: str | list[str],

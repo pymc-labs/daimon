@@ -1765,6 +1765,7 @@ READ_COMPATIBLE_FIELDS = {
     "door.from_apps",
     "door.personal_claims",
     "door.private_answers",
+    "door.step_tools",
     "door.titles",
 }
 
@@ -1842,6 +1843,13 @@ async def test_room_read_survives_other_declaration_changes(api, read_setup, fie
     else:
         value = {
             "door.from_apps": {"revise": "everyday"},
+            "door.step_tools": {
+                "finish": {
+                    "kind": "write",
+                    "description": "Sum up.",
+                    "input_schema": {"type": "object"},
+                }
+            },
             "door.titles": {"read": "Read a record"},
         }.get(field, True)
         door = server.door.model_dump(mode="json") | {field.removeprefix("door."): value}

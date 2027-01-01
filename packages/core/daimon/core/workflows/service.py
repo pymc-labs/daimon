@@ -88,7 +88,7 @@ from daimon.core.workflows.spec import (
     slug,
     spec_hash,
 )
-from daimon.core.workflows.taint import Catalog, data_tools, named_tools, tool_label
+from daimon.core.workflows.taint import Catalog, data_tools, named_tools, step_tools, tool_label
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
@@ -661,7 +661,7 @@ async def _access_warnings(
         workflow.owner_account_id not in (None, maker)
         or (shared and any(r.role != "viewer" and r.account_id != maker for r in access))
     )
-    known = data_tools(catalog).keys()
+    known = {*data_tools(catalog), *step_tools(catalog)}
     steps = {k: n.do if isinstance(n, ForEachNode) else n for k, n in spec.nodes.items()}
     shown = {
         k: "company data this step reads"

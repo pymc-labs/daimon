@@ -92,6 +92,8 @@ def registration_digest(door: DoorServer) -> str:
     del declared["erasure"]
     # Titles are words on a progress card: a reworded one must not close approvals in flight.
     declared.pop("titles", None)
+    # Ordinary calls never use these, so a new or changed one closes none of their approvals.
+    declared.pop("step_tools", None)
     for key in ("personal_claims", "private_answers"):
         if declared[key] is False:
             del declared[key]

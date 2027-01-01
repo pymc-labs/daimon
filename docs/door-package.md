@@ -70,7 +70,7 @@ something. `needs_a_person` requires exact approval and refuses routine or saved
 
 Pass `tools` as a plain tuple of plain `(name, kind)` tuples. Use plain strings and nonempty
 names without `U+0000`–`U+001F` or `U+007F`–`U+009F`. The constructor accepts `()` and refuses
-duplicate names or invalid shapes.
+duplicate names or invalid shapes. Daimon refuses tools called `call_tool` or `unlisted_tool`.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The

@@ -194,6 +194,8 @@ def stricter_agent_tool_rule(
 #: this module (and `config`, which imports it) does not pull the defaults
 #: package in. A test holds the two equal.
 DAIMON_SERVER_NAME: Final[str] = "daimon-mcp"
+#: What a record calls a tool a contained step's model made up. No server may have one so named.
+UNLISTED_TOOL: Final[str] = "unlisted_tool"
 
 #: `unattended_writes` entry that allows every write in unattended runs.
 ANY_KEY: Final[str] = "*"
@@ -1124,6 +1126,10 @@ class DeclaredPolicy(ToolSafetyPolicy):
     #: What a workflow's step may do with each `server/tool`: read it, write it (an agent step
     #: only, as its publisher approved), or not use it at all.
     data_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
+        default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
+    )
+    #: The same of the tools only a contained step may use, none of them in `data_tools`.
+    step_tools: dict[str, Literal["read", "write", "unusable"]] = Field(
         default_factory=dict[str, Literal["read", "write", "unusable"]], exclude=True
     )
 

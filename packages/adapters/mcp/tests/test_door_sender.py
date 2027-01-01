@@ -78,6 +78,9 @@ TOOLS = [
     for name in ("read", "summary")
 ]
 LISTING = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": TOOLS}}).encode()
+STEP_TOOLS = {
+    "summary": {"kind": "read", "description": "Sum up.", "input_schema": {"type": "object"}}
+}
 
 
 @dataclass
@@ -273,6 +276,30 @@ async def test_each_tool_is_open_on_the_connection_only_where_it_is_on_the_addre
     assert bool(new.get("isError")) is not bool(old)
 
 
+async def _summary_for_a_step(both: Both) -> None:
+    """The operator keeps `summary` for a workflow's contained step; its saved row stays."""
+    door = both.settings.mcp_identity.doors[0].door.model_dump(mode="json")
+    tools = [each for each in door["tools"] if each[0] != "summary"]
+    await _declared(both, door=door | {"tools": tools, "step_tools": STEP_TOOLS})
+
+
+@IN_BOTH
+async def test_a_steps_tool_is_open_on_neither(both: Both) -> None:
+    """In a room and in a private chat, though the server lists it still."""
+    await _summary_for_a_step(both)
+    assert (await both.address(reply=_reply(RESULT)))["isError"] is False
+    assert both.sent() == ["read"], "the server's other tool works as before"
+    listed = [tool["name"] for tool in (await both.address(listing=True))["tools"]]
+    assert listed == ["read"]
+    both.wire.replies.append(_list_or(None))
+    assert "summary" not in json.dumps(await both.daimon("find_tools", query="What summary does"))
+    both.sent()
+    both.wire.replies.clear()
+    assert (await both.address("summary", _reply(RESULT)))["isError"]
+    assert (await both.connection("summary", _reply(RESULT, connection=True)))["isError"]
+    assert both.sent() == []
+
+
 CLOSED = {
     "no-mention": {"direct_mention_message_id": None, "direct_mention_user_id": None},
     "private-thread": {"public_thread": False},
@@ -463,6 +490,10 @@ async def test_a_routine_reads_by_connection_as_by_the_address(
     assert both.sent() == ["read"], old
     assert await both.connection(reply=_reply(RESULT, connection=True)) == old
     assert both.sent() == ["read"]
+    await _summary_for_a_step(both)
+    assert (await both.address("summary", _reply(RESULT)))["isError"]
+    assert (await both.connection("summary", _reply(RESULT, connection=True)))["isError"]
+    assert both.sent() == [], "a workflow's contained step has it, and no routine"
     ids = {"tenant_id": routine.tenant_id, "connection_id": both.id}
     async with setup.sessions.begin() as db:
         await connections.set_preapproved(db, **ids, preapproved=False)
