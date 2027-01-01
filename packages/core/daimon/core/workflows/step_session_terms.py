@@ -10,14 +10,16 @@ import uuid
 from typing import Final
 from weakref import WeakSet
 
-from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, WorkflowExecution, is_decide_step
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.workflows.spec import AgentNode, held_tools, is_content_free
 
 
 class StepSessionTerms:
-    __slots__ = ("_execution", "_step_id", "__weakref__")
+    __slots__ = ("_execution", "_step_id", "_tools", "__weakref__")
     _execution: WorkflowExecution
     _step_id: uuid.UUID
+    _tools: frozenset[str]
 
     def __new__(cls) -> StepSessionTerms:
         raise TypeError("step session terms are issued by for_step")
@@ -27,11 +29,12 @@ class StepSessionTerms:
 
     @classmethod
     def _issue(
-        cls, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
+        cls, tools: frozenset[str], run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
     ) -> StepSessionTerms:
         terms = object.__new__(cls)
         object.__setattr__(terms, "_execution", WorkflowExecution(run_id, execution_id))
         object.__setattr__(terms, "_step_id", step_id)
+        object.__setattr__(terms, "_tools", tools)
         return terms
 
     @property
@@ -48,11 +51,11 @@ class StepSessionTerms:
 
     @property
     def tools(self) -> frozenset[str]:
-        return DECIDE_STEP_TOOLS
+        return self._tools
 
     @property
     def tool_names(self) -> frozenset[str]:
-        return frozenset(name.split("/", 1)[1] for name in DECIDE_STEP_TOOLS)
+        return frozenset(name.split("/", 1)[1] for name in self._tools)
 
     @property
     def skills(self) -> tuple[()]:
@@ -69,16 +72,21 @@ class StepSessionTerms:
         return True
 
 
+TOOLS_REFUSED: Final = "a closed step's terms need tools its profile allows"
 _ISSUED: Final[WeakSet[StepSessionTerms]] = WeakSet()
 
 
 def for_step(
     node: object, *, run_id: uuid.UUID, step_id: uuid.UUID, execution_id: uuid.UUID
 ) -> StepSessionTerms | None:
-    """Ordinary steps retain each path's current session assembly unchanged."""
-    if not is_decide_step(node):
+    """Terms for a `closed` step alone: every other step, a `lookup` one included, keeps each
+    path's current session assembly unchanged. Raises for a `closed` step whose tools do not
+    fit the profile: None would give it an ordinary session."""
+    if not isinstance(node, AgentNode) or not is_content_free(node):
         return None
-    terms = StepSessionTerms._issue(run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
+    if not (tools := held_tools(node)):
+        raise ValueError(TOOLS_REFUSED)
+    terms = StepSessionTerms._issue(tools, run_id, step_id, execution_id)  # pyright: ignore[reportPrivateUsage]
     _ISSUED.add(terms)
     return terms
 

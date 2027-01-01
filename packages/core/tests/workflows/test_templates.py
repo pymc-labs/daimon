@@ -42,8 +42,8 @@ def test_the_lead_intake_workflow_holds_each_step_to_its_profile() -> None:
     or research a lead, every step that acts is a Daimon action, and an admin approves the
     three actions and the two waivers once."""
     import yaml
+    from daimon.core.lead_intake_workflow import decide_step_problems, research_step_problems
     from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, parse_spec
-    from daimon.core.workflows.validate import decide_step_problems, research_step_problems
 
     assert "lead_intake" not in IDS
     text = (DEFAULTS / "workflows/lead_intake.yaml").read_text()

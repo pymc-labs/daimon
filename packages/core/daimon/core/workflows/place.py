@@ -14,7 +14,6 @@ from typing import Any, Final
 
 from daimon.core.fire.admit import AdmitReads, Admitted, Refused, Verdict, admit_place
 from daimon.core.fire.subject import Subject
-from daimon.core.lead_intake_execution import is_decide_step
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.stores import identity, tenants, workflow_runs, workflow_triggers, workflows
 from daimon.core.stores.domain import RoutineDestinationKind
@@ -23,7 +22,7 @@ from daimon.core.workflows import mail_step_storage
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import action_step, lane_step, node_of, run_spec
-from daimon.core.workflows.spec import ActionNode, AgentNode
+from daimon.core.workflows.spec import ActionNode, AgentNode, is_content_free
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -61,7 +60,7 @@ async def admit_step(node: AgentNode, subject: Subject, reads: AdmitReads) -> Ve
     verdict = await admit_place(subject, reads)
     if isinstance(verdict, Admitted) and verdict.hold is not None and node.can_ask:
         return Refused("ask_held", error=ASK_HELD)
-    if isinstance(verdict, Admitted) and verdict.hold is not None and is_decide_step(node):
+    if isinstance(verdict, Admitted) and verdict.hold is not None and is_content_free(node):
         return Refused(mail_step_storage.HELD_REASON, error=MAIL_HELD)
     return verdict
 

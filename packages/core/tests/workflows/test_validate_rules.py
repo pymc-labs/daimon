@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import pytest
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
-from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.spec import node_hash, parse_spec
 from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import validate_document
 from pydantic import JsonValue
@@ -783,6 +783,27 @@ def test_each_rule_raises_exactly_its_problems(
     changes: dict[str, JsonValue], expected: set[str]
 ) -> None:
     assert _codes(_with(changes)) == expected, "the problems a change raises"
+
+
+def test_a_step_published_before_contained_does_not_stop_the_sample_checks() -> None:
+    tool = "daimon-mcp/lead_intake_research_subject"
+    spec = _with(
+        {
+            "nodes.a": {**_AGENT, "tools": [tool], "next": "done"},
+            "triggers": [_SEEN | {"match": "message.mention.exists(p, p.away != null)"}],
+        }
+    )
+    held = {("a", node_hash(parse_spec(spec).nodes["a"]))}
+
+    def codes(published: set[tuple[str, str]]) -> set[str]:
+        found = validate_document(spec, None, published=published)
+        return {p.code for p in [*found.errors, *found.warnings]} & {
+            "needs_contained",
+            "message_sample",
+        }
+
+    assert codes(held) == {"message_sample"}
+    assert codes(set()) == codes({("a", "other")}) == {"needs_contained"}
 
 
 def test_a_for_each_name_exists_only_inside_its_loop() -> None:

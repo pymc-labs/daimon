@@ -7,7 +7,7 @@ so changing one never replaces it; `/new` or a replacement picks up the current 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final
 
 from daimon.core.features.registry import DYNAMIC, FEATURES
@@ -114,6 +114,10 @@ class SessionIdentity:
             return []
         kept = [s for s in skills if not self.leaves(s, "agent_skills")]
         return None if len(kept) == len(skills) else kept
+
+    def without_agent_skills(self) -> SessionIdentity:
+        """The same session with none of its agent's own skills, attached or loadable."""
+        return replace(self, values={**self.values, "agent_skills": "off"})
 
     @property
     def personal_memory(self) -> bool:

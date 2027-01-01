@@ -24,13 +24,6 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
-from daimon.core.lead_intake_execution import (
-    DECIDE_STEP_SKILLS,
-    DECIDE_STEP_TOOLS,
-    RESEARCH_STEP_TOOLS,
-    is_decide_step,
-    is_research_step,
-)
 from daimon.core.own_tools import ACTION_STEP_TOOLS
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
@@ -91,8 +84,10 @@ from daimon.core.workflows.spec import (
     WebhookTrigger,
     WorkflowNode,
     WriteScope,
+    as_declared,
     business_days,
     can_spend,
+    containment,
     node_hash,
     parse_duration,
     parse_spec,
@@ -112,6 +107,7 @@ from daimon.core.workflows.taint import (
     tool_writes,
     waiver_of,
 )
+from daimon.core.workflows.tool_declarations import CONTAINED_TOOLS, tools_fit
 from daimon.core.workflows.unattended import bound_by, other_tools_of, preapproved, unset_rule
 from pydantic import BaseModel, JsonValue, ValidationError
 
@@ -229,6 +225,8 @@ class _Report:
         self.warnings: list[Problem] = []
         #: The called workflows' specs by id, for reads of their output.
         self.children: Mapping[str, Spec] = {}
+        #: The steps, as (id, hash), that need no `contained` (`validate_spec`).
+        self.published: Collection[tuple[str, str]] = ()
 
     def error(self, code: str, message: str, node: str | None = None) -> None:
         problem = Problem(severity="error", code=code, message=message, node=node)
@@ -252,6 +250,7 @@ def validate_document(
     caps: Caps | None = None,
     children: Mapping[str, Spec] | None = None,
     workflow_id: str | None = None,
+    published: Collection[tuple[str, str]] = (),
 ) -> Validation:
     """Validate raw JSON: schema problems first, then `validate_spec`."""
     try:
@@ -273,6 +272,7 @@ def validate_document(
         caps=caps,
         children=children,
         workflow_id=workflow_id,
+        published=published,
     )
 
 
@@ -287,13 +287,16 @@ def validate_spec(
     caps: Caps | None = None,
     children: Mapping[str, Spec] | None = None,
     workflow_id: str | None = None,
+    published: Collection[tuple[str, str]] = (),
 ) -> Validation:
     """`now`, when given, refuses one-time schedules already past; `platform`, channel ids it
     cannot have; `workflows` (this workspace's ids), a called workflow outside them; `caps`,
     the deployment's ceilings, which warn about limits above them; `children`, the specs of
     the workflows it calls (and theirs, down the chain) by id, which its calls are checked
-    against, with `workflow_id` its own id for a call back to itself."""
+    against, with `workflow_id` its own id for a call back to itself; `published`, the
+    steps (id and `node_hash`) some published version held, which need no `contained`."""
     report = _Report()
+    report.published = published
     report.children = children or {}
     nodes = spec.nodes
     if spec.start not in nodes:
@@ -690,9 +693,9 @@ def _check_node(
                     "A For each has no budget of its own; give the step it runs one",
                     node_id,
                 )
-            # A decide or research step's result is what lead intake stores, never an output.
-            lead_step = is_decide_step(inner) or is_research_step(inner)
-            if isinstance(inner, AgentNode) and not inner.output and not lead_step:
+            # A contained step's result is what its ending tool stores, never an output.
+            contained = containment(inner) is not None
+            if isinstance(inner, AgentNode) and not inner.output and not contained:
                 report.error(
                     "for_each_output", "An agent run for each item needs an output", node_id
                 )
@@ -1107,7 +1110,7 @@ def _check_agent(
     _check_scopes(node_id, node, catalog, report)
     _check_place(spec, node_id, node, report)
     _check_writes(spec, node_id, node, report)
-    _check_decide(spec, node_id, node, report)
+    _check_contained(spec, node_id, node, report)
     if catalog is not None and catalog.skills is not None:
         for skill in node.skills or []:
             if skill not in catalog.skills:
@@ -1170,105 +1173,74 @@ def _check_data_tools(
                 report.error("data_tool", problem, node_id)
 
 
-def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
-    """Why the step at `node_id` may not decide lead intake mail, by code; empty when it may.
+def contained_step_problems(spec: Spec, node_id: str) -> list[str]:
+    """Why the step at `node_id` may not run contained, by code; empty when it may.
 
-    Such a step lists the decide tool (`is_decide_step`), is the item of a For each, starts
-    fresh for each mail, has nothing but its two tools and the lead-intake skill (no web, no
-    memory), and carries a waiver for the outside mail it reads. Publish reports these
-    (`_check_decide`) and lead intake admits no other step (`admit_workflow_step`), so a
-    step that inherits its tools never reaches a mail."""
+    Publish reports these and a tool server's admission checks them again as the step runs
+    (the engine itself checks the tools), so a step that holds more than its profile allows
+    reaches nothing."""
     outer = spec.nodes.get(node_id)
     node = outer.do if isinstance(outer, ForEachNode) else outer
-    if not isinstance(node, AgentNode) or not is_decide_step(node):
-        return ["decide_tool"]
+    if not isinstance(node, AgentNode) or (step := as_declared(node)).contained is None:
+        return ["contained_missing"]
+    profile = step.contained.profile
     problems: list[str] = []
     if not isinstance(outer, ForEachNode):
-        problems.append("decide_item")
+        problems.append("contained_item")
+    tools = step.tools if isinstance(step.tools, list) else []
+    if not tools_fit(profile, tools):
+        problems.append("contained_tool")
     extras = (
-        frozenset(node.tools if isinstance(node.tools, list) else []) != DECIDE_STEP_TOOLS
-        or node.builtins not in (None, "none")
-        or node.memory is not None
-        or frozenset(node.skills or ()) != DECIDE_STEP_SKILLS
-        or bool(node.can_ask)
-        or bool(node.can_finish_early)
-        or bool(node.output)
-        or bool(node.writes_to)
-        or node.other_tools not in (None, "refuse")
-        or node.session != FRESH
+        step.builtins not in (None, "none")
+        or (profile == "lookup" and bool(step.skills))
+        # A closed step stored before `contained` could map its item into inputs.
+        or (bool(step.inputs) and (profile == "lookup" or node.contained is not None))
+        or step.memory is not None
+        or bool(step.can_ask)
+        or bool(step.can_finish_early)
+        or bool(step.output)
+        or bool(step.writes_to)
+        or step.other_tools not in (None, "refuse")
+        or step.session != FRESH
     )
     if extras:
-        problems.append("decide_profile")
-    if not node.untrusted_waiver:
-        # Its mail is outside text by design; its maker approves that once, with a reason.
-        problems.append("decide_waiver")
+        problems.append("contained_profile")
+    if not step.untrusted_waiver:
+        # Outside text reaches it by design; its maker approves that once, with a reason.
+        problems.append("contained_waiver")
     return problems
 
 
-_DECIDE_MESSAGES: Final = {
-    "decide_item": "Put the step that decides lead intake mail inside a For each over the mail",
-    "decide_profile": (
-        "A step that decides lead intake mail starts fresh for each mail and only reads it"
-        " and decides it: choose Fresh, and give it no other tools, built-ins,"
-        " memory, questions, early finish or output, and the lead-intake skill alone"
+_CONTAINED_MESSAGES: Final = {
+    "contained_item": "Put a contained step inside a For each over its items",
+    "contained_tool": (
+        "A contained step lists only tools made for its profile: this one lists another, or none"
     ),
-    "decide_waiver": "A step that decides lead intake mail reads outside mail: say why it may",
+    "contained_profile": (
+        "A contained step starts fresh for each item and holds only what its profile"
+        " allows: choose Fresh, and give it no inputs, memory, questions, early finish,"
+        " output, built-ins or other tools. `lookup` takes no skills"
+    ),
+    "contained_waiver": "A contained step reads outside content: say why it may",
 }
 
 
-def research_step_problems(spec: Spec, node_id: str) -> list[str]:
-    """Why the step at `node_id` may not research a lead, by code; empty when it may.
-
-    Such a step lists the research tools (`is_research_step`), is the item of a For each over
-    leads, starts fresh for each, has no inputs (its brief holds only its item), no memory or
-    skills, nothing but its two tools and the web the server adds, and a waiver for
-    the web pages it reads. Publish reports these and admission and both tools check them, so
-    no other step learns a lead's domain or stores research."""
-    outer = spec.nodes.get(node_id)
-    node = outer.do if isinstance(outer, ForEachNode) else outer
-    if not isinstance(node, AgentNode) or not is_research_step(node):
-        return ["research_tool"]
-    problems: list[str] = []
-    if not isinstance(outer, ForEachNode):
-        problems.append("research_item")
-    extras = (
-        frozenset(node.tools if isinstance(node.tools, list) else []) != RESEARCH_STEP_TOOLS
-        or node.builtins not in (None, "none")
-        or node.memory is not None
-        or bool(node.skills)
-        or bool(node.inputs)
-        or bool(node.can_ask)
-        or bool(node.can_finish_early)
-        or bool(node.output)
-        or bool(node.writes_to)
-        or node.other_tools not in (None, "refuse")
-        or node.session != FRESH
-    )
-    if extras:
-        problems.append("research_profile")
-    if not node.untrusted_waiver:
-        problems.append("research_waiver")
-    return problems
-
-
-_RESEARCH_MESSAGES: Final = {
-    "research_item": "Put the step that researches leads inside a For each over the leads",
-    "research_profile": (
-        "A step that researches a lead starts fresh for each lead and only looks up its"
-        " company: choose Fresh, and give it no inputs, other tools, built-ins,"
-        " memory, skills, questions, early finish or output"
-    ),
-    "research_waiver": "A step that researches leads reads the web: say why it may",
-}
-
-
-def _check_decide(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
-    if is_decide_step(node):
-        for code in decide_step_problems(spec, node_id):
-            report.error(code, _DECIDE_MESSAGES[code], node_id)
-    if is_research_step(node):
-        for code in research_step_problems(spec, node_id):
-            report.error(code, _RESEARCH_MESSAGES[code], node_id)
+def _check_contained(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
+    if node.contained is None:
+        if report.published and (node_id, node_hash(spec.nodes[node_id])) in report.published:
+            return
+        listed = node.tools if isinstance(node.tools, list) else []
+        if only := sorted(tool for tool in listed if tool in CONTAINED_TOOLS):
+            profile = " or ".join(sorted(CONTAINED_TOOLS[only[0]]))
+            report.error(
+                "needs_contained",
+                f"Only a contained step may use {only[0]}: add `contained:` with"
+                f" `profile: {profile}` to this step",
+                node_id,
+            )
+        return
+    for code in contained_step_problems(spec, node_id):
+        report.error(code, _CONTAINED_MESSAGES[code], node_id)
 
 
 def _check_rules(

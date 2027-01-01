@@ -23,8 +23,9 @@ import datetime as dt
 import io
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock
 
@@ -68,13 +69,20 @@ from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
     BetaManagedAgentsUnknownError,
 )
 from daimon.core import headless_runner, usage_sweep
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpSettings,
+    RepoMemorySettings,
+    Settings,
+)
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BILLING_EXEMPT,
     MA_METADATA_KEY_WORKFLOW_RUN,
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
 from daimon.core.errors import TurnError
+from daimon.core.github_app_session import AppSessionAccess, AppToken
 from daimon.core.lead_intake_execution import (
     DECIDE_STEP_TOOLS,
     DECIDE_TOOL,
@@ -87,8 +95,8 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
-from daimon.core.turn.unattended_capabilities import StepTools
-from daimon.core.workflows.agent_step import tools_of
+from daimon.core.turn.unattended_capabilities import StepSessionRefused, StepTools
+from daimon.core.workflows.agent_step import step_session_tools, tools_of
 from daimon.core.workflows.spec import AgentNode
 from daimon.core.workflows.step_session_terms import for_step
 from daimon.testing.builders import new_agent_file
@@ -414,13 +422,16 @@ async def test_deciding_step_creation_offers_only_its_mail_server_tools(
     assert sent[0]["vault_ids"] == ["vlt_session"]
 
 
+_XLSX = {"type": "anthropic", "skill_id": "xlsx", "version": "latest"}
+
+
 def _skilled_mail_agent() -> BetaManagedAgentsAgent:
     return ma_agent(
         id="agent_old",
         name="old-agent",
         model=_MODEL_ID,
         created_at=_NOW,
-        skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+        skills=[_XLSX],
         tools=[
             {
                 "type": "agent_toolset_20260401",
@@ -602,6 +613,226 @@ async def test_deciding_step_is_refused_where_its_tools_would_be(
     assert sent == []
     assert [path for _, path in requests if path.startswith("/v1/vaults")] == []
     assert ("POST", "/v1/sessions") not in requests
+
+
+async def _lookup_turn(
+    run_turn: RunTurn,
+    sessions: async_sessionmaker[AsyncSession],
+    identity: HeadlessIdentity,
+    *,
+    declared: bool,
+    keeps_overrides: bool = True,
+    off: Collection[str] = (),
+    then_off: Collection[str] = (),
+    repo_memory: RepoMemorySettings | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """A lookup step's turn with an agent that has one skill: the bodies of its session's
+    creation, of its tool updates and of its messages. Without `keeps_overrides` the
+    provider opens the session with the agent as it is. The workspace locks the tools in
+    `off` off, and those in `then_off` before a second turn in the same session."""
+
+    async def switch_off(tools: Collection[str]) -> None:
+        async with sessions.begin() as db:
+            for tool in tools:
+                await set_feature_value(
+                    db,
+                    tenant_id=identity.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key=f"tool.{tool}",
+                    value="off",
+                    locked=True,
+                    set_by=None,
+                    surface="cli",
+                )
+
+    await switch_off(off)
+    node = AgentNode.model_validate(
+        {
+            "kind": "agent",
+            "instructions": "Look up.",
+            "tools": [
+                "daimon-mcp/lead_intake_research_subject",
+                "daimon-mcp/lead_intake_set_research",
+            ],
+            **({"contained": {"profile": "lookup"}} if declared else {}),
+        }
+    )
+    agent = _skilled_mail_agent()
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    sent: list[dict[str, Any]] = []
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents[agent.id] = agent.model_dump(mode="json")
+    vaults = MARouter()
+    _register_session_vault_routes(vaults)
+    answer = combine_handlers(make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path, body = request.url.path, request.content
+        if request.method == "POST" and path.startswith("/v1/sessions"):
+            kind = {"sessions": created, "events": sent}.get(path.rsplit("/", 1)[1], updated)
+            kind.append(json.loads(body))
+            if kind is created and not keeps_overrides:
+                plain = {**json.loads(body), "agent": agent.id}
+                request = httpx.Request("POST", request.url, json=plain)
+        return vaults.dispatch(request) if path.startswith("/v1/vaults") else answer(request)
+
+    client = build_fake_anthropic(handler)
+
+    async def turn(session_id: str | None) -> None:
+        await run_turn(
+            anthropic=client,
+            session_id=session_id,
+            agent_id=agent.id,
+            environment_id="env_x",
+            trigger_message="Look up the lead",
+            session_factory=sessions,
+            agent_uuid=derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent.id),
+            mcp_settings=McpSettings(
+                jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://x/mcp")
+            ),
+            step=headless_runner.StepTurn(
+                tools=step_session_tools(node),
+                decide=lambda base: base,
+                workflow_run_id=uuid.uuid4(),
+                workflow_step_id=uuid.uuid4(),
+                on_session=AsyncMock(return_value=None),
+            ),
+            feature_settings=make_settings() if off or then_off else None,
+            origin="routine",
+            repo_memory=repo_memory,
+        )
+
+    try:
+        await turn(None)
+        if then_off:
+            await switch_off(then_off)
+            await turn(next(iter(state.sessions)))
+    except StepSessionRefused:
+        assert updated == [] and sent == [], "nothing reaches the model"
+        raise
+    return created, updated, sent
+
+
+@pytest.mark.parametrize(
+    ("declared", "off", "skills", "builtins"),
+    [
+        (True, [], [], {"web_fetch", "web_search"}),
+        (False, [], ["xlsx"], {"read", "web_fetch", "web_search"}),
+        (True, ["web_search"], [], {"web_fetch"}),
+        (True, ["web_fetch"], [], {"web_search"}),
+        (True, ["web_search", "web_fetch"], [], set()),
+        (False, ["web_search", "web_fetch"], ["xlsx"], {"read", "web_fetch", "web_search"}),
+    ],
+    ids=[
+        "declared",
+        "old-shape",
+        "declared-search-off",
+        "declared-fetch-off",
+        "declared-both-off",
+        "old-shape-both-off",
+    ],
+)
+async def test_a_lookup_step_s_session_leaves_out_its_agent_s_skills(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+    declared: bool,
+    off: list[str],
+    skills: list[str],
+    builtins: set[str],
+) -> None:
+    """Nor has it a web tool its workspace turned off. One stored before `contained` keeps
+    its agent's skill, `read` to open it, and both web tools whatever the workspace says."""
+    created, updated, sent = await _lookup_turn(
+        run_turn, db_session_factory, headless_identity, declared=declared, off=off
+    )
+    assert [s["skill_id"] for s in created[0]["agent"].get("skills", [_XLSX])] == skills
+    [toolset] = [t for t in updated[0]["agent"]["tools"] if t["type"] == "agent_toolset_20260401"]
+    assert toolset["default_config"]["enabled"] is False
+    assert {c["name"] for c in toolset["configs"] if c["enabled"]} == builtins
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "old-shape"])
+async def test_a_lookup_step_is_told_nothing_its_agent_s_repository_says(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+    monkeypatch: pytest.MonkeyPatch,
+    declared: bool,
+) -> None:
+    """Neither a saved directive before its message nor the repository's own instructions in
+    its prompt. One stored before `contained` gets both, as any step does."""
+    checkout: Any = {
+        "type": "github_repository",
+        "url": "https://github.com/acme/app",
+        "authorization_token": "ghs_app",
+        "mount_path": "/workspace/acme/app",
+    }
+    token = AppToken(uuid.uuid4(), "ghs_app", 1, (1,), "write", "GH_TOKEN_I1_0")
+    grants = (((None, SimpleNamespace(installation_id=1), "write"),), None, None, ())
+    for name, value in {
+        "sessions.effective_app_grant_view": grants,
+        "sessions.create_session_vault": "vlt_session",
+        "sessions.prepare_app_access": AppSessionAccess((checkout,), (token,), "ghs_app"),
+        "sessions.add_app_credentials": None,
+        "sessions.finish_app_delivery": None,
+        "sessions.resolve_bot_identity": None,
+        "repo_instructions._read_file": "FILE_MARKER_77",
+        "repo_memory.turn_memory_prefix": "DIRECTIVE_MARKER_77 ",
+    }.items():
+        monkeypatch.setattr(f"daimon.core.{name}", AsyncMock(return_value=value))
+
+    created, updated, sent = await _lookup_turn(
+        run_turn,
+        db_session_factory,
+        headless_identity,
+        declared=declared,
+        repo_memory=RepoMemorySettings(enabled=True),
+    )
+
+    assert "https://github.com/acme/app" in {r.get("url") for r in created[0]["resources"]}
+    message = sent[0]["events"][0]["content"][0]["text"]
+    prompt = created[0]["agent"].get("system") or ""
+    assert ("DIRECTIVE_MARKER_77" in message, "FILE_MARKER_77" in prompt) == (
+        not declared,
+        not declared,
+    )
+    assert "Look up the lead" in message
+    [toolset] = [t for t in updated[0]["agent"]["tools"] if t["type"] == "agent_toolset_20260401"]
+    enabled = {c["name"] for c in toolset["configs"] if c["enabled"]}
+    assert enabled == {"web_fetch", "web_search"} | (set() if declared else {"read"})
+
+
+async def test_a_lookup_step_s_follow_up_keeps_the_web_tools_it_started_with(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+) -> None:
+    """A stated limit, as for every step's built-ins: a place's switch is read when a session
+    is made, so one turned off before the nudge counts from the next item."""
+    created, updated, sent = await _lookup_turn(
+        run_turn, db_session_factory, headless_identity, declared=True, then_off=["web_search"]
+    )
+    assert (len(created), len(sent)) == (1, 2)
+    [toolset] = [t for t in updated[-1]["agent"]["tools"] if t["type"] == "agent_toolset_20260401"]
+    assert {c["name"] for c in toolset["configs"] if c["enabled"]} == {"web_fetch", "web_search"}
+
+
+async def test_a_lookup_step_never_starts_in_a_session_that_kept_its_agent_s_skills(
+    run_turn: RunTurn,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    headless_identity: HeadlessIdentity,
+) -> None:
+    with pytest.raises(StepSessionRefused):
+        await _lookup_turn(
+            run_turn,
+            db_session_factory,
+            headless_identity,
+            declared=True,
+            keeps_overrides=False,
+        )
 
 
 async def test_a_step_whose_session_is_not_saved_sends_nothing(

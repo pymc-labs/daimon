@@ -55,7 +55,12 @@ from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import TurnState
 from daimon.core.turn_hold import TurnHold
 from daimon.core.workflows import agent_step, engine, runs
-from daimon.core.workflows.agent_step import AUTHORING_TOOLS, AgentStepExecutor, step_decider
+from daimon.core.workflows.agent_step import (
+    AUTHORING_TOOLS,
+    AgentStepExecutor,
+    step_decider,
+    step_session_tools,
+)
 from daimon.core.workflows.brief import render_brief
 from daimon.core.workflows.lanes import lane_key
 from daimon.core.workflows.spec import AgentNode, node_hash
@@ -495,7 +500,7 @@ async def test_a_held_workflow_refuses_mail_at_admission_and_in_the_refusal_list
     assert verdict.reason == "mail_step_held"
     assert (
         verdict.error
-        == "This step decides mail, but its channel is limited to itself, so it can't. Move it to another channel."
+        == "This step is closed, but its channel is limited to itself, so it can't run. Move it to another channel."
     )
     assert verdict.error == place.MAIL_HELD
     quiet = await place.admit_step(node.model_copy(update={"tools": []}), subject, reads)
@@ -512,7 +517,7 @@ async def test_a_held_workflow_refuses_mail_at_admission_and_in_the_refusal_list
     assert [(refusal.reason, refusal.message) for refusal in refusals] == [
         (
             "mail_step_held",
-            "Step a: it decides mail, but its channel is limited to itself. Move it to another channel.",
+            "Step a: it is closed, but its channel is limited to itself. Move it to another channel.",
         )
     ]
 
@@ -523,7 +528,7 @@ async def test_a_held_workflow_refuses_mail_at_admission_and_in_the_refusal_list
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
     step = (await world.steps(run.id))["a"]
     assert step.status == "failed" and step.error_message == (
-        "This step decides mail, but its channel is limited to itself, so it can't. "
+        "This step is closed, but its channel is limited to itself, so it can't run. "
         "Move it to another channel."
     )
     assert step.error_message == place.MAIL_HELD
@@ -570,6 +575,8 @@ async def _provider_step(
     mode: str = "live",
     before: LaneFiles | None = None,
     deciding: bool = False,
+    declared: bool = False,
+    lookup: bool = False,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -579,6 +586,17 @@ async def _provider_step(
     if deciding:
         node = node | {
             "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+            "session": "fresh",
+        }
+    if deciding and declared:
+        node = node | {"contained": {"profile": "closed"}}
+    if lookup:
+        node = node | {
+            **({"contained": {"profile": "lookup"}} if declared else {}),
+            "tools": [
+                "daimon-mcp/lead_intake_research_subject",
+                "daimon-mcp/lead_intake_set_research",
+            ],
             "session": "fresh",
         }
     world = world or await _world(db_session, {"a": node, "f": STEP["f"]})
@@ -620,7 +638,7 @@ async def _provider_step(
     lane = HeadlessLaneTurn(lane.client, lane.sm, lane.settings, lane.deployment_default,
                             lane.resolver_cache, provider=provider_turn)  # fmt: skip
     step = StepTurn(
-        tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
+        tools=step_session_tools(cast("AgentNode", work.node)), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
         before=before or LaneFiles(),
         session_terms=for_step(
@@ -636,14 +654,54 @@ async def _provider_step(
     return reply, admitted, ran, work
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["old-shape", "declared"])
 @pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
 async def test_mail_deciding_step_refuses_other_provider_before_session(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider, declared: bool
 ) -> None:
-    reply, admitted, ran, _ = await _provider_step(db_session, monkeypatch, provider, deciding=True)
+    reply, admitted, ran, _ = await _provider_step(
+        db_session, monkeypatch, provider, deciding=True, declared=declared
+    )
     assert isinstance(reply, engine.Failed)
     assert reply.reason == "content_free_path_unsupported"
-    assert "mail remains unread" in reply.message
+    assert "Nothing was read." in reply.message
+    assert not admitted and not ran
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
+async def test_an_old_shape_lookup_step_reaches_the_run_as_any_step_does(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    """No terms: it keeps its pinned skills and the lane's own scope. Nor does its web ask
+    for a sandbox, so no grant is read for it."""
+    reply, admitted, ran, work = await _provider_step(
+        db_session, monkeypatch, provider, lookup=True
+    )
+    assert not isinstance(reply, engine.Failed), reply
+    assert ran["session_terms"] is None
+    scope = workflow_scope_thread(work.run.id, runs.lane_of(work))
+    assert (ran["scope_id"], admitted["scope_id"]) == (scope, scope)
+    assert ran["admission"].channel_skills == ("s1",)
+    # With no database behind it: asking for a grant would fail.
+    no_database = cast("World", SimpleNamespace(sm=None, settings=None))
+    lane = _lane(no_database, monkeypatch, None)
+    assert await lane._sandbox(work, cast("Any", None)) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
+async def test_a_declared_lookup_step_refuses_other_provider_before_session(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
+) -> None:
+    """Before admission, so whether its agent runs there on a template or a pinned copy."""
+    reply, admitted, ran, _ = await _provider_step(
+        db_session, monkeypatch, provider, lookup=True, declared=True
+    )
+    assert isinstance(reply, engine.Failed) and reply.error_class == "gate", reply
+    assert (reply.reason, reply.message) == (
+        "lookup_path_unsupported",
+        "This lookup step cannot run on its agent's current model provider. Ask an admin to choose"
+        " a provider that can run a lookup step. Nothing was read.",
+    )
     assert not admitted and not ran
 
 

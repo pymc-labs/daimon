@@ -14,7 +14,6 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal
 
 from daimon.core.daimon_actions import daimon_action
-from daimon.core.lead_intake_execution import OUTSIDE_CONTENT_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -35,6 +34,7 @@ from daimon.core.workflows.spec import (
     WaitNode,
     WriteScope,
 )
+from daimon.core.workflows.tool_declarations import OUTSIDE_CONTENT_TOOLS
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
@@ -147,8 +147,8 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     reads = not writes or name == ANY_TOOL
     action = daimon_action(server, name)
     own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
-    # Daimon serves some outside content itself: a lead intake mail is the sender's text.
-    # Only a step that lists it by name ever gets a mail (`admit_workflow_step`), so a
+    # Daimon serves some outside content itself: a mail is the sender's text.
+    # Only a step that lists it by name ever gets one, so a
     # `daimon-mcp/*` toolset stays Daimon's own.
     return ToolFacts(writes=writes, untrusted=(reads and not own) or tool in OUTSIDE_CONTENT_TOOLS)
 

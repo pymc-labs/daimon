@@ -14,6 +14,7 @@ import re
 from datetime import date, timedelta
 from typing import Annotated, Final, Literal
 
+from daimon.core.workflows.tool_declarations import LEGACY_STEPS, LegacyStep, Profile, tools_fit
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -167,6 +168,19 @@ class WriteScope(_Model):
     free: list[str] | None = None
 
 
+class Containment(_Model):
+    """A contained step holds exactly the tools it lists and none of the engine's own step
+    tools, starts fresh for its item, takes that item alone, and ends only when one of its
+    tools finishes it.
+
+    The profile, not `builtins`, says what built-ins it holds. `closed`: none, its skills as
+    text, never continued or nudged, and its run history leaves out what it reads, says and
+    sends; its item and the item's label are kept. `lookup`: web search and web fetch, an item
+    of one id, ordinary records, and it may be nudged."""
+
+    profile: Profile
+
+
 class AgentNode(_Flow):
     kind: Literal["agent"]
     agent: str | None = None
@@ -205,6 +219,79 @@ class AgentNode(_Flow):
     at: str | None = None
     #: `personal`: the run-as person's personal memory, read-only; the step's output is theirs.
     memory: Literal["personal"] | None = None
+    contained: Containment | None = None
+
+
+def legacy_step(node: object) -> LegacyStep | None:
+    """What a stored step with no declaration meant when it was published; else None."""
+    if not isinstance(node, AgentNode) or node.contained is not None:
+        return None
+    if not isinstance(node.tools, list):
+        return None
+    return next((old for old in LEGACY_STEPS if old.marker in node.tools), None)
+
+
+def as_declared(node: AgentNode) -> AgentNode:
+    """The step as it runs: a stored step with no declaration is read as it was published,
+    as a copy that declares it. The stored document, its hashes and its grants are never
+    touched."""
+    old = legacy_step(node)
+    if old is None:
+        return node
+    return node.model_copy(
+        update={
+            "contained": Containment(profile=old.profile),
+            "tools": [] if is_two_legacy_steps(node) else sorted(old.tools),
+        }
+    )
+
+
+def containment(node: object) -> Containment | None:
+    """The step's containment; None for every other node."""
+    return as_declared(node).contained if isinstance(node, AgentNode) else None
+
+
+def is_two_legacy_steps(node: AgentNode) -> bool:
+    """Whether a step stored before `contained` lists the marker tools of two old shapes. It
+    fits neither: it is stored as `legacy_step` reads it, holds nothing and never starts."""
+    listed = node.tools if isinstance(node.tools, list) else []
+    return node.contained is None and sum(old.marker in listed for old in LEGACY_STEPS) > 1
+
+
+def held_tools(node: AgentNode) -> frozenset[str]:
+    """The tools a contained step holds: all it lists when the list fits its profile, else
+    none, never the part that fits. Whatever allows, lists or issues a contained step's tools
+    reads them here, as not every reader of a running step comes after the executor's own
+    refusal. Empty for a step that is not contained."""
+    step = as_declared(node)
+    if step.contained is None or not isinstance(step.tools, list):
+        return frozenset()
+    fits = tools_fit(step.contained.profile, step.tools)
+    return frozenset(step.tools) if fits else frozenset()
+
+
+def is_content_free(node: object) -> bool:
+    """Whether the step is `closed`: its run history leaves out what it reads, says and sends.
+    Its item and the item's label are kept."""
+    found = containment(node)
+    return found is not None and found.profile == "closed"
+
+
+def is_declared_lookup(node: object) -> bool:
+    """Whether the step says it is a `lookup` one; False for one stored before `contained`."""
+    return (
+        isinstance(node, AgentNode)
+        and node.contained is not None
+        and node.contained.profile == "lookup"
+    )
+
+
+def contained_words(node: object) -> str:
+    """Why a contained step's other calls and own-words finishes are refused."""
+    old = legacy_step(node)
+    if old is not None:
+        return old.refusal
+    return "This step only uses its listed tools and finishes with one of them."
 
 
 class BranchCase(_Model):

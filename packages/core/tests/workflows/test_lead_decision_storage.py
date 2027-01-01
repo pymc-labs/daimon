@@ -15,8 +15,6 @@ from daimon.core.lead_intake_execution import (
     READ_SOURCE_TOOL,
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
-    is_decide_step,
-    is_research_step,
 )
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.workflow_run_events import list_events
@@ -24,7 +22,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.workflows import agent_step, engine, mail_step_storage, run_views, runs, step_tools
 from daimon.core.workflows.preflight import Refusal
-from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.spec import containment, is_content_free, parse_spec
 from daimon.core.workflows.step_errors import Restart
 from daimon.testing.workflows import NOW, World, make_world
 from pydantic import JsonValue
@@ -341,7 +339,7 @@ def test_seeded_intake_has_no_downstream_reader_of_decision_output() -> None:
     assert not any("steps.each" in value for value in templates)
 
 
-def _nodes(*, decide: bool = True) -> dict[str, dict[str, object]]:
+def _nodes(*, decide: bool = True, declared: bool = False) -> dict[str, dict[str, object]]:
     return {
         "a": {
             "kind": "agent",
@@ -352,6 +350,7 @@ def _nodes(*, decide: bool = True) -> dict[str, dict[str, object]]:
                 else [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
             ),
             "session": "fresh",
+            **({"contained": {"profile": "closed"}} if declared else {}),
         }
     }
 
@@ -381,7 +380,7 @@ def test_other_steps_keep_their_record_values_byte_for_byte(kind: str) -> None:
         )
     ).nodes["a"]
     if kind == "research":
-        assert is_research_step(node) and not is_decide_step(node)
+        assert containment(node) and not is_content_free(node)
     value = "mail text"
     recorded: dict[str, JsonValue] = {
         "result": "complete",
@@ -470,10 +469,11 @@ async def test_deciding_step_cuts_result_before_step_and_hash_chain_write(
     assert marker not in str(events)
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["old-shape", "declared"])
 async def test_every_deciding_step_write_keeps_mail_text_out_of_run_storage(
-    db_session: AsyncSession,
+    db_session: AsyncSession, declared: bool
 ) -> None:
-    nodes = _nodes()
+    nodes = _nodes(declared=declared)
     world = await make_world(db_session, nodes, "a")
     run = await world.run()
     claimed = await world.claim(run.id, "a")
@@ -585,9 +585,9 @@ async def test_only_the_deciding_step_changes_its_activity(
             {"schema": "daimon.workflow/v1", "name": "Synthetic", "start": "a", "nodes": nodes},
         )
     )
-    assert is_decide_step(spec.nodes["a"]) is decide
+    assert is_content_free(spec.nodes["a"]) is decide
     if not decide:
-        assert is_research_step(spec.nodes["a"])
+        assert containment(spec.nodes["a"])
     work = runs.StepWork(run, claimed.step, spec.nodes["a"], spec, claimed.attempt, {})
     activity = agent_step._Activity(world.sm, work, lambda: NOW, set(), {})  # pyright: ignore[reportPrivateUsage]
     marker = "PRIVATE_MAIL_MARKER_6d11c"
@@ -638,7 +638,7 @@ async def test_other_intake_steps_keep_their_main_result_and_chain(
                 },
             )
         )
-        assert is_research_step(spec.nodes["a"]) and not is_decide_step(spec.nodes["a"])
+        assert containment(spec.nodes["a"]) and not is_content_free(spec.nodes["a"])
     world = await make_world(db_session, {"a": node}, "a")
     run = await world.run(mode="test" if kind == "apply" else "live")
     marker = "PRIVATE_MAIL_MARKER_8ad6e"
