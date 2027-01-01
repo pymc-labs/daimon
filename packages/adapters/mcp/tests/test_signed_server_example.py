@@ -47,8 +47,9 @@ REQUESTS = sorted(
     path
     for path in FOLDER.glob("*.json")
     if (request := json.loads(path.read_text()))["path"] == "/mcp"
-    # The two example servers declare no edits of a file and let a person's own client only read.
-    and not request.keys() & {"file_edits", "personal_writes"}
+    # The two example servers declare no edits of a file, mark no tool for a contained step and let
+    # a person's own client only read.
+    and not request.keys() & {"file_edits", "personal_writes", "step_tools"}
 )
 assert REQUESTS, "the examples are where this test looks"
 NOTES = [

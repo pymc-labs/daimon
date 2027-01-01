@@ -33,9 +33,12 @@ from daimon_door._document import (
     OwnerRead,
     PersonalCaller,
     Read,
+    Step,
+    StepDocument,
     Unreadable,
     _identifier,  # pyright: ignore[reportPrivateUsage]  # shared validator
     read_document,
+    read_step,
 )
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
@@ -109,6 +112,12 @@ ASCII spaces around it allowed. Its three parts are base64url without padding.""
 _ERASURE_CLAIMS: Final = _COMMON_CLAIMS | {"purpose", "op", "body_sha"}
 """The claims of an erasure token. It names no workspace: the erasure request is bound to the
 workspace with the change that makes Daimon send it."""
+_QUESTION_CLAIMS: Final = _COMMON_CLAIMS | {"ws", "purpose", "body_sha"}
+"""The claims of a token that asks how a step's attempt ended."""
+STEP_OUTCOME: Final = "daimon/step"
+"""In the `_meta` of an ending tool's result: `done` or `failed` once the server has recorded
+that outcome for this attempt. Without it the step goes on."""
+StepOutcome = Literal["done", "failed"]
 
 
 class SpentIds(Protocol):
@@ -227,11 +236,13 @@ def write_result(
     outcome: Literal["done", "failed", "unconfirmed"] = "done",
     link: str | None = None,
     effect: Effect | None = None,
+    step: StepOutcome | None = None,
 ) -> dict[str, JsonValue]:
     """A write's MCP tool result. Its text is a receipt only (ids, a status, the caller's own
     arguments), never data read from storage. `unconfirmed`: the write was sent and its outcome
     is not known. `link`: an address a done card may show as "Open it". `effect`: what the tool
-    did, when it knows; without it Daimon says that it can't tell."""
+    did, when it knows; without it Daimon says that it can't tell. `step`: how the contained step
+    that called ended, when this write ended it."""
     result: dict[str, JsonValue] = {
         "content": [{"type": "text", "text": text}],
         "isError": outcome != "done",
@@ -240,6 +251,11 @@ def write_result(
         result["_meta"] = dict(UNCONFIRMED)
     elif outcome == "done" and link is not None:
         result["_meta"] = {"daimon/link": link}
+    if step is not None and outcome == "done":
+        # The step's own end, which the server recorded before it answers.
+        result["_meta"] = {
+            **cast("dict[str, JsonValue]", result.get("_meta", {})), STEP_OUTCOME: step
+        }  # fmt: skip
     if effect is not None and outcome != "unconfirmed":
         # `UNCONFIRMED` already says that nobody knows.
         result["_meta"] = {**cast("dict[str, JsonValue]", result.get("_meta", {})), EFFECT: effect}
@@ -278,7 +294,8 @@ class Door:
     token id once (`SpentIds`). `tools` declares each tool once as a read, write, or write that
     needs a person asking in chat to approve it on a card, or edit of one allowed file. An
     undeclared tool is refused. `personal_writes` names the writes a person's own client may make:
-    none unless the server says so."""
+    none unless the server says so. `step_tools` declares the reads and writes that only a
+    contained workflow step may call, and it no other; none of them is in `tools`."""
 
     def __init__(
         self,
@@ -291,6 +308,7 @@ class Door:
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
         personal_writes: Iterable[str] = (),
+        step_tools: tuple[tuple[str, Literal["read", "write"]], ...] = (),
     ) -> None:
         # Checked as given: a server may pass anything here, whatever its annotations say.
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
@@ -319,6 +337,13 @@ class Door:
             raise ValueError("personal_writes must be an iterable of tool names") from error
         if any(type(tool) is not str or not is_write(checked.get(tool)) for tool in allowed):
             raise ValueError("personal_writes names only declared writes")
+        try:
+            steps = validate_tools(step_tools)
+        except ValueError as error:
+            raise ValueError(f"step_tools: {error}") from None
+        if checked.keys() & steps.keys() or not set(steps.values()) <= {"read", "write"}:
+            raise ValueError("step_tools holds reads and writes that are not in tools")
+        self._step_tools = steps
         self._tools = checked
         self._personal_writes = frozenset(allowed)
         self._keys: dict[str, Ed25519PublicKey] = {}
@@ -415,9 +440,14 @@ class Door:
             raise Refused("other_server")
         if isinstance(document.place, Unreadable):
             raise Refused("place_unreadable", retryable=document.place.retryable)
-        kind = self._tools.get(tool)
+        kind, other = self._tools.get(tool), self._step_tools.get(tool)
+        in_step = isinstance(document, StepDocument)
+        if in_step:  # its tools record its outcome with their change; another's could land unseen
+            kind, other = other, kind
         if kind is None:
-            raise Refused("unknown_tool")
+            if other is None:
+                raise Refused("unknown_tool")
+            raise Refused("not_for_steps" if in_step else "needs_step")
         operation = document.operation
         match operation:
             case Read() | OwnerRead():
@@ -472,6 +502,42 @@ class Door:
             raise Refused("erasure_malformed", "the erasure body is not bytes")
         token = await self._erasure_token(credential)
         return _checked_erasure(token, body)
+
+    async def step_question(self, credential: str, body: bytes) -> Step:
+        """The attempt that `POST /daimon/v1/step-outcome` asks about; `Refused` at stage `door`
+        (answer 401) unless its token is for this route and workspace and signs exactly these
+        bytes. In ONE transaction, answer what you recorded for its `step`, or close its
+        `generation` and every lower one of that `step`, so a late call from them is refused. The
+        result is the step's, not the attempt's. One whose `item` is not your row's is refused.
+        Every path and replica under your name and issuer answers from the same rows."""
+        if type(body) is not bytes:
+            raise Refused("question_malformed", "the question is not bytes")
+        claims = self._signed_claims(credential)
+        if claims.get("purpose") != "step_outcome":
+            raise Refused("other_route")
+        if claims.keys() != _QUESTION_CLAIMS:
+            raise Refused("bad_token", "the token's claims are not the ones of this route")
+        workspace, body_sha = claims["ws"], claims["body_sha"]
+        if not isinstance(workspace, str) or not isinstance(body_sha, str):
+            raise Refused("bad_token", "the token's workspace and body digest are not strings")
+        token = self._common(claims)
+        if workspace != self.workspace:
+            raise Refused("other_workspace")
+        await self._spend(token)
+        if not _same(body_sha, _b64(hashlib.sha256(body).digest())):
+            raise Refused("question_malformed", "the question is not the one that was signed")
+        try:
+            asked = strict_json(body.decode("utf-8"))
+            if (
+                not isinstance(asked, dict)
+                or asked.keys() != {"v", "step"}
+                or type(asked["v"]) is not int
+                or asked["v"] != 1
+            ):
+                raise ValueError
+            return read_step(asked["step"])
+        except ValueError:
+            raise Refused("question_malformed") from None
 
     def _signed_claims(self, credential: str) -> dict[str, JsonValue]:
         """The claims of the token in `credential`: its header and signature checked and its

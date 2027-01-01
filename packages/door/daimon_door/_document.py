@@ -25,7 +25,10 @@ from daimon_door._refused import Refused
 from daimon_door._unicode_table import EMAIL_RANGES, IDENTIFIER_RANGES
 
 VERSION: Final = 2
-"""The only document version this package reads and writes."""
+"""The document version of every call that names no step."""
+STEP_VERSION: Final = 3
+"""Version 2 with one more field, `step`: a workflow's contained step, by name. Written only for
+such a call, and sent only to a server that keeps tools for such steps."""
 WORKSPACE_SPACE: Final = "*"
 """Daimon's name for the workspace's own Space, which attaches no server: never a Space here."""
 
@@ -557,6 +560,38 @@ Place = Off | Unreadable | Unplaced | Placed
 """Daimon's decision about where the answer will appear."""
 
 
+StepProfile = Literal["closed"]
+"""What a contained step is: `closed` holds only its listed tools and keeps nothing."""
+STEP_ITEM: Final = re.compile(r"\A[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
+"""The one id a contained step's item holds. A shape is not secrecy: issue references."""
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """The contained workflow step that calls, as Daimon's rows have it. `step` is the id of this
+    visit and item, never the node's name. `attempt` and `generation` say which try: of one
+    `step`, a later try always has a higher `generation`. `item` is the one id the step is
+    about: read by it, never by an argument."""
+
+    workflow: str
+    version: int
+    run: str
+    step: str
+    attempt: str
+    generation: int
+    item: str
+    profile: StepProfile
+
+    def __post_init__(self) -> None:
+        for name in ("workflow", "run", "step", "attempt"):
+            _identifier(getattr(self, name), f"step.{name}")
+        _count(self.version, "step.version")
+        _count(self.generation, "step.generation")
+        if type(self.item) is not str or STEP_ITEM.fullmatch(self.item) is None:
+            raise ValueError("step.item must be one id")
+        _choice(self.profile, "step.profile", get_args(StepProfile))
+
+
 @dataclass(frozen=True, slots=True)
 class Document:
     """One call's audience document: for the server registered as `server`, from `caller`,
@@ -575,6 +610,20 @@ class Document:
         )
         _instance(self.place, (Off, Unreadable, Unplaced, Placed), "place")
         _caller_fits(self.caller, self.operation, self.place)
+
+
+@dataclass(frozen=True, slots=True)
+class StepDocument(Document):
+    """Version 3: the document of one call by a contained workflow step, which it names. Its own
+    type, so that version 2 and everything that reads it stay as they are."""
+
+    step: Step
+
+    def __post_init__(self) -> None:
+        Document.__post_init__(self)
+        _instance(self.step, Step, "step")
+        if self.caller != UnattendedCaller("run", None):
+            raise ValueError("only a live workflow run names its step")
 
 
 def _caller_fits(caller: Caller, operation: Operation, place: Place) -> None:
@@ -638,7 +687,7 @@ def document_text(document: Document) -> str:
 def read_document(text: str) -> Document:
     """The document `text`, read strictly, WITHOUT checking any signature: a call's document
     comes verified from `Door.call`. Raises `Refused`: `unknown_version` unless `v` is exactly
-    the integer 2, else `document_unreadable` unless the text fits version 2 exactly."""
+    the integer 2 or 3, else `document_unreadable` unless the text fits that version exactly."""
     try:
         parsed = strict_json(text)
     except ValueError as error:
@@ -646,7 +695,7 @@ def read_document(text: str) -> Document:
     if not isinstance(parsed, dict):
         raise Refused("document_unreadable", "the audience document is not an object")
     version = parsed.get("v")
-    if type(version) is not int or version != VERSION:
+    if type(version) is not int or version not in (VERSION, STEP_VERSION):
         raise Refused("unknown_version")
     try:
         return _document(parsed)
@@ -658,13 +707,42 @@ def read_document(text: str) -> Document:
 
 
 def _document(value: JsonValue) -> Document:
-    fields = _exactly(value, "the document", "v", "server", "caller", "operation", "place")
-    return Document(
-        server=_text(fields["server"], "server"),
-        caller=_caller(fields["caller"]),
-        operation=_operation(fields["operation"]),
-        place=_place(fields["place"]),
+    keys = ("v", "server", "caller", "operation", "place")
+    named = isinstance(value, dict) and value.get("v") == STEP_VERSION
+    fields = _exactly(value, "the document", *keys, *(("step",) if named else ()))
+    server = _text(fields["server"], "server")
+    caller, place = _caller(fields["caller"]), _place(fields["place"])
+    operation = _operation(fields["operation"])
+    if named:
+        return StepDocument(server, caller, operation, place, read_step(fields["step"]))
+    return Document(server, caller, operation, place)
+
+
+def read_step(value: JsonValue) -> Step:
+    """The `step` object of a version 3 document or of an outcome question, read strictly."""
+    fields = _exactly(
+        value, "a step", "workflow", "version", "run", "step", "attempt", "generation", "item",
+        "profile",
+    )  # fmt: skip
+    return Step(
+        workflow=_text(fields["workflow"], "step.workflow"),
+        version=_count(fields["version"], "step.version"),
+        run=_text(fields["run"], "step.run"),
+        step=_text(fields["step"], "step.step"),
+        attempt=_text(fields["attempt"], "step.attempt"),
+        generation=_count(fields["generation"], "step.generation"),
+        item=_text(fields["item"], "step.item"),
+        profile=_choice(fields["profile"], "step.profile", get_args(StepProfile)),
     )
+
+
+def step_wire(step: Step) -> dict[str, JsonValue]:
+    """The step's one wire object."""
+    return {
+        "workflow": step.workflow, "version": step.version, "run": step.run, "step": step.step,
+        "attempt": step.attempt, "generation": step.generation, "item": step.item,
+        "profile": step.profile,
+    }  # fmt: skip
 
 
 def _caller(value: JsonValue) -> Caller:
@@ -845,13 +923,16 @@ def _texts(value: JsonValue, where: str) -> tuple[str, ...]:
 
 def _wire(document: Document) -> dict[str, JsonValue]:
     """Every key written, a null or false one included: the reader supplies none."""
-    return {
-        "v": VERSION,
+    wire: dict[str, JsonValue] = {
+        "v": STEP_VERSION if isinstance(document, StepDocument) else VERSION,
         "server": document.server,
         "caller": _wire_caller(document.caller),
         "operation": _wire_operation(document.operation),
         "place": _wire_place(document.place),
     }
+    if isinstance(document, StepDocument):
+        wire["step"] = step_wire(document.step)
+    return wire
 
 
 def _wire_caller(caller: Caller) -> dict[str, JsonValue]:

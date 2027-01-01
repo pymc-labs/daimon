@@ -95,6 +95,7 @@ STAGES: dict[Code, Stage] = {
     "already_used": "door",
     "erasure_body_differs": "door",
     "erasure_malformed": "door",
+    "question_malformed": "door",
     # Section 4, the call and its document: an error result.
     "bad_call": "document",
     "no_document": "document",
@@ -106,6 +107,8 @@ STAGES: dict[Code, Stage] = {
     "place_unreadable": "document",
     "unknown_tool": "document",
     "wrong_operation": "document",
+    "needs_step": "document",
+    "not_for_steps": "document",
     # Section 5, a write without its approval: an error result that says nothing changed.
     "needs_a_card": "approval",
     "different_call": "approval",

@@ -19,6 +19,7 @@ Code = Literal[
     "already_used",
     "erasure_body_differs",
     "erasure_malformed",
+    "question_malformed",
     # stage `document`: the call, its signed document, and whether the tool may run it
     "bad_call",
     "no_document",
@@ -30,6 +31,8 @@ Code = Literal[
     "place_unreadable",
     "unknown_tool",
     "wrong_operation",
+    "needs_step",
+    "not_for_steps",
     # stage `approval`: a write without an approval for exactly this call
     "needs_a_card",
     "different_call",
@@ -60,6 +63,8 @@ def _said(code: Code) -> tuple[Stage, str]:
             return "door", "the erasure body is not the one that was signed"
         case "erasure_malformed":
             return "door", "the erasure request is not well formed"
+        case "question_malformed":
+            return "door", "the question about a step's outcome is not well formed"
         case "bad_call":
             return "document", "the call is not a tool name with an arguments object"
         case "no_document":
@@ -80,6 +85,10 @@ def _said(code: Code) -> tuple[Stage, str]:
             return "document", "this server has no tool of that name"
         case "wrong_operation":
             return "document", "the call was approved as a change, and the tool only reads"
+        case "needs_step":
+            return "document", "this tool is only for a contained workflow step"
+        case "not_for_steps":
+            return "document", "no contained workflow step may call this tool"
         case "needs_a_card":
             return "approval", "nobody approved this change: it needs a card"
         case "different_call":

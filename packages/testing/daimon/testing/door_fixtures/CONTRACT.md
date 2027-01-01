@@ -19,9 +19,12 @@ audience document version 2, and what a server does with it. They say who does e
   write, and finding, removing and remembering erased people. Each such rule below says "the
   server".
 
-Section 10 is planned: Daimon's own side of the door. **Daimon does not sign version 2 yet.**
-The tokens it signs today carry no `kid` and no audience document, so a server running this
-package refuses them.
+Section 11 is the receiving side of document version 3, for a contained workflow step. The
+package reads it, and **Daimon does not send version 3 yet**. A server that declares no tool for
+such steps never receives one.
+
+Section 10 is the plan for Daimon's own side of the door. **Daimon signs version 2 today**, for a
+server whose entry declares `door`.
 
 **When version 2 is frozen.** Version 2 is frozen at its first independent deployment or its
 first supported release, whichever comes first. Before that, it may be revised in place, and
@@ -118,14 +121,15 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 |---|---|
 | MCP (`/mcp`) | `iss`, `aud`, `iat`, `exp`, `jti`, `ws`, and `aud_sha` on a `tools/call` |
 | Erasure (section 8) | `iss`, `aud`, `iat`, `exp`, `jti`, `purpose: "erasure"`, `op`, `body_sha` |
+| Step outcome (section 11) | `iss`, `aud`, `iat`, `exp`, `jti`, `ws`, `purpose: "step_outcome"`, `body_sha` |
 
 - `iss` is Daimon's issuer name and `aud` the server's registered name, each compared whole.
 - `iat` and `exp` are whole seconds (JSON integers). A token is accepted from 5 seconds before
   `iat` to 5 seconds after `exp`, and lives more than 0 and at most 120 seconds
   (`0 < exp - iat <= 120`). `nbf` is not a claim of the door.
-- `jti` is a non-empty string. Both routes accept each nonempty token id once. The package
+- `jti` is a non-empty string. Every route accepts each nonempty token id once. The package
   spends the id after all token checks succeed and keeps it through `exp + 5`, inclusive. A
-  subsequent refusal of the call or erasure body leaves the id spent. The store is the server's
+  subsequent refusal of the call or the request body leaves the id spent. The store is the server's
   (`daimon_door.SpentIds`, given `retain_until`): with more than one server process the spent
   ids live in one shared table, and the server removes expired rows by a bounded delete on a
   timer of its own, never inside a request.
@@ -134,7 +138,7 @@ set, refuses the token. Claims are read as strict JSON (section 3).
   a string, never null, on a `tools/call` token only (above).
 - The erasure route names no workspace: the erasure request is bound to a workspace only when
   Daimon sends it (section 10). A token is for one route: one with `purpose` is refused on the
-  MCP route, and one without it on the erasure route.
+  MCP route, and the erasure and step-outcome routes each take only their own `purpose`.
 
 ## 3. The audience document, version 2
 
@@ -155,8 +159,8 @@ in them. A repeated key, `NaN`, `Infinity` and a number too large to be finite (
 refused anywhere, inside `settings` too; outside it, so are a value of the wrong JSON type and a
 malformed identifier. Every string and object key must be encodable as UTF-8. The package refuses
 a value its JSON reader cannot represent, including an integer beyond the interpreter's
-conversion limit or nesting beyond the reader's limit. `v` must be exactly the integer 2;
-anything else, or no `v`, is refused as an unknown version.
+conversion limit or nesting beyond the reader's limit. `v` must be exactly the integer 2,
+or 3 for the document of section 11; anything else, or no `v`, is refused as an unknown version.
 
 ```
 Document  = {"v": 2, "server": Identifier, "caller": Caller, "operation": Operation,
@@ -407,11 +411,12 @@ fails decides the refusal. The server must answer each refusal as the table belo
    object. An explicit null `_meta` is refused (`bad_call`).
 3. The token has an `aud_sha` (`no_document`); `_meta["daimon/audience"]` is a string
    (`document_not_string`) whose hash is `aud_sha` (`document_not_signed`).
-4. The string is a version-2 document (`unknown_version`; any field missing, extra, of the wrong
+4. The string is a version-2 document, or a version-3 one (section 11) (`unknown_version`; any field missing, extra, of the wrong
    type or malformed, and any combination section 3 forbids, `document_unreadable`) for this
    server (`other_server`).
 5. The place is not `unreadable` (`place_unreadable`).
-6. The tool is listed as a read or a write (`unknown_tool`).
+6. The tool is listed as a read or a write (`unknown_tool`). A call that names a step runs only a
+   tool declared for steps (`not_for_steps`), and such a tool runs only for a step (`needs_step`).
 7. The operation fits the tool: a `read` or `owner_read` runs only a read (on a write: `needs_a_card`), and a
    `card_write` or `gate_off` only a write (`wrong_operation`). A `file_edit` runs only a
    `file_grant` (anything else: `needs_a_card`), and a `file_grant` runs only a `file_edit`
@@ -434,8 +439,8 @@ execute, with freshly parsed signed arguments for a write.
 
 | Stage | Codes | The server answers |
 |---|---|---|
-| `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed` | HTTP 401, no data |
-| `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation` | an error result, no data; the tool does not run |
+| `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed`, `question_malformed` | HTTP 401, no data |
+| `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation`, `needs_step`, `not_for_steps` | an error result, no data; the tool does not run |
 | `approval` | `needs_a_card`, `different_call`, `other_file`, `grant_ended` | an error result that says nothing changed |
 
 The codes are stable. A refusal's `reason` is for logs and may change. Daimon explains a
@@ -581,7 +586,8 @@ are `records_add` and `records_share`, which needs a person. Each file gives the
 issuer, server name, the time to verify at (`verify_at`), the token, the path, the request body
 and `expected`; a tool call's file also gives the workspace (`chat:workspace-1`), `reads`,
 `writes` and `needs_a_person`. When present, `file_edits` lists the tools of kind `file_edit`,
-and `personal_writes` lists the write tools a person's own client may call. The `expected`
+`personal_writes` the write tools a person's own client may call, and `step_tools` the tools only
+a contained step may call, each with its kind. The `expected`
 field describes the outcome:
 
 - a call that runs: `"outcome": "ran"`, the `tool`, the `arguments` it runs on,
@@ -629,6 +635,10 @@ What they show:
 - **Private coverage.** `checked` (`dm-search`), `unsupported`, `unlinked` and `stale`
   (`private-unsupported`, `private-unlinked`, `private-stale`); refused with chat opened
   (`private-coverage-conflict`).
+- **A contained step.** A read and a write by a step (`step-read`, `step-write`) and the question
+  about one (`step-question`), whose `expected` gives the `step` asked about. Refused: a step on an ordinary
+  tool (`step-on-an-ordinary-tool`), a step's tool without a step (`step-tool-without-a-step`),
+  a person naming a step (`step-by-a-person`) and a changed question (`step-question-changed`).
 - **Other fields.** A guest's Space (`guest-space`), a reserved GitHub id (`github-id`); refused:
   a standing, a revision and a GitHub id of the wrong kind (`invalid-standing`,
   `invalid-policy-revision`, `invalid-github-id`).
@@ -657,7 +667,8 @@ only with a written revision of this contract, its checksum updated in the same 
 
 ## 10. Planned: Daimon's side
 
-None of this is in Daimon yet. Each item lands with a written change to this file.
+Daimon signs version 2 today. This is the plan its side is built from, and it does not say which
+other items are built. Each item lands with a written change to this file.
 
 - **Signing version 2.** Daimon builds the document from its own decision about the call, signs
   it with a `kid`, `ws` and `aud_sha`, and sends `daimon/audience` and, for a write,
@@ -724,3 +735,53 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   who can read an answer is not decided. Its form is reserved as `reader_emails` (section 3);
   until then Daimon sends null.
 - **Sending erasure requests**, their retries, and binding them to a workspace.
+
+## 11. A contained workflow step
+
+A contained step is one step of a Daimon workflow that holds only the tools its workflow lists,
+works on one item, and keeps nothing of what it reads. When its tools are a company's own, that
+company's server holds the item and the outcome, and Daimon keeps ids, codes and the outcome's
+word. The server is the record of what was decided: a step that Daimon stopped can read cancelled
+or failed there while the server holds its outcome. This section is what such a server must do. `Door(..., step_tools=(("records_item",
+"read"),))` declares the tools for these steps, each a `read` or a `write`. None of them is in
+`tools`. `closed` is the one profile.
+
+**Document version 3** is version 2 with one more required field, `step`. Only the caller
+`{"kind": "unattended", "entry": "run", "person": null}` may carry it.
+
+```
+Step = {"workflow": Identifier, "version": Revision, "run": Identifier, "step": Identifier,
+        "attempt": Identifier, "generation": Revision, "item": ItemId, "profile": "closed"}
+ItemId = 1 to 128 of A to Z, a to z, 0 to 9, `_` and `-`
+```
+
+`step` names one visit of the step for one item, for the life of its run. `attempt` and
+`generation` name one try of it: a later try always has a higher `generation`, and no
+`generation` is used twice. `item` is an opaque reference the server issued. Put nothing in it
+that says what the item is: Daimon stores it, and its shape does not make it secret.
+
+The server must:
+
+1. Read the item by the signed `item` alone. No argument names one. It pins the item to `step` on
+   the first call, and refuses another later.
+2. Give a step only writes that record their change and its outcome in one transaction. An
+   outcome belongs to `step`, and there is at most one. The tool's answer then carries
+   `_meta: {"daimon/step": "done" | "failed"}`; an answer without it leaves the step running.
+   A second ending call answers what is recorded and changes nothing.
+3. Refuse every call whose `generation` is closed, before it looks at an existing outcome.
+4. Keep outcomes and closures in one durable store shared by every path, replica and replacement
+   under one origin, issuer and audience, for as long as a run can be tried again. Two stores
+   would answer differently about one step.
+
+**The question.** `POST <origin of the server's url>/daimon/v1/step-outcome`. Its token carries
+`iss`, `aud`, `iat`, `exp`, `jti`, `ws`, `purpose: "step_outcome"` and `body_sha`, and is refused
+on every other route. The body is exactly `{"v": 1, "step": Step}`; another body than the signed
+one, or another shape, is `question_malformed`. `Door.step_question` checks both. In ONE
+transaction the server then answers `200 {"v": 1, "attempt": <the attempt asked about>,
+"outcome": "done" | "failed"}` when `step` has an outcome, or closes the asked `generation` and
+every lower one of `step` and answers `"outcome": "none"`. It answers nothing about a `step` whose
+pinned item is another one. Daimon asks when it lost the answer of an ending call, and starts no
+new try of that step before it has one of these answers.
+
+A call the server let in before a closure may still finish its read afterwards. It can record
+nothing: the closure and the outcome are checked in one transaction.

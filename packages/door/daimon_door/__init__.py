@@ -32,6 +32,8 @@ from importlib.metadata import version
 
 from daimon_door._document import (
     FILE_ID,
+    STEP_ITEM,
+    STEP_VERSION,
     VERSION,
     AgentCaller,
     Caller,
@@ -56,14 +58,19 @@ from daimon_door._document import (
     PrivateCoverage,
     Read,
     Space,
+    Step,
+    StepDocument,
+    StepProfile,
     UnattendedCaller,
     Unplaced,
     Unreadable,
     document_text,
     read_document,
+    step_wire,
 )
 from daimon_door._door import (
     EFFECT,
+    STEP_OUTCOME,
     UNCONFIRMED,
     Call,
     Door,
@@ -72,6 +79,7 @@ from daimon_door._door import (
     Identity,
     MemorySpentIds,
     SpentIds,
+    StepOutcome,
     ToolKind,
     digest,
     is_write,
@@ -89,6 +97,14 @@ from daimon_door._refused import Code, Refused, Stage
 __version__ = version("daimon-door")
 
 __all__ = [
+    "STEP_ITEM",
+    "STEP_OUTCOME",
+    "STEP_VERSION",
+    "Step",
+    "StepDocument",
+    "StepOutcome",
+    "StepProfile",
+    "step_wire",
     "EFFECT",
     "Effect",
     "FILE_ID",

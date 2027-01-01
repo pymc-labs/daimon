@@ -1,0 +1,35 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "body_sha": "l0vdiMS4CxLzNUT-ijjDcaXzRJis79Mo6u7mqignsTA",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-106",
+    "purpose": "step_outcome",
+    "ws": "chat:workspace-1"
+  },
+  "expected": {
+    "outcome": "asked",
+    "step": {
+      "attempt": "00000000-0000-4000-8000-0000000000b4",
+      "generation": 7,
+      "item": "record_41",
+      "profile": "closed",
+      "run": "00000000-0000-4000-8000-0000000000b2",
+      "step": "00000000-0000-4000-8000-0000000000b3",
+      "version": 4,
+      "workflow": "00000000-0000-4000-8000-0000000000b1"
+    }
+  },
+  "issuer": "daimon-examples",
+  "name": "step-question",
+  "path": "/daimon/v1/step-outcome",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"step\":{\"attempt\":\"00000000-0000-4000-8000-0000000000b4\",\"generation\":7,\"item\":\"record_41\",\"profile\":\"closed\",\"run\":\"00000000-0000-4000-8000-0000000000b2\",\"step\":\"00000000-0000-4000-8000-0000000000b3\",\"version\":4,\"workflow\":\"00000000-0000-4000-8000-0000000000b1\"},\"v\":1}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJib2R5X3NoYSI6ImwwdmRpTVM0Q3hMek5VVC1pampEY2FYelJKaXM3OU1vNnU3bXFpZ25zVEEiLCJleHAiOjE3OTcyMDY1MjAsImlhdCI6MTc5NzIwNjQwMCwiaXNzIjoiZGFpbW9uLWV4YW1wbGVzIiwianRpIjoiZXhhbXBsZS12Mi0xMDYiLCJwdXJwb3NlIjoic3RlcF9vdXRjb21lIiwid3MiOiJjaGF0OndvcmtzcGFjZS0xIn0.LTcVXdXNbO646arXvEMXxwKLNTF06F3LCpw5Jq9Spw5EmdPS2xebfyeMwAo-ve3YE43nDDBmHxVxUGly4iGGAA",
+  "verify_at": 1797206401,
+  "why": "how one attempt of a contained step ended",
+  "workspace": "chat:workspace-1"
+}
