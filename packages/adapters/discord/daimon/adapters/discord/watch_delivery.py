@@ -29,12 +29,14 @@ from datetime import UTC, datetime
 
 import structlog
 from daimon.adapters.discord.watch_access import require_watch_parent_access
+from daimon.core.channel_audience import audience_mode, log_shadow, owner_is_outsider
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.continuity.watch_notices import watch_label
 from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
-from daimon.core.membership import MembershipResolver
+from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.membership import MembershipResolver, OneLookup
 from daimon.core.message_split import split_fenced
 from daimon.core.notice_facts import small_line
 from daimon.core.stores.agent_notices import record_agent_notices
@@ -124,35 +126,66 @@ async def deliver_dm_report(
         async with sessionmaker() as db:
             tenant = await get_tenant(db, watch.tenant_id)
             enabled = await dm_enabled(db, tenant_id=watch.tenant_id)
+            audience = await audience_mode(db, FeaturePlace(watch.tenant_id, "discord"))
         if tenant is None or tenant.archived_at is not None:
             raise AdmissionDenied(reason="invoker_not_allowed")
         if not enabled:
             raise await pause_for_lost_access(
                 sessionmaker, row, "Watch paused: Daimon DMs are off here."
             )
+        members = None if membership_resolver is None else OneLookup(membership_resolver)
         granted = await sender_admission(
             sessionmaker,
             tenant_id=watch.tenant_id,
             agent_name=watch.agent_name,
             user_id=owner,
             groups=roles_by_membership(
-                membership_resolver,
-                tenant_id=watch.tenant_id,
-                guild_id=tenant.external_id,
-                fresh=True,
+                members, tenant_id=watch.tenant_id, guild_id=tenant.external_id
             ),
         )
         if granted is None:
             raise AdmissionDenied(
-                reason="invoker_not_allowed"
-                if membership_resolver is None
-                else "membership_unavailable"
+                reason="invoker_not_allowed" if members is None else "membership_unavailable"
             )
         if not (dm_policy(watch.tenant_id).allows(owner) and granted):
             raise await pause_for_lost_access(
                 sessionmaker, row, "Watch paused: you can no longer get DMs from Daimon here."
             )
+        if audience != "off":
+            await require_insider(members, tenant.external_id, held=audience == "on")
         return int(tenant.external_id)
+
+    async def require_insider(
+        members: MembershipResolver | None, guild: str, *, held: bool
+    ) -> None:
+        """While `audience_hold` is not off, the owner must hold an internal role
+        (`owner_is_outsider`). A failed lookup could not tell: it is never an outsider, and
+        only a `held` audience waits for it."""
+        found = None if members is None else await members.resolve(watch.tenant_id, guild, owner)
+        if found is None or found.is_member is None:
+            if not held:
+                log_shadow(
+                    "dm_refused",
+                    tenant_id=watch.tenant_id,
+                    channel_id=None,
+                    agent=None,
+                    reason="membership_unavailable",
+                )
+                return
+            raise AdmissionDenied(
+                reason="invoker_not_allowed" if members is None else "membership_unavailable"
+            )
+        async with sessionmaker() as db:
+            outsider = await owner_is_outsider(
+                db, tenant_id=watch.tenant_id, user_id=owner, role_ids=found.role_ids
+            )
+        if outsider:
+            log.info(
+                "audience.private_delivery_refused",
+                tenant_id=str(watch.tenant_id),
+                watch_id=str(watch.id),
+            )
+            raise AdmissionDenied(reason="invoker_not_allowed")
 
     async def still_due() -> None:
         """The watch still runs this firing: its owner has not paused or changed it since."""
@@ -168,8 +201,9 @@ async def deliver_dm_report(
             if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
                 raise
             present = False
-        except discord.Forbidden:
-            present = False
+        except discord.Forbidden as exc:
+            # Discord does not say who is there; only the 404 above does.
+            raise AdmissionDenied(reason="membership_unavailable") from exc
         if not present:
             raise AdmissionDenied(reason="invoker_not_allowed")
         if report is not None:
@@ -202,16 +236,13 @@ async def deliver_dm_report(
         raise
 
     async def may_send() -> int:
-        """The one check before the opening's every try and before each later part."""
+        """The one check before the opening's every try and before every part."""
         return await after_turn(lambda: still_open(report))
 
     async def opened() -> tuple[int, discord.abc.Messageable]:
-        """The server and the owner's DM, opened right after the check that allows it. Opening
-        takes a moment too, in which the owner may pause or change the watch."""
+        """The server and the owner's DM, opened right after the check that allows it."""
         guild = await may_send()
-        dm = await open_dm(guild, int(owner))
-        await after_turn(still_due)
-        return guild, dm
+        return guild, await open_dm(guild, int(owner))
 
     label = f'Watch "{watch_label(watch)}"' if watch.instructions.strip() else "Watch"
     head = ""
@@ -222,8 +253,8 @@ async def deliver_dm_report(
         guild, dm = await ask_until_decided(opened, final=(discord.Forbidden, LookupError))
         head = f"{small_line(label, server_of(str(guild)))}\n\n"
         for chunk in split_fenced(head + report.text, _DISCORD_MAX_CHARS, word_boundary=True):
-            if posted:
-                await ask_until_decided(may_send)
+            # The first part too: access may have changed while the DM was opened.
+            await ask_until_decided(may_send)
             await dm.send(content=chunk, allowed_mentions=discord.AllowedMentions.none())
             posted.append(chunk)
     except discord.Forbidden:

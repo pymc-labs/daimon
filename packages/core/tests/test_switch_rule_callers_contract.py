@@ -815,6 +815,15 @@ _ADDED_RULES = {
         dynamic_reasons="membership_unavailable or invoker_not_allowed",
     ),
     (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.require_insider",
+    ): ProviderRule(
+        "unrelated",
+        "raises",
+        "current membership lookup",
+        dynamic_reasons="membership_unavailable or invoker_not_allowed",
+    ),
+    (
         "packages/adapters/teams/daimon/adapters/teams/app.py",
         "TeamsApp._run_turn_observed_guarded",
     ): ProviderRule(
@@ -1381,7 +1390,11 @@ _SITE_COUNTS = {
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_open",
-    ): (1, 0),
+    ): (2, 0),
+    (
+        "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
+        "deliver_dm_report.require_insider",
+    ): (2, 1),
     (
         "packages/adapters/discord/daimon/adapters/discord/watch_delivery.py",
         "deliver_dm_report.still_due",

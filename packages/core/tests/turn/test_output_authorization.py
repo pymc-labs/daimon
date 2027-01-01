@@ -393,7 +393,7 @@ def test_every_step_of_a_watchs_last_check_says_what_it_asks() -> None:
         ["turn", "access", "session", "session", "money", "access"],
     )
     assert WITHHOLDS_ANSWER == {"turn": True, "access": True, "session": False, "money": False}
-    asked = "await decide_who_may(deps, admission)"
+    asked = "await decide_who_may(deps, admission, fresh=last_check is not None)"
     assert source.count(asked) == 1
     spaced = source.replace(asked, "await decide_who_may(deps, admission, space=space)")
     assert _unmarked_steps(spaced)[0] == [

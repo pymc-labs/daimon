@@ -403,6 +403,19 @@ async def requester_standing(
     return RequesterOrg.HOST
 
 
+async def owner_is_outsider(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_id: str, role_ids: Collection[str]
+) -> bool:
+    """Whether `audience_hold` is `on` and this Discord person, whose roles were just looked up,
+    holds no internal role. What Daimon sends its owner in private (a routine's result, a
+    watch's report) is team work, so it does not go to someone outside the team. Mode `shadow`
+    logs and allows."""
+    standing = await requester_standing(
+        session, tenant_id=tenant_id, user_id=user_id, is_dm=True, event_role_ids=role_ids
+    )
+    return standing is RequesterOrg.OUTSIDER
+
+
 async def person_standing(
     session: AsyncSession,
     *,

@@ -603,6 +603,9 @@ class _DeferredFailureLifecycle:
     last_check: LastCheck = field(default_factory=LastCheck)
     #: What withheld the turn's answer: the one decision `outcome` and the caller read.
     refusal: Exception | None = None
+    #: A finished answer's last check ended without a yes, whatever it was asking: what
+    #: delivers through the lifecycle posts nothing, its files included.
+    unconfirmed: bool = False
 
     def outcome(self, state: TurnState) -> TurnState:
         """`state` as the turn's caller may have it: without the answer that was withheld."""
@@ -633,6 +636,7 @@ class _DeferredFailureLifecycle:
         try:
             await ask_until_decided(self.authorize_final)
         except Exception as err:
+            self.unconfirmed = not failed
             if withholds_answer(asking=self.last_check.asking, failed=failed):
                 self.refusal = err
             await self._output_refused(err)
@@ -2599,7 +2603,7 @@ async def run_prepared_turn_impl(
             thread_id=thread_id,
         )
         check.asking = "access"
-        who = await decide_who_may(deps, admission)
+        who = await decide_who_may(deps, admission, fresh=last_check is not None)
         check.asking = "session"
         current = await decide_next_input(deps, who)
         check.asking = "session"
@@ -3914,8 +3918,7 @@ async def run_prepared_turn_impl(
             if superseded is not None:
                 raise superseded
             await first_attempt.flush_held_failure()
-            refusal = first_attempt.refusal
-            if refusal is not None:
+            if first_attempt.unconfirmed:
                 cancel.set()
             return RunOutcome(
                 state=first_attempt.outcome(state),
@@ -3923,7 +3926,7 @@ async def run_prepared_turn_impl(
                 mapping_id=mapping_id,
                 recovered=False,
                 continuity=prepared.continuity,
-                refusal=refusal,
+                refusal=first_attempt.refusal,
             )
 
         # A cancel already signalled by the time we'd start recovery

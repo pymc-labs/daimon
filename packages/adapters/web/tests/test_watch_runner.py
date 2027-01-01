@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -37,6 +38,7 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.turn_origins import list_active_origins
 from daimon.core.stores.watches import get_firing
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.errors import SessionBusyError, TurnNotStarted
 from daimon.core.turn.state import TurnState
 from daimon.core.web_identity import place_of, principal_of, thread_key
@@ -51,6 +53,7 @@ from mux.testing.drivers.anthropic.ma import (
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .chat_support import (
     AGENT_ID,
@@ -171,6 +174,8 @@ class _Session:
         self.files = ["file_a"]
         self.did: list[str] = []
         self.turns = 0
+        #: Each turn ends in the provider's own error.
+        self.fails = False
         self.asked = asyncio.Event()
         self.session = ma_session(
             id=SESSION_ID,
@@ -221,6 +226,18 @@ class _Session:
             processed_at=datetime.now(UTC),
         ).model_dump(mode="json")
         events = [tool, *turn_events(agent_text="secret rows", event_id_suffix=f"_{turn}")]
+        if self.fails:
+            error = {
+                "type": "session.error",
+                "id": f"evt_error_{turn}",
+                "processed_at": datetime.now(UTC).isoformat(),
+                "error": {
+                    "type": "model_rate_limited_error",
+                    "message": "rate limited",
+                    "retry_status": {"type": "terminal"},
+                },
+            }
+            events = [error, events[-1]]
 
         async def lines() -> AsyncIterator[bytes]:
             async with hang_limit("the turn's message"):
@@ -269,6 +286,11 @@ async def _ask(
         ("access_rules_unreadable", "", [], "stopped"),
         # Deliberate: in a chat, money withholds the answer too (`test_watch_reports_out_of_money`).
         ("budget_used_up", "", [], "stopped"),
+        ("budget_unreadable", "", [], "stopped"),
+        # The settings a session is prepared with: no question of its reader, and no yes either.
+        ("tool_rules_unreadable", "", [], "stopped"),
+        # Its last check comes after its execution has ended, and is refused for that.
+        ("failed_by_itself", "", [], "stopped"),
     ],
 )
 async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
@@ -287,15 +309,23 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
     thread, _ = await new_thread(db_session_factory, ws)
     row = await _due_report(db_session_factory, ws, thread)
     provider = _Session(build_turn_router(str(ws.tenant_id)))
-    runner = WebWatchRunner(build_turns(db_session_factory, provider.router, tmp_path, provider))
+    turns = build_turns(db_session_factory, provider.router, tmp_path, provider)
+    turns.deps = replace(turns.deps, tool_safety=ToolSafetyPolicy(enabled=True, agent_rules=True))
+    runner = WebWatchRunner(turns)
+    provider.fails = change == "failed_by_itself"
+    unreadable = {
+        "access_rules_unreadable": "tenant_access_policies",
+        "budget_unreadable": "channel_budgets",
+        "tool_rules_unreadable": "agent_tool_rules",
+    }.get(change)
 
     async def changed() -> None:
         async with db_session_factory.begin() as db:
             if change == "role_needed":
                 policy = TenantAccessPolicy(invoker_role_ids=("9009",))
                 await set_access_policy(db, tenant_id=ws.tenant_id, policy=policy)
-            elif change == "access_rules_unreadable":
-                await make_unreadable(db, "tenant_access_policies")
+            elif unreadable:
+                await make_unreadable(db, unreadable)
             elif change == "budget_used_up":
                 await insert_entry(
                     db,
@@ -311,10 +341,15 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
         quick.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0.0)
         quick.setattr("daimon.core.turn.output.FINAL_CHECK_RETRY_S", (0.0, 0.0))
         try:
-            await dispatch_watch_report(db_session_factory, row, run_report=runner.run_report)
+            with capture_logs() as logs:
+                await dispatch_watch_report(db_session_factory, row, run_report=runner.run_report)
         finally:
-            async with db_session_factory.begin() as db:
-                await make_readable(db, "tenant_access_policies")
+            if unreadable:
+                async with db_session_factory.begin() as db:
+                    await make_readable(db, unreadable)
+    refused = [e["error_type"] for e in logs if e["event"] == "turn.final_output_refused"]
+    if unreadable:
+        assert len(refused) == 1, "the last check could not read it"
     async with db_session_factory() as db:
         firing = await get_firing(db, row.idempotency_key)
         assert firing is not None and firing.delivery_thread_id is not None
@@ -327,6 +362,7 @@ async def test_a_withheld_report_leaves_neither_text_nor_files_in_its_chat(
         status,
     )
     assert provider.did == (["download", "delete"] if files else [])
+    assert reply.blocks.card is None
     if change != "role_needed":
         return
 

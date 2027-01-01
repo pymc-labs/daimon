@@ -440,8 +440,11 @@ class Harness:
         self.members: dict[str, bool] = {OWNER_A: True, OWNER_B: True}
         self.roles: dict[str, tuple[str, ...]] = {}
         self.failing_member_fetches = 0
+        self.forbidden_member_fetches = 0
         #: What happens while Discord fails to open the owner's DM, one failure each.
         self.failing_dm_opens: list[Callable[[], Awaitable[None]]] = []
+        #: What happens while Discord opens it, and then does.
+        self.during_dm_opens: list[Callable[[], Awaitable[None]]] = []
         #: What happens once a part of a report has reached the owner, one part each.
         self.after_parts: list[Callable[[], Awaitable[None]]] = []
 
@@ -2881,12 +2884,17 @@ def _report_bot(harness: Harness, parts: list[str]) -> Any:
         if harness.failing_member_fetches:
             harness.failing_member_fetches -= 1
             raise discord.DiscordServerError(cast(Any, SimpleNamespace(status=503, reason="")), "")
+        if harness.forbidden_member_fetches:
+            harness.forbidden_member_fetches -= 1
+            raise discord.Forbidden(cast(Any, SimpleNamespace(status=403, reason="")), "")
         return SimpleNamespace(bot=False, create_dm=create_dm)
 
     async def create_dm() -> Any:
         if harness.failing_dm_opens:
             await harness.failing_dm_opens.pop(0)()
             raise discord.DiscordServerError(cast(Any, SimpleNamespace(status=503, reason="")), "")
+        if harness.during_dm_opens:
+            await harness.during_dm_opens.pop(0)()
         return SimpleNamespace(send=send)
 
     bot.get_guild = lambda _guild: SimpleNamespace(
@@ -2952,6 +2960,7 @@ def _rooms(facts: RoomFacts) -> dict[str, audience_facts.StoredRoom]:
 async def _know_the_rooms(harness: Harness) -> None:
     """The server holds its rooms to their audience, and knows who reads the watched one."""
     now = datetime.now(UTC)
+    harness.roles[OWNER_A] = (*harness.roles.get(OWNER_A, ()), INTERNAL_ROLE)
     async with harness.factory.begin() as db:
         await hold_audience(db, harness.tenant.id)
         await workspace_members.upsert_member(
@@ -2971,6 +2980,25 @@ async def _know_the_rooms(harness: Harness) -> None:
         )
 
 
+async def _hold_audience_for(harness: Harness, change: str) -> None:
+    """The workspace as `change` needs it: `audience_hold` on, or in the mode it ends with."""
+    if change == "room_sealed" or not change.startswith(("room", "internal_role", "held")):
+        return
+    await _know_the_rooms(harness)
+    for mode in ("shadow", "off"):
+        if change.endswith(mode):
+            async with harness.factory.begin() as db:
+                await set_feature_value(
+                    db,
+                    tenant_id=harness.tenant.id,
+                    target=FeatureTarget("workspace"),
+                    key="audience_hold",
+                    value=mode,
+                    set_by=None,
+                    surface="chat",
+                )
+
+
 #: The table whose reads fail after each of these changes.
 _UNREADABLE = {
     "budget_unreadable": "channel_budgets",
@@ -2987,10 +3015,20 @@ async def _readable_again(harness: Harness, table: str) -> None:
 async def _while_it_was_written(harness: Harness, change: str) -> None:
     if change == "one_lookup_failed":
         return _members_now(harness, _Unreachable(1))
-    if change == "member_lookup_down":
+    if change in ("member_lookup_down", "held_lookup_down"):
         return _members_now(harness, _Unreachable())
     if change in ("one_member_fetch_failed", "member_fetch_down"):
         harness.failing_member_fetches = 1 if change == "one_member_fetch_failed" else 1000
+        return
+    if change in ("one_member_fetch_forbidden", "member_fetch_forbidden"):
+        harness.forbidden_member_fetches = 1 if change == "one_member_fetch_forbidden" else 1000
+        return
+    if change == "internal_role_unknown_shadow":
+        # Only the delivery's own question: the turn's, asked right after, finds them again.
+        return _members_now(harness, _Unreachable(1))
+    if change.startswith("internal_role"):
+        # Nobody tells the membership cache, nor the member mirror.
+        harness.roles[OWNER_A] = ()
         return
     now = datetime.now(UTC)
     async with harness.factory.begin() as db:
@@ -3014,7 +3052,7 @@ async def _while_it_was_written(harness: Harness, change: str) -> None:
             await set_access_policy(db, tenant_id=harness.tenant.id, policy=policy)
         elif change == "dms_off":
             await set_dm_enabled(db, tenant_id=harness.tenant.id, enabled=False)
-        elif change == "owner_is_a_guest":
+        elif change == "owner_is_marked_foreign":
             await mark_principal_foreign(db, account_id=harness.accounts[OWNER_A])
         elif change == "agent_kept_to_a_room":
             policy = TenantAccessPolicy(agent_rules={"daimon": AgentRule(runs_in=(WATCHED_ROOM,))})
@@ -3051,6 +3089,7 @@ _ROOM_CLOSED = (
     "Watch paused: it can no longer report in your DMs.",
 )
 # Nobody could tell, so it is withheld and never written a second time; the watch goes on.
+_NOT_ALLOWED = ("skipped", "admission_denied:invoker_not_allowed", "active", None)
 _COULD_NOT_TELL = ("skipped", "final_check_failed", "active", None)
 
 
@@ -3065,6 +3104,8 @@ _COULD_NOT_TELL = ("skipped", "final_check_failed", "active", None)
         ("member_lookup_down", [], _COULD_NOT_TELL),
         ("one_member_fetch_failed", [_REPORT], ("delivered", None, "active", None)),
         ("member_fetch_down", [], _COULD_NOT_TELL),
+        ("one_member_fetch_forbidden", [_REPORT], ("delivered", None, "active", None)),
+        ("member_fetch_forbidden", [], _COULD_NOT_TELL),
         # The settings a session is prepared with (`require_prepared_settings`). Memory says
         # nothing of who may read the answer.
         ("memory_read_only", [_REPORT], ("delivered", None, "active", None)),
@@ -3075,7 +3116,15 @@ _COULD_NOT_TELL = ("skipped", "final_check_failed", "active", None)
             [],
             ("skipped", "admission_denied:runs_elsewhere", "active", None),
         ),
-        ("owner_is_a_guest", [], ("skipped", "admission_denied:client_requester", "active", None)),
+        # The mark Slack and Teams give a guest; on Discord the internal role decides.
+        (
+            "owner_is_marked_foreign",
+            [],
+            ("skipped", "admission_denied:client_requester", "active", None),
+        ),
+        ("internal_role_lost", [], _NOT_ALLOWED),
+        ("internal_role_lost_shadow", [_REPORT], ("delivered", None, "active", None)),
+        ("internal_role_lost_off", [_REPORT], ("delivered", None, "active", None)),
         ("rooms_known", [_REPORT], ("delivered", None, "active", None)),
         ("rooms_unknown", [], _COULD_NOT_TELL),
         ("room_shared", [], _ROOM_CLOSED),
@@ -3097,8 +3146,7 @@ async def test_a_dm_report_leaves_only_if_its_last_check_passes(
     """Something changes after the provider answered and before the answer leaves."""
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
     row = await _due_dm_report(harness)
-    if change.startswith("room") and change != "room_sealed":
-        await _know_the_rooms(harness)
+    await _hold_audience_for(harness, change)
     if change == "tool_rules_unreadable":
         harness.with_safety(ToolSafetyPolicy(enabled=True, agent_rules=True))
 
@@ -3198,7 +3246,6 @@ _NO_GRANT = (
     "paused",
     "Watch paused: you can no longer get DMs from Daimon here.",
 )
-_NOT_ALLOWED = ("skipped", "admission_denied:invoker_not_allowed", "active", None)
 _DELIVERED = ("delivered", None, "active", None)
 
 
@@ -3219,7 +3266,23 @@ _DELIVERED = ("delivered", None, "active", None)
         ("opening", "member_lookup_down", _COULD_NOT_TELL),
         ("opening", "member_fetch_down", _COULD_NOT_TELL),
         ("opening", "grant_unreadable", _COULD_NOT_TELL),
+        ("opening", "internal_role_lost", _NOT_ALLOWED),
+        ("opening", "held_lookup_down", _COULD_NOT_TELL),
+        ("opened", "nothing", _DELIVERED),
+        ("opened", "owner_pauses", ("cancelled", "watch_revoked", "paused", "owner_paused")),
+        ("opened", "owner_edits", ("cancelled", "watch_revoked", "active", None)),
+        ("opened", "dms_off", _DMS_OFF),
+        ("opened", "grant_lost", _NO_GRANT),
+        ("opened", "room_sealed", _ROOM_CLOSED),
+        ("opened", "internal_role_lost", _NOT_ALLOWED),
+        ("opened", "internal_role_lost_shadow", _DELIVERED),
+        ("opened", "internal_role_lost_off", _DELIVERED),
+        ("opened", "held_lookup_down", _COULD_NOT_TELL),
+        ("opened", "internal_role_unknown_shadow", _DELIVERED),
+        ("opened", "one_member_fetch_forbidden", _DELIVERED),
+        ("opened", "member_fetch_forbidden", _COULD_NOT_TELL),
         ("between_parts", "nothing", _DELIVERED),
+        ("between_parts", "internal_role_lost", _NOT_ALLOWED),
         ("between_parts", "grant_role_lost", _NO_GRANT),
         ("between_parts", "allowed_role_lost", _NOT_ALLOWED),
         ("between_parts", "room_sealed", _ROOM_CLOSED),
@@ -3233,13 +3296,12 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
     change: str,
     end: tuple[str, str | None, str, str | None],
 ) -> None:
-    """The owner or an admin acts while Discord fails to open the direct message, or once the
-    first part is there. Nobody tells the membership cache of a role that is gone."""
+    """The owner or an admin acts while Discord fails to open the direct message, while it
+    opens it, or once the first part is there. Nobody tells the membership cache of a role that is gone."""
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
     row = await _due_dm_report(harness)
     harness.roles[OWNER_A] = ("700",)
-    if change.startswith("room") and change != "room_sealed":
-        await _know_the_rooms(harness)
+    await _hold_audience_for(harness, change)
     if change == "allowed_role_lost":
         policy = TenantAccessPolicy(invoker_role_ids=("700",))
         async with harness.factory.begin() as db:
@@ -3248,6 +3310,7 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
     async def grant(*, out: tuple[str, ...] = ()) -> None:
         # Naming a role makes every check look the owner's roles up.
         listed = change == "grant_role_lost"
+        alone = change in ("held_lookup_down", "internal_role_unknown_shadow")
         async with harness.factory.begin() as db:
             await set_grant(
                 db,
@@ -3255,7 +3318,8 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
                 agent_name="daimon",
                 who="listed" if listed else "excluded",
                 user_ids=out,
-                group_ids=("700",) if listed else ("888",),
+                # Where the audience is held, that alone makes every check look them up.
+                group_ids=("700",) if listed else () if alone else ("888",),
                 set_by=None,
                 now=datetime.now(UTC),
             )
@@ -3277,6 +3341,9 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
     if when == "opening":
         harness.failing_dm_opens = [meanwhile]
         text, whole = "secret rows", 1
+    elif when == "opened":
+        harness.during_dm_opens = [meanwhile]
+        text, whole = "secret rows", 1
     else:
         harness.after_parts = [meanwhile]
         text, whole = "secret rows " * 200, 2
@@ -3288,7 +3355,8 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
         finally:
             if table := _UNREADABLE.get(change):
                 await _readable_again(harness, table)
-    assert harness.failing_dm_opens == [] == harness.after_parts, "it happened"
+    waiting = (harness.failing_dm_opens, harness.during_dm_opens, harness.after_parts)
+    assert waiting == ([], [], []), "it happened"
     sent = whole if end == _DELIVERED else whole - 1
     assert (len(parts), await _report_end(harness, row)) == (sent, end)
     if change == "one_lookup_failed":
@@ -3299,6 +3367,45 @@ async def test_a_change_after_the_turn_is_seen_before_the_next_part_leaves(
     async with harness.factory() as db:
         seen = await watch_as_seen(db, row)
     assert seen == (*end[2:], told, 2 if stopped else 1)
+
+
+@pytest.mark.parametrize(
+    ("change", "end", "fetches"),
+    [
+        # Nobody could tell: it waits for its next offer, as after a failed role lookup.
+        ("member_fetch_forbidden", ("pending", None, "active", None), 1),
+        ("held_lookup_down", ("pending", None, "active", None), 0),
+        ("internal_role_lost", _NOT_ALLOWED, 0),
+        ("internal_role_never_held", _NOT_ALLOWED, 0),
+    ],
+)
+async def test_a_report_whose_owner_may_not_be_written_to_runs_no_turn(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    end: tuple[str, str | None, str, str | None],
+    fetches: int,
+) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    row = await _due_dm_report(harness)
+    await _hold_audience_for(harness, change)
+    await _while_it_was_written(harness, change)
+    if change == "internal_role_never_held":
+        # The member mirror knows it too.
+        async with harness.factory.begin() as db:
+            await workspace_members.upsert_member(
+                db,
+                tenant_id=harness.tenant.id,
+                platform_user_id=OWNER_A,
+                is_admin=False,
+                now=datetime.now(UTC),
+                role_ids=[],
+            )
+    assert await _offer_dm_report(harness, row) == []
+    assert await _report_end(harness, row) == end
+    assert harness.upstream.creates == 0
+    left = harness.forbidden_member_fetches
+    assert (1000 - left if left else 0) == fetches
 
 
 async def test_a_refusal_stands_when_its_pause_cannot_be_written(

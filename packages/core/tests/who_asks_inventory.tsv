@@ -39,6 +39,7 @@ packages/adapters/discord/daimon/adapters/discord/lead_access.py|discord_lead_re
 packages/adapters/discord/daimon/adapters/discord/thread_participation.py|ThreadParticipant.resolve|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/discord/daimon/adapters/discord/workflow_cards.py|web_at|links_at|1|place||this reads the place for setup, an operator, or a system task
 packages/adapters/discord/daimon/adapters/discord/workflow_asks.py|_asked_in|resolve|1|other||membership check for answering a workflow question in a direct message; it does not choose an agent
+packages/adapters/discord/daimon/adapters/discord/watch_delivery.py|deliver_dm_report|resolve|1|other||membership lookup of a report's owner; it does not choose an agent
 packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py|record_connectors|resolve|1|other||this call does not choose a person-facing room answer
 packages/adapters/mcp/daimon/adapters/mcp/tools/_rule_view.py|_load_view|load_location_responders|1|owed||A non-admin setup viewer must use the member answer before rollout
 packages/adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py|_resolve_environment_name|ScopeContext|1|place||this reads the place for setup, an operator, or a system task
@@ -137,6 +138,7 @@ packages/core/daimon/core/here_card.py|load_here_card|load_rule_viewer|1|person|
 packages/core/daimon/core/here_card.py|load_here_card|resolve|1|person|context|the asking person determines the routed answer or access
 packages/core/daimon/core/lead_intake_workflow.py|workflow_intake|resolve|1|place||this reads the place for setup, an operator, or a system task
 packages/core/daimon/core/ma_resolver.py|named_record|resolve|1|other||this call does not choose a person-facing room answer
+packages/core/daimon/core/membership.py|OneLookup.resolve|resolve|1|other||membership lookup; it does not choose an agent
 packages/core/daimon/core/membership_subject.py|resolve_subject_authority|resolve|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/memory_view.py|resolve_channel_agent|ScopeContext|1|other||this call does not choose a person-facing room answer
 packages/core/daimon/core/memory_view.py|resolve_channel_agent|resolve_config|1|other||this call does not choose a person-facing room answer

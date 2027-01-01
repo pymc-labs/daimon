@@ -12,8 +12,12 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import httpx
 import pytest
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.continuity.wakes import poll_wakes_once
+from daimon.core.continuity.watch_reports import dispatch_watch_report
+from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import tenant_ledger, watches
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.prepare import PreparedTurn
@@ -48,6 +52,8 @@ from .watch_fixtures import (
         ("delivery", "revoked_during_turn"),
         ("delivery", "private_removed_during_turn"),
         ("delivery", "history_revoked_during_turn"),
+        ("delivery", "role_removed_during_turn"),
+        ("delivery", "role_removed_during_a_new_threads_turn"),
         ("delivery", "category_moved_during_turn"),
         ("delivery", "transient_before_final"),
         ("alias_entry", "https://daimon.invalid/mcp?extra=1"),
@@ -65,9 +71,26 @@ from .watch_fixtures import (
 async def test_watch_entry_rechecks_access_and_capabilities(
     db_session_factory, scenario: str, mode, monkeypatch
 ):
+    by_role = mode.startswith("role_removed")
+    anew = mode == "role_removed_during_a_new_threads_turn"
     db_session_factory, now, tenant, principal, mapping, watch, key = await enrolled_page_watch(
-        db_session_factory, monkeypatch
+        db_session_factory,
+        monkeypatch,
+        **({"source": "poll", "delivery": "new_thread"} if anew else {}),
     )
+    roles = ("77",)
+
+    async def membership(_tenant, _guild, _user):
+        return Membership(is_member=True, role_ids=roles)
+
+    resolver = CachedMembershipResolver(membership)
+    if by_role:
+        async with db_session_factory.begin() as db:
+            await set_access_policy(
+                db, tenant_id=tenant.id, policy=TenantAccessPolicy(invoker_role_ids=("77",))
+            )
+            if anew:
+                await watches.record_delivery_thread(db, key, "4242")
     target = ma_agent(
         id="ag_target",
         name="target-agent",
@@ -142,10 +165,10 @@ async def test_watch_entry_rechecks_access_and_capabilities(
                     )
                 elif mode == "history_revoked_during_turn":
                     rest.permissions.read_message_history = False
+                elif by_role:
+                    nonlocal roles
+                    roles = ()  # Nobody tells the cache.
                 elif mode == "category_moved_during_turn":
-                    from daimon.core.access_policy import TenantAccessPolicy
-                    from daimon.core.stores.access_policy import set_access_policy
-
                     rest.category_id = "900"
                     async with db_session_factory.begin() as db:
                         await set_access_policy(
@@ -226,6 +249,7 @@ async def test_watch_entry_rechecks_access_and_capabilities(
         anthropic=fake_client,
         **({"public_url": "https://daimon.invalid/mcp"} if scenario == "alias_entry" else {}),
         tool_safety=ToolSafetyPolicy(enabled=True),
+        **({"membership_resolver": resolver} if by_role else {}),
     )
     runtime = replace(runtime, anthropic=fake_client, turn_deps=deps)
     bot = make_bot(runtime)
@@ -248,6 +272,16 @@ async def test_watch_entry_rechecks_access_and_capabilities(
         thread.type = discord.ChannelType.private_thread
         thread.fetch_member = AsyncMock(return_value=MagicMock())
     bot.get_channel = MagicMock(return_value=thread)
+    if by_role:
+        bot.membership_resolver = resolver
+        bot.runtime = replace(
+            bot.runtime,
+            turn_deps=replace(bot.runtime.turn_deps, membership_resolver=resolver),
+        )
+    if anew:
+        thread.parent_id = 4241
+        bot.fetch_channel = AsyncMock(return_value=thread)
+        rest.permissions.update(send_messages=True, create_public_threads=True)
 
     bound = []
 
@@ -297,9 +331,6 @@ async def test_watch_entry_rechecks_access_and_capabilities(
         elif scenario == "destination":
             async with db_session_factory.begin() as db:
                 if mode == "seal_after_admit":
-                    from daimon.core.access_policy import TenantAccessPolicy
-                    from daimon.core.stores.access_policy import set_access_policy
-
                     await set_access_policy(
                         db,
                         tenant_id=tenant.id,
@@ -313,7 +344,13 @@ async def test_watch_entry_rechecks_access_and_capabilities(
         return prepared
 
     with watch_admission_patches(bind):
-        for _ in range(2):
+        if anew:
+            async with db_session_factory() as db:
+                report = await get_continuation(db, idempotency_key=key)
+            await dispatch_watch_report(
+                db_session_factory, report, run_report=bot._run_watch_report
+            )
+        for _ in range(0 if anew else 2):
             await poll_wakes_once(
                 db_session_factory,
                 platform="discord",
@@ -343,12 +380,13 @@ async def test_watch_entry_rechecks_access_and_capabilities(
             wake = await get_continuation(db, idempotency_key=key)
             assert len(await watches.list_evidence(db, watch.id)) == 1
             current_watch = await watches.get_watch(db, watch.id)
-            if mode == "transient_before_final":
+            if mode == "transient_before_final" or by_role:
                 assert current_watch.status == "active"
             elif mode != "revoked_during_turn":
                 assert current_watch.status == "paused"
                 assert current_watch.source_state["reason"].startswith("Watch paused:")
         assert wake is not None
+        assert sent or not by_role, "its turn ran"
         outgoing = str(thread.send.await_args_list) + str(thread.send.return_value.mock_calls)
         assert "The upload is ready." not in outgoing, outgoing
     elif scenario == "alias_entry":
