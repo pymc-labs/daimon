@@ -87,6 +87,8 @@ from mux.drivers.anthropic.schemas import (
     MCPToolset,
     agent_tools,
     mcp_permissions,
+    mcp_tool_setting,
+    unlisted_mcp_tools,
 )
 from mux.drivers.anthropic.sessions_lifecycle import (
     SESSION_CREATE_NAMESPACE,
@@ -368,10 +370,12 @@ __all__ = [
     "environment_payload",
     "environment_record",
     "mcp_permissions",
+    "mcp_tool_setting",
     "names_skill_version",
     "native_tools_match",
     "object_json",
     "observation_from_event",
     "single_attempt_mutation",
+    "unlisted_mcp_tools",
     "update_agent_ignored",
 ]

@@ -16,6 +16,7 @@ from daimon.core.own_tools import (
     has_new_own_tools,
     hidden_own_tools,
     replacement_of,
+    run_only_tools,
 )
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -69,6 +70,14 @@ def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outsi
         # A lead intake workflow step's own tools are shown to such a step alone.
         for tools in (new, None):
             assert hidden_own_tools(tools, in_routine_run=in_run) >= LEAD_INTAKE_STEP_TOOLS
+
+
+def test_a_run_and_a_step_are_each_shown_a_few_tools_no_chat_is() -> None:
+    run = run_only_tools(in_routine_run=True, in_workflow_step=False)
+    assert run == {"read_window", "report_routine_problem"}
+    step = run_only_tools(in_routine_run=False, in_workflow_step=True)
+    assert step == LEAD_INTAKE_STEP_TOOLS
+    assert run_only_tools(in_routine_run=False, in_workflow_step=False) == frozenset()
 
 
 def test_a_call_stands_for_the_older_tools_its_arguments_name() -> None:

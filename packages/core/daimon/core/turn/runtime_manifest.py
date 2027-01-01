@@ -38,13 +38,13 @@ from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
-from daimon.core.execution_grant import WorkflowExecution, current_execution
+from daimon.core.execution_grant import WorkflowExecution, current_execution, current_routine_fire
 from daimon.core.features.staged import github_person_on
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.mcp_hold import step_tools_for
 from daimon.core.memory_store import keeps_daimon_memory
-from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms, run_only_tools
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.stores.selfhosted_resources import OWNED_PROVIDERS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from mux.contracts.ids import Scope
     from mux.contracts.ports import ManagedAgents
+    from mux.drivers.anthropic import MCPToolset
     from mux.state.lease import Slot
 
 _RESERVED = ("OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_")
@@ -747,6 +748,7 @@ async def _capture_source_capabilities(
         MCPToolset,
         agent_tools,
         mcp_permissions,
+        unlisted_mcp_tools,
     )
     from mux.profiles import represented_execution_tools
     from sqlalchemy.exc import SQLAlchemyError
@@ -1016,6 +1018,7 @@ async def _capture_source_capabilities(
             permissions: dict[str, Literal["auto", "ask", "disabled"]] = {
                 name: "auto" for name in catalogue
             }
+            toolset_config: MCPToolset | None = None
             for extension in spec.extensions or ():
                 if extension.namespace == AGENT_TOOLS_NAMESPACE:
                     native = agent_tools(extension)
@@ -1026,27 +1029,19 @@ async def _capture_source_capabilities(
                     ]
                     if len(mcps) != 1 or mcps[0].mcp_server_name != DAIMON_SERVER_NAME:
                         raise ValueError(_UNREPRESENTED_MCP)
-                    # Daimon's gating (tool safety, asking before publishing) adds an
-                    # ask or off config per gated tool, listed or not. One the
-                    # catalogue lacks restricts nothing; an unlisted grant still fails.
-                    # Not for a private job, asked here before it is contained: its policy
-                    # names its tools, and a chat's catalogue lacks a run's own.
-                    configs = [
-                        config
-                        for config in mcps[0].configs or ()
-                        if config.name in catalogue
-                        or not private_fire
-                        and not (
-                            config.enabled is False
-                            or (
-                                config.permission_policy is not None
-                                and config.permission_policy.type == "always_ask"
-                            )
+                    # An agent names tools that are gone, or that this person or place is not
+                    # shown, and Daimon's gating names each gated tool: one the catalogue
+                    # lacks is left out, and the rest stands.
+                    permissions = mcp_permissions(mcps[0], catalogue)
+                    toolset_config = mcps[0]
+                    # A contained run's names are its policy's, and a chat's catalogue lacks some.
+                    if contained is None and (unlisted := unlisted_mcp_tools(mcps[0], catalogue)):
+                        log.info(
+                            "source_capture.unlisted_tools_left_out",
+                            tenant_id=str(source.tenant_id),
+                            agent_id=str(source.agent_id),
+                            names=unlisted,
                         )
-                    ]
-                    permissions = mcp_permissions(
-                        mcps[0].model_copy(update={"configs": configs}), catalogue
-                    )
                     tools = (
                         *AgentToolsConfig(
                             tools=[
@@ -1246,11 +1241,19 @@ async def _capture_source_capabilities(
                 if isinstance(current_execution.get(), WorkflowExecution) and not isolated
                 else frozenset[str]()
             )
-            # A routine's run is listed the window tools too, as its Claude session is.
-            if session_reads_windows(
+            # A routine's run or a step is listed tools no chat is, and has them as its agent
+            # sets them. A held or isolated run's credential opens none but a window.
+            offered = run_only_tools(
+                in_routine_run=current_routine_fire() is not None,
+                in_workflow_step=isinstance(current_execution.get(), WorkflowExecution),
+            )
+            if not session_reads_windows(
                 "routine", platform=request.platform, hold=request.admission.hold
-            ) and list_reads_rooms(inputs.mcp_tools):
-                step_tools |= ROOM_WINDOW_TOOLS - hidden
+            ):
+                offered -= ROOM_WINDOW_TOOLS
+            if request.admission.hold is not None or isolated:
+                offered &= ROOM_WINDOW_TOOLS
+            step_tools |= _own_run_tools(toolset_config, inputs.mcp_tools, offered) - hidden
             added = step_tools - set(inputs.mcp_tools)
             if contained is not None:
                 # Its credential lists its own tools by name (`private_run_policy`), not the
@@ -1500,6 +1503,33 @@ async def _capture_source_capabilities(
         return source
 
 
+def _own_run_tools(
+    toolset: MCPToolset | None, listed: Collection[str], offered: frozenset[str]
+) -> frozenset[str]:
+    """Which of the tools its run alone is `offered` (`run_only_tools`) an agent has, from its
+    own setting of each.
+
+    One it names is given when it runs unasked: nobody is there to ask. A window tool it does
+    not name comes with its other room readers, as on Claude (`_with_windows`), unless its
+    toolset turns tools on by default and asks for each. `listed` are the tools its chat has."""
+    from mux.drivers.anthropic import mcp_tool_setting
+
+    if toolset is None:
+        return offered & ROOM_WINDOW_TOOLS if list_reads_rooms(listed) else frozenset()
+    named = {c.name: mcp_tool_setting(toolset, c.name) for c in toolset.configs or ()}
+    on = {name for name, setting in named.items() if setting != "disabled"}
+    asks = False
+    if (default := toolset.default_config) is not None and default.enabled is not False:
+        on |= frozenset(listed)
+        asks = default.permission_policy is not None and (
+            default.permission_policy.type == "always_ask"
+        )
+    given = {name for name, own in named.items() if own == "auto"}
+    if list_reads_rooms(on) and not asks:
+        given |= ROOM_WINDOW_TOOLS - named.keys()
+    return offered & given
+
+
 def _skip_log(revision: ConfigRevision | None, reason: str | None) -> Callable[..., object]:
     """How loudly a skipped representation is said. A self-hosted reply carries Daimon's
     tools through its own path, so an agent with no Daimon toolset to represent is the
@@ -1509,15 +1539,19 @@ def _skip_log(revision: ConfigRevision | None, reason: str | None) -> Callable[.
 
 
 def _own_sentence(error: BaseException) -> str | None:
-    """The fixed sentence of a ValueError raised by the capture or its nested
-    helpers, else None.
+    """The fixed sentence of a ValueError raised by the capture, its nested
+    helpers or the reading of the agent's own tool list, else None.
 
     Anything raised deeper (a catalogue read, a validator) may carry content.
     """
     frame = error.__traceback__
     while frame is not None and frame.tb_next is not None:
         frame = frame.tb_next
-    if type(error) is not ValueError or frame is None or frame.tb_frame.f_code not in _OWN_CODE:
+    if type(error) is not ValueError or frame is None:
+        return None
+    from mux.drivers.anthropic import mcp_permissions
+
+    if frame.tb_frame.f_code not in _OWN_CODE | {mcp_permissions.__code__}:
         return None
     return str(error)
 

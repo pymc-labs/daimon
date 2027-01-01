@@ -30,6 +30,7 @@ import jwt
 import pytest
 from daimon.core.errors import TurnError
 from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, token_jti
+from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.stores import mux_state
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -72,6 +73,27 @@ from .test_template_dm_claims import hosted_claims_from_prepared, hosted_templat
 
 AGENT_READS_UNSEEN: list[bool] = []
 """Agent reads Google answers not found while it holds the agent (one per entry)."""
+
+
+def _naming(
+    policies: dict[str, str | None],
+    *,
+    default: str = "always_allow",
+    default_on: bool = False,
+    twice: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """An agent whose Daimon toolset turns on only the tools it names, or with `default_on`
+    the rest too; None is turned off. One in `twice` is named again, turned off."""
+    off = {"enabled": False, "permission_policy": {"type": default}}
+    configs = [
+        {"name": name, **off}
+        if policy is None
+        else {"name": name, "enabled": True, "permission_policy": {"type": policy}}
+        for name, policy in [*policies.items(), *((name, None) for name in twice)]
+    ]
+    rest = {**off, "enabled": default_on}
+    toolset = {**PARAMS["tools"][1], "default_config": rest, "configs": configs}
+    return {**PARAMS, "tools": [PARAMS["tools"][0], toolset]}
 
 
 @pytest.fixture
@@ -994,26 +1016,15 @@ async def test_an_agent_steps_credential_signs_its_run_and_lane(template):
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_a_routine_fires_credential_signs_the_fire_and_takes_its_own_tools(
-    template, monkeypatch
-):
+async def test_a_routine_fires_credential_signs_the_fire_and_takes_its_own_tools(template):
     """The server then knows the run for a routine's, as on Claude, and lists it the tools
     only a run gets (`own_tools`). They are its own, so the consented catalogue still holds."""
     from daimon.core.execution_grant import current_execution
-    from daimon.core.mcp_oauth import discovery
 
     request, *_ = template
     selected, runtime = await _prepared(request)
     connection = _connection(selected)
     transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
-    listed = discovery.list_mcp_tools
-
-    async def as_a_run(url, token):
-        claims = jwt.decode(token, options={"verify_signature": False})
-        extra = {"read_window"} if "routine_id" in claims else set()
-        return await listed(url, token) | extra
-
-    monkeypatch.setattr(discovery, "list_mcp_tools", as_a_run)
     fire = (uuid.uuid4(), uuid.uuid4())
     held = current_execution.set(fire)
     try:
@@ -2317,10 +2328,16 @@ async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
     assert_isolated_like_claude(plain, isolated, memory=memory)
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize(
+    "switched_request",
+    [PARAMS, _naming({"call_tool": "always_allow", "complete_step": None})],
+    ids=["unnamed", "turned_off"],
+    indirect=True,
+)
 async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(template, monkeypatch):
     """The source catalogue is minted without the run, so a step's allowlist adds the step
-    tools by name (`complete_step`); any other turn's never lists them."""
+    tools by name (`complete_step`); any other turn's never lists them. The agent's own
+    setting does not stop a step from finishing, as on Claude (`step_daimon_names`)."""
     from daimon.core.execution_grant import WorkflowExecution, current_execution
     from daimon.core.mcp_oauth import discovery
     from daimon.core.turn.runtime_manifest import capture_preparation_source
@@ -2347,21 +2364,82 @@ async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(templa
     assert "complete_step" not in await allowed(step=False), "a chat turn never gains step tools"
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_a_routine_runs_provider_allowlist_carries_the_window_tool(template, monkeypatch):
-    """`read_window` reaches a Discord routine's run that is not held, and no chat."""
+_RUN_TOOLS = {"read_window", "report_routine_problem"}
+
+
+@pytest.mark.parametrize(
+    ("switched_request", "given", "on_claude"),
+    [
+        (PARAMS, {"read_window"}, True),
+        (_naming({"call_tool": "always_allow"}), {"read_window"}, True),
+        (_naming({"now": "always_allow"}), set(), False),
+        (_naming(dict.fromkeys(("call_tool", *_RUN_TOOLS), "always_allow")), _RUN_TOOLS, True),
+        (_naming(dict.fromkeys(("now", "read_window"), "always_allow")), {"read_window"}, True),
+        # Claude's run decides each call itself, so a read its agent asks on runs there.
+        (_naming({"call_tool": "always_allow", "read_window": "always_ask"}), set(), True),
+        (
+            _naming({"call_tool": "always_allow", "report_routine_problem": "always_ask"}),
+            {"read_window"},
+            True,
+        ),
+        (_naming({"call_tool": "always_allow"} | dict.fromkeys(_RUN_TOOLS)), set(), False),
+        (_naming({"call_tool": "always_allow"}, default="always_ask"), {"read_window"}, True),
+        (
+            _naming({"call_tool": "always_allow"}, default="always_ask", default_on=True),
+            set(),
+            True,
+        ),
+    ],
+    ids=[
+        "default_on",
+        "unnamed",
+        "unnamed_no_reader",
+        "allowed",
+        "only_the_window",
+        "window_asks",
+        "report_asks",
+        "turned_off",
+        "default_off_and_asks",
+        "default_on_and_asks",
+    ],
+    indirect=["switched_request"],
+)
+async def test_a_routine_runs_provider_allowlist_carries_the_tools_of_a_run(
+    template, monkeypatch, given, on_claude
+):
+    """The tools only a run has reach a Discord routine's run that is not held, and no chat.
+    `read_window` comes where the agent reads rooms, `report_routine_problem` where it names
+    it; neither where its own setting is off or asks, because nobody is there to ask.
+    `on_claude`: whether the same run's Claude session has `read_window`."""
     from daimon.core.execution_grant import current_execution
     from daimon.core.mcp_oauth import discovery
+    from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.runtime_manifest import capture_preparation_source
+    from daimon.core.turn.unattended_capabilities import (
+        SessionToolConfig,
+        daimon_offers,
+        unattended_tools,
+    )
     from daimon.core.turn_hold import TurnHold
 
     request, *_ = template
     request = replace(request, platform="discord")
 
     async def listed(_url, _token):
-        return frozenset({"search_tools", "call_tool"})
+        return frozenset({"search_tools", "call_tool", "now"})
 
     monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+    agent = request.admission.agent
+    session = unattended_tools(
+        SessionToolConfig(
+            tools=[tool.model_dump(mode="json") for tool in agent.tools],
+            mcp_servers=[server.model_dump(mode="json") for server in agent.mcp_servers],
+        ),
+        ToolSafetyPolicy(enabled=True),
+        public_url=str(request.deps.mcp.public_url),
+        reads_windows=True,
+    )
+    assert daimon_offers(session.tools, "read_window") is on_claude
 
     async def allowed(request: Any, *, fire: bool) -> set[str]:
         held = current_execution.set((uuid.uuid4(), uuid.uuid4()) if fire else None)
@@ -2373,10 +2451,68 @@ async def test_a_routine_runs_provider_allowlist_carries_the_window_tool(templat
         (connection,) = representation.target.mcp_servers
         return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
 
-    assert "read_window" in await allowed(request, fire=True), "as on Claude"
-    assert "read_window" not in await allowed(request, fire=False), "never in a chat"
+    assert _RUN_TOOLS & await allowed(request, fire=True) == given
+    assert not _RUN_TOOLS & await allowed(request, fire=False), "never in a chat"
     kept = replace(request.admission, hold=TurnHold("discord", "room", client=False))
-    assert "read_window" not in await allowed(replace(request, admission=kept), fire=True)
+    assert not _RUN_TOOLS & await allowed(replace(request, admission=kept), fire=True)
+
+
+def _for_runs(params: dict[str, Any]) -> dict[str, Any]:
+    return {**params, "platform": "discord"}
+
+
+def _own_set(**policies: str) -> dict[str, Any]:
+    """An agent of the reshaped own tools (`post`), whose chats are shown no run's tools."""
+    return _for_runs(_naming({"call_tool": "always_allow", "post": "always_allow", **policies}))
+
+
+_STEP_TOOL = min(LEAD_INTAKE_STEP_TOOLS)
+
+
+@pytest.mark.parametrize(
+    ("switched_request", "in_a_step", "in_a_run"),
+    [
+        (_own_set(**{_STEP_TOOL: "always_allow"}), {_STEP_TOOL}, {"read_window"}),
+        (_own_set(**{_STEP_TOOL: "always_ask"}), set(), {"read_window"}),
+        (_own_set(report_routine_problem="always_allow"), set(), _RUN_TOOLS),
+        (_own_set(report_routine_problem="always_ask"), set(), {"read_window"}),
+        (_own_set(), set(), {"read_window"}),
+        (_for_runs(PARAMS), set(), {"read_window"}),
+    ],
+    ids=["step_tool", "step_tool_asks", "run_tool", "run_tool_asks", "neither", "default_on"],
+    indirect=["switched_request"],
+)
+@pytest.mark.parametrize("kind", ["step", "run"])
+async def test_a_step_and_a_run_send_their_first_request_with_the_tools_they_alone_have(
+    template, switched_request, kind, in_a_step, in_a_run
+):
+    """From the agent's settings to the first request: the turn's credential is checked against
+    what the server lists it, which for a step or a run is more than a chat is listed."""
+    from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+    from daimon.core.execution_grant import WorkflowExecution, current_execution
+    from daimon.core.provider_routine import run_provider_routine
+
+    request, _, _, _, posts = template
+    ids = uuid.uuid4(), uuid.uuid4()
+    running = current_execution.set(WorkflowExecution(*ids) if kind == "step" else ids)
+    try:
+        await run_provider_routine(
+            replace(request.deps, settings=bare_settings()),
+            replace(request.admission, routine_sandbox_tools=True),
+            routine_id=ids[0],
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            owner=request.external_user_id,
+            prompt="Use a Daimon tool",
+        )
+    finally:
+        current_execution.reset(running)
+    (server,) = [tool for tool in posts[0]["tools"] if tool["type"] == "mcp_server"]
+    (allowed,) = server["allowed_tools"]
+    default_on = request.admission.agent.tools[1].default_config.enabled
+    chat = {"call_tool", "search_tools"} if default_on else {"call_tool"}
+    own = in_a_step | WORKFLOW_STEP_TOOLS if kind == "step" else in_a_run
+    assert set(allowed["tools"]) == chat | own
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -2414,9 +2550,21 @@ async def test_a_held_gemini_answer_keeps_caller_bound_tools(template):
     assert {server.name for server in target.mcp_servers} == {"daimon-mcp"}
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        PARAMS,
+        _naming(
+            dict.fromkeys(("approve_reach", *GATED), "always_ask")
+            | dict.fromkeys(("search_tools", "call_tool", "gone_from_the_server"), "always_allow")
+        ),
+    ],
+    ids=["default_on", "named"],
+    indirect=True,
+)
 async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, monkeypatch):
-    """With the gate on for the platform each gated call is carded, so it is no loss."""
+    """With the gate on for the platform each gated call is carded, so it is no loss, also
+    for an agent that names its tools, one of which the server no longer has."""
     from daimon.core.features import snapshot
     from daimon.core.mcp_oauth import discovery
     from daimon.core.turn.runtime_manifest import capture_preparation_source
@@ -2465,22 +2613,101 @@ async def test_daimon_gating_of_unlisted_tools_keeps_the_mcp_representation(temp
     assert allowed and not allowed & {"approve_reach", "publish_report"}
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_an_unlisted_grant_still_represents_no_mcp(template, monkeypatch):
-    from daimon.core import tool_safety
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        _naming(
+            {
+                "describe_agent": "always_allow",
+                "search_tools": "always_allow",
+                "call_tool": "always_allow",
+                "gone_from_the_server": "always_allow",
+                "gone_and_asked_first": "always_ask",
+                "gone_and_turned_off": None,
+                "read_window": "always_allow",
+            },
+            twice=("gone_from_the_server",),
+        )
+    ],
+    indirect=True,
+)
+async def test_named_tools_the_server_does_not_list_are_left_out_and_the_rest_stands(template):
+    """As on Claude: such a name adds nothing and takes nothing away. The live list decides,
+    for the switch, for the allowlist and for the credential of the turn."""
     from daimon.core.turn.runtime_manifest import capture_preparation_source
 
-    def grant(configs, names, *, enabled, turned_on):
-        allow = {"type": "always_allow"}
-        return [
-            *configs,
-            *({"name": n, "enabled": enabled, "permission_policy": allow} for n in names),
-        ], True
+    request, quote, *_ = template
+    assert not [
+        drop for drop in quote.declared_drops if drop == "mcp" or drop.startswith("mcp_tool:")
+    ], "the switch keeps Daimon's tools, and its card names no tool that is not there"
+    with capture_logs() as logs:
+        await capture_preparation_source(request, fresh=True)
+    (left_out,) = [e for e in logs if e["event"] == "source_capture.unlisted_tools_left_out"]
+    assert (left_out["log_level"], left_out["names"]) == (
+        "info",
+        ("gone_and_asked_first", "gone_from_the_server", "read_window"),
+    )
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    assert set(connection.tool_policy["allowed_tools"]) == {
+        "describe_agent",
+        "search_tools",
+        "call_tool",
+    }
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    token = await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    assert token, "the server lists this credential what the switch kept"
+    await runtime.end_of_turn()
 
-    monkeypatch.setattr(tool_safety, "_ask_for", grant)
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        _naming(
+            dict.fromkeys(
+                ("call_tool", "post", "report_routine_problem", "gone_from_the_server"),
+                "always_allow",
+            )
+        )
+        | {"platform": "discord"}
+    ],
+    indirect=True,
+)
+async def test_a_private_job_is_asked_about_an_agent_that_names_tools_no_chat_is_listed(template):
+    """Before such a job is contained its agent is read like any other: a tool only a run has
+    is given, one that is gone is left out, and neither takes Daimon's tools away."""
+    from daimon.core.execution_grant import current_execution
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+    from daimon.core.turn.unattended import dm_private_run
+
     request, *_ = template
-    captured = await capture_preparation_source(_gated(request, "tool_safety"), fresh=True)
-    assert not [r for r in captured.representations if r.target.mcp_servers], "a grant fails closed"
+    fire = current_execution.set((uuid.uuid4(), uuid.uuid4()))
+    private = dm_private_run.set(True)
+    try:
+        captured = await capture_preparation_source(request, fresh=True)
+    finally:
+        dm_private_run.reset(private)
+        current_execution.reset(fire)
+    (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+    (connection,) = representation.target.mcp_servers
+    allowed = connection.tool_policy["allowed_tools"]
+    assert allowed == ["call_tool", "read_window", "report_routine_problem"]
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [_naming({"call_tool": "always_allow"}, twice=("call_tool",))],
+    indirect=True,
+)
+async def test_a_listed_tool_named_twice_is_refused_and_the_log_says_why(template):
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    request, *_ = template
+    with capture_logs() as logs:
+        captured = await capture_preparation_source(request, fresh=True)
+    assert not [r for r in captured.representations if r.target.mcp_servers]
+    (skipped,) = [e for e in logs if e["event"] == "source_capture.representation_skipped"]
+    assert skipped["reason"] == "ambiguous MCP tool configuration"
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

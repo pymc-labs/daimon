@@ -187,7 +187,7 @@ async def test_duplicate_native_config_namespaces_fail_before_io():
     assert transport.requests == []
 
 
-@pytest.mark.parametrize("defect", [None, "disabled", "ask", "unknown", "unresolved", "duplicate"])
+@pytest.mark.parametrize("defect", [None, "unknown", "disabled", "ask", "unresolved", "duplicate"])
 def test_exact_mcp_toolset_representation_requires_resolved_catalogue_authority(defect):
     catalogue = frozenset({"describe_agent", "list_my_sessions"})
     defaults = {"enabled": True, "permission_policy": {"type": "always_allow"}}
@@ -216,7 +216,8 @@ def test_exact_mcp_toolset_representation_requires_resolved_catalogue_authority(
     )
     # Legacy/worker projection remains unchanged, even when a full-mode proof exists.
     assert native.intent() == () and native.has_unrepresented_toolset()
-    if defect:
+    # A name the server lacks is no defect: the catalogue alone decides which tools there are.
+    if defect not in (None, "unknown"):
         with pytest.raises(ValueError):
             native.intent(exact=True, mcp_catalogues={"daimon-mcp": catalogue})
     else:
@@ -248,6 +249,48 @@ def test_per_tool_mcp_permissions_keep_siblings_and_never_relax_ask(policy):
             config.intent(
                 exact=True, mcp_catalogues={"daimon-mcp": frozenset({"add_skill", "call_tool"})}
             )
+
+
+def test_a_named_tool_the_catalogue_lacks_changes_no_other_tool():
+    from mux.drivers.anthropic.schemas import (
+        MCPToolset,
+        mcp_permissions,
+        mcp_tool_setting,
+        unlisted_mcp_tools,
+    )
+
+    def toolset(*configs):
+        off = {"enabled": False, "permission_policy": {"type": "always_ask"}}
+        return MCPToolset.model_validate(
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": off,
+                "configs": [*configs],
+            }
+        )
+
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    held = {"name": "add_skill", **on}
+    catalogue = frozenset({"add_skill", "call_tool"})
+    named = toolset(
+        held,
+        {"name": "gone", **on},
+        {"name": "asks", "enabled": True},
+        {"name": "off", "enabled": False},
+        {"name": "off_by_default"},
+    )
+    expected = {"add_skill": "auto", "call_tool": "disabled"}
+    assert mcp_permissions(named, catalogue) == expected
+    assert unlisted_mcp_tools(named, catalogue) == ("asks", "gone")
+    settings = {name: mcp_tool_setting(named, name) for name in ("gone", "asks", "off", "unnamed")}
+    assert settings == {"gone": "auto", "asks": "ask", "off": "disabled", "unnamed": None}
+    twice = toolset(held, {"name": "gone", **on}, {"name": "gone", "enabled": False})
+    assert mcp_permissions(twice, catalogue) == expected
+    assert unlisted_mcp_tools(twice, catalogue) == ("gone",)
+    assert mcp_tool_setting(twice, "gone") == "disabled"
+    with pytest.raises(ValueError, match="ambiguous"):
+        mcp_permissions(toolset(held, {**held, "enabled": False}), catalogue)
 
 
 @pytest.mark.parametrize("tool", ["web_fetch", "web_search"])
