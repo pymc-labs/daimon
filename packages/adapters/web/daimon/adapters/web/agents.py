@@ -440,6 +440,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             d.edit,
             actor=actor_of(caller),
             agent_name=name,
+            actual_agent=agent,
             value=value,
             admin=is_admin(caller.role),
         )

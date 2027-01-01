@@ -37,6 +37,7 @@ from mux.profiles import fixed_default_model
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import Settings
     from daimon.core.ma_resolver import ResolverCache
     from daimon.core.scope import DeploymentDefault
@@ -183,9 +184,11 @@ async def preview_model_switch(
     actor: AgentActor,
     agent_name: str,
     value: str,
+    actual_agent: BetaManagedAgentsAgent | None = None,
 ) -> ModelSwitchPreview:
-    """What picking `value` (`provider:id`) would change. Refused as a write would be."""
-    agent, backend = await _load(service, edit, actor, agent_name)
+    """What picking `value` (`provider:id`) would change. Refused as a write would be. A caller
+    that knows the exact agent gives it as `actual_agent`, which no namesake can replace."""
+    agent, backend = await _load(service, edit, actor, agent_name, actual_agent)
     return await _preview(service, agent, backend, await _resolve(service, agent, value))
 
 
@@ -234,11 +237,17 @@ async def preview_or_refusal(
     agent_name: str,
     value: str,
     admin: bool,
+    actual_agent: BetaManagedAgentsAgent | None = None,
 ) -> ModelSwitchPreview | SwitchRefusal:
     """`preview_model_switch`, with a refusal returned as the words a surface shows."""
     try:
         return await preview_model_switch(
-            service, edit, actor=actor, agent_name=agent_name, value=value
+            service,
+            edit,
+            actor=actor,
+            agent_name=agent_name,
+            value=value,
+            actual_agent=actual_agent,
         )
     except (AgentBackendRefused, BackendUnsupported, AgentEditError) as error:
         return refusal_of(error, admin=admin)
@@ -372,10 +381,18 @@ async def back_to_claude(
 
 
 async def _load(
-    service: AgentBackendService, edit: AgentEditDeps, actor: AgentActor, agent_name: str
+    service: AgentBackendService,
+    edit: AgentEditDeps,
+    actor: AgentActor,
+    agent_name: str,
+    actual_agent: BetaManagedAgentsAgent | None = None,
 ) -> tuple[BackendAgent, BackendActor]:
     agent = await load_backend_agent(
-        edit.client, edit.session_factory, tenant_id=actor.tenant_id, agent_name=agent_name
+        edit.client,
+        edit.session_factory,
+        tenant_id=actor.tenant_id,
+        agent_name=agent_name,
+        actual_agent=actual_agent,
     )
     return agent, BackendActor(
         tenant_id=actor.tenant_id, account_id=actor.account_id, subject=actor.subject
